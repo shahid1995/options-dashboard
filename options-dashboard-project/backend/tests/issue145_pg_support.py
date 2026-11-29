@@ -17,6 +17,8 @@ import secrets
 import subprocess
 import sys
 import textwrap
+from collections import Counter
+from urllib.parse import unquote
 
 import psycopg
 from psycopg import sql
@@ -33,17 +35,51 @@ TOPOLOGY_B = "B"
 TOPOLOGY_A = "A"
 TOPOLOGIES = (TOPOLOGY_A, TOPOLOGY_B)
 
-#: Query parameters that name the database or login. A derived URL replaces
-#: those fields, so any query-form copy must be dropped; otherwise an admin URL
-#: such as ``...?dbname=postgres`` would make provisioning create the
-#: disposable database but apply its ACLs to the maintenance database.
-_REPLACED_QUERY_KEYS = frozenset({"dbname", "database", "user", "password"})
+#: Query parameters that name the login or the database. The disposable
+#: fixture replaces the effective values, so a query-form copy is resolved into
+#: the value that actually takes effect instead of being dropped blindly.
+_CREDENTIAL_QUERY_KEYS = ("user", "password")
+_DATABASE_QUERY_KEYS = ("dbname", "database")
+_REPLACED_QUERY_KEYS = frozenset(_CREDENTIAL_QUERY_KEYS + _DATABASE_QUERY_KEYS)
 
 #: Endpoint or credential representations this fixture cannot rewrite safely.
 #: A ``service``/``servicefile`` can redirect the connection to another endpoint
 #: and a ``passfile`` can supply a different password, so a URL carrying one is
 #: refused *before* any role or database is created rather than derived.
 _UNSUPPORTED_ENDPOINT_KEYS = frozenset({"service", "servicefile", "passfile"})
+
+
+def _query_pairs(url: str) -> list[tuple[str, str]]:
+    """Return the decoded ``key=value`` query pairs of a SQLAlchemy URL.
+
+    ``make_url(url).query`` collapses repeated keys, so ambiguity cannot be
+    detected from the parsed mapping: the raw query string is inspected here.
+    """
+    _scheme, separator, rest = url.partition("://")
+    if not separator or "?" not in rest:
+        return []
+    pairs = []
+    for part in rest.split("?", 1)[1].split("&"):
+        if not part:
+            continue
+        key, _, value = part.partition("=")
+        pairs.append((unquote(key).lower(), unquote(value)))
+    return pairs
+
+
+def _effective_login(parsed, query: dict[str, str]) -> tuple[str | None, str | None]:
+    """The administrator login libpq will actually use for this URL.
+
+    psycopg hands the URL to libpq, which merges URI query parameters after
+    the authority components, so a query-form ``user``/``password`` overrides
+    the ``user:password@host`` form (verified against the pinned psycopg).
+    Reading only the authority would silently discard credentials the original
+    admin URL really used.
+    """
+    return (
+        query.get("user", parsed.username),
+        query.get("password", parsed.password),
+    )
 
 
 class Provisioned:
@@ -104,22 +140,34 @@ def _derived_url(
 ) -> str:
     """Rebuild a URL with one database/login, preserving the endpoint.
 
-    ``make_url`` keeps the query string verbatim, and psycopg applies query
-    parameters *after* the authority and path. A copied ``?dbname=`` or
-    ``?user=`` would therefore silently win over the value this fixture just
-    set, so those keys are removed. Query-form ``host``/``hostaddr``/``port``
-    are *kept*: they are the effective endpoint for a URL that specifies its
-    endpoint only in the query, and dropping them would create the disposable
-    database on one server while applying its ACLs to another. Every unrelated
-    option (SSL mode, connect timeout, application name) is preserved.
+    psycopg applies URI query parameters *after* the authority and the path
+    (libpq's own merge order), so ``?user=``/``?password=``/``?dbname=`` are
+    the effective values, not the authority's. The rewrite therefore resolves
+    those parameters into the values that actually take effect and promotes
+    them into the fields this fixture sets, dropping only the query copies it
+    replaced. Query-form ``host``/``hostaddr``/``port`` are *kept*: they are
+    the effective endpoint for a URL that specifies its endpoint only in the
+    query, and dropping them would create the disposable database on one
+    server while applying its ACLs to another. Every unrelated option (SSL
+    mode, connect timeout, application name) is preserved.
 
     A ``service``/``servicefile``/``passfile`` can redirect the endpoint or
     credentials in ways this rewrite cannot see; that representation is
-    refused before any resource is created.
+    refused before any resource is created. Repeated or conflicting
+    credential/database parameters are refused too, because their effective
+    meaning cannot be established safely. No value is ever echoed in an error.
     """
     from sqlalchemy.engine import make_url
 
     parsed = make_url(url)
+    counts = Counter(key for key, _value in _query_pairs(url))
+    repeated = sorted(key for key in _REPLACED_QUERY_KEYS if counts[key] > 1)
+    if repeated:
+        raise ValueError(
+            "the disposable PostgreSQL admin URL repeats "
+            f"{repeated} in its query string; the effective value cannot be "
+            "established safely"
+        )
     query = {str(key).lower(): value for key, value in (parsed.query or {}).items()}
     unsupported = sorted(set(query) & _UNSUPPORTED_ENDPOINT_KEYS)
     if unsupported:
@@ -127,17 +175,50 @@ def _derived_url(
             "the disposable PostgreSQL admin URL uses unsupported connection "
             f"parameter(s) {unsupported}; use an explicit host/port instead"
         )
-    query = {
-        key: value
-        for key, value in query.items()
-        if key not in _REPLACED_QUERY_KEYS
+    named_databases = {
+        key: query[key] for key in _DATABASE_QUERY_KEYS if key in query
     }
-    return parsed.set(
-        database=database if database is not None else parsed.database,
-        username=username if username is not None else parsed.username,
-        password=password if password is not None else parsed.password,
-        query=query,
-    ).render_as_string(hide_password=False)
+    if len(set(named_databases.values())) > 1:
+        raise ValueError(
+            "the disposable PostgreSQL admin URL names the database twice "
+            f"({sorted(named_databases)}) with different values; refusing to guess"
+        )
+
+    effective_user, effective_password = _effective_login(parsed, query)
+    effective_database = None
+    if database is None:
+        for key in _DATABASE_QUERY_KEYS:
+            if key in named_databases:
+                effective_database = named_databases[key]
+                break
+        else:
+            effective_database = parsed.database
+
+    derived_user = effective_user if username is None else username
+    derived_password = effective_password if password is None else password
+    derived_database = effective_database if database is None else database
+
+    query = {
+        key: value for key, value in query.items() if key not in _REPLACED_QUERY_KEYS
+    }
+    # Where the credentials live matters: an admin URL that spoke only through
+    # query parameters (``postgresql:///app?host=...``, no authority host) must
+    # keep working, so its credentials stay in the query rather than being
+    # promoted into an authority that never had a host.
+    if parsed.username is not None or parsed.password is not None or parsed.host is not None:
+        return parsed.set(
+            database=derived_database,
+            username=derived_user,
+            password=derived_password,
+            query=query,
+        ).render_as_string(hide_password=False)
+    if derived_user is not None:
+        query["user"] = derived_user
+    if derived_password is not None:
+        query["password"] = derived_password
+    return parsed.set(database=derived_database, query=query).render_as_string(
+        hide_password=False
+    )
 
 
 def _replace_database(url: str, database: str) -> str:

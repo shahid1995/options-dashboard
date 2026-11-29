@@ -41,6 +41,7 @@ import argparse
 import pathlib
 import sys
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 
 #: The largest report the gate will read. A CI report is far smaller; the cap
 #: keeps a corrupt or hostile artifact from consuming the runner's memory.
@@ -115,6 +116,35 @@ def _suite_counts(suite: ET.Element) -> tuple[int, int, int, int]:
     return tests, failures, errors, skipped
 
 
+def _reject_declarations(raw: bytes, path: pathlib.Path) -> None:
+    """Refuse DOCTYPE and entity declarations at the parser boundary.
+
+    A byte-prefix scan can be defeated by a comment that pushes the
+    declaration past the prefix, so the decision comes from expat's own
+    declaration events. That also keeps ordinary text honest: the literal
+    string ``<!DOCTYPE`` inside a comment or CDATA is never a declaration
+    event, and a UTF-16 document (BOM or ``encoding`` declaration) is read as
+    the parser reads it.
+
+    A malformed document raises ``ExpatError``; it is left to
+    ``ET.fromstring`` below, which reports the precise parse failure and is
+    the only path that accepts a report.
+    """
+    parser = expat.ParserCreate()
+
+    def _refuse(*_args):
+        raise GateError(f"{path} contains a DOCTYPE/ENTITY declaration")
+
+    parser.StartDoctypeDeclHandler = _refuse
+    parser.EntityDeclHandler = _refuse
+    parser.UnparsedEntityDeclHandler = _refuse
+    parser.ExternalEntityRefHandler = _refuse
+    try:
+        parser.Parse(raw, True)
+    except expat.ExpatError:
+        pass
+
+
 def _read_report(path: pathlib.Path) -> tuple[int, int, int, int]:
     """Parse and validate a JUnit XML report; return summed counts."""
     try:
@@ -129,11 +159,9 @@ def _read_report(path: pathlib.Path) -> tuple[int, int, int, int]:
         raw = path.read_bytes()
     except OSError as exc:
         raise GateError(f"cannot read {path} ({type(exc).__name__})") from None
-    # JUnit is a plain data document. External entities/DOCTYPEs are never
-    # needed and are refused rather than handed to the XML parser.
-    head = raw[:4096].lower()
-    if b"<!doctype" in head or b"<!entity" in head:
-        raise GateError(f"{path} contains a DOCTYPE/ENTITY declaration")
+    # JUnit is a plain data document. Entities/DOCTYPEs are never needed and
+    # are refused wherever they appear, not just in a fixed prefix.
+    _reject_declarations(raw, path)
     try:
         root = ET.fromstring(raw)
     except ET.ParseError as exc:

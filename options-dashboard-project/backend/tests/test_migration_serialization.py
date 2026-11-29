@@ -389,6 +389,96 @@ class TestPytestGate:
         assert result.returncode == 1
         assert "DOCTYPE/ENTITY" in result.stdout
 
+    def _run_bytes(self, tmp_path, xml_bytes, *, minimum=1):
+        xml = tmp_path / "suite.xml"
+        xml.write_bytes(xml_bytes)
+        rc_file = tmp_path / "suite.rc"
+        rc_file.write_text("0", encoding="utf-8")
+        return subprocess.run(
+            [
+                sys.executable,
+                str(self.SCRIPT),
+                "--suite",
+                f"unit|{minimum}|{xml}|{rc_file}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_doctype_after_a_comment_padding_the_prefix_is_rejected(self, tmp_path):
+        """A declaration cannot hide behind 4096 bytes of leading comment."""
+        padding = "<!-- " + ("x" * 8192) + " -->"
+        xml = padding + '<!DOCTYPE testsuite [<!ENTITY x "y">]>' + self._suite_xml(
+            tests=1
+        )
+        assert xml.encode("utf-8").index(b"<!DOCTYPE") > 4096
+
+        result = self._run_bytes(tmp_path, xml.encode("utf-8"))
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "DOCTYPE/ENTITY" in result.stdout
+
+    def test_internal_entity_declaration_is_rejected(self, tmp_path):
+        xml = '<!DOCTYPE testsuite [<!ENTITY boom "payload">]>' + self._suite_xml(
+            tests=1
+        )
+        result = self._run_bytes(tmp_path, xml.encode("utf-8"))
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "DOCTYPE/ENTITY" in result.stdout
+
+    def test_external_entity_declaration_is_rejected(self, tmp_path):
+        xml = (
+            '<!DOCTYPE testsuite [<!ENTITY ext SYSTEM "file:///etc/passwd">]>'
+            + self._suite_xml(tests=1)
+        )
+        result = self._run_bytes(tmp_path, xml.encode("utf-8"))
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "DOCTYPE/ENTITY" in result.stdout
+
+    def test_utf16_encoded_doctype_is_rejected(self, tmp_path):
+        xml = (
+            '<?xml version="1.0" encoding="utf-16"?>'
+            '<!DOCTYPE testsuite [<!ENTITY x "y">]>'
+            + self._suite_xml(tests=1)
+        )
+        result = self._run_bytes(tmp_path, xml.encode("utf-16"))
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "DOCTYPE/ENTITY" in result.stdout
+
+    def test_literal_doctype_text_inside_a_comment_is_accepted(self, tmp_path):
+        """A comment is text, not a declaration, and must not be rejected."""
+        xml = (
+            '<!-- <!DOCTYPE testsuite [<!ENTITY x "y">]> -->'
+            + self._suite_xml(tests=1)
+        )
+        result = self._run_bytes(tmp_path, xml.encode("utf-8"))
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "unit: 1 passed" in result.stdout
+
+    def test_literal_doctype_text_inside_cdata_is_accepted(self, tmp_path):
+        xml = (
+            '<testsuite name="unit" tests="1" failures="0" errors="0" skipped="0">'
+            '<testcase classname="t" name="a"><system-out>'
+            '<![CDATA[<!DOCTYPE testsuite [<!ENTITY x "y">]>]]>'
+            "</system-out></testcase></testsuite>"
+        )
+        result = self._run_bytes(tmp_path, xml.encode("utf-8"))
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "unit: 1 passed" in result.stdout
+
+    def test_ordinary_report_written_as_utf16_is_accepted(self, tmp_path):
+        xml = '<?xml version="1.0" encoding="utf-16"?>' + self._suite_xml(tests=1)
+        result = self._run_bytes(tmp_path, xml.encode("utf-16"))
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "unit: 1 passed" in result.stdout
+
     def test_wrong_root_fails(self, tmp_path):
         result = self._run(tmp_path, "<html/>")
         assert result.returncode == 1

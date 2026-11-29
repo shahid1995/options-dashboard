@@ -30,11 +30,13 @@ reconnection must be accepted against the identity the engine already held.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import pathlib
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 
 import psycopg
@@ -99,6 +101,15 @@ def _run(command: list[str]) -> subprocess.CompletedProcess:
     )
 
 
+def _run_status(command: list[str]) -> subprocess.CompletedProcess:
+    """Run a non-failing probe such as ``pg_ctl status``.
+
+    Kept separate from :func:`_run` so the cleanup tests can inject a server
+    state without also faking the commands that start and stop it.
+    """
+    return subprocess.run(command, capture_output=True, text=True, timeout=120)
+
+
 class _ScratchCluster:
     """A disposable PostgreSQL cluster this module may start and restart."""
 
@@ -111,7 +122,6 @@ class _ScratchCluster:
         self.socket_dir = pathlib.Path(tempfile.mkdtemp(prefix="i145pg"))
         self.log = root / "server.log"
         self.port = _free_port()
-        self.started = False
 
     # -- process control ---------------------------------------------------
     def _options(self) -> str:
@@ -154,7 +164,6 @@ class _ScratchCluster:
                 "start",
             ]
         )
-        self.started = True
 
     def restart(self) -> None:
         """Restart the server process, keeping the same data directory."""
@@ -174,27 +183,57 @@ class _ScratchCluster:
             ]
         )
 
-    def stop(self) -> None:
-        if not self.started:
-            return
+    def _status(self) -> bool:
+        """Whether *this* data directory's postmaster is running.
+
+        ``pg_ctl status`` reads ``<data>/postmaster.pid`` for this data
+        directory alone, so teardown can never stop a server the fixture does
+        not own. A directory that ``initdb`` never finished (or never reached)
+        has no ``PG_VERSION`` and is reported as not running.
+        """
+        if not (self.data / "PG_VERSION").is_file():
+            return False
         try:
-            _run(
-                [
-                    str(BINDIR / "pg_ctl"),
-                    "-D",
-                    str(self.data),
-                    "-m",
-                    "fast",
-                    "-w",
-                    "-t",
-                    "60",
-                    "stop",
-                ]
+            result = _run_status(
+                [str(BINDIR / "pg_ctl"), "-D", str(self.data), "status"]
             )
-        except subprocess.SubprocessError:
-            pass
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return result.returncode == 0
+
+    def stop(self) -> None:
+        """Stop this fixture's server if it is running, then drop its socket dir.
+
+        The check is the server's own state, not a flag set after ``start``
+        returned: a ``pg_ctl start`` that failed or timed out may still have
+        left a postmaster running, and a flag would then leak that process.
+
+        Cleanup is idempotent and never raises, so it cannot mask the test or
+        setup exception that caused it. The temporary socket directory is
+        removed in every case, including a server that never started and a
+        shutdown that failed.
+        """
+        try:
+            if self._status():
+                try:
+                    _run(
+                        [
+                            str(BINDIR / "pg_ctl"),
+                            "-D",
+                            str(self.data),
+                            "-m",
+                            "fast",
+                            "-w",
+                            "-t",
+                            "60",
+                            "stop",
+                        ]
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    # Best effort only: the failure that brought us here is the
+                    # one the caller must see.
+                    pass
         finally:
-            self.started = False
             shutil.rmtree(self.socket_dir, ignore_errors=True)
 
     # -- SQL helpers -------------------------------------------------------
@@ -276,16 +315,28 @@ def _reset_runtime_reference():
     db_module._RUNTIME_TARGET_SIGNATURE[0] = saved
 
 
-@pytest.fixture
-def cluster(tmp_path):
-    scratch = _ScratchCluster(tmp_path / "cluster")
-    scratch.initdb()
-    scratch.start()
+@contextlib.contextmanager
+def _running_cluster(root: pathlib.Path):
+    """Initialize, start, and always tear down one scratch cluster.
+
+    The cleanup scope opens *before* ``initdb``: a failed initialization, a
+    ``pg_ctl start`` that fails or times out after the postmaster began, a
+    provisioning failure and a failing test all run the same teardown.
+    """
+    scratch = _ScratchCluster(root)
     try:
-        scratch.provision_target()
+        scratch.initdb()
+        scratch.start()
         yield scratch
     finally:
         scratch.stop()
+
+
+@pytest.fixture
+def cluster(tmp_path):
+    with _running_cluster(tmp_path / "cluster") as scratch:
+        scratch.provision_target()
+        yield scratch
 
 
 def _assert_sqlstate(exc: pytest.ExceptionInfo, state: str) -> None:
@@ -374,22 +425,10 @@ def test_running_runtime_engine_reconnects_after_a_real_restart(cluster, monkeyp
 
     _configure(monkeypatch, cluster)
 
-    # 1. The single startup preflight the application performs.
-    preflight = db_module._migration_engine()
-    try:
-        proven = db_module._RUNTIME_TARGET_SIGNATURE[0]
-    finally:
-        preflight.dispose()
-    if proven is None:
-        raise AssertionError("startup preflight did not publish a runtime identity")
-    # Keep the exact object, not a copy: a republished identity is a different
-    # object, so this proves the reconnection was accepted against the
-    # pre-restart reference rather than a freshly published one.
-    proven_reference = db_module._RUNTIME_TARGET_SIGNATURE[0]
-    proven_identity = tuple(proven_reference)
-
-    # 2. Runtime engine with the application's listener and pool behaviour,
-    #    created BEFORE the restart, with one pooled connection established.
+    # 1. The runtime engine exactly as the application builds it at import
+    #    time: before startup preflight publishes the proof, with the real
+    #    pool options and identity listener, and with no connection checked
+    #    out yet.
     runtime = db_module._create_runtime_engine(
         cluster.app_url, **_RUNTIME_POOL_OPTIONS
     )
@@ -418,6 +457,29 @@ def test_running_runtime_engine_reconnects_after_a_real_restart(cluster, monkeyp
     monkeypatch.setattr(db_module, "_dbapi_logical_identity", _record_guard_identity)
 
     try:
+        # 2. The single startup preflight the application performs, now that
+        #    the runtime engine already exists. Nothing may be published
+        #    before it runs, or the ordering being proven is not the real one.
+        if db_module._RUNTIME_TARGET_SIGNATURE[0] is not None:
+            raise AssertionError(
+                "the runtime identity reference must not be published before "
+                "startup preflight runs"
+            )
+        preflight = db_module._migration_engine()
+        try:
+            proven = db_module._RUNTIME_TARGET_SIGNATURE[0]
+        finally:
+            preflight.dispose()
+        if proven is None:
+            raise AssertionError("startup preflight did not publish a runtime identity")
+        # Keep the exact object, not a copy: a republished identity is a different
+        # object, so this proves the reconnection was accepted against the
+        # pre-restart reference rather than a freshly published one.
+        proven_reference = db_module._RUNTIME_TARGET_SIGNATURE[0]
+        proven_identity = tuple(proven_reference)
+
+        # 3. The runtime engine's first connection, made only after the proof
+        #    was published.
         with runtime.connect() as conn:
             before_pid = int(conn.exec_driver_sql("SELECT pg_backend_pid()").scalar())
             before_started = db_module._postmaster_start_epoch_us(conn)
@@ -504,6 +566,86 @@ def test_running_runtime_engine_reconnects_after_a_real_restart(cluster, monkeyp
         runtime.dispose()
 
 
+def test_construction_time_capture_mutation_is_detected(cluster, monkeypatch):
+    """A guard that freezes the proof when the engine is built must fail here.
+
+    The application builds its runtime engine at import time, before startup
+    preflight publishes ``_RUNTIME_TARGET_SIGNATURE``, so a listener that
+    snapshots the reference at construction holds ``None`` for its lifetime —
+    and ``app.db`` only *computes* an identity when it has an expected value.
+    This control installs exactly that mutation and runs the lifecycle the real
+    test runs: the engine is created before preflight, connects after the proof
+    is published, survives a restart and reconnects. The mutation performs no
+    comparison at all, so the real test's requirement that both connections be
+    checked against the pre-restart proof fails.
+
+    With the previous ordering (engine created *after* preflight) the same
+    mutation captured a valid proof and looked correct, which is why the
+    reconnection test now builds the engine first.
+    """
+    from sqlalchemy import event
+
+    _configure(monkeypatch, cluster)
+    captured_at_construction: list = []
+    compared: list[tuple[str, int, str]] = []
+
+    def _install_capturing_guard(engine_, _runtime_role, _migrator_role):
+        captured = db_module._RUNTIME_TARGET_SIGNATURE[0]
+        captured_at_construction.append(captured)
+
+        @event.listens_for(engine_, "connect")
+        def _guard(dbapi_connection, _record):
+            if captured is None:
+                # The defect: nothing to compare against, so no identity is read.
+                return
+            cursor = dbapi_connection.cursor()
+            try:
+                observed = db_module._dbapi_logical_identity(cursor)
+            finally:
+                cursor.close()
+                dbapi_connection.rollback()
+            compared.append(tuple(observed))
+            if observed != captured:
+                db_module._raise_config_error(
+                    "the construction-time capture refused the connection"
+                )
+
+    monkeypatch.setattr(
+        db_module, "_install_runtime_identity_guard", _install_capturing_guard
+    )
+
+    runtime = db_module._create_runtime_engine(
+        cluster.app_url, **_RUNTIME_POOL_OPTIONS
+    )
+    try:
+        if captured_at_construction != [None]:
+            raise AssertionError(
+                "the mutation must capture the unproven reference at "
+                f"construction, captured {captured_at_construction!r}"
+            )
+        preflight = db_module._migration_engine()
+        try:
+            proven = db_module._RUNTIME_TARGET_SIGNATURE[0]
+        finally:
+            preflight.dispose()
+        if proven is None:
+            raise AssertionError("startup preflight did not publish a runtime identity")
+
+        with runtime.connect() as conn:
+            conn.exec_driver_sql("SELECT 1")
+        cluster.restart()
+        with runtime.connect() as conn:
+            conn.exec_driver_sql("SELECT 1")
+    finally:
+        runtime.dispose()
+
+    if compared:
+        raise AssertionError(
+            "the mutation compared identities, so it does not reproduce the "
+            f"defect: {compared!r}"
+        )
+
+
 def test_other_database_in_the_same_cluster_is_still_refused(cluster, monkeypatch):
     """Restart stability must not blur two databases of one cluster."""
     _configure(monkeypatch, cluster)
@@ -537,10 +679,7 @@ def test_other_cluster_with_the_same_database_is_still_refused(
     engine = db_module._migration_engine()
     engine.dispose()
 
-    other = _ScratchCluster(tmp_path / "other-cluster")
-    other.initdb()
-    other.start()
-    try:
+    with _running_cluster(tmp_path / "other-cluster") as other:
         other.admin_exec(f"CREATE ROLE {MIGRATOR_ROLE} LOGIN")
         other.admin_exec(f"CREATE ROLE {APP_ROLE} LOGIN")
         other.admin_exec(f"CREATE DATABASE {TARGET_DATABASE} OWNER postgres")
@@ -571,8 +710,6 @@ def test_other_cluster_with_the_same_database_is_still_refused(
         _assert_sqlstate(exc, "45004")
         if "cluster identifiers" not in str(exc.value):
             raise AssertionError(f"unexpected refusal: {exc.value}")
-    finally:
-        other.stop()
 
 
 def test_unreadable_identifier_fails_closed_after_a_restart(cluster, monkeypatch):
@@ -601,3 +738,217 @@ def test_unreadable_identifier_fails_closed_after_a_restart(cluster, monkeypatch
             "GRANT EXECUTE ON FUNCTION pg_control_system() TO PUBLIC",
             database=TARGET_DATABASE,
         )
+
+
+# ---------------------------------------------------------------------------
+# Deterministic cleanup fault injection
+# ---------------------------------------------------------------------------
+#
+# The process calls are replaced by a recorder, so the teardown path is proven
+# for every failure the fixture can meet — a failed ``initdb``, a failed start,
+# a start that timed out after the postmaster began, a failed provisioning, a
+# normal run and a failed shutdown — without a real cluster and without ever
+# naming a server the fixture does not own.
+
+
+def _track_socket_dirs(monkeypatch, tmp_path):
+    """Record the temporary socket directories the fixture creates."""
+    created: list[pathlib.Path] = []
+
+    def _mkdtemp(prefix: str = "", **_kwargs):
+        path = tmp_path / f"{prefix}{len(created)}"
+        path.mkdir()
+        created.append(path)
+        return str(path)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", _mkdtemp)
+    return created
+
+
+def _install_fake_processes(
+    monkeypatch,
+    *,
+    initdb_error: BaseException | None = None,
+    start_error: BaseException | None = None,
+    stop_error: BaseException | None = None,
+    server_starts_anyway: bool = False,
+):
+    """Replace ``initdb``/``pg_ctl`` execution with a deterministic recorder."""
+    commands: list[list[str]] = []
+    state = {"running": False}
+
+    def _run(command):
+        command = [str(part) for part in command]
+        commands.append(command)
+        name = pathlib.Path(command[0]).name
+        action = command[-1]
+        if name == "initdb":
+            if initdb_error is not None:
+                raise initdb_error
+            data = pathlib.Path(command[command.index("-D") + 1])
+            data.mkdir(parents=True, exist_ok=True)
+            (data / "PG_VERSION").write_text("16\n", encoding="utf-8")
+        elif name == "pg_ctl" and action == "start":
+            if start_error is not None:
+                state["running"] = server_starts_anyway
+                raise start_error
+            state["running"] = True
+        elif name == "pg_ctl" and action == "stop":
+            if stop_error is not None:
+                raise stop_error
+            state["running"] = False
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    def _status(command):
+        commands.append([str(part) for part in command])
+        return subprocess.CompletedProcess(
+            command, 0 if state["running"] else 3, "", ""
+        )
+
+    monkeypatch.setattr(sys.modules[__name__], "_run", _run)
+    monkeypatch.setattr(sys.modules[__name__], "_run_status", _status)
+    return commands
+
+
+def _data_dirs(commands, action: str) -> list[str]:
+    """The ``-D`` data directories of every pg_ctl ``action`` invocation."""
+    return [
+        command[command.index("-D") + 1]
+        for command in commands
+        if pathlib.Path(command[0]).name == "pg_ctl" and command[-1] == action
+    ]
+
+
+def _assert_only_scratch_cluster_touched(commands, tmp_path) -> None:
+    """Every data directory named is under this test's scratch root."""
+    roots = {
+        command[command.index("-D") + 1] for command in commands if "-D" in command
+    }
+    stray = {path for path in roots if not path.startswith(str(tmp_path))}
+    if stray:
+        raise AssertionError(
+            f"cleanup touched a data directory outside the fixture: {stray}"
+        )
+
+
+def test_initdb_failure_cleans_up_and_preserves_the_error(tmp_path, monkeypatch):
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    failure = subprocess.CalledProcessError(1, "initdb")
+    commands = _install_fake_processes(monkeypatch, initdb_error=failure)
+
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        with _running_cluster(tmp_path / "cluster"):
+            raise AssertionError("the body must not run after a failed initdb")
+
+    if exc.value is not failure:
+        raise AssertionError("the initdb failure was replaced or re-raised")
+    if len(sockets) != 1:
+        raise AssertionError(f"expected one socket directory, saw {sockets!r}")
+    if any(path.exists() for path in sockets):
+        raise AssertionError(f"the socket directory survived: {sockets!r}")
+    if _data_dirs(commands, "stop"):
+        raise AssertionError("cleanup tried to stop a server that never existed")
+    _assert_only_scratch_cluster_touched(commands, tmp_path)
+
+
+def test_start_failure_before_a_server_exists_cleans_up(tmp_path, monkeypatch):
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    failure = subprocess.CalledProcessError(1, "pg_ctl")
+    commands = _install_fake_processes(monkeypatch, start_error=failure)
+
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        with _running_cluster(tmp_path / "cluster"):
+            raise AssertionError("the body must not run after a failed start")
+
+    if exc.value is not failure:
+        raise AssertionError("the start failure was replaced or re-raised")
+    if _data_dirs(commands, "stop"):
+        raise AssertionError("cleanup stopped a server that was never running")
+    if any(path.exists() for path in sockets):
+        raise AssertionError(f"the socket directory survived: {sockets!r}")
+    _assert_only_scratch_cluster_touched(commands, tmp_path)
+
+
+def test_start_timeout_after_the_postmaster_began_stops_that_cluster(
+    tmp_path, monkeypatch
+):
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    failure = subprocess.TimeoutExpired("pg_ctl", 120)
+    commands = _install_fake_processes(
+        monkeypatch, start_error=failure, server_starts_anyway=True
+    )
+
+    with pytest.raises(subprocess.TimeoutExpired) as exc:
+        with _running_cluster(tmp_path / "cluster"):
+            raise AssertionError("the body must not run after a start timeout")
+
+    if exc.value is not failure:
+        raise AssertionError("the start timeout was replaced or re-raised")
+    expected_data = str(tmp_path / "cluster" / "data")
+    stopped = _data_dirs(commands, "stop")
+    if stopped != [expected_data]:
+        raise AssertionError(
+            f"cleanup did not stop the fixture's own data directory: {stopped!r}"
+        )
+    if any(path.exists() for path in sockets):
+        raise AssertionError(f"the socket directory survived: {sockets!r}")
+    _assert_only_scratch_cluster_touched(commands, tmp_path)
+
+
+def test_provisioning_failure_after_a_start_still_stops_and_cleans(
+    tmp_path, monkeypatch
+):
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    commands = _install_fake_processes(monkeypatch)
+
+    with pytest.raises(RuntimeError) as exc:
+        with _running_cluster(tmp_path / "cluster") as scratch:
+            # Exactly where the fixture calls ``provision_target()``.
+            raise RuntimeError(f"provisioning failed for {TARGET_DATABASE}")
+
+    if str(exc.value) != "provisioning failed for issue145_restart_target":
+        raise AssertionError(f"the provisioning error changed: {exc.value}")
+    expected_data = str(tmp_path / "cluster" / "data")
+    if _data_dirs(commands, "stop") != [expected_data]:
+        raise AssertionError(
+            f"the started cluster was not stopped: {_data_dirs(commands, 'stop')!r}"
+        )
+    if any(path.exists() for path in sockets):
+        raise AssertionError(f"the socket directory survived: {sockets!r}")
+    _assert_only_scratch_cluster_touched(commands, tmp_path)
+
+
+def test_normal_completion_stops_once_and_is_idempotent(tmp_path, monkeypatch):
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    commands = _install_fake_processes(monkeypatch)
+
+    with _running_cluster(tmp_path / "cluster") as scratch:
+        scratch.stop()
+        scratch.stop()
+        if any(path.exists() for path in sockets):
+            raise AssertionError("stop() did not remove the socket directory itself")
+
+    if _data_dirs(commands, "stop") != [str(tmp_path / "cluster" / "data")]:
+        raise AssertionError(
+            f"expected exactly one stop, saw {_data_dirs(commands, 'stop')!r}"
+        )
+    _assert_only_scratch_cluster_touched(commands, tmp_path)
+
+
+def test_stop_failure_still_removes_the_socket_directory(tmp_path, monkeypatch):
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    stop_failure = subprocess.CalledProcessError(1, "pg_ctl")
+    commands = _install_fake_processes(monkeypatch, stop_error=stop_failure)
+    original = RuntimeError("the test itself failed")
+
+    with pytest.raises(RuntimeError) as exc:
+        with _running_cluster(tmp_path / "cluster"):
+            raise original
+
+    if exc.value is not original:
+        raise AssertionError("the shutdown failure masked the original exception")
+    if not _data_dirs(commands, "stop"):
+        raise AssertionError("cleanup did not attempt the shutdown")
+    if any(path.exists() for path in sockets):
+        raise AssertionError(f"the socket directory survived: {sockets!r}")
+    _assert_only_scratch_cluster_touched(commands, tmp_path)
