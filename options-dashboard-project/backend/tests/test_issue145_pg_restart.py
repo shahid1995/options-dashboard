@@ -31,6 +31,7 @@ reconnection must be accepted against the identity the engine already held.
 from __future__ import annotations
 
 import contextlib
+import enum
 import os
 import pathlib
 import shutil
@@ -110,18 +111,51 @@ def _run_status(command: list[str]) -> subprocess.CompletedProcess:
     return subprocess.run(command, capture_output=True, text=True, timeout=120)
 
 
+#: ``pg_ctl status`` exit codes documented for PostgreSQL 16
+#: (https://www.postgresql.org/docs/16/app-pg-ctl.html): 0 means the server is
+#: running and 3 means it is not. 4 covers an unreadable data directory, and
+#: any other result is a failure to report the state at all.
+PG_CTL_NOT_RUNNING = 3
+PG_CTL_UNREADABLE = 4
+
+
+class _ClusterState(enum.Enum):
+    """What the fixture proved about its own data directory, and no more.
+
+    Only the two documented ``pg_ctl status`` exit codes classify a cluster.
+    A probe that failed, timed out or answered anything else is
+    :attr:`UNKNOWN`: it proves nothing about whether a postmaster still owns
+    this data directory, so it must never be read as "not running".
+    """
+
+    RUNNING = "running"
+    STOPPED = "stopped"
+    UNKNOWN = "unknown"
+    #: No ``PG_VERSION``: ``initdb`` never completed here, so no postmaster can
+    #: have started from this directory.
+    UNINITIALIZED = "uninitialized"
+
+
+class _ClusterCleanupError(RuntimeError):
+    """Cleanup could not establish that this fixture's own server stopped."""
+
+
 class _ScratchCluster:
     """A disposable PostgreSQL cluster this module may start and restart."""
 
     def __init__(self, root: pathlib.Path):
         self.root = root
         self.data = root / "data"
+        self.log = root / "server.log"
+        # Every step that can fail runs before the temporary socket directory
+        # exists, so a construction failure cannot leak one: the fixture is
+        # built before ``_running_cluster`` opens its cleanup scope, so nothing
+        # else would ever remove that directory.
+        self.port = _free_port()
         # The Unix-domain socket path has a hard length limit (107 bytes) and a
         # pytest ``tmp_path`` is already long, so the socket lives in its own
         # short temporary directory. Connections still use TCP on 127.0.0.1.
         self.socket_dir = pathlib.Path(tempfile.mkdtemp(prefix="i145pg"))
-        self.log = root / "server.log"
-        self.port = _free_port()
 
     # -- process control ---------------------------------------------------
     def _options(self) -> str:
@@ -183,58 +217,100 @@ class _ScratchCluster:
             ]
         )
 
-    def _status(self) -> bool:
-        """Whether *this* data directory's postmaster is running.
+    def _status(self) -> _ClusterState:
+        """Classify *this* data directory's postmaster.
 
         ``pg_ctl status`` reads ``<data>/postmaster.pid`` for this data
         directory alone, so teardown can never stop a server the fixture does
-        not own. A directory that ``initdb`` never finished (or never reached)
-        has no ``PG_VERSION`` and is reported as not running.
+        not own. Only the two documented exit codes are a classification: a
+        probe that could not run, timed out or answered something else is
+        :attr:`_ClusterState.UNKNOWN`, never "stopped", because it says
+        nothing about whether a postmaster still owns this directory.
         """
         if not (self.data / "PG_VERSION").is_file():
-            return False
+            return _ClusterState.UNINITIALIZED
         try:
             result = _run_status(
                 [str(BINDIR / "pg_ctl"), "-D", str(self.data), "status"]
             )
         except (OSError, subprocess.SubprocessError):
-            return False
-        return result.returncode == 0
+            return _ClusterState.UNKNOWN
+        if result.returncode == 0:
+            return _ClusterState.RUNNING
+        if result.returncode == PG_CTL_NOT_RUNNING:
+            return _ClusterState.STOPPED
+        return _ClusterState.UNKNOWN
 
-    def stop(self) -> None:
-        """Stop this fixture's server if it is running, then drop its socket dir.
+    def _shutdown(self) -> str | None:
+        """Ask this data directory's server to stop; describe a failure.
 
-        The check is the server's own state, not a flag set after ``start``
-        returned: a ``pg_ctl start`` that failed or timed out may still have
-        left a postmaster running, and a flag would then leak that process.
-
-        Cleanup is idempotent and never raises, so it cannot mask the test or
-        setup exception that caused it. The temporary socket directory is
-        removed in every case, including a server that never started and a
-        shutdown that failed.
+        Scoped to this fixture's own ``-D`` data directory, so it can only
+        reach the postmaster this fixture started. It never uses ``SIGKILL``.
+        The returned diagnostic is reported only when the shutdown cannot be
+        verified afterwards: a stop command that errored while the server did
+        stop is not a cleanup failure.
         """
         try:
-            if self._status():
-                try:
-                    _run(
-                        [
-                            str(BINDIR / "pg_ctl"),
-                            "-D",
-                            str(self.data),
-                            "-m",
-                            "fast",
-                            "-w",
-                            "-t",
-                            "60",
-                            "stop",
-                        ]
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    # Best effort only: the failure that brought us here is the
-                    # one the caller must see.
-                    pass
+            _run(
+                [
+                    str(BINDIR / "pg_ctl"),
+                    "-D",
+                    str(self.data),
+                    "-m",
+                    "fast",
+                    "-w",
+                    "-t",
+                    "60",
+                    "stop",
+                ]
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return f"pg_ctl stop raised {type(exc).__name__}: {exc}"
+        return None
+
+    def stop(self) -> None:
+        """Stop this fixture's own server, then drop its socket directory.
+
+        The state is the server's own, not a flag set after ``start``
+        returned: a ``pg_ctl start`` that failed or timed out may still have
+        left a postmaster running, and a flag would leak that process.
+
+        A running server is stopped; a server whose state cannot be read gets
+        the same bounded, fixture-scoped shutdown as a best effort. The
+        shutdown is then verified, and cleanup fails with
+        :class:`_ClusterCleanupError` while the server is still running or its
+        state is still unknown, so a test cannot appear green with its server
+        alive. A stop command that reported an error but left the server
+        stopped is a success.
+
+        Idempotent: a second call finds a stopped server and runs nothing. The
+        socket directory is removed only after the shutdown attempt and its
+        verification, and always, including on failure.
+        """
+        problems: list[str] = []
+        try:
+            state = self._status()
+            reported = None
+            if state in (_ClusterState.RUNNING, _ClusterState.UNKNOWN):
+                reported = self._shutdown()
+                state = self._status()
+            if state not in (_ClusterState.STOPPED, _ClusterState.UNINITIALIZED):
+                detail = f"state after the shutdown attempt is {state.value}"
+                if reported is not None:
+                    detail += f" ({reported})"
+                problems.append(
+                    f"the scratch cluster at {self.data} could not be confirmed "
+                    f"stopped: {detail}"
+                )
+        except Exception as exc:  # keep the caller's exception authoritative
+            problems.append(
+                "the scratch cluster cleanup itself failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
         finally:
             shutil.rmtree(self.socket_dir, ignore_errors=True)
+        if problems:
+            raise _ClusterCleanupError("; ".join(problems))
 
     # -- SQL helpers -------------------------------------------------------
     @property
@@ -315,6 +391,25 @@ def _reset_runtime_reference():
     db_module._RUNTIME_TARGET_SIGNATURE[0] = saved
 
 
+def _note_cleanup_failure(exc: BaseException, cleanup: BaseException) -> None:
+    """Attach a cleanup failure to the exception that caused the cleanup.
+
+    The original exception stays the raised exception; the cleanup failure is
+    visible as an exception note instead of being silently dropped.
+    """
+    note = f"scratch cluster cleanup also failed: {type(cleanup).__name__}: {cleanup}"
+    add_note = getattr(exc, "add_note", None)
+    if add_note is not None:
+        add_note(note)
+        return
+    # Supported Python versions before ``BaseException.add_note``.
+    notes = getattr(exc, "cleanup_failures", None)
+    if notes is None:
+        notes = []
+        setattr(exc, "cleanup_failures", notes)
+    notes.append(note)
+
+
 @contextlib.contextmanager
 def _running_cluster(root: pathlib.Path):
     """Initialize, start, and always tear down one scratch cluster.
@@ -322,13 +417,24 @@ def _running_cluster(root: pathlib.Path):
     The cleanup scope opens *before* ``initdb``: a failed initialization, a
     ``pg_ctl start`` that fails or times out after the postmaster began, a
     provisioning failure and a failing test all run the same teardown.
+
+    A cleanup failure never replaces the test or setup exception: the original
+    exception is re-raised with the cleanup failure attached as an exception
+    note. When the body succeeded but cleanup cannot confirm that the server
+    stopped, the cleanup failure is raised, so the test cannot appear green.
     """
     scratch = _ScratchCluster(root)
     try:
         scratch.initdb()
         scratch.start()
         yield scratch
-    finally:
+    except BaseException as exc:
+        try:
+            scratch.stop()
+        except BaseException as cleanup_exc:
+            _note_cleanup_failure(exc, cleanup_exc)
+        raise
+    else:
         scratch.stop()
 
 
@@ -765,6 +871,21 @@ def _track_socket_dirs(monkeypatch, tmp_path):
     return created
 
 
+class _StatusProbeFailure:
+    """A scripted ``pg_ctl status`` probe that raises instead of answering."""
+
+    def __init__(self, error: BaseException):
+        self.error = error
+
+
+class _RecordedCommands(list):
+    """The commands the fake processes ran, plus every status probe outcome."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.probes: list[str] = []
+
+
 def _install_fake_processes(
     monkeypatch,
     *,
@@ -772,10 +893,32 @@ def _install_fake_processes(
     start_error: BaseException | None = None,
     stop_error: BaseException | None = None,
     server_starts_anyway: bool = False,
+    server_stops_anyway: bool = False,
+    status_script: list | None = None,
 ):
-    """Replace ``initdb``/``pg_ctl`` execution with a deterministic recorder."""
-    commands: list[list[str]] = []
+    """Replace ``initdb``/``pg_ctl`` execution with a deterministic recorder.
+
+    ``status_script`` scripts the next ``pg_ctl status`` probes in order: an
+    ``int`` is the exit code the probe answers with, and a
+    :class:`_StatusProbeFailure` raises instead of answering. Probes beyond the
+    script (and every probe without one) report the recorder's own view of the
+    server, so a scripted "unknown" is followed by what the shutdown did.
+    """
+    commands = _RecordedCommands()
     state = {"running": False}
+    script = list(status_script or [])
+
+    def _probe() -> int:
+        if script:
+            entry = script.pop(0)
+            if isinstance(entry, _StatusProbeFailure):
+                commands.probes.append(f"raised {type(entry.error).__name__}")
+                raise entry.error
+            commands.probes.append(f"exit {entry}")
+            return int(entry)
+        code = 0 if state["running"] else PG_CTL_NOT_RUNNING
+        commands.probes.append(f"exit {code}")
+        return code
 
     def _run(command):
         command = [str(part) for part in command]
@@ -795,15 +938,15 @@ def _install_fake_processes(
             state["running"] = True
         elif name == "pg_ctl" and action == "stop":
             if stop_error is not None:
+                # The command failed; the server may or may not have stopped.
+                state["running"] = not server_stops_anyway
                 raise stop_error
             state["running"] = False
         return subprocess.CompletedProcess(command, 0, "", "")
 
     def _status(command):
         commands.append([str(part) for part in command])
-        return subprocess.CompletedProcess(
-            command, 0 if state["running"] else 3, "", ""
-        )
+        return subprocess.CompletedProcess(command, _probe(), "", "")
 
     monkeypatch.setattr(sys.modules[__name__], "_run", _run)
     monkeypatch.setattr(sys.modules[__name__], "_run_status", _status)
@@ -948,6 +1091,228 @@ def test_stop_failure_still_removes_the_socket_directory(tmp_path, monkeypatch):
     if exc.value is not original:
         raise AssertionError("the shutdown failure masked the original exception")
     if not _data_dirs(commands, "stop"):
+        raise AssertionError("cleanup did not attempt the shutdown")
+    if any(path.exists() for path in sockets):
+        raise AssertionError(f"the socket directory survived: {sockets!r}")
+    _assert_only_scratch_cluster_touched(commands, tmp_path)
+
+
+def test_free_port_failure_creates_no_socket_directory(tmp_path, monkeypatch):
+    """A construction failure cannot leak the temporary socket directory."""
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    failure = OSError("no ephemeral port available")
+
+    def _no_free_port():
+        raise failure
+
+    monkeypatch.setattr(sys.modules[__name__], "_free_port", _no_free_port)
+
+    with pytest.raises(OSError) as exc:
+        _ScratchCluster(tmp_path / "cluster")
+    if exc.value is not failure:
+        raise AssertionError("the port allocation failure was replaced")
+
+    # ``_running_cluster`` constructs the cluster before opening its cleanup
+    # scope, so that path must not leak either.
+    with pytest.raises(OSError):
+        with _running_cluster(tmp_path / "other-cluster"):
+            raise AssertionError("the body must not run without a port")
+
+    if sockets:
+        raise AssertionError(f"construction created socket directories: {sockets!r}")
+    left = sorted(path.name for path in tmp_path.iterdir())
+    if left:
+        raise AssertionError(f"the failed construction left state behind: {left!r}")
+
+
+def test_confirmed_stopped_cluster_is_not_stopped_again(tmp_path, monkeypatch):
+    """The documented exit code 3 is proof: cleanup issues no stop."""
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    commands = _install_fake_processes(
+        monkeypatch, status_script=[PG_CTL_NOT_RUNNING]
+    )
+
+    with _running_cluster(tmp_path / "cluster"):
+        pass
+
+    if commands.probes != ["exit 3"]:
+        raise AssertionError(f"expected one status probe, saw {commands.probes!r}")
+    stopped = _data_dirs(commands, "stop")
+    if stopped:
+        raise AssertionError(
+            f"a documented 'not running' status still issued a stop: {stopped!r}"
+        )
+    if any(path.exists() for path in sockets):
+        raise AssertionError(f"the socket directory survived: {sockets!r}")
+    _assert_only_scratch_cluster_touched(commands, tmp_path)
+
+
+def test_confirmed_running_cluster_is_stopped_and_verified(tmp_path, monkeypatch):
+    """The documented exit code 0 stops this data directory and verifies it."""
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    commands = _install_fake_processes(monkeypatch, status_script=[0])
+
+    with _running_cluster(tmp_path / "cluster"):
+        pass
+
+    expected = str(tmp_path / "cluster" / "data")
+    if _data_dirs(commands, "stop") != [expected]:
+        raise AssertionError(
+            f"the running cluster was not stopped: {_data_dirs(commands, 'stop')!r}"
+        )
+    if commands.probes != ["exit 0", "exit 3"]:
+        raise AssertionError(
+            f"the shutdown was not verified against the server: {commands.probes!r}"
+        )
+    if any(path.exists() for path in sockets):
+        raise AssertionError(f"the socket directory survived: {sockets!r}")
+    _assert_only_scratch_cluster_touched(commands, tmp_path)
+
+
+def test_status_probe_failure_is_never_read_as_stopped(tmp_path, monkeypatch):
+    """A status probe that times out is unknown, so cleanup still tries."""
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    timeout = subprocess.TimeoutExpired("pg_ctl", 120)
+    commands = _install_fake_processes(
+        monkeypatch, status_script=[_StatusProbeFailure(timeout)]
+    )
+
+    with _running_cluster(tmp_path / "cluster"):
+        pass
+
+    expected = str(tmp_path / "cluster" / "data")
+    if _data_dirs(commands, "stop") != [expected]:
+        raise AssertionError(
+            "an unreadable status was treated as proof the server was gone "
+            f"({commands.probes!r})"
+        )
+    if commands.probes != ["raised TimeoutExpired", "exit 3"]:
+        raise AssertionError(f"unexpected probe sequence: {commands.probes!r}")
+    if any(path.exists() for path in sockets):
+        raise AssertionError(f"the socket directory survived: {sockets!r}")
+    _assert_only_scratch_cluster_touched(commands, tmp_path)
+
+
+def test_unexpected_status_exit_is_unknown_and_still_stops(tmp_path, monkeypatch):
+    """An exit code outside 0 and 3 is unknown, never 'stopped'."""
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    commands = _install_fake_processes(
+        monkeypatch, status_script=[PG_CTL_UNREADABLE]
+    )
+
+    with _running_cluster(tmp_path / "cluster"):
+        pass
+
+    expected = str(tmp_path / "cluster" / "data")
+    if _data_dirs(commands, "stop") != [expected]:
+        raise AssertionError(
+            f"an unreadable status skipped the shutdown: {commands.probes!r}"
+        )
+    if commands.probes != ["exit 4", "exit 3"]:
+        raise AssertionError(f"unexpected probe sequence: {commands.probes!r}")
+    if any(path.exists() for path in sockets):
+        raise AssertionError(f"the socket directory survived: {sockets!r}")
+    _assert_only_scratch_cluster_touched(commands, tmp_path)
+
+
+def test_stop_error_with_a_stopped_server_is_success(tmp_path, monkeypatch):
+    """A stop command that errored but stopped the server is not a failure."""
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    commands = _install_fake_processes(
+        monkeypatch,
+        status_script=[0],
+        stop_error=subprocess.CalledProcessError(1, "pg_ctl"),
+        server_stops_anyway=True,
+    )
+
+    with _running_cluster(tmp_path / "cluster"):
+        pass
+
+    if _data_dirs(commands, "stop") != [str(tmp_path / "cluster" / "data")]:
+        raise AssertionError("cleanup did not attempt the shutdown")
+    if commands.probes != ["exit 0", "exit 3"]:
+        raise AssertionError(
+            f"cleanup did not verify the shutdown: {commands.probes!r}"
+        )
+    if any(path.exists() for path in sockets):
+        raise AssertionError(f"the socket directory survived: {sockets!r}")
+    _assert_only_scratch_cluster_touched(commands, tmp_path)
+
+
+def test_stop_failure_with_a_live_server_fails_cleanup(tmp_path, monkeypatch):
+    """A passing body cannot stay green while its server is still running."""
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    commands = _install_fake_processes(
+        monkeypatch,
+        status_script=[0],
+        stop_error=subprocess.CalledProcessError(1, "pg_ctl"),
+    )
+
+    with pytest.raises(_ClusterCleanupError) as exc:
+        with _running_cluster(tmp_path / "cluster"):
+            pass
+
+    message = str(exc.value)
+    if "could not be confirmed stopped" not in message:
+        raise AssertionError(f"the cleanup failure was not reported: {message}")
+    if "state after the shutdown attempt is running" not in message:
+        raise AssertionError(f"the still-running state was not named: {message}")
+    if "pg_ctl stop raised CalledProcessError" not in message:
+        raise AssertionError(f"the stop failure was discarded: {message}")
+    if commands.probes != ["exit 0", "exit 0"]:
+        raise AssertionError(f"the shutdown was not verified: {commands.probes!r}")
+    if any(path.exists() for path in sockets):
+        raise AssertionError(f"the socket directory survived: {sockets!r}")
+    _assert_only_scratch_cluster_touched(commands, tmp_path)
+
+
+def test_unknown_status_after_shutdown_fails_cleanup(tmp_path, monkeypatch):
+    """Cleanup fails when it cannot establish that the server stopped."""
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    commands = _install_fake_processes(
+        monkeypatch, status_script=[0, PG_CTL_UNREADABLE]
+    )
+
+    with pytest.raises(_ClusterCleanupError) as exc:
+        with _running_cluster(tmp_path / "cluster"):
+            pass
+
+    message = str(exc.value)
+    if "state after the shutdown attempt is unknown" not in message:
+        raise AssertionError(f"the unknown state was not named: {message}")
+    if _data_dirs(commands, "stop") != [str(tmp_path / "cluster" / "data")]:
+        raise AssertionError("cleanup did not attempt the shutdown")
+    if commands.probes != ["exit 0", "exit 4"]:
+        raise AssertionError(f"unexpected probe sequence: {commands.probes!r}")
+    if any(path.exists() for path in sockets):
+        raise AssertionError(f"the socket directory survived: {sockets!r}")
+    _assert_only_scratch_cluster_touched(commands, tmp_path)
+
+
+def test_cleanup_failure_never_replaces_the_test_exception(tmp_path, monkeypatch):
+    """The test's own exception survives, with the cleanup failure attached."""
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    commands = _install_fake_processes(
+        monkeypatch,
+        status_script=[PG_CTL_UNREADABLE, PG_CTL_UNREADABLE],
+        stop_error=subprocess.CalledProcessError(1, "pg_ctl"),
+    )
+    original = RuntimeError("the test itself failed")
+
+    with pytest.raises(RuntimeError) as exc:
+        with _running_cluster(tmp_path / "cluster"):
+            raise original
+
+    if exc.value is not original:
+        raise AssertionError("the cleanup failure replaced the test exception")
+    notes = list(getattr(exc.value, "__notes__", []))
+    if len(notes) != 1:
+        raise AssertionError(f"expected one cleanup note, saw {notes!r}")
+    if "cleanup also failed" not in notes[0]:
+        raise AssertionError(f"the cleanup note is unclear: {notes[0]!r}")
+    if "could not be confirmed stopped" not in notes[0]:
+        raise AssertionError(f"the cleanup note hides the cause: {notes[0]!r}")
+    if _data_dirs(commands, "stop") != [str(tmp_path / "cluster" / "data")]:
         raise AssertionError("cleanup did not attempt the shutdown")
     if any(path.exists() for path in sockets):
         raise AssertionError(f"the socket directory survived: {sockets!r}")
