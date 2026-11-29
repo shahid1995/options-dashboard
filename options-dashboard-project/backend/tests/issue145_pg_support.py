@@ -67,6 +67,25 @@ def _query_pairs(url: str) -> list[tuple[str, str]]:
     return pairs
 
 
+def _reject_unsupported_endpoint_parameters(url: str) -> None:
+    """Refuse endpoint/credential indirection before anything connects.
+
+    ``service``/``servicefile`` can redirect the connection to another
+    endpoint and ``passfile`` can supply a different password, so this fixture
+    cannot rewrite the URL safely. Validation reads the raw query string, so it
+    neither depends on parser normalization nor can it be skipped, and the
+    error names only parameters: no value or credential is ever echoed.
+    """
+    unsupported = sorted(
+        {key for key, _value in _query_pairs(url)} & _UNSUPPORTED_ENDPOINT_KEYS
+    )
+    if unsupported:
+        raise ValueError(
+            "the disposable PostgreSQL admin URL uses unsupported connection "
+            f"parameter(s) {unsupported}; use an explicit host/port instead"
+        )
+
+
 def _effective_login(parsed, query: dict[str, str]) -> tuple[str | None, str | None]:
     """The administrator login libpq will actually use for this URL.
 
@@ -159,6 +178,11 @@ def _derived_url(
     """
     from sqlalchemy.engine import make_url
 
+    # Refuse an indirectly specified endpoint or credential before the URL is
+    # parsed or a connection is opened: the caller's DDL must never reach a
+    # server the URL only appears to name.
+    _reject_unsupported_endpoint_parameters(url)
+
     parsed = make_url(url)
     counts = Counter(key for key, _value in _query_pairs(url))
     repeated = sorted(key for key in _REPLACED_QUERY_KEYS if counts[key] > 1)
@@ -169,12 +193,6 @@ def _derived_url(
             "established safely"
         )
     query = {str(key).lower(): value for key, value in (parsed.query or {}).items()}
-    unsupported = sorted(set(query) & _UNSUPPORTED_ENDPOINT_KEYS)
-    if unsupported:
-        raise ValueError(
-            "the disposable PostgreSQL admin URL uses unsupported connection "
-            f"parameter(s) {unsupported}; use an explicit host/port instead"
-        )
     named_databases = {
         key: query[key] for key in _DATABASE_QUERY_KEYS if key in query
     }
@@ -269,6 +287,12 @@ def provision(url: str | None = None, *, topology: str = TOPOLOGY_B) -> Provisio
     url = url or admin_url()
     if not url:
         raise RuntimeError(f"{ADMIN_ENV} is not configured")
+    # Reject an indirectly specified endpoint or credential before the version
+    # probe opens a connection. This is the earliest point that can prevent the
+    # provisioning DDL below from running against an unintended server; the
+    # property rewrite alone is too late, because roles and the database exist
+    # by then.
+    _reject_unsupported_endpoint_parameters(url)
     require_pg16_16(url)
     prefix = "sn145_" + secrets.token_hex(5)
     prov = Provisioned(url, prefix, topology)

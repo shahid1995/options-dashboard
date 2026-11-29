@@ -16,6 +16,7 @@ import pytest
 from psycopg.conninfo import conninfo_to_dict
 from sqlalchemy.engine import make_url
 
+from tests import issue145_pg_support as pg_support
 from tests.issue145_pg_support import (
     Provisioned,
     _derived_url,
@@ -25,6 +26,7 @@ from tests.issue145_pg_support import (
 
 ADMIN_SECRET = "s3cr3t-admin-pw"
 ROLE_SECRET = "r0le-generated-pw"
+UNSUPPORTED_VALUE = "redirected-endpoint-secret"
 
 
 def _effective(url: str) -> dict[str, str]:
@@ -205,6 +207,105 @@ def test_unsupported_endpoint_parameters_are_still_refused(key):
 
     assert "unsupported connection parameter" in str(exc.value)
     assert key in str(exc.value)
+
+
+def _render(statement) -> str:
+    """Render a psycopg SQL object without a live connection."""
+    as_string = getattr(statement, "as_string", None)
+    return as_string(None) if as_string is not None else str(statement)
+
+
+class _RecordingConnection:
+    """A psycopg connection double: records SQL, never reaches a server."""
+
+    def __init__(self, statements: list[str]):
+        self.statements = statements
+        self.autocommit = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def execute(self, statement, params=None):
+        self.statements.append(_render(statement))
+        return self
+
+    def fetchone(self):
+        return ("160016",)  # server_version_num for PostgreSQL 16.16
+
+
+@pytest.mark.parametrize("key", ["service", "servicefile", "passfile"])
+def test_provision_refuses_unsupported_parameter_before_probing_or_connecting(
+    monkeypatch, key
+):
+    """The documented rejection must beat the version probe and the DDL.
+
+    ``provision()`` used to call ``require_pg16_16`` and connect first, so an
+    admin URL with ``service``/``servicefile``/``passfile`` could create roles
+    and a database before the derivation refused it. These doubles fail the
+    test if either step is reached at all.
+    """
+    version_probes: list[str] = []
+    connections: list[tuple] = []
+    statements: list[str] = []
+
+    monkeypatch.setattr(pg_support, "require_pg16_16", version_probes.append)
+    monkeypatch.setattr(
+        pg_support.psycopg,
+        "connect",
+        lambda *args, **kwargs: (
+            connections.append((args, kwargs)) or _RecordingConnection(statements)
+        ),
+    )
+
+    url = (
+        f"postgresql://admin:{ADMIN_SECRET}@db.example:5432/postgres"
+        f"?{key}={UNSUPPORTED_VALUE}"
+    )
+    with pytest.raises(ValueError) as exc:
+        pg_support.provision(url)
+
+    message = str(exc.value)
+    assert "unsupported connection parameter" in message
+    assert key in message
+    # Refused, never echoed: neither the parameter value nor the password.
+    assert UNSUPPORTED_VALUE not in message
+    assert ADMIN_SECRET not in message
+    # Ordering proof: no version probe, no connection, and therefore no
+    # CREATE ROLE / CREATE DATABASE statement can have executed.
+    assert version_probes == []
+    assert connections == []
+    assert statements == []
+
+
+def test_provision_still_cleans_up_when_setup_fails_after_it_begins(monkeypatch):
+    """Validation must not disturb the existing half-provisioned cleanup."""
+    statements: list[str] = []
+    dropped: list[Provisioned] = []
+
+    class _FailingConnection(_RecordingConnection):
+        def execute(self, statement, params=None):
+            if _render(statement).startswith("CREATE DATABASE"):
+                raise RuntimeError("simulated CREATE DATABASE failure")
+            return super().execute(statement, params)
+
+    monkeypatch.setattr(pg_support, "require_pg16_16", lambda url: None)
+    monkeypatch.setattr(
+        pg_support.psycopg,
+        "connect",
+        lambda *args, **kwargs: _FailingConnection(statements),
+    )
+    monkeypatch.setattr(pg_support, "drop", dropped.append)
+
+    with pytest.raises(RuntimeError, match="simulated CREATE DATABASE failure"):
+        pg_support.provision("postgresql://admin@db.example/postgres")
+
+    assert len(dropped) == 1
+    assert dropped[0].database.startswith("sn145_")
+    assert any(statement.startswith("CREATE ROLE") for statement in statements)
+    assert not any(statement.startswith("CREATE DATABASE") for statement in statements)
 
 
 def test_provisioned_role_urls_use_the_generated_credentials():
