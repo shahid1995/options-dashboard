@@ -1,6 +1,6 @@
 # StrikeNova — Architecture
 
-**Status:** Canonical · **Owner:** Founder · **Last reviewed:** 2026-09-28
+**Status:** Canonical · **Owner:** Founder · **Last reviewed:** 2026-11-29
 
 Ground truth is the code; this document maps it. Deep-dive phase documents
 live under `options-dashboard-project/docs/` (historical evidence).
@@ -15,8 +15,9 @@ Browser
 Vercel — Next.js frontend (options-dashboard-project/frontend)
    ↓  HTTPS REST (axios, withCredentials) + cookie-authenticated WebSocket
 Render — FastAPI backend, uvicorn (options-dashboard-project/backend)
-   ↓  SQLAlchemy 2.x + psycopg / sqlalchemy-cockroachdb
-CockroachDB Cloud — production database (Alembic-managed schema)
+   ↓  SQLAlchemy 2.x + psycopg
+Neon PostgreSQL 16 — accepted strategic production database (ADR-019;
+not yet provisioned or cut over)
 ```
 
 - Staging deployments mirror this shape (Vercel + Render free tiers,
@@ -24,8 +25,9 @@ CockroachDB Cloud — production database (Alembic-managed schema)
   `RENDER_STAGING_DEPLOYMENT.md`).
 - **Railway is historical** (superseded staging experiment) — never present it
   as current production truth ([`DECISIONS.md`](DECISIONS.md) ADR-004).
-- Portability: SQLite (local), PostgreSQL (CI service container), CockroachDB
-  (production target) — [`DECISIONS.md`](DECISIONS.md) ADR-003.
+- Portability: SQLite (local), PostgreSQL 16 (CI and accepted strategic
+  production target: Neon). CockroachDB is retired and retained only as
+  historical evidence — [`DECISIONS.md`](DECISIONS.md) ADR-019.
 
 ## 2. Backend (FastAPI)
 
