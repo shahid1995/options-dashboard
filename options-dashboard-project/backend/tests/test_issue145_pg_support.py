@@ -8,6 +8,11 @@ The regression these tests lock in: ``_derived_url`` used to *drop* query-form
 ``user``/``password`` while replacing the database, so a working administrator
 URL such as ``postgresql:///postgres?user=admin&password=...&host=...`` lost the
 credentials that had just connected successfully.
+
+The rejection tests lock in the opposite boundary: only a plain
+``postgresql://`` URI whose effective endpoint and credentials this fixture can
+rewrite is accepted, and every rejection happens before a version probe or a
+connection, so no ``CREATE ROLE``/``CREATE DATABASE`` can run first.
 """
 
 from __future__ import annotations
@@ -209,6 +214,29 @@ def test_unsupported_endpoint_parameters_are_still_refused(key):
     assert key in str(exc.value)
 
 
+@pytest.mark.parametrize(
+    "conninfo",
+    [
+        # libpq's keyword/value form: no query string, so the parameter scan
+        # above never sees the indirection and psycopg would apply it itself.
+        f"host=db.example port=5432 dbname=postgres user=admin password={ADMIN_SECRET} "
+        "service=redirected",
+        f"service={UNSUPPORTED_VALUE} dbname=postgres",
+        f"SERVICEFILE=/tmp/{UNSUPPORTED_VALUE}.conf dbname=postgres",
+        f"passfile=/tmp/{UNSUPPORTED_VALUE}.conf dbname=postgres",
+    ],
+)
+def test_keyword_value_conninfo_is_refused_without_echoing_it(conninfo):
+    """The only supported admin connection string is a ``postgresql://`` URI."""
+    with pytest.raises(ValueError) as exc:
+        _replace_database(conninfo, "sn145_run")
+
+    message = str(exc.value)
+    assert "postgresql://" in message
+    assert UNSUPPORTED_VALUE not in message
+    assert ADMIN_SECRET not in message
+
+
 def _render(statement) -> str:
     """Render a psycopg SQL object without a live connection."""
     as_string = getattr(statement, "as_string", None)
@@ -275,6 +303,49 @@ def test_provision_refuses_unsupported_parameter_before_probing_or_connecting(
     assert ADMIN_SECRET not in message
     # Ordering proof: no version probe, no connection, and therefore no
     # CREATE ROLE / CREATE DATABASE statement can have executed.
+    assert version_probes == []
+    assert connections == []
+    assert statements == []
+
+
+@pytest.mark.parametrize(
+    "conninfo",
+    [
+        f"host=db.example port=5432 dbname=postgres user=admin password={ADMIN_SECRET} "
+        "service=redirected",
+        f"passfile=/tmp/{UNSUPPORTED_VALUE}.conf dbname=postgres",
+    ],
+)
+def test_provision_refuses_keyword_value_conninfo_before_probing_or_connecting(
+    monkeypatch, conninfo
+):
+    """A keyword/value conninfo cannot smuggle an unsupported key past the gate.
+
+    The rejection has to happen before ``require_pg16_16``, because that probe
+    already opens a libpq connection, and libpq would apply a ``service`` (or
+    a ``passfile``) itself without this fixture ever seeing the key.
+    """
+    version_probes: list[str] = []
+    connections: list[tuple] = []
+    statements: list[str] = []
+
+    monkeypatch.setattr(pg_support, "require_pg16_16", version_probes.append)
+    monkeypatch.setattr(
+        pg_support.psycopg,
+        "connect",
+        lambda *args, **kwargs: (
+            connections.append((args, kwargs)) or _RecordingConnection(statements)
+        ),
+    )
+
+    with pytest.raises(ValueError) as exc:
+        pg_support.provision(conninfo)
+
+    message = str(exc.value)
+    assert "postgresql://" in message
+    # Refused, never echoed: neither the indirection value nor the password.
+    assert UNSUPPORTED_VALUE not in message
+    assert ADMIN_SECRET not in message
     assert version_probes == []
     assert connections == []
     assert statements == []

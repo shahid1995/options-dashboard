@@ -48,6 +48,11 @@ _REPLACED_QUERY_KEYS = frozenset(_CREDENTIAL_QUERY_KEYS + _DATABASE_QUERY_KEYS)
 #: refused *before* any role or database is created rather than derived.
 _UNSUPPORTED_ENDPOINT_KEYS = frozenset({"service", "servicefile", "passfile"})
 
+#: The only URI schemes libpq itself understands. ``psycopg.connect`` receives
+#: this fixture's URL verbatim, so a SQLAlchemy-only driver suffix such as
+#: ``postgresql+psycopg://`` is not accepted here either.
+_URL_SCHEMES = frozenset({"postgres", "postgresql"})
+
 
 def _query_pairs(url: str) -> list[tuple[str, str]]:
     """Return the decoded ``key=value`` query pairs of a SQLAlchemy URL.
@@ -65,6 +70,25 @@ def _query_pairs(url: str) -> list[tuple[str, str]]:
         key, _, value = part.partition("=")
         pairs.append((unquote(key).lower(), unquote(value)))
     return pairs
+
+
+def _require_url_form(url: str) -> None:
+    """Refuse any libpq conninfo that is not a plain ``postgresql://`` URI.
+
+    libpq also accepts keyword/value conninfo (``host=... service=...``),
+    which this fixture cannot rewrite with the same guarantees as a URL: its
+    keys are not a query string, so the checks below cannot see them, and a
+    ``service``/``servicefile``/``passfile`` key inside it would be applied by
+    libpq as soon as a connection opens. Only the *form* is reported; no value
+    from the string is ever echoed.
+    """
+    scheme, separator, _rest = url.partition("://")
+    if separator and scheme.lower() in _URL_SCHEMES:
+        return
+    raise ValueError(
+        "the disposable PostgreSQL admin URL must be a postgresql:// URI; "
+        "keyword/value conninfo strings and other schemes are not supported"
+    )
 
 
 def _reject_unsupported_endpoint_parameters(url: str) -> None:
@@ -172,7 +196,8 @@ def _derived_url(
 
     A ``service``/``servicefile``/``passfile`` can redirect the endpoint or
     credentials in ways this rewrite cannot see; that representation is
-    refused before any resource is created. Repeated or conflicting
+    refused before any resource is created, as is any conninfo string that is
+    not a plain ``postgresql://`` URI. Repeated or conflicting
     credential/database parameters are refused too, because their effective
     meaning cannot be established safely. No value is ever echoed in an error.
     """
@@ -181,6 +206,7 @@ def _derived_url(
     # Refuse an indirectly specified endpoint or credential before the URL is
     # parsed or a connection is opened: the caller's DDL must never reach a
     # server the URL only appears to name.
+    _require_url_form(url)
     _reject_unsupported_endpoint_parameters(url)
 
     parsed = make_url(url)
@@ -291,7 +317,9 @@ def provision(url: str | None = None, *, topology: str = TOPOLOGY_B) -> Provisio
     # probe opens a connection. This is the earliest point that can prevent the
     # provisioning DDL below from running against an unintended server; the
     # property rewrite alone is too late, because roles and the database exist
-    # by then.
+    # by then. The URI-form check comes first because a keyword/value conninfo
+    # string has no query string for the parameter check to inspect.
+    _require_url_form(url)
     _reject_unsupported_endpoint_parameters(url)
     require_pg16_16(url)
     prefix = "sn145_" + secrets.token_hex(5)

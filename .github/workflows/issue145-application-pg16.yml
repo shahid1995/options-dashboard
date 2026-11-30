@@ -13,7 +13,9 @@ name: Issue #145 - ADR-017/018 application integration (PostgreSQL 16.16)
 #
 # The job fails when any assertion fails or any test is skipped: pytest's exit
 # status and log are preserved in a side file and validated by
-# scripts/pytest_gate.py for BOTH suites (integration and regression).
+# scripts/pytest_gate.py for BOTH suites (integration and regression). The
+# disposable-provisioning unit tests run in their own database-less job below
+# and are gated the same way.
 
 # PR #146 targets ``feat/strikenova-day35-portfolio-intelligence``, so that base
 # branch is listed explicitly: a pull_request workflow filtered on ``main``
@@ -214,6 +216,79 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # Connection-string contract for the disposable fixture. This job has no
+  # ``services:`` block and the admin URL is deliberately empty: the module
+  # mocks every connection, so a pass cannot depend on a database the tests
+  # happened to find. It is gated separately, and the gate fails on a failure,
+  # an error or any skip, so this coverage cannot silently disappear.
+  pg-support-unit:
+    name: Disposable PostgreSQL support unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        working-directory: options-dashboard-project/backend
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            options-dashboard-project/backend/requirements.lock
+            options-dashboard-project/backend/requirements.txt
+            options-dashboard-project/backend/requirements-dev.txt
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade --only-binary :all: "pip==26.3"
+          python -m pip install --only-binary :all: --require-hashes \
+            -r requirements.lock
+
+      - name: Disposable PostgreSQL support and URL validation tests
+        env:
+          STRIKENOVA_ENV: ""
+          # Unset on purpose: no test in this module may need a real server.
+          ISSUE145_PG_ADMIN_URL: ""
+        run: |
+          set +e
+          python -m pytest -q \
+              tests/test_issue145_pg_support.py \
+              --junitxml=issue145-support.xml > issue145-support.log 2>&1
+          rc=$?
+          echo "$rc" > issue145-support.rc
+          exit 0
+
+      - name: Gate on the support results
+        if: always()
+        run: |
+          set -uo pipefail
+          rc=$(cat issue145-support.rc 2>/dev/null || echo "missing")
+          echo "===== issue145-support (exit $rc) ====="
+          tail -n 60 issue145-support.log 2>/dev/null || echo "no log produced"
+          # 28 is the module's full test count. The gate fails closed on a
+          # missing/non-zero exit status, a failure or error, ANY skip, or
+          # fewer passing tests than this floor.
+          python scripts/pytest_gate.py \
+            --suite "support|28|issue145-support.xml|issue145-support.rc"
+
+      - name: Upload sanitized evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: issue145-support-evidence
+          path: |
+            options-dashboard-project/backend/issue145-support.log
+            options-dashboard-project/backend/issue145-support.xml
+            options-dashboard-project/backend/issue145-support.rc
+          if-no-files-found: warn
+          retention-days: 14
+
   # Isolated restart job. It deliberately has NO ``services:`` block: it must
   # own the PostgreSQL binaries and the data directory it restarts, and must
   # never restart or mutate the service container the three suites above share.
@@ -261,7 +336,10 @@ jobs:
         run: |
           set -euo pipefail
           deb="$RUNNER_TEMP/postgresql-16.deb"
-          curl -fsSL --retry 3 --retry-delay 2 -o "$deb" "$PG16_DEB_URL"
+          # --proto/--proto-redir pin the transfer to HTTPS: the URL is already
+          # https, but a redirect must not be able to downgrade the pinned .deb
+          # to clear text (SonarCloud githubactions:S6506).
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 -o "$deb" "$PG16_DEB_URL"
           echo "$PG16_DEB_SHA256  $deb" | sha256sum --check --strict -
           root="$RUNNER_TEMP/pg16"
           mkdir -p "$root"
