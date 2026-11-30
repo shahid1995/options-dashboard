@@ -18,7 +18,7 @@ import subprocess
 import sys
 import textwrap
 from collections import Counter
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import psycopg
 from psycopg import sql
@@ -63,8 +63,11 @@ _URL_SCHEMES = frozenset({"postgres", "postgresql"})
 def _query_pairs(url: str) -> list[tuple[str, str]]:
     """Return the decoded ``key=value`` query pairs of a SQLAlchemy URL.
 
-    ``make_url(url).query`` collapses repeated keys, so ambiguity cannot be
-    detected from the parsed mapping: the raw query string is inspected here.
+    ``make_url(url).query`` collapses repeated keys and decodes a ``+`` as a
+    space, neither of which libpq does, so ambiguity and effective values
+    cannot be read from it: the raw query string is inspected here instead.
+    Keys are returned as written; callers comparing against libpq parameter
+    names lower-case them.
     """
     _scheme, separator, rest = url.partition("://")
     if not separator or "?" not in rest:
@@ -74,8 +77,47 @@ def _query_pairs(url: str) -> list[tuple[str, str]]:
         if not part:
             continue
         key, _, value = part.partition("=")
-        pairs.append((unquote(key).lower(), unquote(value)))
+        pairs.append((unquote(key), unquote(value)))
     return pairs
+
+
+def _encode(value: str) -> str:
+    """Percent-encode one URI component exactly as libpq decodes it.
+
+    libpq percent-decodes both the authority and the query of a
+    ``postgresql://`` URI and treats ``+`` literally in both. Encoding every
+    reserved character (and a space as ``%20``) therefore round-trips the
+    value; the ``+``-for-space form SQLAlchemy's own URL renderer emits for
+    query values would silently change what libpq reads (``options=-c+...``
+    or ``application_name=my+app``).
+    """
+    return quote(value, safe="")
+
+
+def _render_url(parsed, *, database, user, password, pairs) -> str:
+    """Render a derived ``postgresql://`` URL from the values libpq receives.
+
+    Every component is written from an already-decoded value, so the effective
+    conninfo of the result matches the effective conninfo of the original for
+    everything the rewrite does not deliberately replace (SSL mode, timeout,
+    ``options``, application name, ...).
+    """
+    url = f"{parsed.drivername}://"
+    if user is not None or password is not None:
+        url += "" if user is None else _encode(user)
+        if password is not None:
+            url += ":" + _encode(password)
+        url += "@"
+    if parsed.host is not None:
+        host = parsed.host
+        url += f"[{host}]" if ":" in host else host
+        if parsed.port is not None:
+            url += f":{parsed.port}"
+    if database is not None:
+        url += "/" + _encode(database)
+    if pairs:
+        url += "?" + "&".join(f"{_encode(key)}={_encode(value)}" for key, value in pairs)
+    return url
 
 
 def _require_url_form(url: str) -> None:
@@ -111,7 +153,7 @@ def _reject_unsupported_endpoint_parameters(url: str) -> None:
     skipped, and the error names only parameters: no value or credential is
     ever echoed.
     """
-    keys = {key for key, _value in _query_pairs(url)}
+    keys = {key.lower() for key, _value in _query_pairs(url)}
     unsupported = sorted(keys & _UNSUPPORTED_ENDPOINT_KEYS)
     if unsupported:
         raise ValueError(
@@ -140,7 +182,7 @@ def _reject_ambiguous_target_parameters(url: str) -> None:
     """
     from sqlalchemy.engine import make_url
 
-    counts = Counter(key for key, _value in _query_pairs(url))
+    counts = Counter(key.lower() for key, _value in _query_pairs(url))
     repeated = sorted(key for key in _REPLACED_QUERY_KEYS if counts[key] > 1)
     if repeated:
         raise ValueError(
@@ -262,6 +304,13 @@ def _derived_url(
     not a plain ``postgresql://`` URI. Repeated or conflicting
     credential/database parameters are refused too, because their effective
     meaning cannot be established safely. No value is ever echoed in an error.
+
+    The URL is rendered from the values libpq will receive, not from
+    SQLAlchemy's decoded view of them: ``URL.render_as_string`` writes a space
+    in a query value as ``+``, which libpq reads literally, and leaves a
+    decoded space in an authority password unencoded, which libpq rejects. The
+    regression tests compare libpq's own effective conninfo for the original
+    and the derived URL rather than the URL text.
     """
     from sqlalchemy.engine import make_url
 
@@ -271,7 +320,12 @@ def _derived_url(
     _validate_admin_url(url)
 
     parsed = make_url(url)
-    query = {str(key).lower(): value for key, value in (parsed.query or {}).items()}
+    pairs = _query_pairs(url)
+    # Repeated copies of a replaced key were refused above, so the first (and
+    # only) copy is the effective value libpq applies.
+    query: dict[str, str] = {}
+    for key, value in pairs:
+        query.setdefault(key.lower(), value)
     named_databases = {
         key: query[key] for key in _DATABASE_QUERY_KEYS if key in query
     }
@@ -290,26 +344,28 @@ def _derived_url(
     derived_password = effective_password if password is None else password
     derived_database = effective_database if database is None else database
 
-    query = {
-        key: value for key, value in query.items() if key not in _REPLACED_QUERY_KEYS
-    }
+    kept = [
+        (key, value)
+        for key, value in pairs
+        if key.lower() not in _REPLACED_QUERY_KEYS
+    ]
+    authority_user, authority_password = derived_user, derived_password
     # Where the credentials live matters: an admin URL that spoke only through
     # query parameters (``postgresql:///app?user=...``, no authority host) must
     # keep working, so its credentials stay in the query rather than being
     # promoted into an authority that never had a host.
-    if parsed.username is not None or parsed.password is not None or parsed.host is not None:
-        return parsed.set(
-            database=derived_database,
-            username=derived_user,
-            password=derived_password,
-            query=query,
-        ).render_as_string(hide_password=False)
-    if derived_user is not None:
-        query["user"] = derived_user
-    if derived_password is not None:
-        query["password"] = derived_password
-    return parsed.set(database=derived_database, query=query).render_as_string(
-        hide_password=False
+    if parsed.host is None:
+        authority_user = authority_password = None
+        if derived_user is not None:
+            kept.append(("user", derived_user))
+        if derived_password is not None:
+            kept.append(("password", derived_password))
+    return _render_url(
+        parsed,
+        database=derived_database,
+        user=authority_user,
+        password=authority_password,
+        pairs=kept,
     )
 
 
@@ -630,8 +686,13 @@ def drop(prov: Provisioned) -> None:
             "WHERE datname = %s AND pid <> pg_backend_pid()",
             (prov.database,),
         )
+        # ``WITH (FORCE)`` closes the window between the termination above and
+        # the drop: a session that reconnects in that window would otherwise
+        # make DROP DATABASE fail (leaving the roles behind) with "being
+        # accessed by other users". PostgreSQL 16 supports it, and it can only
+        # reach this fixture's own uniquely named database.
         conn.execute(
-            sql.SQL("DROP DATABASE IF EXISTS {}").format(
+            sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
                 sql.Identifier(prov.database)
             )
         )

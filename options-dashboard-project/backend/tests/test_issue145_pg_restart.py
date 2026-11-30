@@ -35,10 +35,12 @@ import enum
 import os
 import pathlib
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 import psycopg
 import pytest
@@ -140,6 +142,54 @@ class _ClusterCleanupError(RuntimeError):
     """Cleanup could not establish that this fixture's own server stopped."""
 
 
+#: How long cleanup keeps watching a ``pg_ctl`` launch that may still produce a
+#: postmaster. ``pg_ctl status`` answers "not running" both when no server
+#: exists and when the postmaster has not written ``postmaster.pid`` yet, so a
+#: single probe after a launch whose waiter went away proves nothing.
+_PENDING_LAUNCH_SECONDS = 10.0
+_PENDING_LAUNCH_POLL_SECONDS = 0.05
+
+
+def _owned_postmaster_pids(datadir: pathlib.Path) -> set[int] | None:
+    """The pids of postmasters started with exactly this data directory.
+
+    ``pg_ctl start`` forks the postmaster and only then waits for it, so a
+    launch that timed out can leave a child that has not written
+    ``postmaster.pid`` yet: ``pg_ctl status`` cannot see it, but its command
+    line still names this fixture's own ``-D`` directory. Matching that exact
+    argument ties the process to this fixture, so a sibling test cluster or the
+    shared CI service container is never included (and their backends, whose
+    command line is ``postgres: ...``, never match ``postgres`` itself).
+
+    Returns ``None`` where that question cannot be answered (no ``/proc``), so
+    "unknown" is never read as "no postmaster".
+    """
+    proc = pathlib.Path("/proc")
+    if not proc.is_dir():
+        return None
+    wanted = os.path.realpath(datadir)
+    try:
+        entries = list(proc.iterdir())
+    except OSError:
+        return None
+    found: set[int] = set()
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        argv = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+        if not argv or pathlib.Path(argv[0]).name != "postgres":
+            continue
+        for index, argument in enumerate(argv[:-1]):
+            if argument == "-D" and os.path.realpath(argv[index + 1]) == wanted:
+                found.add(int(entry.name))
+                break
+    return found
+
+
 class _ScratchCluster:
     """A disposable PostgreSQL cluster this module may start and restart."""
 
@@ -147,6 +197,9 @@ class _ScratchCluster:
         self.root = root
         self.data = root / "data"
         self.log = root / "server.log"
+        #: Set while a ``pg_ctl`` launch may still be producing a postmaster, so
+        #: cleanup never reads one early "not running" answer as proof.
+        self._launch_pending = False
         # Every step that can fail runs before the temporary socket directory
         # exists, so a construction failure cannot leak one: the fixture is
         # built before ``_running_cluster`` opens its cleanup scope, so nothing
@@ -182,8 +235,27 @@ class _ScratchCluster:
             ]
         )
 
+    def _launch(self, command: list[str]) -> None:
+        """Run a ``pg_ctl`` command that may start a postmaster.
+
+        The postmaster is forked before ``pg_ctl`` waits for it, so a launch
+        that times out or fails can still leave a child starting. That is what
+        ``_launch_pending`` records: only once the launch reported success, or
+        once it is proven that no process was spawned, may cleanup treat this
+        data directory as stopped without checking further. ``OSError`` means
+        the command never ran at all, so no child can exist.
+        """
+        self._launch_pending = True
+        try:
+            _run(command)
+        except OSError:
+            self._launch_pending = False
+            raise
+        else:
+            self._launch_pending = False
+
     def start(self) -> None:
-        _run(
+        self._launch(
             [
                 str(BINDIR / "pg_ctl"),
                 "-D",
@@ -201,7 +273,7 @@ class _ScratchCluster:
 
     def restart(self) -> None:
         """Restart the server process, keeping the same data directory."""
-        _run(
+        self._launch(
             [
                 str(BINDIR / "pg_ctl"),
                 "-D",
@@ -240,6 +312,68 @@ class _ScratchCluster:
         if result.returncode == PG_CTL_NOT_RUNNING:
             return _ClusterState.STOPPED
         return _ClusterState.UNKNOWN
+
+    def _settle_pending_launch(self) -> _ClusterState:
+        """Classify a launch that may still be starting a postmaster.
+
+        ``pg_ctl status`` answers "not running" for a data directory whose
+        postmaster has not written ``postmaster.pid`` yet, so after a timed-out
+        ``pg_ctl start`` one probe is not evidence. The launch is watched for a
+        bounded time instead: a status that stops answering "not running" ends
+        the wait immediately (the normal case, because the pid file appears as
+        soon as the postmaster is up), and a postmaster that already exists but
+        never publishes its pid file is asked to stop by pid. When neither the
+        pid file nor any process for this data directory appears, no postmaster
+        can exist and the answer is conclusive; when that cannot be
+        established, the launch is reported as unproven rather than as stopped.
+        """
+        deadline = time.monotonic() + _PENDING_LAUNCH_SECONDS
+        pids: set[int] | None = None
+        while True:
+            state = self._status()
+            if state is not _ClusterState.STOPPED:
+                return state
+            pids = _owned_postmaster_pids(self.data)
+            if pids is not None and not pids:
+                return _ClusterState.STOPPED
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(_PENDING_LAUNCH_POLL_SECONDS)
+        if not pids:
+            # No pid file and no way to look for the process itself.
+            return _ClusterState.UNKNOWN
+        if self._stop_owned_postmasters(pids):
+            return _ClusterState.STOPPED
+        return _ClusterState.UNKNOWN
+
+    def _stop_owned_postmasters(self, pids: set[int]) -> bool:
+        """Stop postmasters whose ``-D`` is this fixture's own directory.
+
+        Only pids that :func:`_owned_postmaster_pids` tied to this data
+        directory are signalled, and that ownership is re-read immediately
+        before each signal so a recycled pid is never hit. ``SIGTERM`` is what
+        ``pg_ctl stop -m fast`` sends. Returns whether every one of them exited
+        within the bounded window, which is also when the socket resources stop
+        being used.
+        """
+        for pid in sorted(pids):
+            current = _owned_postmaster_pids(self.data)
+            if current is not None and pid not in current:
+                continue
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                return False
+        deadline = time.monotonic() + _PENDING_LAUNCH_SECONDS
+        while True:
+            remaining = _owned_postmaster_pids(self.data)
+            if remaining is not None and not remaining:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(_PENDING_LAUNCH_POLL_SECONDS)
 
     def _shutdown(self) -> str | None:
         """Ask this data directory's server to stop; describe a failure.
@@ -285,16 +419,40 @@ class _ScratchCluster:
 
         Idempotent: a second call finds a stopped server and runs nothing. The
         socket directory is removed only after the shutdown attempt and its
-        verification, and always, including on failure.
+        verification, and always, including on failure — except when a launch
+        that could not be ruled out may still own it.
         """
         problems: list[str] = []
+        keep_sockets = False
         try:
             state = self._status()
             reported = None
-            if state in (_ClusterState.RUNNING, _ClusterState.UNKNOWN):
+            unproven_launch = False
+            if state is _ClusterState.STOPPED and self._launch_pending:
+                # One "not running" answer is not proof after a launch whose
+                # waiter went away: the postmaster may not have written its pid
+                # file yet.
+                state = self._settle_pending_launch()
+                unproven_launch = state is _ClusterState.UNKNOWN
+            if unproven_launch:
+                # ``pg_ctl stop`` finds a server through ``postmaster.pid``, so
+                # it cannot address this case, and its "not running" answer
+                # would be the same non-proof again. The launch is reported as
+                # unproven and the socket directory is left in place rather
+                # than removed while a postmaster may still be using it.
+                keep_sockets = True
+                problems.append(
+                    f"the scratch cluster at {self.data} could not be confirmed "
+                    "stopped: a launch that timed out may still be starting a "
+                    "postmaster that has not written its pid file"
+                )
+            elif state in (_ClusterState.RUNNING, _ClusterState.UNKNOWN):
                 reported = self._shutdown()
                 state = self._status()
-            if state not in (_ClusterState.STOPPED, _ClusterState.UNINITIALIZED):
+            if not unproven_launch and state not in (
+                _ClusterState.STOPPED,
+                _ClusterState.UNINITIALIZED,
+            ):
                 detail = f"state after the shutdown attempt is {state.value}"
                 if reported is not None:
                     detail += f" ({reported})"
@@ -308,7 +466,9 @@ class _ScratchCluster:
                 f"{type(exc).__name__}: {exc}"
             )
         finally:
-            shutil.rmtree(self.socket_dir, ignore_errors=True)
+            self._launch_pending = False
+            if not keep_sockets:
+                shutil.rmtree(self.socket_dir, ignore_errors=True)
         if problems:
             raise _ClusterCleanupError("; ".join(problems))
 
@@ -1078,6 +1238,144 @@ def test_start_timeout_after_the_postmaster_began_stops_that_cluster(
         )
     if any(path.exists() for path in sockets):
         raise AssertionError(f"the socket directory survived: {sockets!r}")
+    _assert_only_scratch_cluster_touched(commands, tmp_path)
+
+
+def test_delayed_start_after_a_timed_out_launch_is_still_stopped(tmp_path, monkeypatch):
+    """One early "not running" probe does not end cleanup of a timed-out start.
+
+    The launch timed out before the postmaster wrote ``postmaster.pid``, so the
+    first ``pg_ctl status`` answers 3 while that postmaster exists. The pid file
+    appears a moment later; cleanup must see that server, stop this fixture's
+    own data directory, and only then remove the socket directory.
+    """
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    failure = subprocess.TimeoutExpired("pg_ctl", 120)
+    commands = _install_fake_processes(
+        monkeypatch,
+        start_error=failure,
+        server_starts_anyway=True,
+        status_script=[PG_CTL_NOT_RUNNING, PG_CTL_NOT_RUNNING, 0],
+    )
+
+    def _owned(_datadir):
+        return {4321}
+
+    def _kill(_pid, _sig):
+        raise AssertionError(
+            "the postmaster publishes its pid file before cleanup gives up on it"
+        )
+
+    monkeypatch.setattr(sys.modules[__name__], "_owned_postmaster_pids", _owned)
+    monkeypatch.setattr(os, "kill", _kill)
+
+    with pytest.raises(subprocess.TimeoutExpired) as exc:
+        with _running_cluster(tmp_path / "cluster"):
+            raise AssertionError("the body must not run after a start timeout")
+
+    if exc.value is not failure:
+        raise AssertionError("the start timeout was replaced or re-raised")
+    # The first two probes answered "not running"; the third saw the server.
+    if commands.probes[:3] != ["exit 3", "exit 3", "exit 0"]:
+        raise AssertionError(f"unexpected status probes: {commands.probes!r}")
+    expected_data = str(tmp_path / "cluster" / "data")
+    if _data_dirs(commands, "stop") != [expected_data]:
+        raise AssertionError(
+            f"cleanup did not stop the delayed cluster: {_data_dirs(commands, 'stop')!r}"
+        )
+    if commands.probes[-1] != "exit 3":
+        raise AssertionError(
+            f"cleanup did not verify the shutdown: {commands.probes!r}"
+        )
+    if any(path.exists() for path in sockets):
+        raise AssertionError(f"the socket directory survived: {sockets!r}")
+    _assert_only_scratch_cluster_touched(commands, tmp_path)
+
+
+def test_timed_out_launch_without_a_pid_file_is_stopped_by_its_own_pid(
+    tmp_path, monkeypatch
+):
+    """A postmaster too early for ``postmaster.pid`` is still this fixture's.
+
+    ``pg_ctl status`` keeps answering 3 because the pid file never appears, but
+    the postmaster exists with exactly this fixture's ``-D`` argument, so it is
+    asked to stop by that pid and its exit is verified. No ``pg_ctl stop`` is
+    run, because ``pg_ctl`` cannot address a cluster without a pid file.
+    """
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    failure = subprocess.TimeoutExpired("pg_ctl", 120)
+    commands = _install_fake_processes(monkeypatch, start_error=failure)
+    alive = {4321}
+    signalled: list[tuple[int, int]] = []
+
+    def _owned(_datadir):
+        return set(alive)
+
+    def _kill(pid, sig):
+        signalled.append((pid, sig))
+        alive.discard(pid)
+
+    monkeypatch.setattr(sys.modules[__name__], "_owned_postmaster_pids", _owned)
+    monkeypatch.setattr(os, "kill", _kill)
+    monkeypatch.setattr(
+        sys.modules[__name__], "_PENDING_LAUNCH_SECONDS", 0.2
+    )
+
+    with pytest.raises(subprocess.TimeoutExpired) as exc:
+        with _running_cluster(tmp_path / "cluster"):
+            raise AssertionError("the body must not run after a start timeout")
+
+    if exc.value is not failure:
+        raise AssertionError("the start timeout was replaced or re-raised")
+    if signalled != [(4321, signal.SIGTERM)]:
+        raise AssertionError(f"unexpected signals: {signalled!r}")
+    if _data_dirs(commands, "stop"):
+        raise AssertionError(
+            "a cluster without a pid file must not be stopped through pg_ctl: "
+            f"{_data_dirs(commands, 'stop')!r}"
+        )
+    if any(path.exists() for path in sockets):
+        raise AssertionError(f"the socket directory survived: {sockets!r}")
+    _assert_only_scratch_cluster_touched(commands, tmp_path)
+
+
+def test_unprovable_launch_fails_closed_and_keeps_the_socket_directory(
+    tmp_path, monkeypatch
+):
+    """A launch that cannot be ruled out never reports the cluster as stopped.
+
+    Without a pid file and without any way to look for the process itself, one
+    "not running" answer proves nothing: the cleanup failure is attached to the
+    original error, and the socket directory is left alone rather than removed
+    while a postmaster may still be using it.
+    """
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    failure = subprocess.CalledProcessError(1, "pg_ctl")
+    commands = _install_fake_processes(monkeypatch, start_error=failure)
+
+    def _owned(_datadir):
+        return None
+
+    monkeypatch.setattr(sys.modules[__name__], "_owned_postmaster_pids", _owned)
+    monkeypatch.setattr(
+        sys.modules[__name__], "_PENDING_LAUNCH_SECONDS", 0.2
+    )
+
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        with _running_cluster(tmp_path / "cluster"):
+            raise AssertionError("the body must not run after a failed start")
+
+    if exc.value is not failure:
+        raise AssertionError("the start failure was replaced or re-raised")
+    notes = "\n".join(getattr(exc.value, "__notes__", []))
+    if "could not be confirmed stopped" not in notes:
+        raise AssertionError(f"an unproven launch was reported as stopped: {notes!r}")
+    if _data_dirs(commands, "stop"):
+        raise AssertionError("cleanup stopped a server it could not identify")
+    if len(sockets) != 1 or not sockets[0].exists():
+        raise AssertionError(
+            "the socket directory was removed while a postmaster might still use it"
+        )
     _assert_only_scratch_cluster_touched(commands, tmp_path)
 
 

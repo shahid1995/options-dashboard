@@ -216,19 +216,29 @@ def check(suite: Suite, errors: list[str]) -> int | None:
     if not suite.minimum > 0:
         fail(f"declared minimum {suite.minimum} is not positive")
         return None
+    # The artifact is checked and then read, so the read itself can still fail:
+    # a permission change, a path replaced by a directory, or a file that is
+    # unlinked in between. ``_read_report`` guards its own I/O the same way, and
+    # an unreadable artifact must fail this suite rather than escape ``check()``
+    # as an unhandled traceback that hides every later suite.
     if not suite.rc.is_file():
         fail(f"no recorded pytest exit code at {suite.rc}")
         exit_code = None
     else:
-        raw = suite.rc.read_text(encoding="utf-8", errors="replace").strip()
         try:
-            exit_code = int(raw)
-        except ValueError:
-            fail(f"unreadable pytest exit code {raw!r} in {suite.rc}")
+            raw = suite.rc.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError as exc:
+            fail(f"cannot read pytest exit code at {suite.rc} ({type(exc).__name__})")
             exit_code = None
-    if exit_code is None:
-        fail("the pytest exit status is missing or unreadable")
-    elif exit_code != 0:
+        else:
+            try:
+                exit_code = int(raw)
+            except ValueError:
+                fail(f"unreadable pytest exit code {raw!r} in {suite.rc}")
+                exit_code = None
+    # Each branch above reported the specific reason, so there is no generic
+    # follow-up line to duplicate it here.
+    if exit_code is not None and exit_code != 0:
         fail(f"pytest exited {exit_code}")
     if not suite.report.is_file():
         fail(f"no JUnit XML report at {suite.report}")

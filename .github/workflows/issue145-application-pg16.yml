@@ -19,16 +19,21 @@ name: Issue #145 - ADR-017/018 application integration (PostgreSQL 16.16)
 
 # PR #146 targets ``feat/strikenova-day35-portfolio-intelligence``, so that base
 # branch is listed explicitly: a pull_request workflow filtered on ``main``
-# never runs for this PR. Pushes to the implementation branch and to the
-# dedicated test branch run the same job.
+# never runs for this PR. ``main`` is listed as well because it is the intended
+# release branch: once this work is merged there, a pull request against it must
+# keep running the same proof instead of silently losing the gate. Pushes to the
+# implementation branches and to ``main`` run the same job, so the proof also
+# survives the merge itself.
 on:
   push:
     branches:
       - issue-145-fix
       - test/issue145-application-pg16
+      - main
   pull_request:
     branches:
       - feat/strikenova-day35-portfolio-intelligence
+      - main
   workflow_dispatch:
 
 concurrency:
@@ -149,6 +154,7 @@ jobs:
               tests/test_alembic_env_resolution.py \
               tests/test_day5_alembic_authority.py \
               tests/test_leg_exposure.py \
+              tests/test_pytest_gate.py \
               --junitxml=issue145-regression.xml > issue145-regression.log 2>&1
           rc=$?
           echo "$rc" > issue145-regression.rc
@@ -170,7 +176,7 @@ jobs:
           # logs above are diagnostics and cannot override it.
           python scripts/pytest_gate.py \
             --suite "integration|80|issue145-application.xml|issue145-application.rc" \
-            --suite "regression|181|issue145-regression.xml|issue145-regression.rc"
+            --suite "regression|186|issue145-regression.xml|issue145-regression.rc"
 
       - name: Drop leftover test databases and roles
         if: always()
@@ -178,7 +184,13 @@ jobs:
           python - <<'PY'
           import os
           import psycopg
+          import psycopg.sql as sql
 
+          # The names below come from pg_database/pg_roles (data, not
+          # literals), so the identifiers are quoted by the driver instead of
+          # by string formatting. The sn145_ filter above scopes the cleanup;
+          # sql.Identifier is what makes the quoting safe regardless of the
+          # name it matches.
           try:
               with psycopg.connect(os.environ["ISSUE145_PG_ADMIN_URL"], autocommit=True) as conn:
                   dbs = [r[0] for r in conn.execute(
@@ -189,12 +201,16 @@ jobs:
                           "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
                           "WHERE datname = %s AND pid <> pg_backend_pid()", (db,)
                       )
-                      conn.execute(f'DROP DATABASE IF EXISTS "{db}"')
+                      conn.execute(
+                          sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(db))
+                      )
                   roles = [r[0] for r in conn.execute(
                       "SELECT rolname FROM pg_roles WHERE rolname LIKE 'sn145\\_%'"
                   )]
                   for role in roles:
-                      conn.execute(f'DROP ROLE IF EXISTS "{role}"')
+                      conn.execute(
+                          sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role))
+                      )
                   print(f"cleanup: dropped {len(dbs)} database(s), {len(roles)} role(s)")
           except Exception as exc:  # noqa: BLE001 - cleanup must not mask results
               print(f"cleanup skipped: {type(exc).__name__}")
@@ -271,11 +287,12 @@ jobs:
           rc=$(cat issue145-support.rc 2>/dev/null || echo "missing")
           echo "===== issue145-support (exit $rc) ====="
           tail -n 60 issue145-support.log 2>/dev/null || echo "no log produced"
-          # 28 is the module's full test count. The gate fails closed on a
-          # missing/non-zero exit status, a failure or error, ANY skip, or
-          # fewer passing tests than this floor.
+          # 45 is the module's complete collected population
+          # (``pytest --collect-only tests/test_issue145_pg_support.py``). The
+          # gate fails closed on a missing/non-zero exit status, a failure or
+          # error, ANY skip, or fewer passing tests than this floor.
           python scripts/pytest_gate.py \
-            --suite "support|28|issue145-support.xml|issue145-support.rc"
+            --suite "support|45|issue145-support.xml|issue145-support.rc"
 
       - name: Upload sanitized evidence
         if: always()
@@ -387,8 +404,14 @@ jobs:
           rc=$(cat issue145-restart.rc 2>/dev/null || echo "missing")
           echo "===== issue145-restart (exit $rc) ====="
           tail -n 60 issue145-restart.log 2>/dev/null || echo "no log produced"
+          # 26 is the module's complete collected population with
+          # ``ISSUE145_PG_BINDIR`` set (``pytest --collect-only`` on the
+          # supported PostgreSQL 16.16 job), including the three cleanup
+          # regressions for a timed-out launch. The gate fails closed on a
+          # missing/non-zero exit status, a failure, an error, ANY skip, or
+          # fewer passing tests than this floor.
           python scripts/pytest_gate.py \
-            --suite "restart|5|issue145-restart.xml|issue145-restart.rc"
+            --suite "restart|26|issue145-restart.xml|issue145-restart.rc"
 
       - name: Upload sanitized evidence
         if: always()

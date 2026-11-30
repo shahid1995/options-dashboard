@@ -145,6 +145,128 @@ def test_unrelated_options_are_preserved():
     assert query["connect_timeout"] == "5"
 
 
+# ---------------------------------------------------------------------------
+# libpq semantics of the derived URL
+# ---------------------------------------------------------------------------
+#
+# ``make_url(url).query`` is SQLAlchemy's own decoding, not libpq's: it treats
+# ``+`` as a space, while libpq reads a query ``+`` literally and only decodes
+# ``%XX``. Rendering a URL from those decoded values therefore changed what the
+# derived connection actually used (``options=-c%20...`` arrived as
+# ``-c+...``), so each test below compares the effective conninfo libpq reads
+# (``conninfo_to_dict``) for the original and the derived URL.
+
+
+def test_encoded_space_in_options_keeps_its_libpq_meaning():
+    original = (
+        "postgresql://admin@db.example:5432/postgres"
+        "?options=-c%20search_path%3Dx"
+    )
+    assert _effective(original)["options"] == "-c search_path=x"
+
+    derived = _replace_database(original, "sn145_run")
+
+    assert _effective(derived)["options"] == "-c search_path=x"
+    # The space stays percent-encoded: a ``+`` would be read literally.
+    assert "+" not in derived.partition("?")[2]
+
+
+def test_query_form_password_with_a_literal_plus_keeps_its_value():
+    """libpq reads ``?password=a+b`` as ``a+b``, and so must the derived URL.
+
+    SQLAlchemy decodes the query value to ``a b``; promoting that decoded value
+    into the authority produced a URL libpq refuses (an unencoded space).
+    """
+    original = (
+        "postgresql://admin@db.example:5432/postgres"
+        "?password=a+b&sslmode=require"
+    )
+    assert _effective(original)["password"] == "a+b"
+
+    derived = _replace_database(original, "sn145_run")
+
+    effective = _effective(derived)
+    assert effective["password"] == "a+b"
+    assert effective["sslmode"] == "require"
+    assert effective["dbname"] == "sn145_run"
+
+
+def test_query_form_password_with_an_encoded_plus_keeps_its_value():
+    original = (
+        "postgresql://admin@db.example:5432/postgres?password=a%2Bb"
+    )
+    assert _effective(original)["password"] == "a+b"
+
+    derived = _replace_database(original, "sn145_run")
+
+    assert _effective(derived)["password"] == "a+b"
+
+
+def test_query_only_credentials_keep_their_libpq_meaning():
+    original = "postgresql:///postgres?user=admin&password=a%2Bb%20c"
+    assert _effective(original)["password"] == "a+b c"
+
+    derived = _replace_database(original, "sn145_run")
+
+    effective = _effective(derived)
+    assert effective["user"] == "admin"
+    assert effective["password"] == "a+b c"
+    assert effective["dbname"] == "sn145_run"
+    # No authority host existed, so the credentials stay in the query.
+    query = dict(make_url(derived).query)
+    assert query["user"] == "admin"
+    assert query["password"] == "a+b c"
+
+
+def test_authority_credentials_with_reserved_characters_round_trip():
+    original = (
+        "postgresql://admin:s%40cr%20t%2Bb@db.example:5432/postgres"
+        "?sslmode=require"
+    )
+    assert _effective(original)["password"] == "s@cr t+b"
+
+    derived = _replace_database(original, "sn145_run")
+
+    effective = _effective(derived)
+    assert effective["password"] == "s@cr t+b"
+    assert effective["user"] == "admin"
+    assert effective["sslmode"] == "require"
+
+
+def test_role_url_replaces_the_credentials_and_keeps_other_options():
+    original = (
+        "postgresql://admin:superseded@db.example:5432/postgres"
+        "?options=-c%20statement_timeout%3D5000&application_name=my%20app"
+    )
+
+    derived = _role_url("sn145_run_migrator", ROLE_SECRET, original, "sn145_run")
+
+    effective = _effective(derived)
+    assert effective["user"] == "sn145_run_migrator"
+    assert effective["password"] == ROLE_SECRET
+    assert effective["dbname"] == "sn145_run"
+    # Everything the rewrite does not replace keeps its effective meaning.
+    assert effective["options"] == "-c statement_timeout=5000"
+    assert effective["application_name"] == "my app"
+    assert "superseded" not in derived
+
+
+def test_unrelated_query_values_keep_their_effective_meaning():
+    original = (
+        "postgresql://admin@db.example/postgres"
+        "?application_name=my%20app&options=-c%20search_path%3Dx"
+        "&sslmode=require&connect_timeout=5"
+    )
+
+    derived = _replace_database(original, "sn145_run")
+
+    before = _effective(original)
+    after = _effective(derived)
+    for key in ("application_name", "options", "sslmode", "connect_timeout"):
+        assert after[key] == before[key], key
+    assert after["dbname"] == "sn145_run"
+
+
 def test_repeated_credential_parameter_is_refused_without_echoing_it():
     with pytest.raises(ValueError) as exc:
         _replace_database(

@@ -154,7 +154,13 @@ jobs:
           python - <<'PY'
           import os
           import psycopg
+          import psycopg.sql as sql
 
+          # The names below come from pg_database/pg_roles (data, not
+          # literals), so the identifiers are quoted by the driver instead of
+          # by string formatting. The sn145_ filter above scopes the cleanup;
+          # sql.Identifier is what makes the quoting safe regardless of the
+          # name it matches.
           try:
               with psycopg.connect(os.environ["ISSUE145_PG_ADMIN_URL"], autocommit=True) as conn:
                   dbs = [r[0] for r in conn.execute(
@@ -165,12 +171,16 @@ jobs:
                           "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
                           "WHERE datname = %s AND pid <> pg_backend_pid()", (db,)
                       )
-                      conn.execute(f'DROP DATABASE IF EXISTS "{db}"')
+                      conn.execute(
+                          sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(db))
+                      )
                   roles = [r[0] for r in conn.execute(
                       "SELECT rolname FROM pg_roles WHERE rolname LIKE 'sn145\\_%'"
                   )]
                   for role in roles:
-                      conn.execute(f'DROP ROLE IF EXISTS "{role}"')
+                      conn.execute(
+                          sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role))
+                      )
                   print(f"cleanup: dropped {len(dbs)} database(s), {len(roles)} role(s)")
           except Exception as exc:  # noqa: BLE001 - cleanup must not mask results
               print(f"cleanup skipped: {type(exc).__name__}")
