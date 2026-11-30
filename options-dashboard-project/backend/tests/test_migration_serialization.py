@@ -1006,23 +1006,37 @@ class TestDisposableHarnessUrls:
         assert admin_db.database == "sn145_probe"
         assert "dbname" not in admin_db.query
 
-    def test_query_form_endpoint_is_preserved_when_deriving(self):
-        """A URL whose endpoint lives in the query must keep that endpoint."""
-        from sqlalchemy.engine import make_url
+    def test_query_form_endpoint_is_refused_by_the_fixture_and_the_parser(self):
+        """The fixture and the guarded parser must agree on this URL form.
+
+        The fixture used to preserve query-form ``host``/``port``, so it could
+        provision a database and then hand the application an environment URL
+        that ``app.db._parse_migration_target`` refuses with SQLSTATE 45004.
+        Both layers now refuse the form, and the fixture refuses it before any
+        derivation (therefore before any provisioning side effect).
+        """
+        from app._migration_lease import LeaseError
+        from app.db import _parse_migration_target
 
         admin = (
             "postgresql://admin:pw@/postgres"
             "?host=db.internal&port=6543&sslmode=require"
         )
+
+        # The application parser refuses it...
+        with pytest.raises(LeaseError) as parser_exc:
+            _parse_migration_target(admin, label="DATABASE_URL")
+        assert parser_exc.value.sqlstate == "45004"
+
+        # ...and so does the fixture, before deriving anything.
         prov = support.Provisioned(admin, "sn145_query_host", support.TOPOLOGY_A)
-        migrator = make_url(prov.migrator_url)
-        assert migrator.query.get("host") == "db.internal"
-        assert migrator.query.get("port") == "6543"
-        assert migrator.query.get("sslmode") == "require"
-        assert migrator.database == "sn145_query_host"
-        admin_db = make_url(prov.admin_database_url)
-        assert admin_db.query.get("host") == "db.internal"
-        assert admin_db.query.get("port") == "6543"
+        with pytest.raises(ValueError) as exc:
+            prov.migrator_url
+        message = str(exc.value)
+        assert "['host', 'port']" in message
+        assert "authority" in message
+        assert "db.internal" not in message
+        assert "6543" not in message
 
     def test_authority_endpoint_survives_derivation(self):
         from sqlalchemy.engine import make_url

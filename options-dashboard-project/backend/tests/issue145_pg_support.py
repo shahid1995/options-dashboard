@@ -48,6 +48,12 @@ _REPLACED_QUERY_KEYS = frozenset(_CREDENTIAL_QUERY_KEYS + _DATABASE_QUERY_KEYS)
 #: refused *before* any role or database is created rather than derived.
 _UNSUPPORTED_ENDPOINT_KEYS = frozenset({"service", "servicefile", "passfile"})
 
+#: Query parameters that name the endpoint. The application's guarded migration
+#: parser refuses them (``app.db._FORBIDDEN_CONNECTION_QUERY_KEYS``), so this
+#: fixture refuses them *before* provisioning instead of deriving environment
+#: URLs that its own parser would reject only at migration time.
+_QUERY_ENDPOINT_KEYS = frozenset({"host", "hostaddr", "port"})
+
 #: The only URI schemes libpq itself understands. ``psycopg.connect`` receives
 #: this fixture's URL verbatim, so a SQLAlchemy-only driver suffix such as
 #: ``postgresql+psycopg://`` is not accepted here either.
@@ -96,18 +102,74 @@ def _reject_unsupported_endpoint_parameters(url: str) -> None:
 
     ``service``/``servicefile`` can redirect the connection to another
     endpoint and ``passfile`` can supply a different password, so this fixture
-    cannot rewrite the URL safely. Validation reads the raw query string, so it
-    neither depends on parser normalization nor can it be skipped, and the
-    error names only parameters: no value or credential is ever echoed.
+    cannot rewrite the URL safely. A query-form ``host``/``hostaddr``/``port``
+    is refused for a different but equally load-bearing reason: the
+    application's guarded parser refuses those keys, so a derived role URL that
+    carried one would provision a database and be rejected afterwards. The
+    endpoint must be in the URL authority. Validation reads the raw query
+    string, so it neither depends on parser normalization nor can it be
+    skipped, and the error names only parameters: no value or credential is
+    ever echoed.
     """
-    unsupported = sorted(
-        {key for key, _value in _query_pairs(url)} & _UNSUPPORTED_ENDPOINT_KEYS
-    )
+    keys = {key for key, _value in _query_pairs(url)}
+    unsupported = sorted(keys & _UNSUPPORTED_ENDPOINT_KEYS)
     if unsupported:
         raise ValueError(
             "the disposable PostgreSQL admin URL uses unsupported connection "
             f"parameter(s) {unsupported}; use an explicit host/port instead"
         )
+    query_endpoint = sorted(keys & _QUERY_ENDPOINT_KEYS)
+    if query_endpoint:
+        raise ValueError(
+            "the disposable PostgreSQL admin URL names its endpoint with "
+            f"query parameter(s) {query_endpoint}; the guarded migration parser "
+            "refuses those, so put the endpoint in the URL authority "
+            "(host:port) instead"
+        )
+
+
+def _reject_ambiguous_target_parameters(url: str) -> None:
+    """Refuse repeated or conflicting login/database query parameters.
+
+    ``make_url(url).query`` collapses a repeated key into a tuple while libpq
+    applies the last value, so the effective database or login of such a URL
+    cannot be established from its text. The raw query string is inspected
+    instead, which is what lets this run before anything connects: the same
+    check inside :func:`_derived_url` only runs once the caller asks for a
+    derived URL, which is after provisioning DDL has already happened.
+    """
+    from sqlalchemy.engine import make_url
+
+    counts = Counter(key for key, _value in _query_pairs(url))
+    repeated = sorted(key for key in _REPLACED_QUERY_KEYS if counts[key] > 1)
+    if repeated:
+        raise ValueError(
+            "the disposable PostgreSQL admin URL repeats "
+            f"{repeated} in its query string; the effective value cannot be "
+            "established safely"
+        )
+    query = {
+        str(key).lower(): value for key, value in (make_url(url).query or {}).items()
+    }
+    named_databases = {key: query[key] for key in _DATABASE_QUERY_KEYS if key in query}
+    if len(set(named_databases.values())) > 1:
+        raise ValueError(
+            "the disposable PostgreSQL admin URL names the database twice "
+            f"({sorted(named_databases)}) with different values; refusing to guess"
+        )
+
+
+def _validate_admin_url(url: str) -> None:
+    """Every static check this fixture makes before it touches a server.
+
+    :func:`provision` calls this before the version probe and
+    :func:`_derived_url` calls it before deriving anything, so no provisioning
+    entry point can reach a connection (or run DDL) with a URL another entry
+    point would refuse.
+    """
+    _require_url_form(url)
+    _reject_unsupported_endpoint_parameters(url)
+    _reject_ambiguous_target_parameters(url)
 
 
 def _effective_login(parsed, query: dict[str, str]) -> tuple[str | None, str | None]:
@@ -188,11 +250,11 @@ def _derived_url(
     the effective values, not the authority's. The rewrite therefore resolves
     those parameters into the values that actually take effect and promotes
     them into the fields this fixture sets, dropping only the query copies it
-    replaced. Query-form ``host``/``hostaddr``/``port`` are *kept*: they are
-    the effective endpoint for a URL that specifies its endpoint only in the
-    query, and dropping them would create the disposable database on one
-    server while applying its ACLs to another. Every unrelated option (SSL
-    mode, connect timeout, application name) is preserved.
+    replaced. Query-form ``host``/``hostaddr``/``port`` are refused: the
+    application's guarded migration parser refuses them too, so a derived role
+    URL carrying one would provision a database and then be rejected at
+    migration time. The endpoint must be in the URL authority. Every unrelated
+    option (SSL mode, connect timeout, application name) is preserved.
 
     A ``service``/``servicefile``/``passfile`` can redirect the endpoint or
     credentials in ways this rewrite cannot see; that representation is
@@ -206,27 +268,13 @@ def _derived_url(
     # Refuse an indirectly specified endpoint or credential before the URL is
     # parsed or a connection is opened: the caller's DDL must never reach a
     # server the URL only appears to name.
-    _require_url_form(url)
-    _reject_unsupported_endpoint_parameters(url)
+    _validate_admin_url(url)
 
     parsed = make_url(url)
-    counts = Counter(key for key, _value in _query_pairs(url))
-    repeated = sorted(key for key in _REPLACED_QUERY_KEYS if counts[key] > 1)
-    if repeated:
-        raise ValueError(
-            "the disposable PostgreSQL admin URL repeats "
-            f"{repeated} in its query string; the effective value cannot be "
-            "established safely"
-        )
     query = {str(key).lower(): value for key, value in (parsed.query or {}).items()}
     named_databases = {
         key: query[key] for key in _DATABASE_QUERY_KEYS if key in query
     }
-    if len(set(named_databases.values())) > 1:
-        raise ValueError(
-            "the disposable PostgreSQL admin URL names the database twice "
-            f"({sorted(named_databases)}) with different values; refusing to guess"
-        )
 
     effective_user, effective_password = _effective_login(parsed, query)
     effective_database = None
@@ -246,7 +294,7 @@ def _derived_url(
         key: value for key, value in query.items() if key not in _REPLACED_QUERY_KEYS
     }
     # Where the credentials live matters: an admin URL that spoke only through
-    # query parameters (``postgresql:///app?host=...``, no authority host) must
+    # query parameters (``postgresql:///app?user=...``, no authority host) must
     # keep working, so its credentials stay in the query rather than being
     # promoted into an authority that never had a host.
     if parsed.username is not None or parsed.password is not None or parsed.host is not None:
@@ -292,6 +340,27 @@ def require_pg16_16(url: str) -> None:
         )
 
 
+def _cleanup_after_failure(prov: Provisioned, error: BaseException) -> None:
+    """Best-effort cleanup that never replaces the original setup error.
+
+    ``drop()`` opens its own connection, so it can fail for a reason unrelated
+    to the setup failure (the server went away, the admin login lost CONNECT).
+    Re-raising that would hide what actually broke, so the cleanup failure is
+    attached to the original exception as a note and the original error is what
+    the caller sees. The note carries only the cleanup exception's type: a
+    connection error can quote the URL it failed on, and no credential or
+    connection string may reach a log.
+    """
+    try:
+        drop(prov)
+    except BaseException as cleanup:  # noqa: BLE001 - deliberately not raised
+        error.add_note(
+            "cleanup of the disposable database also failed "
+            f"({type(cleanup).__name__}); the original setup error is preserved "
+            "and any leftover database/roles may need dropping manually"
+        )
+
+
 def provision(url: str | None = None, *, topology: str = TOPOLOGY_B) -> Provisioned:
     """Create a fresh database and the identities for one ADR-018 topology.
 
@@ -313,14 +382,14 @@ def provision(url: str | None = None, *, topology: str = TOPOLOGY_B) -> Provisio
     url = url or admin_url()
     if not url:
         raise RuntimeError(f"{ADMIN_ENV} is not configured")
-    # Reject an indirectly specified endpoint or credential before the version
-    # probe opens a connection. This is the earliest point that can prevent the
-    # provisioning DDL below from running against an unintended server; the
+    # Reject an indirectly specified endpoint, credential or ambiguous target
+    # before the version probe opens a connection. This is the earliest point
+    # that can prevent the provisioning DDL below from running at all: the
     # property rewrite alone is too late, because roles and the database exist
-    # by then. The URI-form check comes first because a keyword/value conninfo
-    # string has no query string for the parameter check to inspect.
-    _require_url_form(url)
-    _reject_unsupported_endpoint_parameters(url)
+    # by then, and a repeated ``dbname`` used to be refused only there. The
+    # URI-form check comes first because a keyword/value conninfo string has no
+    # query string for the parameter checks to inspect.
+    _validate_admin_url(url)
     require_pg16_16(url)
     prefix = "sn145_" + secrets.token_hex(5)
     prov = Provisioned(url, prefix, topology)
@@ -401,8 +470,8 @@ def provision(url: str | None = None, *, topology: str = TOPOLOGY_B) -> Provisio
                     sql.Identifier(creator), sql.Identifier(prov.app_role)
                 )
             )
-    except BaseException:
-        drop(prov)
+    except BaseException as error:
+        _cleanup_after_failure(prov, error)
         raise
     return prov
 
@@ -474,8 +543,8 @@ def provision_schema_ready(
         install_lease(prov)
         run_guarded_upgrade(prov)
         grant_importer_write_privileges(prov)
-    except BaseException:
-        drop(prov)
+    except BaseException as error:
+        _cleanup_after_failure(prov, error)
         raise
     return prov
 

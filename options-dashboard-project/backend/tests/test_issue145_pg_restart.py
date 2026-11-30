@@ -963,15 +963,58 @@ def _data_dirs(commands, action: str) -> list[str]:
 
 
 def _assert_only_scratch_cluster_touched(commands, tmp_path) -> None:
-    """Every data directory named is under this test's scratch root."""
+    """Every data directory named is a descendant of this test's scratch root.
+
+    Containment is by resolved path components, not by string prefix: with
+    ``/tmp/test-1`` as the root, ``/tmp/test-10/data`` shares that prefix but
+    belongs to a sibling fixture. ``resolve()`` also normalizes ``..`` and
+    follows symlinks, so a link inside the root that points outside it is
+    refused instead of being accepted on the strength of its textual path.
+    """
+    root = pathlib.Path(tmp_path).resolve()
     roots = {
         command[command.index("-D") + 1] for command in commands if "-D" in command
     }
-    stray = {path for path in roots if not path.startswith(str(tmp_path))}
+    stray = {
+        path for path in roots if not pathlib.Path(path).resolve().is_relative_to(root)
+    }
     if stray:
         raise AssertionError(
             f"cleanup touched a data directory outside the fixture: {stray}"
         )
+
+
+def test_scratch_directory_assertion_compares_path_components(tmp_path):
+    """A sibling that merely shares the root's text prefix is still outside."""
+    root = tmp_path / "test-1"
+    root.mkdir()
+    _assert_only_scratch_cluster_touched(
+        [["pg_ctl", "-D", str(root / "cluster" / "data"), "stop"]], root
+    )
+
+    sibling = tmp_path / "test-10" / "data"
+    with pytest.raises(AssertionError) as exc:
+        _assert_only_scratch_cluster_touched(
+            [["pg_ctl", "-D", str(sibling), "stop"]], root
+        )
+    assert "outside the fixture" in str(exc.value)
+    assert str(sibling) in str(exc.value)
+
+
+def test_scratch_directory_assertion_refuses_a_symlink_escape(tmp_path):
+    """A link under the root that resolves outside it is not containment."""
+    root = tmp_path / "test-1"
+    root.mkdir()
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    escape = root / "linked"
+    escape.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(AssertionError) as exc:
+        _assert_only_scratch_cluster_touched(
+            [["pg_ctl", "-D", str(escape / "data"), "stop"]], root
+        )
+    assert "outside the fixture" in str(exc.value)
 
 
 def test_initdb_failure_cleans_up_and_preserves_the_error(tmp_path, monkeypatch):

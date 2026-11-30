@@ -23,6 +23,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import traceback
 
 import psycopg
 import pytest
@@ -451,6 +452,11 @@ class _StatementTrace:
     that begins another transaction starts a fresh bucket and therefore cannot
     inherit a previous transaction's statements. The callbacks issue no SQL, so
     they cannot reorder what they observe.
+
+    ``commit`` and ``rollback`` are recorded as distinct outcomes. Both end the
+    DBAPI transaction, but only a commit persists the statements in the bucket,
+    so a trace that could not tell them apart would accept a rolled-back
+    backfill that startup reported as successful.
     """
 
     def __init__(self) -> None:
@@ -469,12 +475,22 @@ class _StatementTrace:
             # object, so an association can never be silently reassigned.
             "connection_ref": dbapi,
             "statements": [],
+            # One of ``"commit"``/``"rollback"`` once the transaction ends.
+            "ended": None,
         }
         self.transactions.append(bucket)
         self._active[bucket["connection"]] = bucket
 
-    def _ended(self, conn):  # noqa: ANN001 - SQLAlchemy event argument
-        self._active.pop(id(self._dbapi(conn)), None)
+    def _ended(self, conn, outcome: str) -> None:  # noqa: ANN001 - event argument
+        bucket = self._active.pop(id(self._dbapi(conn)), None)
+        if bucket is not None:
+            bucket["ended"] = outcome
+
+    def _committed(self, conn):  # noqa: ANN001 - SQLAlchemy event argument
+        self._ended(conn, "commit")
+
+    def _rolled_back(self, conn):  # noqa: ANN001 - SQLAlchemy event argument
+        self._ended(conn, "rollback")
 
     def _executed(
         self, conn, cursor, statement, parameters, context, executemany
@@ -483,7 +499,12 @@ class _StatementTrace:
         key = id(dbapi)
         bucket = self._active.get(key)
         if bucket is None:
-            bucket = {"connection": key, "connection_ref": dbapi, "statements": []}
+            bucket = {
+                "connection": key,
+                "connection_ref": dbapi,
+                "statements": [],
+                "ended": None,
+            }
             self.transactions.append(bucket)
             self._active[key] = bucket
         bucket["statements"].append(
@@ -495,8 +516,19 @@ class _StatementTrace:
 
         event.listen(engine_, "begin", self._opened)
         event.listen(engine_, "before_cursor_execute", self._executed)
-        event.listen(engine_, "commit", self._ended)
-        event.listen(engine_, "rollback", self._ended)
+        event.listen(engine_, "commit", self._committed)
+        event.listen(engine_, "rollback", self._rolled_back)
+
+
+def _describe(statement: dict) -> dict:
+    """A statement summary that is safe to print in an assertion message.
+
+    ``lease_enter_v1`` binds the raw owner token, so a statement's parameter
+    dictionary is a credential and must never reach pytest output, a CI log or
+    an uploaded artifact. Statement identity, order and the connection id stay,
+    because those are what makes a failing trace diagnosable.
+    """
+    return {"sql": statement["sql"], "connection": statement["connection"]}
 
 
 def _assert_lease_enter_is_first_statement(
@@ -514,7 +546,12 @@ def _assert_lease_enter_is_first_statement(
     credited to this transaction.
 
     The second ``lease_enter_v1`` must be the last captured SQL statement in
-    the transaction before commit - no diagnostic or wrapper SQL may follow it.
+    the transaction before commit - no diagnostic or wrapper SQL may follow it -
+    and the transaction must end with a commit: a bucket that ended in a
+    rollback has persisted nothing, however correct its statement order looked.
+
+    Failure messages never include a statement's parameters (see
+    :func:`_describe`): the lease token is bound there.
     """
     lease_transactions = [
         tx
@@ -526,7 +563,7 @@ def _assert_lease_enter_is_first_statement(
         raise AssertionError(
             "expected the DDL transaction and one transaction per user to enter "
             f"the lease, got {len(lease_transactions)}: "
-            f"{[tx['statements'][:2] for tx in lease_transactions]}"
+            f"{[[_describe(s) for s in tx['statements'][:2]] for tx in lease_transactions]}"
         )
     traced_users: list[str] = []
     for index, tx in enumerate(lease_transactions):
@@ -569,7 +606,14 @@ def _assert_lease_enter_is_first_statement(
             )
         if index == 0:
             # The first protected transaction is the guarded migration/DDL one.
+            if tx.get("ended") != "commit":
+                raise AssertionError(
+                    "the guarded DDL transaction ended with "
+                    f"{tx.get('ended')!r} instead of a commit"
+                )
             continue
+        # Parameters stay internal: they carry the lease token. Only their text
+        # is compared, never rendered into an error.
         rendered = " ".join(
             f"{statement['sql']} {statement['parameters']!r}" for statement in between
         )
@@ -577,7 +621,8 @@ def _assert_lease_enter_is_first_statement(
         if len(owners) != 1:
             raise AssertionError(
                 "the backfill between the two lease entries is not attributable "
-                f"to exactly one user: {owners} in {rendered[:400]}"
+                f"to exactly one user: {owners} in "
+                f"{' '.join(s['sql'] for s in between)[:400]}"
             )
         if not any(
             "strategy_leg_exposures" in statement["sql"] for statement in between
@@ -587,6 +632,12 @@ def _assert_lease_enter_is_first_statement(
                 "lease entries"
             )
         traced_users.append(owners[0])
+        if tx.get("ended") != "commit":
+            raise AssertionError(
+                f"{owners[0]}: the protected backfill transaction ended with "
+                f"{tx.get('ended')!r} instead of a commit, so its rows were "
+                "rolled back even though startup returned successfully"
+            )
     if sorted(traced_users) != sorted(users) or len(set(traced_users)) != len(users):
         raise AssertionError(
             f"expected one protected transaction per user {users}, got {traced_users}"
@@ -773,6 +824,15 @@ def test_backfill_uses_migrator_identity_and_per_user_transactions(pg_ready, mon
 
     db_module.init_db()
 
+    # Independent connection: only a real COMMIT makes the per-user rows
+    # visible outside the migration engine's own sessions.
+    persisted = _exposure_counts(pg_ready)
+    if persisted != {user: 1 for user in users}:
+        raise AssertionError(
+            "the per-user backfill did not persist exactly one exposure row per "
+            f"seeded user: {persisted}"
+        )
+
     labels = [event["event"] for event in events]
     # 2 entries for the DDL transaction + 2 for each of 3 user transactions,
     # and exactly one completed backfill per user: unchanged requirements.
@@ -798,6 +858,124 @@ def test_backfill_uses_migrator_identity_and_per_user_transactions(pg_ready, mon
         )
 
 
+
+
+def _synthetic_lease_trace(
+    *,
+    ddl_ended: str | None = "commit",
+    user_ended: str | None = "commit",
+    token: str = "lease-token-sentinel",
+) -> list[dict]:
+    """Two trace buckets shaped like one guarded startup: DDL and one user."""
+
+    def enter(connection: int) -> dict:
+        return {
+            "sql": "SELECT migration_internal.migration_lease_enter_v1(%s, %s, %s)",
+            "connection": connection,
+            # The raw owner token really is bound here; nothing may print it.
+            "parameters": ("issue145-user-1", token, 300),
+        }
+
+    return [
+        {
+            "connection": 1,
+            "connection_ref": object(),
+            "ended": ddl_ended,
+            "statements": [
+                enter(1),
+                {
+                    "sql": "CREATE TABLE public.strategy_leg_exposures (id serial)",
+                    "connection": 1,
+                    "parameters": None,
+                },
+                enter(1),
+            ],
+        },
+        {
+            "connection": 2,
+            "connection_ref": object(),
+            "ended": user_ended,
+            "statements": [
+                enter(2),
+                {
+                    "sql": (
+                        "INSERT INTO public.strategy_leg_exposures (user_id) "
+                        "VALUES (%s)"
+                    ),
+                    "connection": 2,
+                    "parameters": ("issue145-user-1",),
+                },
+                enter(2),
+            ],
+        },
+    ]
+
+
+def test_protected_backfill_transaction_must_commit_not_roll_back():
+    """A rolled-back per-user transaction must fail the trace assertion.
+
+    Startup returning successfully is not evidence: the trace has to show that
+    the protected backfill transaction actually committed, otherwise the rows
+    it appeared to write were discarded.
+    """
+    users = ["issue145-user-1"]
+    _assert_lease_enter_is_first_statement(_synthetic_lease_trace(), users=users)
+
+    with pytest.raises(AssertionError) as exc:
+        _assert_lease_enter_is_first_statement(
+            _synthetic_lease_trace(user_ended="rollback"), users=users
+        )
+    message = str(exc.value)
+    assert "issue145-user-1" in message
+    assert "ended with 'rollback'" in message
+    assert "commit" in message
+
+    for ended in ("rollback", None):
+        with pytest.raises(AssertionError) as exc:
+            _assert_lease_enter_is_first_statement(
+                _synthetic_lease_trace(ddl_ended=ended), users=users
+            )
+        assert "guarded DDL transaction" in str(exc.value)
+        assert "instead of a commit" in str(exc.value)
+
+
+def test_lease_token_never_appears_in_trace_failure_diagnostics():
+    """Failure messages keep the SQL but never the bound lease token."""
+    token = "sentinel-lease-token-5f3a1c"
+    failures = []
+
+    # Wrong number of protected transactions: dumps every bucket summary.
+    with pytest.raises(AssertionError) as exc:
+        _assert_lease_enter_is_first_statement(
+            _synthetic_lease_trace(token=token), users=["a", "b"]
+        )
+    failures.append(exc.value)
+
+    # Unattributable backfill: renders the statements between the entries.
+    with pytest.raises(AssertionError) as exc:
+        _assert_lease_enter_is_first_statement(
+            _synthetic_lease_trace(token=token), users=["someone-else"]
+        )
+    failures.append(exc.value)
+
+    # Rolled-back transaction: names the user and the outcome.
+    with pytest.raises(AssertionError) as exc:
+        _assert_lease_enter_is_first_statement(
+            _synthetic_lease_trace(token=token, user_ended="rollback"),
+            users=["issue145-user-1"],
+        )
+    failures.append(exc.value)
+
+    assert len(failures) == 3
+    for failure in failures:
+        rendered = "".join(
+            traceback.format_exception(type(failure), failure, failure.__traceback__)
+        )
+        assert token not in rendered
+        assert token not in str(failure)
+    # The redaction must not cost the diagnostic value it exists to protect.
+    assert "migration_lease_enter_v1" in str(failures[0])
+    assert "strategy_leg_exposures" in str(failures[1])
 
 
 def test_statement_trace_keeps_interleaved_connections_separate(pg):

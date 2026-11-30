@@ -62,16 +62,23 @@ _FORBIDDEN_CONNECTION_QUERY_KEYS = frozenset(
 )
 
 #: Neon's documented native connection-string grammar:
-#: ``<endpoint-id>[-pooler].<region>.<cloud>.neon.tech``. The first label is the
-#: *compute endpoint* identifier (e.g. ``ep-cool-darkness-123456``) — never a
-#: branch or project identifier — and the pooled route for one endpoint differs
-#: from its direct route only by the documented ``-pooler`` suffix. Neon states
+#: ``<endpoint-id>[-pooler][.c-<cell>].<region>.<cloud>.neon.tech``. The first
+#: label is the *compute endpoint* identifier (e.g.
+#: ``ep-cool-darkness-123456``) — never a branch or project identifier — and
+#: the pooled route for one endpoint differs from its direct route only by the
+#: documented ``-pooler`` suffix. Neon's API also returns direct and pooled
+#: hosts with a *cell* label (``c-2``, ``c-4`` …) between the endpoint/pooler
+#: label and the region, e.g.
+#: ``ep-cool-darkness-a5b6c7d8.c-4.us-east-2.aws.neon.tech`` and
+#: ``ep-cool-darkness-a5b6c7d8-pooler.c-4.us-east-2.aws.neon.tech``, so the
+#: cell is optional here and never part of the compute identity. Neon states
 #: that a different compute or branch has a different host.
 _NEON_DOMAIN = "neon.tech"
 _NEON_ENDPOINT_ID_RE = re.compile(r"^ep-[a-z0-9]+(?:-[a-z0-9]+)*$")
 _NEON_HOST_RE = re.compile(
     r"^(?P<endpoint>ep-[a-z0-9]+(?:-[a-z0-9]+)*?)"
     r"(?P<pooler>-pooler)?"
+    r"(?:\.c-[0-9]+)?"
     r"\.(?P<region>[a-z0-9]+(?:-[a-z0-9]+)*)"
     r"\.(?P<cloud>aws|azure)"
     r"\.neon\.tech$"
@@ -663,7 +670,8 @@ def _neon_compute_endpoint(
     if match is None:
         raise _config_error(
             f"{label} names a host under neon.tech that does not match Neon's "
-            "documented '<endpoint-id>[-pooler].<region>.<cloud>.neon.tech' "
+            "documented "
+            "'<endpoint-id>[-pooler][.c-<cell>].<region>.<cloud>.neon.tech' "
             "grammar; a Neon host whose compute endpoint cannot be read is "
             "refused rather than treated as a generic host"
         )
@@ -1246,6 +1254,33 @@ _SQLITE_MODES = frozenset({"rwc", "rw", "ro", "memory"})
 _SQLITE_CACHES = frozenset({"shared", "private"})
 
 
+def _sqlite_uri_filename(name: str) -> str:
+    """The database path SQLite opens for one ``file:`` URI name.
+
+    Verified against the pinned driver (SQLite 3.45.1) via ``PRAGMA
+    database_list``: an empty or exactly ``localhost`` authority is accepted and
+    ignored, any other authority is an error SQLite itself raises, and a raw
+    ``#`` starts a fragment the driver drops. Percent decoding applies only to
+    the remaining path, so an encoded ``%23`` stays part of the file name.
+    """
+    from urllib.parse import unquote
+
+    rest = name[len("file:") :]
+    rest = rest.split("#", 1)[0]
+    if rest.startswith("//"):
+        authority, separator, path = rest[2:].partition("/")
+        # SQLite accepts only an empty authority or the exact spelling
+        # ``localhost``; ``LOCALHOST`` and userinfo are errors there, so they
+        # must not be normalized into an accepted target here either.
+        if authority and authority != "localhost":
+            raise _config_error(
+                "a SQLite file: URI may only use an empty or 'localhost' "
+                "authority; refusing an ambiguous target"
+            )
+        rest = "/" + path if separator else ""
+    return unquote(rest)
+
+
 def _sqlite_target_identity(url: str | None) -> tuple[str, str, str | None]:
     """Canonical identity of the SQLite database a URL really opens.
 
@@ -1269,6 +1304,16 @@ def _sqlite_target_identity(url: str | None) -> tuple[str, str, str | None]:
     * A ``file:`` name without the exact ``?uri=true`` key is a plain filename,
       and ``?uri=true`` without a ``file:`` name makes SQLite skip URI
       processing; both are refused as ambiguous instead of guessed at.
+    * Only the path component of a ``file:`` URI names the database: the
+      authority may be empty or ``localhost`` (``file:///tmp/x.db`` and
+      ``file://localhost/tmp/x.db`` are one file, while any other authority is
+      an error SQLite refuses), and everything from a ``#`` onwards is a
+      fragment SQLite ignores. Percent escapes are decoded *after* those
+      structural parts are removed, so ``%23`` is a literal ``#`` in the file
+      name while a raw ``#`` ends it.
+    * The decoded magic name ``:memory:`` always opens private memory, whatever
+      a ``mode`` parameter says (``file::memory:?mode=rwc&uri=true`` is still
+      memory), so it can never be reported as a file.
 
     The returned identity distinguishes file databases from private/shared
     in-memory databases, and two ordinary file URLs for the same path still
@@ -1277,7 +1322,6 @@ def _sqlite_target_identity(url: str | None) -> tuple[str, str, str | None]:
     refuses such a target.
     """
     from sqlalchemy.engine import make_url
-    from urllib.parse import unquote
 
     if not url:
         return (os.path.realpath(_DEFAULT_DB_PATH), "file", None)
@@ -1326,9 +1370,10 @@ def _sqlite_target_identity(url: str | None) -> tuple[str, str, str | None]:
             "?uri=true; refusing an ambiguous target"
         )
     if uri:
-        # SQLite URI processing: the driver decodes the filename, so ``%20`` in
-        # a URI is a space while the same text outside a URI is literal.
-        database = unquote(database[len("file:"):])
+        # SQLite URI processing: the authority and fragment are structural, and
+        # only the remaining path is percent-decoded, so ``%20`` in a URI is a
+        # space while the same text outside a URI is literal.
+        database = _sqlite_uri_filename(database)
 
     declared_mode = query.get("mode")
     if declared_mode is not None and declared_mode not in _SQLITE_MODES:
@@ -1338,9 +1383,15 @@ def _sqlite_target_identity(url: str | None) -> tuple[str, str, str | None]:
         raise _config_error(f"unsupported SQLite cache {declared_cache!r}")
 
     default_mode = "memory" if database in ("", ":memory:") else "rwc"
-    # The driver honours these two only for a URI filename; otherwise the URL
-    # text is inert and the database is the literal path.
-    mode = (declared_mode or default_mode) if uri else default_mode
+    if database == ":memory:":
+        # The decoded magic name opens private memory whatever a ``mode``
+        # parameter says, so a declared mode (``file::memory:?mode=rwc``) must
+        # never turn that target into a file this guard could approve.
+        mode = "memory"
+    else:
+        # The driver honours these two only for a URI filename; otherwise the
+        # URL text is inert and the database is the literal path.
+        mode = (declared_mode or default_mode) if uri else default_mode
     cache = declared_cache if uri else None
 
     if mode == "memory":

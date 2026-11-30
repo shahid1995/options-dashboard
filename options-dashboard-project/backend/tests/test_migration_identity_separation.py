@@ -274,6 +274,13 @@ class TestNeonComputeEndpointIdentity:
     HOST_OTHER = "ep-quiet-mountain-654321.eu-central-1.aws.neon.tech"
     ALIAS = HOST_POOLED + "=" + HOST_DIRECT
 
+    #: Neon's API returns direct and pooled hosts with a data-plane *cell*
+    #: label, e.g. ``ep-cool-darkness-a5b6c7d8.c-4.us-east-2.aws.neon.tech``
+    #: and its ``-pooler`` counterpart. The cell is not compute identity.
+    HOST_CELL_DIRECT = "ep-round-unit-afbn7qv4.c-2.us-west-2.aws.neon.tech"
+    HOST_CELL_POOLED = "ep-round-unit-afbn7qv4-pooler.c-2.us-west-2.aws.neon.tech"
+    HOST_CELL_OTHER = "ep-quiet-unit-afbn7qv4.c-2.us-west-2.aws.neon.tech"
+
     @staticmethod
     def _url(role, host, *, database="neondb", query="", password=None):
         secret = password or (
@@ -418,6 +425,63 @@ class TestNeonComputeEndpointIdentity:
                 ),
             )
         )
+
+    def test_neon_cell_label_direct_and_pooled_routes_are_accepted(self):
+        """Cell-bearing hosts are documented, so both routes must be usable."""
+        self._assert_accepted(
+            self._settings(
+                DATABASE_URL=self._url("strikenova_app", self.HOST_CELL_POOLED),
+                STRIKENOVA_MIGRATION_DATABASE_URL=self._url(
+                    "strikenova_migrator", self.HOST_CELL_DIRECT
+                ),
+                STRIKENOVA_MIGRATION_TARGET_ALIASES=(
+                    self.HOST_CELL_POOLED + "=" + self.HOST_CELL_DIRECT
+                ),
+            )
+        )
+
+    def test_neon_cell_label_is_never_part_of_the_compute_endpoint(self):
+        from app.db import _neon_compute_endpoint
+
+        pooled = _neon_compute_endpoint(self.HOST_CELL_POOLED, label="test")
+        direct = _neon_compute_endpoint(self.HOST_CELL_DIRECT, label="test")
+        assert pooled.endpoint == direct.endpoint == "ep-round-unit-afbn7qv4"
+        assert pooled.pooled is True
+        assert direct.pooled is False
+        assert pooled.region == direct.region == "us-west-2"
+        # The cell is not part of the identity two hosts are compared by.
+        assert pooled.identity == direct.identity
+
+    def test_neon_cell_hosts_with_different_endpoints_are_still_refused(self):
+        self._assert_refused(
+            self._settings(
+                DATABASE_URL=self._url("strikenova_app", self.HOST_CELL_OTHER),
+                STRIKENOVA_MIGRATION_DATABASE_URL=self._url(
+                    "strikenova_migrator", self.HOST_CELL_DIRECT
+                ),
+                STRIKENOVA_MIGRATION_TARGET_ALIASES=(
+                    self.HOST_CELL_OTHER + "=" + self.HOST_CELL_DIRECT
+                ),
+            ),
+            "different Neon compute endpoints",
+        )
+
+    def test_malformed_neon_cell_labels_are_refused(self):
+        """A lookalike cell segment is not accepted as a cell label."""
+        for host in (
+            "ep-cool-darkness-123456.c-xx.us-east-2.aws.neon.tech",
+            "ep-cool-darkness-123456.c-.us-east-2.aws.neon.tech",
+            "ep-cool-darkness-123456.c-2.c-3.us-east-2.aws.neon.tech",
+        ):
+            self._assert_refused(
+                self._settings(
+                    DATABASE_URL=self._url("strikenova_app", host),
+                    STRIKENOVA_MIGRATION_TARGET_ALIASES=(
+                        host + "=" + self.HOST_DIRECT
+                    ),
+                ),
+                "does not match Neon's documented",
+            )
 
     def test_endpoint_option_matching_the_host_is_accepted(self):
         self._assert_accepted(
@@ -1012,6 +1076,76 @@ class TestSqliteEffectiveTargetIdentity:
             "sqlite:///",
         ):
             self._assert_identity_matches_driver(url)
+
+    def test_empty_and_localhost_authority_name_the_same_file(
+        self, tmp_path, monkeypatch
+    ):
+        """``file:///x`` and ``file://localhost/x`` are one database."""
+        monkeypatch.chdir(tmp_path)
+        target = str(tmp_path / "authority.db")
+        plain = f"sqlite:///{target}"
+        empty_authority = f"sqlite:///file://{target}?uri=true"
+        localhost = f"sqlite:///file://localhost{target}?uri=true"
+
+        identities = {
+            self._identity(url) for url in (plain, empty_authority, localhost)
+        }
+        assert len(identities) == 1, identities
+        assert identities.pop() == (os.path.realpath(target), "file", None)
+        for url in (plain, empty_authority, localhost):
+            self._assert_identity_matches_driver(url)
+
+    def test_fragment_is_structural_and_encoded_hash_is_a_filename(self):
+        """A raw ``#`` starts a fragment; ``%23`` is part of the file name."""
+        plain = self._identity("sqlite:///file:fragment.db?uri=true")
+        with_fragment = self._identity("sqlite:///file:fragment.db#draft?uri=true")
+        encoded = self._identity("sqlite:///file:fragment%23draft.db?uri=true")
+
+        assert with_fragment == plain
+        assert encoded != plain
+        assert encoded[0].endswith("fragment#draft.db")
+        for url in (
+            "sqlite:///file:fragment.db?uri=true",
+            "sqlite:///file:fragment.db#draft?uri=true",
+            "sqlite:///file:fragment%23draft.db?uri=true",
+        ):
+            self._assert_identity_matches_driver(url)
+
+    def test_magic_memory_name_is_private_memory_whatever_the_mode_says(self):
+        """``file::memory:?mode=rwc`` is still private memory, not a file."""
+        for url in (
+            "sqlite:///file::memory:?uri=true",
+            "sqlite:///file::memory:?mode=rwc&uri=true",
+            "sqlite:///file::memory:?mode=memory&uri=true",
+        ):
+            identity = self._identity(url)
+            assert identity[1] == "memory", f"{url}: {identity}"
+            assert identity[2] != "shared", f"{url}: {identity}"
+            self._assert_identity_matches_driver(url)
+            message = self._assert_target_refused(url)
+            assert "private in-memory" in message
+
+        # The shared-cache form is the one in-memory target the policy accepts.
+        shared = "sqlite:///file::memory:?mode=memory&cache=shared&uri=true"
+        assert self._identity(shared) == (":memory:", "memory", "shared")
+        self._assert_target_accepted(shared)
+
+    def test_different_files_are_never_treated_as_one_target(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        import pytest
+
+        from app._migration_lease import LeaseError
+
+        assert self._identity("sqlite:///one.db") != self._identity("sqlite:///two.db")
+        self._assert_identity_matches_driver("sqlite:///one.db")
+        self._assert_identity_matches_driver("sqlite:///two.db")
+
+        with pytest.raises(LeaseError) as exc:
+            self._assert_target_accepted("sqlite:///one.db", "sqlite:///two.db")
+        assert exc.value.sqlstate == "45004"
+        assert "single-identity" in str(exc.value)
 
     def test_percent_encoded_ordinary_name_differs_from_uri_decoded_name(
         self, tmp_path, monkeypatch

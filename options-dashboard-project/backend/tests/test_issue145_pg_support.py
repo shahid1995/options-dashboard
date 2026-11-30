@@ -58,8 +58,8 @@ def test_authority_form_admin_credentials_are_preserved():
 def test_query_only_admin_credentials_are_preserved():
     """The regression: credentials supplied through libpq query parameters."""
     original = (
-        "postgresql:///postgres"
-        f"?user=admin&password={ADMIN_SECRET}&host=db.example&port=5432"
+        "postgresql://db.example:5432/postgres"
+        f"?user=admin&password={ADMIN_SECRET}"
     )
     assert _effective(original)["user"] == "admin"
 
@@ -96,7 +96,7 @@ def test_database_only_derivation_keeps_the_effective_credentials():
     [
         f"postgresql://admin:{ADMIN_SECRET}@db.example:5432/postgres",
         f"postgresql://db.example:5432/postgres?user=admin&password={ADMIN_SECRET}",
-        f"postgresql:///postgres?host=db.example&port=5432&user=admin&password={ADMIN_SECRET}",
+        f"postgresql:///postgres?user=admin&password={ADMIN_SECRET}",
     ],
 )
 def test_role_url_replaces_the_administrator_credentials(original):
@@ -109,19 +109,27 @@ def test_role_url_replaces_the_administrator_credentials(original):
     assert ADMIN_SECRET not in derived
 
 
-def test_query_form_host_and_port_are_preserved():
+@pytest.mark.parametrize("key", ["host", "hostaddr", "port"])
+def test_query_form_endpoint_is_refused(key):
+    """The guarded parser refuses these keys, so deriving one must not happen.
+
+    ``app.db._parse_migration_target`` refuses query-form ``host``/``hostaddr``/
+    ``port`` (SQLSTATE 45004). A fixture that preserved them would provision a
+    database successfully and then hand the application an environment URL it
+    rejects, so the fixture refuses the form up front instead.
+    """
     original = (
         "postgresql://admin@ignored.example/postgres"
-        "?host=real.example&port=6432&sslmode=require&connect_timeout=7"
+        f"?{key}=real.example&sslmode=require&connect_timeout=7"
     )
-    derived = _replace_database(original, "sn145_run")
 
-    effective = _effective(derived)
-    assert effective["host"] == "real.example"
-    assert effective["port"] == "6432"
-    assert effective["sslmode"] == "require"
-    assert effective["connect_timeout"] == "7"
-    assert effective["dbname"] == "sn145_run"
+    with pytest.raises(ValueError) as exc:
+        _replace_database(original, "sn145_run")
+
+    message = str(exc.value)
+    assert f"'{key}'" in message or key in message
+    assert "query parameter(s)" in message
+    assert "authority" in message
 
 
 def test_unrelated_options_are_preserved():
@@ -399,3 +407,167 @@ def test_provisioned_role_urls_use_the_generated_credentials():
     assert admin["user"] == "admin"
     assert admin["password"] == ADMIN_SECRET
     assert admin["dbname"] == prov.database
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql://admin@db.example/postgres?dbname=one&dbname=two",
+        "postgresql://admin@db.example/postgres?database=one&database=two",
+        "postgresql://admin@db.example/postgres?dbname=one&database=two",
+        f"postgresql://admin@db.example/postgres?user=admin&user={ADMIN_SECRET}",
+    ],
+)
+def test_provision_refuses_an_ambiguous_admin_url_before_probing(monkeypatch, url):
+    """A repeated or conflicting target key is refused before any side effect.
+
+    ``_derived_url`` detected this only when ``admin_database_url`` was
+    evaluated for the ACL connection - after the version probe and after
+    ``CREATE ROLE``/``CREATE DATABASE``. Cleanup made the late rejection
+    non-destructive, not equivalent to never acting at all.
+    """
+    version_probes: list[str] = []
+    connections: list[tuple] = []
+    statements: list[str] = []
+
+    monkeypatch.setattr(pg_support, "require_pg16_16", version_probes.append)
+    monkeypatch.setattr(
+        pg_support.psycopg,
+        "connect",
+        lambda *args, **kwargs: (
+            connections.append((args, kwargs)) or _RecordingConnection(statements)
+        ),
+    )
+
+    with pytest.raises(ValueError) as exc:
+        pg_support.provision(url)
+
+    message = str(exc.value)
+    assert "repeats" in message or "names the database twice" in message
+    assert ADMIN_SECRET not in message
+    # Ordering proof: nothing was probed, connected to, or executed.
+    assert version_probes == []
+    assert connections == []
+    assert statements == []
+
+
+def test_provision_still_accepts_one_database_override(monkeypatch):
+    """A single valid ``?dbname=`` convenience stays supported."""
+    version_probes: list[str] = []
+    statements: list[str] = []
+
+    monkeypatch.setattr(pg_support, "require_pg16_16", version_probes.append)
+    monkeypatch.setattr(
+        pg_support.psycopg,
+        "connect",
+        lambda *args, **kwargs: _RecordingConnection(statements),
+    )
+
+    url = "postgresql://admin@db.example/postgres?dbname=postgres"
+    prov = pg_support.provision(url)
+
+    assert version_probes == [url]
+    assert prov.database.startswith("sn145_")
+    assert any(statement.startswith("CREATE DATABASE") for statement in statements)
+
+
+CLEANUP_NOTE = "cleanup of the disposable database also failed"
+
+
+def test_provision_preserves_the_setup_error_when_cleanup_fails(monkeypatch):
+    """A failing ``drop()`` must not replace the error that stopped setup."""
+    statements: list[str] = []
+    cleanup_attempts: list[Provisioned] = []
+
+    class _FailingConnection(_RecordingConnection):
+        def execute(self, statement, params=None):
+            if _render(statement).startswith("CREATE DATABASE"):
+                raise RuntimeError("simulated CREATE DATABASE failure")
+            return super().execute(statement, params)
+
+    def failing_drop(prov):
+        cleanup_attempts.append(prov)
+        raise pg_support.psycopg.OperationalError(
+            f"cleanup could not connect to {prov.admin_url}"
+        )
+
+    monkeypatch.setattr(pg_support, "require_pg16_16", lambda url: None)
+    monkeypatch.setattr(
+        pg_support.psycopg,
+        "connect",
+        lambda *args, **kwargs: _FailingConnection(statements),
+    )
+    monkeypatch.setattr(pg_support, "drop", failing_drop)
+
+    with pytest.raises(RuntimeError) as exc:
+        pg_support.provision("postgresql://admin@db.example/postgres")
+
+    # The original error type, message and traceback survive.
+    assert str(exc.value) == "simulated CREATE DATABASE failure"
+    assert exc.value.__traceback__ is not None
+    # Cleanup was still attempted exactly once, and its failure is reported
+    # separately instead of replacing the setup failure.
+    assert len(cleanup_attempts) == 1
+    notes = getattr(exc.value, "__notes__", [])
+    assert len(notes) == 1
+    assert CLEANUP_NOTE in notes[0]
+    assert "OperationalError" in notes[0]
+    # No credential or connection string reaches the note or the message.
+    rendered = str(exc.value) + " ".join(notes)
+    assert "postgresql://" not in rendered
+    assert ADMIN_SECRET not in rendered
+
+
+def test_provision_setup_error_is_unchanged_when_cleanup_succeeds(monkeypatch):
+    """Successful cleanup leaves the setup error exactly as it was raised."""
+    statements: list[str] = []
+    dropped: list[Provisioned] = []
+
+    class _FailingConnection(_RecordingConnection):
+        def execute(self, statement, params=None):
+            if _render(statement).startswith("CREATE DATABASE"):
+                raise RuntimeError("simulated CREATE DATABASE failure")
+            return super().execute(statement, params)
+
+    monkeypatch.setattr(pg_support, "require_pg16_16", lambda url: None)
+    monkeypatch.setattr(
+        pg_support.psycopg,
+        "connect",
+        lambda *args, **kwargs: _FailingConnection(statements),
+    )
+    monkeypatch.setattr(pg_support, "drop", dropped.append)
+
+    with pytest.raises(RuntimeError) as exc:
+        pg_support.provision("postgresql://admin@db.example/postgres")
+
+    assert str(exc.value) == "simulated CREATE DATABASE failure"
+    assert len(dropped) == 1
+    assert not getattr(exc.value, "__notes__", [])
+
+
+def test_provision_schema_ready_preserves_the_setup_error_when_cleanup_fails(
+    monkeypatch,
+):
+    """The same guarantee holds for the schema-ready entry point."""
+    prov = Provisioned("postgresql://admin@db.example/postgres", "sn145_schema")
+    cleanup_attempts: list[Provisioned] = []
+
+    def failing_install(_prov):
+        raise RuntimeError("simulated bootstrap-lease failure")
+
+    def failing_drop(_prov):
+        cleanup_attempts.append(_prov)
+        raise pg_support.psycopg.OperationalError("cleanup connection refused")
+
+    monkeypatch.setattr(pg_support, "provision", lambda *args, **kwargs: prov)
+    monkeypatch.setattr(pg_support, "install_lease", failing_install)
+    monkeypatch.setattr(pg_support, "drop", failing_drop)
+
+    with pytest.raises(RuntimeError) as exc:
+        pg_support.provision_schema_ready("postgresql://admin@db.example/postgres")
+
+    assert str(exc.value) == "simulated bootstrap-lease failure"
+    assert cleanup_attempts == [prov]
+    notes = getattr(exc.value, "__notes__", [])
+    assert len(notes) == 1
+    assert CLEANUP_NOTE in notes[0]

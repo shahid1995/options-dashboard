@@ -294,18 +294,21 @@ jobs:
   # never restart or mutate the service container the three suites above share.
   #
   # The binaries are the exact 16.16 PGDG build for Ubuntu 24.04 (the same
-  # build the local proof used), fetched from the stable PGDG pool and pinned by
-  # SHA-256. The job asserts the exact server version, so a different build
-  # fails instead of being silently accepted, and the gate below fails on any
-  # skip — an unset ISSUE145_PG_BINDIR can never turn the required restart
-  # proof into a skipped test.
+  # build the local proof used), fetched from the PGDG historical archive
+  # (apt-archive.postgresql.org), which retains superseded builds that the main
+  # pool eventually drops, and pinned by SHA-256. The archive serves this exact
+  # file with the pinned digest, so the checksum and version checks below stay
+  # exactly as strict as before. The job also asserts the exact server version,
+  # so a different build fails instead of being silently accepted, and the gate
+  # below fails on any skip — an unset ISSUE145_PG_BINDIR can never turn the
+  # required restart proof into a skipped test.
   restart-runtime-reconnect:
     name: PostgreSQL 16.16 restart and runtime-pool reconnection
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     env:
-      PG16_DEB_URL: https://apt.postgresql.org/pub/repos/apt/pool/main/p/postgresql-16/postgresql-16_16.16-1.pgdg24.04+1_amd64.deb
+      PG16_DEB_URL: https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/postgresql-16/postgresql-16_16.16-1.pgdg24.04+1_amd64.deb
       PG16_DEB_SHA256: 5f5d9933de23e7501bb484c8ae6d3bbef787b1fa3692529055b90280443deffa
 
     defaults:
