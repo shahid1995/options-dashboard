@@ -70,7 +70,7 @@ def test_migration_lock_bootstrap_uses_postgres_text_column(postgres_engine, mon
     # A unique identifier avoids colliding with the application's real lock table.
     table_name = f"_migration_lock_test_{uuid.uuid4().hex}"
     monkeypatch.setattr(migration_lock, "LOCK_TABLE", table_name)
-    connection = migration_lock._connect(str(postgres_engine.url))
+    connection = postgres_engine.raw_connection()
 
     try:
         migration_lock._ensure_lock_table(connection)
