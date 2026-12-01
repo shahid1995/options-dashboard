@@ -76,14 +76,18 @@ def market_status_obj(status_value: str = "open") -> SimpleNamespace:
     )
 
 
-@pytest.fixture()
-def db_session():
+def sqlite_session_factory():
     engine = create_engine(
         "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
     )
     Base.metadata.create_all(engine)
-    TestSession = sessionmaker(bind=engine, autocommit=False, autoflush=False)
-    session = TestSession()
+    return engine, sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+
+@pytest.fixture()
+def db_session():
+    engine, session_factory = sqlite_session_factory()
+    session = session_factory()
     try:
         yield session
     finally:
