@@ -10,14 +10,16 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.routers.deps import AuthenticatedUser, CurrentUser
-from app.routers.paper import require_market_data_credential, require_session
+from app.routers.paper import (
+    _market_data_error,
+    require_market_data_credential,
+    require_session,
+)
 from app.schemas import (
     ResolutionInlineRequestIn,
     ResolutionOut,
     ResolutionLegOut,
 )
-from app.services.market_data_authorization import LEGACY_SESSION_SOURCE
-from app.services.platform_session import is_platform_session_token
 
 
 router = APIRouter()
@@ -35,23 +37,29 @@ async def resolve_inline(
     the live option chain and returns fully resolved legs with current
     market prices.
 
+    Market data uses the canonical read-only credential resolver, exactly
+    like the saved-template resolve endpoint and the paper order paths:
+
+      1. the saved, authorized Analytics Token,
+      2. the default active OAuth BrokerAuthorization,
+      3. a supported legacy session-scoped broker token.
+
+    The platform session only proves who the user is: its identifier is
+    never handed to Upstox. The credential's provenance is forwarded to
+    ``resolve_legs`` so a rejected Analytics Token is reported as
+    ``MARKET_DATA_UNAUTHORIZED`` instead of a misleading "no prices", and no
+    other credential is silently substituted.
+
     CRITICAL: This NEVER creates execution records. It is read-only.
     The resolved legs can then be submitted to POST /paper/executions.
     """
-    from app.services.template_resolution import resolve_legs
+    from app.services.template_resolution import (
+        MarketDataUnauthorizedError,
+        resolve_legs,
+    )
 
-    user_id, session_token = require_session(user)
-
-    # Never hand a platform session identifier to the broker. A legacy
-    # session-scoped broker token keeps working unchanged; a platform-only
-    # session (or one with no token at all) resolves the canonical READ-ONLY
-    # market-data credential and fails closed (403) when none exists.
-    credential_source = LEGACY_SESSION_SOURCE
-    access_token = session_token
-    if not access_token or is_platform_session_token(access_token):
-        credential = require_market_data_credential(db, user)
-        access_token = credential.token
-        credential_source = credential.source
+    user_id, _platform_session_token = require_session(user)
+    credential = require_market_data_credential(db, user)
 
     # Convert schema legs to dicts
     legs = []
@@ -72,12 +80,29 @@ async def resolve_inline(
             "expiry_dte_max": leg.expiry_dte_max,
         })
 
-    result = await resolve_legs(
-        access_token=access_token,
-        symbol=request.symbol,
-        legs=legs,
-        credential_source=credential_source,
-    )
+    try:
+        result = await resolve_legs(
+            access_token=credential.token,
+            symbol=request.symbol,
+            legs=legs,
+            credential_source=credential.source,
+        )
+    except MarketDataUnauthorizedError as exc:
+        # An explicitly configured Analytics Token was rejected: report the
+        # real cause instead of "no prices", never silently swap credentials.
+        # The message is the canonical, credential-free diagnostic.
+        error = _market_data_error(
+            exc,
+            f"Could not load market data for {request.symbol}",
+            credential.source,
+        )
+        return ResolutionOut(
+            status="FAILED",
+            symbol=request.symbol,
+            legs=[],
+            errors=[f"{error.code}: {error.message}"],
+            warnings=[],
+        )
 
     # Convert to response schema
     leg_outs = []
