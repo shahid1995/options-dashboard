@@ -20,7 +20,6 @@ from app.routers.deps import AuthenticatedUser, CurrentUser
 from app.routers.paper import (
     _market_data_error,
     require_market_data_credential,
-    require_paper_market_data,
     require_session,
 )
 from app.schemas import (
@@ -753,14 +752,20 @@ async def execute_template(
     )
     from app.services.paper_execution import PaperExecutionError, execute_strategy
 
-    user_id, credential = require_paper_market_data(db, user)
+    # Ownership first: a nonexistent or foreign-owned template is a 404 and
+    # must never reveal whether the caller has (or lacks) a market-data
+    # credential, nor trigger any broker traffic. Only after ownership is
+    # established do we resolve the read-only credential and apply the gate.
+    user_id, _session_token = require_session(user)
+    template = _get_user_template(db, user_id, template_id)
+
+    credential = require_market_data_credential(db, user)
     # Same credential-aware gate as every ordinary paper execution route: a
     # saved Analytics Token that Upstox rejects becomes MARKET_DATA_UNAUTHORIZED
     # (502) instead of a calendar-derived "market closed"; OAuth/legacy keep
     # the historical fallback.
     await require_paper_market_open(credential)
 
-    template = _get_user_template(db, user_id, template_id)
     legs = _template_to_legs(template)
 
     # Fresh resolution against live chain

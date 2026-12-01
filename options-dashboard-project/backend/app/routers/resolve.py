@@ -10,12 +10,14 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.routers.deps import AuthenticatedUser, CurrentUser
-from app.routers.paper import require_session
+from app.routers.paper import require_market_data_credential, require_session
 from app.schemas import (
     ResolutionInlineRequestIn,
     ResolutionOut,
     ResolutionLegOut,
 )
+from app.services.market_data_authorization import LEGACY_SESSION_SOURCE
+from app.services.platform_session import is_platform_session_token
 
 
 router = APIRouter()
@@ -25,6 +27,7 @@ router = APIRouter()
 async def resolve_inline(
     request: ResolutionInlineRequestIn,
     user: AuthenticatedUser = Depends(CurrentUser()),
+    db: Session = Depends(get_db),
 ):
     """POST /paper/resolve — Resolve inline legs against live broker chain.
 
@@ -37,7 +40,18 @@ async def resolve_inline(
     """
     from app.services.template_resolution import resolve_legs
 
-    user_id, access_token = require_session(user)
+    user_id, session_token = require_session(user)
+
+    # Never hand a platform session identifier to the broker. A legacy
+    # session-scoped broker token keeps working unchanged; a platform-only
+    # session (or one with no token at all) resolves the canonical READ-ONLY
+    # market-data credential and fails closed (403) when none exists.
+    credential_source = LEGACY_SESSION_SOURCE
+    access_token = session_token
+    if not access_token or is_platform_session_token(access_token):
+        credential = require_market_data_credential(db, user)
+        access_token = credential.token
+        credential_source = credential.source
 
     # Convert schema legs to dicts
     legs = []
@@ -62,6 +76,7 @@ async def resolve_inline(
         access_token=access_token,
         symbol=request.symbol,
         legs=legs,
+        credential_source=credential_source,
     )
 
     # Convert to response schema

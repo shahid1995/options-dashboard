@@ -620,6 +620,91 @@ def test_positions_valuation_uses_analytics_token(client, db_session, upstox_cal
     assert SESSION_TOKEN not in upstox_calls["quote_token"]
 
 
+def test_valuation_without_market_data_credential_is_graceful(
+    client, db_session, upstox_calls
+):
+    """A platform-only session keeps positions + realized P&L, prices unavailable.
+
+    Read-only valuation must not require a broker credential: no 403, no
+    authenticated broker request, and the platform session id is never sent
+    to Upstox.
+    """
+    from app.models import Position
+
+    session_id, user_id = seed_user(
+        db_session,
+        session_token="email:valuation-graceful@example.com",
+        analytics_token=ANALYTICS_TOKEN,
+    )
+    assert execute(client, session_id).status_code == 200
+    position = db_session.query(Position).filter(Position.user_id == user_id).one()
+
+    # Drop the market-data credential: the caller is now platform-only.
+    db_session.query(BrokerConnection).filter(
+        BrokerConnection.user_id == user_id
+    ).delete()
+    db_session.commit()
+    upstox_calls["chain_token"].clear()
+    upstox_calls["status_token"].clear()
+    upstox_calls["quote_token"].clear()
+
+    resp = client.get("/paper/positions/valuation", headers=headers(session_id))
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert len(body["positions"]) == 1
+    valued = body["positions"][0]
+    assert valued["position_id"] == position.id
+    assert valued["net_quantity"] == position.net_quantity
+    assert valued["realized_pnl"] == pytest.approx(position.realized_pnl)
+    assert valued["current_price"] is None
+    assert valued["market_value"] is None
+    assert valued["live_pnl"] is None
+    assert valued["live_pnl_pct"] is None
+    assert valued["price_status"] == "unavailable"
+    summary = body["summary"]
+    assert summary["open_position_count"] == 1
+    assert summary["positions_unavailable"] == 1
+    assert summary["total_realized_pnl"] == pytest.approx(position.realized_pnl)
+    assert summary["total_live_pnl"] is None
+    assert summary["total_market_value"] is None
+    assert summary["status"] == "unavailable"
+    assert upstox_calls["chain_token"] == []
+    assert upstox_calls["status_token"] == []
+    assert upstox_calls["quote_token"] == []
+
+
+def test_valuation_never_returns_or_logs_raw_exception_token(
+    client, db_session, upstox_calls, caplog
+):
+    """A broker exception carrying the credential must not escape or be logged."""
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    assert execute(client, session_id).status_code == 200
+    upstox_calls["chain_token"].clear()
+
+    leaking = RuntimeError(
+        f"upstream said 401 for Authorization: Bearer {ANALYTICS_TOKEN} on /chain"
+    )
+    caplog.set_level("DEBUG", logger="app.services.valuation")
+    with patch(
+        "app.services.upstox.get_option_chain", new=AsyncMock(side_effect=leaking)
+    ):
+        resp = client.get("/paper/positions/valuation", headers=headers(session_id))
+
+    assert resp.status_code == 200, resp.text
+    assert ANALYTICS_TOKEN not in resp.text
+    assert ANALYTICS_TOKEN not in caplog.text
+    # The failure is still diagnosed — safely, by exception class only.
+    records = [r.getMessage() for r in caplog.records]
+    assert any(
+        "paper_valuation_chain_fetch_failed" in message for message in records
+    ), records
+    body = resp.json()
+    assert body["positions"][0]["current_price"] is None
+    assert body["positions"][0]["price_status"] == "unavailable"
+    assert body["summary"]["status"] == "unavailable"
+
+
 def test_paper_flow_never_calls_broker_order_placement(
     client, db_session, upstox_calls
 ):
@@ -647,6 +732,36 @@ def test_paper_flow_never_calls_broker_order_placement(
     assert place_order.call_count == 0
     assert place_orders.call_count == 0
     assert set(upstox_calls["chain_token"]) == {ANALYTICS_TOKEN}
+
+
+def test_token_store_entry_without_active_session_is_rejected(
+    client, db_session, upstox_calls
+):
+    """A token-store entry alone never authenticates — no broker call happens.
+
+    The legacy fallback trusts the token VALUE only after ``_resolve_user``
+    proves an active durable ``UserSession``. An arbitrary client-supplied
+    ``X-Session-Id`` that happens to have a token-store entry but no active
+    platform session is rejected (401) before any Upstox request.
+    """
+    from app.identity import UserSession, hash_session_id
+
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    # Keep the token-store entry, remove the durable platform session.
+    db_session.query(UserSession).filter(
+        UserSession.session_hash == hash_session_id(session_id)
+    ).delete(synchronize_session=False)
+    db_session.commit()
+    # The legacy broker-token entry is still present in the token store.
+    assert token_store.get_token(session_id) == SESSION_TOKEN
+    upstox_calls["chain_token"].clear()
+    upstox_calls["status_token"].clear()
+
+    resp = execute(client, session_id)
+
+    assert resp.status_code == 401, resp.text
+    assert upstox_calls["chain_token"] == []
+    assert upstox_calls["status_token"] == []
 
 
 # ---- Authentication rejection must not be disguised as "market closed" ------

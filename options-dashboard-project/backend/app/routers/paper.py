@@ -74,12 +74,27 @@ MARKET_DATA_NOT_CONNECTED_MSG = (
 )
 
 
-def require_session(user: AuthenticatedUser) -> tuple[str, str]:
-    """Validates the Upstox session and returns (user.id, access token).
+def require_session(user: AuthenticatedUser) -> tuple[str, str | None]:
+    """Establish canonical identity and expose the optional legacy token.
 
-    Phase 10.2A: user_id is now the canonical ``users.id`` (UUID), not the
-    session_id.  Session IDs are transport-only and never used for data
-    isolation."""
+    Returns ``(user_id, session_token)``:
+
+    - ``user_id`` is the canonical ``users.id`` (UUID), the only identity
+      used for data isolation and ownership checks. Session IDs are
+      transport-only and never used for data isolation.
+    - ``session_token`` is the OPTIONAL legacy session-scoped broker token.
+      It is ``None`` for platform sessions (email/Google/account) that
+      prove WHO the user is but carry no broker credential, and it can also
+      be ``None`` for any other session without a stored legacy token.
+
+    Callers that only need identity ignore the token. Callers that need
+    broker or market data MUST NOT send this value to the broker: they must
+    use the canonical credential resolver
+    (:func:`require_market_data_credential`, or
+    :func:`optional_market_data_credential` for read-only best-effort
+    endpoints), which applies the platform-session guard and the Analytics
+    Token / OAuth / legacy priority.
+    """
     return user.user_id, user.access_token
 
 
@@ -1098,9 +1113,15 @@ async def positions_valuation(
     """
     from app.services.valuation import resolve_live_valuation
 
-    user_id, market_data = require_paper_market_data(db, user)
+    user_id, _session_token = require_session(user)
+    # This read-only endpoint stays graceful: a platform-only session (no
+    # market-data credential at all) still gets its positions and realized
+    # P&L with live prices explicitly unavailable, instead of a 403. Only a
+    # resolved READ-ONLY credential is ever handed to the valuation service;
+    # the platform session identifier is never sent to the broker.
+    market_data = optional_market_data_credential(db, user)
     positions, summary = await resolve_live_valuation(
-        db, user_id, market_data.token
+        db, user_id, market_data.token if market_data else None
     )
 
     from app.services.valuation import (
