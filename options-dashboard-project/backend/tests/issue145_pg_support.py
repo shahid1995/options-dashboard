@@ -314,6 +314,10 @@ def _derived_url(
     """
     from sqlalchemy.engine import make_url
 
+    # Trim once, so validation, parsing and the rendered URL all describe the
+    # same string rather than a value whose last component still carries the
+    # whitespace an exported secret arrived with.
+    url = url.strip()
     # Refuse an indirectly specified endpoint or credential before the URL is
     # parsed or a connection is opened: the caller's DDL must never reach a
     # server the URL only appears to name.
@@ -435,7 +439,12 @@ def provision(url: str | None = None, *, topology: str = TOPOLOGY_B) -> Provisio
     attached to the role that actually creates those tables (ADR-018), so the
     ``migration_internal`` schema never inherits a runtime grant.
     """
-    url = url or admin_url()
+    # Trim once, here, and use the trimmed value for validation, the version
+    # probe and the connection. A URL exported with a trailing newline would
+    # otherwise be validated as text that includes it (so a final query value
+    # carries the newline) while libpq is handed the same untrimmed string:
+    # the checks and the connection would not describe the same URL.
+    url = (url or admin_url() or "").strip()
     if not url:
         raise RuntimeError(f"{ADMIN_ENV} is not configured")
     # Reject an indirectly specified endpoint, credential or ambiguous target
@@ -680,6 +689,18 @@ def grant_backfill_privileges(prov: Provisioned) -> None:
 
 
 def drop(prov: Provisioned) -> None:
+    """Drop this fixture's database and its roles.
+
+    A role that cannot be dropped must not stop the remaining drops: a role
+    still referenced by a grant or a default privilege used to abort the loop
+    and leave the roles after it behind, with nothing recording which one
+    failed. Every role is attempted, the failures are collected, and one error
+    naming the surviving roles is raised after the last attempt, so a caller
+    (including the best-effort cleanup in :func:`_cleanup_after_failure`) still
+    sees a single exception. Role names are fixture identifiers, never
+    credentials.
+    """
+    failures: list[tuple[str, psycopg.Error]] = []
     with psycopg.connect(prov.admin_url, autocommit=True) as conn:
         conn.execute(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
@@ -700,9 +721,18 @@ def drop(prov: Provisioned) -> None:
         if prov.owner_role:
             roles.append(prov.owner_role)
         for role in roles:
-            conn.execute(
-                sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role))
-            )
+            try:
+                conn.execute(
+                    sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role))
+                )
+            except psycopg.Error as exc:
+                failures.append((role, exc))
+    if failures:
+        names = ", ".join(role for role, _exc in failures)
+        raise RuntimeError(
+            f"could not drop disposable role(s) {names} for {prov.database}; "
+            "each remaining role was still attempted"
+        ) from failures[0][1]
 
 
 def seed_legacy_users(

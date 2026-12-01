@@ -206,7 +206,15 @@ class Suite:
             )
         label, minimum, report, rc = parts
         self.label = label.strip()
-        self.minimum = int(minimum)
+        try:
+            self.minimum = int(minimum)
+        except ValueError:
+            # ``int()``'s own message names the value but not which --suite it
+            # came from, and an operator pasting several specs needs to know
+            # which one to fix.
+            raise ValueError(
+                f"invalid --suite {spec!r}: {minimum!r} is not an integer minimum"
+            ) from None
         self.report = pathlib.Path(report.strip())
         self.rc = pathlib.Path(rc.strip())
 
@@ -264,16 +272,25 @@ def check(suite: Suite, errors: list[str]) -> int | None:
         fail(str(exc))
         return None
 
+    # A report that recorded failures or skips has already failed this suite,
+    # so it must not go on to return a count: ``main()`` prints the
+    # success-style line for any non-``None`` count, and a report with enough
+    # passing cases would otherwise print "N passed" beside its own error.
+    # Each branch returns for the same reason the exit-status branches above
+    # do.
     if failures or errors_count:
         fail(f"{failures + errors_count} failed/errored test(s) in the JUnit report")
+        return None
     if skipped:
         fail(f"{skipped} skipped test(s) in the JUnit report")
+        return None
     passed = tests - failures - errors_count - skipped
     if passed <= 0:
         fail("the JUnit report contains no passed tests")
         return None
     if passed < suite.minimum:
         fail(f"only {passed} test(s) passed, expected at least {suite.minimum}")
+        return None
     return passed
 
 

@@ -180,3 +180,112 @@ def test_a_suite_without_a_usable_exit_status_prints_no_pass_line(tmp_path, caps
     # the rest of the job.
     assert "healthy: 2 passed (minimum 2)" in captured.out
     assert "all suites passed the gate" not in captured.out
+
+
+def test_a_report_with_a_failure_fails_even_above_the_minimum(tmp_path, capsys):
+    """Enough passing cases never excuse a recorded failure.
+
+    This report has more passing cases than the declared minimum, so the old
+    gate returned that count and ``main()`` printed a success-style line beside
+    the failure error. The job still exited 1, but the summary claimed a pass
+    for a report that recorded a failing test.
+    """
+    broken = _write_report(tmp_path / "broken.xml", passed=6, failed=1)
+    broken_rc = tmp_path / "broken.rc"
+    # Exit status 0 isolates the defect: only the report's own failure count
+    # can fail this suite, and the count must not also be reported as a pass.
+    broken_rc.write_text("0\n", encoding="utf-8")
+    healthy = _write_report(tmp_path / "healthy.xml", passed=2)
+    healthy_rc = tmp_path / "healthy.rc"
+    healthy_rc.write_text("0\n", encoding="utf-8")
+
+    status = gate.main(
+        [
+            "--suite",
+            f"broken|3|{broken}|{broken_rc}",
+            "--suite",
+            f"healthy|2|{healthy}|{healthy_rc}",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert status == 1
+    assert "::error::broken: 1 failed/errored test(s) in the JUnit report" in captured.out
+    assert "broken: 6 passed" not in captured.out
+    # The later suite is still evaluated and can still report its own count.
+    assert "healthy: 2 passed (minimum 2)" in captured.out
+    assert "all suites passed the gate" not in captured.out
+
+
+def test_a_report_with_a_skip_fails_even_above_the_minimum(tmp_path, capsys):
+    """A skipped test is a missing result, not a passing one.
+
+    An environment-dependent skip used to be invisible whenever enough other
+    tests passed: the gate reported the full passing count and the job went
+    green with a test that never ran.
+    """
+    skipped = _write_report(tmp_path / "skipped.xml", passed=6, skipped=1)
+    skipped_rc = tmp_path / "skipped.rc"
+    skipped_rc.write_text("0\n", encoding="utf-8")
+    healthy = _write_report(tmp_path / "healthy.xml", passed=2)
+    healthy_rc = tmp_path / "healthy.rc"
+    healthy_rc.write_text("0\n", encoding="utf-8")
+
+    status = gate.main(
+        [
+            "--suite",
+            f"skipped|3|{skipped}|{skipped_rc}",
+            "--suite",
+            f"healthy|2|{healthy}|{healthy_rc}",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert status == 1
+    assert "::error::skipped: 1 skipped test(s) in the JUnit report" in captured.out
+    assert "skipped: 6 passed" not in captured.out
+    assert "healthy: 2 passed (minimum 2)" in captured.out
+    assert "all suites passed the gate" not in captured.out
+
+
+def test_a_report_below_the_minimum_prints_no_pass_line(tmp_path, capsys):
+    """Too few passing cases is a failure, not a short summary line."""
+    short = _write_report(tmp_path / "short.xml", passed=2)
+    short_rc = tmp_path / "short.rc"
+    short_rc.write_text("0\n", encoding="utf-8")
+
+    status = gate.main(["--suite", f"short|3|{short}|{short_rc}"])
+
+    captured = capsys.readouterr()
+    assert status == 1
+    assert "::error::short: only 2 test(s) passed, expected at least 3" in captured.out
+    assert "short: 2 passed" not in captured.out
+
+
+def test_a_malformed_minimum_names_the_offending_spec_and_value(tmp_path, capsys):
+    """A bad minimum must say which ``--suite`` spec to fix.
+
+    ``int()``'s own message names the value but not the spec, so an operator
+    pasting four specs had to work out which one was malformed from a bare
+    ``invalid literal for int()`` traceback.
+    """
+    report = _write_report(tmp_path / "suite.xml")
+    rc = tmp_path / "suite.rc"
+    rc.write_text("0\n", encoding="utf-8")
+
+    try:
+        gate.Suite(f"support|many|{report}|{rc}")
+    except ValueError as exc:
+        message = str(exc)
+    else:  # pragma: no cover - the constructor must raise
+        raise AssertionError("Suite() accepted a non-integer minimum")
+
+    assert "support|many|" in message
+    assert "'many'" in message
+    assert "not an integer minimum" in message
+
+    status = gate.main(["--suite", f"support|many|{report}|{rc}"])
+    captured = capsys.readouterr()
+    assert status == 2
+    assert "support|many|" in captured.err
+    assert "'many'" in captured.err

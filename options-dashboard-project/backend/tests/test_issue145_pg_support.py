@@ -693,3 +693,143 @@ def test_provision_schema_ready_preserves_the_setup_error_when_cleanup_fails(
     notes = getattr(exc.value, "__notes__", [])
     assert len(notes) == 1
     assert CLEANUP_NOTE in notes[0]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "postgresql://admin@db.example:5432/postgres\n",
+        "postgresql://admin@db.example:5432/postgres \r\n",
+        "postgresql://admin@db.example:5432/postgres?sslmode=require&connect_timeout=5\n",
+    ],
+)
+def test_provision_validates_and_connects_with_the_trimmed_admin_url(monkeypatch, raw):
+    """Whitespace from an exported secret must not reach validation or libpq.
+
+    ``ISSUE145_PG_ADMIN_URL`` is commonly exported with a trailing newline. An
+    untrimmed value meant the endpoint checks inspected a string that ended in
+    the newline - so a final query value carried it - while the same string was
+    handed to libpq. Both now see one trimmed value.
+    """
+    stripped = raw.strip()
+    validated: list[str] = []
+    probes: list[str] = []
+    connections: list[tuple] = []
+    statements: list[str] = []
+
+    monkeypatch.setattr(pg_support, "_validate_admin_url", validated.append)
+    monkeypatch.setattr(pg_support, "require_pg16_16", probes.append)
+    monkeypatch.setattr(
+        pg_support.psycopg,
+        "connect",
+        lambda *args, **kwargs: (
+            connections.append((args, kwargs)) or _RecordingConnection(statements)
+        ),
+    )
+
+    prov = pg_support.provision(raw)
+
+    assert validated[0] == stripped
+    # Later derivations of the same admin URL stay trimmed too.
+    assert all(entry == entry.strip() for entry in validated)
+    assert probes == [stripped]
+    # Every connection this fixture opens is described by the trimmed value.
+    assert connections
+    assert connections[0][0][0] == stripped
+    assert prov.admin_url == stripped
+
+
+@pytest.mark.parametrize("suffix", ["\n", " \r\n", "\t"])
+def test_derived_url_trims_the_admin_url_before_parsing(suffix):
+    """A trailing newline must not become part of the last query value."""
+    derived = _replace_database(
+        f"postgresql://admin:{ADMIN_SECRET}@db.example/postgres"
+        f"?connect_timeout=5{suffix}",
+        "sn145_run",
+    )
+
+    assert derived == derived.strip()
+    effective = _effective(derived)
+    assert effective["connect_timeout"] == "5"
+    assert effective["dbname"] == "sn145_run"
+
+
+class _RoleDropFailure(_RecordingConnection):
+    """A connection double whose ``DROP ROLE`` of one role is refused."""
+
+    def __init__(self, statements: list[str], failing_role: str):
+        super().__init__(statements)
+        self.failing_role = failing_role
+
+    def execute(self, statement, params=None):
+        rendered = _render(statement)
+        # Record first: the statement is evidence that the drop was attempted,
+        # and the refusal is raised from here by the server in reality.
+        self.statements.append(rendered)
+        if rendered.startswith("DROP ROLE") and self.failing_role in rendered:
+            raise pg_support.psycopg.errors.DependentObjectsStillExist(
+                "role is still referenced by a grant"
+            )
+        return self
+
+
+def test_drop_attempts_every_role_and_reports_the_survivors(monkeypatch):
+    """One refused role drop must not leave the roles after it behind.
+
+    The old loop aborted on the first ``psycopg.Error``, so a migrator role
+    still referenced by a grant/ACL left the owner role (and any later role)
+    in place with nothing recording which drop failed.
+    """
+    statements: list[str] = []
+    prov = Provisioned(
+        f"postgresql://admin:{ADMIN_SECRET}@db.example/postgres", "sn145_drop"
+    )
+
+    monkeypatch.setattr(
+        pg_support.psycopg,
+        "connect",
+        lambda *args, **kwargs: _RoleDropFailure(statements, prov.migrator_role),
+    )
+
+    with pytest.raises(RuntimeError) as exc:
+        pg_support.drop(prov)
+
+    message = str(exc.value)
+    assert prov.migrator_role in message
+    assert prov.database in message
+    assert "each remaining role was still attempted" in message
+    # No credential or connection string reaches the error.
+    assert ADMIN_SECRET not in message
+    assert "postgresql://" not in message
+    assert isinstance(exc.value.__cause__, pg_support.psycopg.errors.DependentObjectsStillExist)
+
+    # Every role was attempted, in order: the refused migrator drop did not
+    # skip the owner role queued after it.
+    drops = [statement for statement in statements if statement.startswith("DROP ROLE")]
+    assert len(drops) == 3
+    migrator_index = next(i for i, s in enumerate(drops) if prov.migrator_role in s)
+    owner_index = next(i for i, s in enumerate(drops) if prov.owner_role in s)
+    assert owner_index > migrator_index
+
+
+def test_cleanup_after_failure_still_attaches_the_single_drop_error(monkeypatch):
+    """``drop()`` raises once, so the cleanup note keeps naming one type."""
+    statements: list[str] = []
+    prov = Provisioned(
+        f"postgresql://admin:{ADMIN_SECRET}@db.example/postgres", "sn145_drop"
+    )
+
+    monkeypatch.setattr(
+        pg_support.psycopg,
+        "connect",
+        lambda *args, **kwargs: _RoleDropFailure(statements, prov.migrator_role),
+    )
+    original = RuntimeError("simulated setup failure")
+
+    pg_support._cleanup_after_failure(prov, original)
+
+    notes = original.__notes__
+    assert len(notes) == 1
+    assert CLEANUP_NOTE in notes[0]
+    assert "RuntimeError" in notes[0]
+    assert ADMIN_SECRET not in notes[0]

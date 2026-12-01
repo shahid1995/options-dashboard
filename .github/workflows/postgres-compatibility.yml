@@ -153,7 +153,11 @@ jobs:
               tests/test_day5_alembic_authority.py \
               tests/test_day6_performance_baseline.py \
               --junitxml=postgres-compatibility.xml > postgres-compatibility.log 2>&1
-          echo "$?" > postgres-compatibility.rc
+          # Capture the status in a variable first, so the recorded value is
+          # pytest's exit status and never the status of a command run between
+          # the test command and this line.
+          rc=$?
+          echo "$rc" > postgres-compatibility.rc
           exit 0
 
       # A suite that skipped everything would also exit 0. This gate fails the
