@@ -64,6 +64,7 @@ def _render_as_batch(url: str) -> bool:
 
 def run_migrations_offline() -> None:
     """Run migrations in offline mode using the resolved dialect."""
+    _clear_run_diagnostics()
     url = _resolve_database_url()
     context.configure(
         url=url,
@@ -75,6 +76,20 @@ def run_migrations_offline() -> None:
 
     with context.begin_transaction():
         context.run_migrations()
+
+
+def _clear_run_diagnostics() -> None:
+    """Forget diagnostics an earlier run on this ``Config`` left behind.
+
+    ``Config`` is reusable (a retried startup, ``alembic upgrade`` called twice
+    in one process, an acceptance test that reuses its config), and
+    ``config.attributes`` lives as long as the config does. A PostgreSQL run
+    records ``migration_connection_pid`` there, so without clearing it a later
+    run — including one against SQLite, which never records a pid — would
+    appear to carry the *previous* run's pid. Dropping it at every run boundary
+    means the attribute exists only when this run wrote it.
+    """
+    config.attributes.pop("migration_connection_pid", None)
 
 
 def _run_on_connection(connection, lease_guard) -> None:
@@ -103,7 +118,8 @@ def _run_on_connection(connection, lease_guard) -> None:
 
     # Diagnostic only: lets the acceptance tests prove that the lease and the
     # DDL share one physical connection (ADR §13.1). It is never identity or
-    # authorization evidence.
+    # authorization evidence, and ``_clear_run_diagnostics`` removes it at the
+    # start of every run so a reused Config cannot report a stale pid.
     if is_postgres:
         config.attributes["migration_connection_pid"] = connection.exec_driver_sql(
             "SELECT pg_backend_pid()"
@@ -118,6 +134,7 @@ def _run_on_connection(connection, lease_guard) -> None:
 
 def run_migrations_online() -> None:
     """Run migrations online using the supplied connection or a new engine."""
+    _clear_run_diagnostics()
     lease_guard = config.attributes.get("lease_guard")
     connection = config.attributes.get("connection")
     if connection is not None:

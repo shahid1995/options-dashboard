@@ -210,8 +210,29 @@ def _validate_admin_url(url: str) -> None:
     point would refuse.
     """
     _require_url_form(url)
+    _require_authority_host(url)
     _reject_unsupported_endpoint_parameters(url)
     _reject_ambiguous_target_parameters(url)
+
+
+def _require_authority_host(url: str) -> None:
+    """Require an explicit host in the authority before any server contact.
+
+    A hostless URL (``postgresql:///postgres``, with or without query-only
+    credentials) connects over libpq's default Unix socket to whatever server
+    happens to answer there. Every derived URL inherits this host, so refusing
+    it here — before the version probe, before provisioning DDL — is the only
+    point where the whole fixture can guarantee it never creates roles and
+    databases on a server the configured URL did not name.
+    """
+    from sqlalchemy.engine import make_url
+
+    if not make_url(url).host:
+        raise ValueError(
+            "the disposable PostgreSQL admin URL must name a host in its "
+            "authority: a hostless URL would connect over libpq's default "
+            "socket to an unspecified server"
+        )
 
 
 def _effective_login(parsed, query: dict[str, str]) -> tuple[str | None, str | None]:
@@ -342,7 +363,13 @@ def _derived_url(
                 effective_database = named_databases[key]
                 break
         else:
-            effective_database = parsed.database
+            # ``URL.database`` keeps the encoded form (``qa%20data``), while
+            # libpq decodes it to ``qa data``. Rendering the encoded text again
+            # would double-encode it to ``qa%2520data``, so decode before the
+            # fallback value is rendered.
+            effective_database = (
+                None if parsed.database is None else unquote(parsed.database)
+            )
 
     derived_user = effective_user if username is None else username
     derived_password = effective_password if password is None else password
@@ -353,22 +380,11 @@ def _derived_url(
         for key, value in pairs
         if key.lower() not in _REPLACED_QUERY_KEYS
     ]
-    authority_user, authority_password = derived_user, derived_password
-    # Where the credentials live matters: an admin URL that spoke only through
-    # query parameters (``postgresql:///app?user=...``, no authority host) must
-    # keep working, so its credentials stay in the query rather than being
-    # promoted into an authority that never had a host.
-    if parsed.host is None:
-        authority_user = authority_password = None
-        if derived_user is not None:
-            kept.append(("user", derived_user))
-        if derived_password is not None:
-            kept.append(("password", derived_password))
     return _render_url(
         parsed,
         database=derived_database,
-        user=authority_user,
-        password=authority_password,
+        user=derived_user,
+        password=derived_password,
         pairs=kept,
     )
 

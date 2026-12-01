@@ -135,12 +135,20 @@ def generate_token() -> str:
 
 
 def _retry_delay(attempt: int) -> float:
-    """Backoff starting near 200 ms, capped at 2 s, with jitter (ADR §6.7).
+    """Backoff near a 200 ms base, capped at 2 s, with jitter (ADR §6.7).
+
+    ``attempt`` is 1 for the first attempt, and the returned delay is
+    ``base * (0.5 + random())`` clipped to 2 s, where ``base`` starts at 0.2 s
+    and doubles per attempt. The *first* attempt therefore waits roughly
+    0.1-0.3 s, not exactly 0.2 s, and every later attempt also lands below the
+    2 s ceiling: the jitter is what keeps competing processes from retrying in
+    lockstep.
 
     The exponent is capped before exponentiation: ``2 ** (attempt - 1)`` is
     unbounded and a long contention run (thousands of attempts) would spend
     time and memory computing a gigantic integer only to discard it. Capping
-    at ``2 ** 4`` keeps the 0.2 s initial delay and the 2 s ceiling exactly.
+    at ``2 ** 4`` is enough for ``base`` to reach the 2 s ceiling, which the
+    final ``min`` then enforces whatever the jitter adds.
     """
     exponent = min(max(0, attempt - 1), 4)
     base = min(2.0, 0.2 * (2**exponent))
@@ -579,6 +587,58 @@ EXPECTED_FUNCTIONS: dict[str, tuple[tuple[str, ...], str]] = {
     "lease_protocol_info_v1": ((), "record"),
 }
 
+#: The OUT columns every protected function must declare, exactly and in
+#: declaration order: ``(mode, column name, type)``.
+#:
+#: The client reads these rows *by name* (``row.out_owner_fingerprint``,
+#: ``row.out_generation``, ``row.installed_version``, ...), so a renamed,
+#: reordered or re-typed column is a protocol break. It must be refused here,
+#: as a failed verification, rather than surfacing later as an ``AttributeError``
+#: from the first ``acquire``/``enter``/``read_protocol_info`` call. ``t`` is a
+#: ``RETURNS TABLE`` column and ``b`` an explicit ``OUT`` parameter; both are
+#: what the client's result row exposes. ``lease_release_v1`` returns a scalar
+#: boolean instead of a row, so it declares no OUT columns.
+EXPECTED_RETURN_COLUMNS: dict[str, tuple[tuple[str, str, str], ...]] = {
+    "lease_acquire_v1": (
+        ("t", "out_owner_fingerprint", "text"),
+        ("t", "out_expires_at", "timestamp with time zone"),
+        ("t", "out_generation", "bigint"),
+    ),
+    "lease_enter_v1": (
+        ("t", "out_owner_fingerprint", "text"),
+        ("t", "out_expires_at", "timestamp with time zone"),
+        ("t", "out_generation", "bigint"),
+    ),
+    "lease_release_v1": (),
+    "lease_protocol_info_v1": (
+        ("t", "installed_version", "integer"),
+        ("t", "min_supported_version", "integer"),
+        ("t", "max_supported_version", "integer"),
+        ("t", "barrier_state", "text"),
+        ("t", "bootstrap_state", "text"),
+    ),
+}
+
+
+def _out_column_problems(
+    name: str,
+    declared: dict[str, tuple[tuple[str, str, str], ...]],
+    identity_args: str,
+) -> list[str]:
+    """Refuse a routine whose declared OUT columns are not the exact contract.
+
+    Order, names and types all matter: the client reads the row by name, so a
+    reordered or renamed column is a protocol break even though the routine
+    still exists with the right identity arguments.
+    """
+    actual = tuple(declared.get(identity_args, ()))
+    expected = EXPECTED_RETURN_COLUMNS[name]
+    if actual == expected:
+        return []
+    return [
+        f"{name} output columns {list(actual)} != {list(expected)}"
+    ]
+
 
 def _problems_raise(problems: Iterable[str], context: str) -> None:
     items = list(problems)
@@ -732,6 +792,32 @@ def verify_installation(
     ):
         functions.setdefault(routine.proname, []).append(routine)
 
+    # Declared OUT columns, read from the catalog rather than from the rendered
+    # result text: ``pg_get_function_result`` renders a ``RETURNS TABLE`` body
+    # as free text, and matching the word "TABLE" in it accepts any column set
+    # the declaration happens to have. ``proallargtypes``/``proargmodes`` with
+    # ``proargnames`` are the declaration itself, so the exact names, order and
+    # types the client reads by name can be compared.
+    out_columns: dict[str, dict[str, list[tuple[str, str, str]]]] = {}
+    for declared in conn.execute(
+        text(
+            "SELECT p.proname, "
+            " pg_get_function_identity_arguments(p.oid) AS identity_args, "
+            " o.mode::text AS mode, coalesce(o.name, '')::text AS name, "
+            " format_type(o.type_oid, NULL) AS type_name "
+            "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+            "CROSS JOIN LATERAL unnest("
+            "  p.proallargtypes, p.proargmodes, p.proargnames"
+            ") WITH ORDINALITY AS o(type_oid, mode, name, ord) "
+            "WHERE n.nspname = :schema AND o.mode IN ('b', 'o', 't') "
+            "ORDER BY p.proname, p.oid, o.ord"
+        ),
+        {"schema": SCHEMA},
+    ):
+        out_columns.setdefault(declared.proname, {}).setdefault(
+            declared.identity_args, []
+        ).append((declared.mode, declared.name, declared.type_name))
+
     for name, (expected_args, expected_result) in EXPECTED_FUNCTIONS.items():
         rows = functions.get(name)
         if not rows:
@@ -763,8 +849,11 @@ def verify_installation(
             problems.append(f"{name} proconfig is {row.proconfig}, expected search_path=pg_catalog")
         if expected_result == "boolean" and row.result != "boolean":
             problems.append(f"{name} result is {row.result}, expected boolean")
-        if expected_result == "record" and "TABLE" not in (row.result or ""):
-            problems.append(f"{name} result is {row.result}, expected TABLE")
+        problems.extend(
+            _out_column_problems(
+                name, out_columns.get(name, {}), row.identity_args
+            )
+        )
 
     unknown = set(functions) - set(EXPECTED_FUNCTIONS)
     if unknown:

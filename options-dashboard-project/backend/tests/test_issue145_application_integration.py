@@ -510,6 +510,33 @@ class _StatementTrace:
             {"sql": statement, "connection": key, "parameters": parameters}
         )
 
+    def raw(self, conn, statement: str) -> None:  # noqa: ANN001 - connection
+        """Record SQL executed on the DBAPI cursor, which SQLAlchemy cannot see.
+
+        ``_exec_sql`` sends statements through ``conn.connection.cursor()``, so
+        ``before_cursor_execute`` never fires for them. Without this recorder a
+        raw ``SET``/``SAVEPOINT``/DDL statement could run before
+        ``MigrationLease.enter`` and the trace would never have seen it, so the
+        ordering contract below would be proven over an incomplete statement
+        list. The SQL text is recorded, the parameters never are: they can hold
+        the owner token.
+        """
+        dbapi = self._dbapi(conn)
+        key = id(dbapi)
+        bucket = self._active.get(key)
+        if bucket is None:
+            bucket = {
+                "connection": key,
+                "connection_ref": dbapi,
+                "statements": [],
+                "ended": None,
+            }
+            self.transactions.append(bucket)
+            self._active[key] = bucket
+        bucket["statements"].append(
+            {"sql": statement, "connection": key, "parameters": None}
+        )
+
     def instrument(self, engine_) -> None:  # noqa: ANN001 - SQLAlchemy engine
         from sqlalchemy import event
 
@@ -747,6 +774,17 @@ def test_backfill_uses_migrator_identity_and_per_user_transactions(pg_ready, mon
 
     monkeypatch.setattr(db_module, "_migration_engine", traced_migration_engine)
 
+    real_exec_sql = lease_mod._exec_sql
+
+    def traced_exec_sql(conn, statement):  # noqa: ANN001 - SQLAlchemy connection
+        # SQLAlchemy's before_cursor_execute does not fire for the DBAPI-cursor
+        # path _exec_sql uses. Route those statements through the same trace so
+        # none of them can execute before MigrationLease.enter unobserved.
+        trace.raw(conn, statement)
+        return real_exec_sql(conn, statement)
+
+    monkeypatch.setattr(lease_mod, "_exec_sql", traced_exec_sql)
+
     # ---- one ordered trace of every lease-protected step -------------------
     events: list[dict] = []
 
@@ -936,6 +974,49 @@ def test_protected_backfill_transaction_must_commit_not_roll_back():
             )
         assert "guarded DDL transaction" in str(exc.value)
         assert "instead of a commit" in str(exc.value)
+
+
+def test_raw_dbapi_sql_before_the_lease_entry_fails_the_trace():
+    """SQL that SQLAlchemy cannot see still makes the trace fail.
+
+    ``_exec_sql`` runs statements on the DBAPI cursor, so
+    ``before_cursor_execute`` never fires for them and only
+    ``_StatementTrace.raw`` records them. This control proves the recorder
+    really feeds the ordering contract: a raw ``SET`` ahead of
+    ``MigrationLease.enter`` is refused, while the same bucket without it
+    passes, so the check is discriminating rather than always-raising.
+    """
+
+    class _Dbapi:
+        pass
+
+    class _Conn:
+        def __init__(self):
+            self.connection = type("Wrapper", (), {"dbapi_connection": _Dbapi()})()
+
+    def _transactions(*statements: str) -> list[dict]:
+        conn = _Conn()
+        trace = _StatementTrace()
+        trace._opened(conn)
+        for statement in statements:
+            trace.raw(conn, statement)
+        trace._committed(conn)
+        return trace.transactions
+
+    enter_sql = "SELECT migration_internal.migration_lease_enter_v1(%s, %s, %s, %s)"
+    work_sql = "INSERT INTO users (email) VALUES (%s)"
+    _assert_lease_enter_is_first_statement(
+        _transactions(enter_sql, work_sql, enter_sql), users=[]
+    )
+
+    with pytest.raises(AssertionError) as exc:
+        _assert_lease_enter_is_first_statement(
+            _transactions(
+                "SET lock_timeout = '5000'", enter_sql, work_sql, enter_sql
+            ),
+            users=[],
+        )
+    assert "SET lock_timeout" in str(exc.value)
 
 
 def test_lease_token_never_appears_in_trace_failure_diagnostics():
@@ -1254,7 +1335,9 @@ def test_barrier_close_reports_live_owner_and_blocks_admission(pg):
         engine.dispose()
 
 
-def test_barrier_close_keeps_the_lease_row_lock_until_the_barrier_is_closed(pg):
+def test_barrier_close_keeps_the_lease_row_lock_until_the_barrier_is_closed(
+    pg, monkeypatch
+):
     """Closing the barrier must not hand the lease row back mid-window.
 
     ``close_barrier`` exists to stop admission, and its probe takes the lease
@@ -1292,9 +1375,7 @@ def test_barrier_close_keeps_the_lease_row_lock_until_the_barrier_is_closed(pg):
                 raise AssertionError("the test never resumed the barrier close")
         return result
 
-    monkeypatch_target = lease_mod
-    saved = monkeypatch_target._exec_sql
-    monkeypatch_target._exec_sql = _pausing_exec_sql
+    monkeypatch.setattr(lease_mod, "_exec_sql", _pausing_exec_sql)
 
     engine = _engine(pg)
     outcome: dict = {}
@@ -1322,7 +1403,6 @@ def test_barrier_close_keeps_the_lease_row_lock_until_the_barrier_is_closed(pg):
     finally:
         resume.set()
         worker.join(timeout=60)
-        monkeypatch_target._exec_sql = saved
 
     try:
         if worker.is_alive():
@@ -3605,6 +3685,83 @@ def test_new_runtime_connection_must_reach_the_proven_target(pg_ready):
             engine.dispose()
     finally:
         db_module._RUNTIME_TARGET_SIGNATURE[0] = saved
+
+
+def test_runtime_target_holder_flip_after_capture_is_refused(pg_ready, monkeypatch):
+    """A holder flip after the snapshot is captured must still be refused.
+
+    The guard reads the proven signature into a local ``expected`` and then
+    observes the new connection. If the comparison re-read the shared holder
+    instead, a failover that updated it between those two steps would compare
+    the new target with itself and accept an unproven target. Here the flip
+    happens inside the observation, so only the captured snapshot can refuse
+    it; the steady-holder control proves the same connection otherwise works.
+    """
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import NullPool
+
+    migrator = create_engine(
+        db_module.normalize_database_url(pg_ready.migrator_url), poolclass=NullPool
+    )
+    try:
+        with migrator.connect() as conn:
+            actual = db_module._logical_target_identity(conn)
+            conn.rollback()
+    finally:
+        migrator.dispose()
+
+    other = ("another_database", actual[1], "another-cluster-identifier")
+    saved_holder = db_module._RUNTIME_TARGET_SIGNATURE[0]
+    saved_identity = db_module._dbapi_logical_identity
+    flipped: list[bool] = []
+
+    def _flip_after_capture(cursor):  # noqa: ANN001 - DBAPI cursor
+        # The provider failover lands after the snapshot: this connection now
+        # reads the other target, and the shared holder is updated to it.
+        flipped.append(True)
+        db_module._RUNTIME_TARGET_SIGNATURE[0] = other
+        return other
+
+    try:
+        db_module._RUNTIME_TARGET_SIGNATURE[0] = actual
+        monkeypatch.setattr(db_module, "_dbapi_logical_identity", _flip_after_capture)
+        engine = db_module._create_runtime_engine(
+            db_module.normalize_database_url(pg_ready.app_url)
+        )
+        try:
+            with pytest.raises(LeaseError) as exc:
+                with engine.connect() as conn:
+                    conn.exec_driver_sql("SELECT 1")
+        finally:
+            engine.dispose()
+        _assert_sqlstate(exc, "45004")
+        if not flipped:
+            raise AssertionError("the holder was never flipped after the capture")
+        if db_module._RUNTIME_TARGET_SIGNATURE[0] != other:
+            raise AssertionError("the holder did not change during observation")
+        message = str(exc.value)
+        if "unproven target" not in message:
+            raise AssertionError(f"unexpected refusal: {message}")
+        if "another_database" not in message:
+            raise AssertionError("the refusal did not name the observed target")
+        if pg_ready.app_password in message:
+            raise AssertionError("the runtime target refusal leaked a password")
+
+        # Positive control: the same connection is accepted while the holder
+        # keeps the value that was captured at the start of the connection.
+        monkeypatch.setattr(db_module, "_dbapi_logical_identity", saved_identity)
+        db_module._RUNTIME_TARGET_SIGNATURE[0] = actual
+        engine = db_module._create_runtime_engine(
+            db_module.normalize_database_url(pg_ready.app_url)
+        )
+        try:
+            with engine.connect() as conn:
+                if conn.exec_driver_sql("SELECT 1").scalar() != 1:
+                    raise AssertionError("the proven runtime connection did not work")
+        finally:
+            engine.dispose()
+    finally:
+        db_module._RUNTIME_TARGET_SIGNATURE[0] = saved_holder
 
 
 def test_target_signature_is_timezone_independent(pg_ready):

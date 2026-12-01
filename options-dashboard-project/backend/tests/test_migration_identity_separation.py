@@ -1095,8 +1095,13 @@ class TestSqliteEffectiveTargetIdentity:
         for url in (plain, empty_authority, localhost):
             self._assert_identity_matches_driver(url)
 
-    def test_fragment_is_structural_and_encoded_hash_is_a_filename(self):
+    def test_fragment_is_structural_and_encoded_hash_is_a_filename(
+        self, tmp_path, monkeypatch
+    ):
         """A raw ``#`` starts a fragment; ``%23`` is part of the file name."""
+        # The driver really opens these names, so keep the files it creates in
+        # the test's own directory instead of the checkout.
+        monkeypatch.chdir(tmp_path)
         plain = self._identity("sqlite:///file:fragment.db?uri=true")
         with_fragment = self._identity("sqlite:///file:fragment.db#draft?uri=true")
         encoded = self._identity("sqlite:///file:fragment%23draft.db?uri=true")
@@ -1110,6 +1115,66 @@ class TestSqliteEffectiveTargetIdentity:
             "sqlite:///file:fragment%23draft.db?uri=true",
         ):
             self._assert_identity_matches_driver(url)
+
+    def test_opening_options_with_a_raw_fragment_are_refused(self):
+        """A declared mode/cache behind a raw ``#`` never reaches the driver.
+
+        SQLite ends the URI's database name at the first ``#``, so the query
+        options after the fragment are inert and the driver opens the file
+        named before it. Recording that as a memory target would describe a
+        database the driver never opens, so the declaration is refused.
+        """
+        from app._migration_lease import LeaseError
+
+        import pytest
+
+        for url in (
+            "sqlite:///file:room#draft?mode=memory&cache=shared&uri=true",
+            "sqlite:///file:room#draft?mode=memory&uri=true",
+            "sqlite:///file:room#draft?cache=shared&uri=true",
+        ):
+            with pytest.raises(LeaseError) as exc:
+                self._identity(url)
+            assert exc.value.sqlstate == "45004"
+            assert "raw '#' fragment" in str(exc.value)
+
+        # A fragment that opens no options stays an ordinary file target, and
+        # the encoded hash really is part of the file name.
+        assert self._identity("sqlite:///file:room#draft?uri=true") == self._identity(
+            "sqlite:///file:room?uri=true"
+        )
+        assert self._identity("sqlite:///file:room%23draft.db?uri=true")[0].endswith(
+            "room#draft.db"
+        )
+
+    def test_a_file_uri_without_a_name_is_refused(self, tmp_path, monkeypatch):
+        """An empty ``file:`` name is a private temporary database per connection.
+
+        Verified against the pinned driver: the URL text reads like a shared
+        in-memory database, but SQLite opens a new temporary one for every
+        connection, so no shared migration target can be proven from it.
+        """
+        from app._migration_lease import LeaseError
+
+        import pytest
+
+        monkeypatch.chdir(tmp_path)
+        for url in (
+            "sqlite:///file:?mode=memory&cache=shared&uri=true",
+            "sqlite:///file:?cache=shared&uri=true",
+        ):
+            with pytest.raises(LeaseError) as exc:
+                self._identity(url)
+            assert exc.value.sqlstate == "45004"
+            assert "must name a database" in str(exc.value)
+
+        # The magic name is a name: it stays a private in-memory target, which
+        # the policy layer refuses with its own message.
+        assert self._identity("sqlite:///file::memory:?uri=true") == (
+            ":memory:",
+            "memory",
+            None,
+        )
 
     def test_magic_memory_name_is_private_memory_whatever_the_mode_says(self):
         """``file::memory:?mode=rwc`` is still private memory, not a file."""
@@ -1472,9 +1537,15 @@ class TestSqliteEffectiveTargetIdentity:
             None,
         )
         assert self._assert_target_accepted(file_url) == file_url
-        # A non-SQLite migration URL is still returned unchanged for a file target.
+        # Alembic is handed the runtime SQLite engine, so a migration URL in
+        # another dialect could never be migrated: it is refused at
+        # configuration validation instead of failing later inside guarded
+        # dispatch. The message names the dialect and never echoes the URL.
         migration = "mysql+pymysql://migrator:pw@db.example:3306/options"
-        assert self._assert_target_accepted(file_url, migration) == migration
+        message = self._assert_target_refused(file_url, migration)
+        assert "separate SQLite migration target" in message
+        assert "'mysql'" in message
+        assert "migrator:pw" not in message
         # A different SQLite file is still refused: the single-identity policy
         # that predates the runtime-target fix is untouched.
         message = self._assert_target_refused(file_url, "sqlite:///other.db")
@@ -1485,7 +1556,10 @@ class TestSqliteEffectiveTargetIdentity:
         shared = "sqlite:///file:runtime-shared?mode=memory&cache=shared&uri=true"
         assert self._identity(shared) == ("runtime-shared", "memory", "shared")
         assert self._assert_target_accepted(shared) == shared
-        # A shared-cache memory target is genuinely shared, so the non-SQLite
-        # migration URL early return is still allowed.
+        # A shared-cache memory target is genuinely shared, but Alembic still
+        # receives the runtime SQLite engine: a migration URL in another
+        # dialect is refused for the same reason a file target refuses one.
         migration = "mysql+pymysql://migrator:pw@db.example:3306/options"
-        assert self._assert_target_accepted(shared, migration) == migration
+        message = self._assert_target_refused(shared, migration)
+        assert "separate SQLite migration target" in message
+        assert "'mysql'" in message

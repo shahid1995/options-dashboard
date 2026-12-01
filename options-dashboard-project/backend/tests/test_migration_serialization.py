@@ -9,7 +9,9 @@ retirement of the renewal-thread design.
 
 from __future__ import annotations
 
+import contextlib
 import inspect
+import io
 import logging
 import math
 import pathlib
@@ -927,6 +929,103 @@ class TestSqliteMigrationTarget:
         assert "requires a file: database name" in str(exc.value)
 
 
+def test_a_reused_config_does_not_report_a_stale_migration_pid(tmp_path):
+    """A later run on the same Config must not inherit the previous pid.
+
+    ``Config.attributes`` lives as long as the config, and only a PostgreSQL
+    online run records ``migration_connection_pid``. A reused config has to
+    clear it at the run boundary, or a following run - here an offline SQLite
+    render, which never records one - appears to report the earlier run's
+    connection. The migration content is irrelevant; only the boundary is.
+    """
+    from alembic import command
+    from alembic.config import Config
+
+    cfg = Config(str(pathlib.Path(__file__).resolve().parents[1] / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", f"sqlite:///{tmp_path / 'offline.db'}")
+    cfg.attributes["migration_connection_pid"] = 424242
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        command.upgrade(cfg, "d3eb45a2e046", sql=True)
+    assert "CREATE TABLE" in output.getvalue()
+    assert "migration_connection_pid" not in cfg.attributes
+
+
+def test_protocol_columns_are_compared_exactly():
+    """The OUT-column contract is compared exactly, not by rendered text.
+
+    ``pg_get_function_result`` renders a ``RETURNS TABLE`` body as free text,
+    so a check that merely looked for ``TABLE`` in it would accept a renamed,
+    reordered or re-typed column and the client's first ``fetchone()`` would
+    break instead of verification. The catalog declaration is compared instead.
+    """
+    assert set(lease.EXPECTED_RETURN_COLUMNS) == set(lease.EXPECTED_FUNCTIONS)
+    identity = "p_generation bigint"
+    expected = lease.EXPECTED_RETURN_COLUMNS["lease_protocol_info_v1"]
+
+    assert lease._out_column_problems("lease_protocol_info_v1", {identity: expected}, identity) == []
+
+    def _problems(declared):
+        return lease._out_column_problems(
+            "lease_protocol_info_v1", {identity: declared}, identity
+        )
+
+    renamed = (("t", "out_installed", "integer"),) + tuple(expected[1:])
+    assert "out_installed" in "".join(_problems(renamed))
+    reordered = tuple(reversed(expected))
+    assert _problems(reordered)
+    retyped = tuple(expected[:-1]) + (("t", "bootstrap_state", "text[]"),)
+    assert _problems(retyped)
+
+    # A scalar routine that suddenly declares a column is just as wrong.
+    assert lease._out_column_problems("lease_release_v1", {}, identity) == []
+    assert lease._out_column_problems(
+        "lease_release_v1", {identity: (("t", "out_ok", "boolean"),)}, identity
+    )
+
+
+def test_reset_owner_role_strips_the_configured_role(monkeypatch):
+    """A configured role name with whitespace is the same identity.
+
+    ``SET ROLE``/``RESET ROLE`` use the trimmed name, so comparing
+    ``current_user`` with the raw setting would report a false
+    "RESET ROLE did not take effect" the moment an operator pastes a role
+    name with surrounding whitespace into the environment.
+    """
+
+    class _Scalar:
+        def __init__(self, value):
+            self._value = value
+
+        def scalar(self):
+            return self._value
+
+    class _Conn:
+        def __init__(self, current_user):
+            self.current_user = current_user
+            self.statements: list[str] = []
+
+        def exec_driver_sql(self, statement, *_args):
+            self.statements.append(statement)
+            if statement == "SELECT current_user":
+                return _Scalar(self.current_user)
+            return _Scalar(None)
+
+    monkeypatch.setattr(db_module.settings, "STRIKENOVA_OWNER_ROLE", " owner ")
+    monkeypatch.setattr(db_module.settings, "STRIKENOVA_MIGRATOR_ROLE", " migrator\n")
+    conn = _Conn("migrator")
+    db_module._reset_owner_role(conn)
+    assert conn.statements == ["RESET ROLE", "SELECT current_user"]
+
+    # The comparison still fails closed when the identity really differs.
+    monkeypatch.setattr(db_module.settings, "STRIKENOVA_MIGRATOR_ROLE", "other")
+    conn = _Conn("migrator")
+    with pytest.raises(lease.LeaseError) as exc:
+        db_module._reset_owner_role(conn)
+    assert exc.value.sqlstate == "45004"
+    assert conn.statements[0] == "RESET ROLE"
+
+
 class TestConnectionTargetOverrides:
     ROLES: ClassVar[dict[str, str]] = {
         "STRIKENOVA_MIGRATOR_ROLE": "migrator",
@@ -1019,7 +1118,7 @@ class TestDisposableHarnessUrls:
         from app.db import _parse_migration_target
 
         admin = (
-            "postgresql://admin:pw@/postgres"
+            "postgresql://admin:pw@primary.internal/postgres"
             "?host=db.internal&port=6543&sslmode=require"
         )
 
@@ -1036,6 +1135,7 @@ class TestDisposableHarnessUrls:
         assert "['host', 'port']" in message
         assert "authority" in message
         assert "db.internal" not in message
+        assert "primary.internal" not in message
         assert "6543" not in message
 
     def test_authority_endpoint_survives_derivation(self):
@@ -1050,7 +1150,7 @@ class TestDisposableHarnessUrls:
 
     def test_service_indirection_is_refused_before_provisioning(self):
         """A service can redirect the endpoint; refuse instead of guessing."""
-        admin = "postgresql://admin:pw@/postgres?service=production"
+        admin = "postgresql://admin:pw@db.internal/postgres?service=production"
         prov = support.Provisioned(admin, "sn145_service", support.TOPOLOGY_A)
         with pytest.raises(ValueError, match="unsupported connection"):
             _ = prov.migrator_url

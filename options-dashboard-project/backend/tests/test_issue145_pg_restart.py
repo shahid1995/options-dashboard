@@ -243,7 +243,7 @@ def _open_pidfd(pid: int) -> int:
 
 
 def _send_signal_via_pidfd(fd: int, sig: int) -> None:
-    """``SIGTERM`` the process the pidfd refers to, never a bare pid."""
+    """Signal the process the pidfd refers to, never a bare pid."""
     signal.pidfd_send_signal(fd, sig)
 
 
@@ -420,14 +420,16 @@ class _ScratchCluster:
            reused after the process exits can never be signalled instead;
         2. the process the pidfd refers to is still discovered with exactly
            this fixture's ``-D`` argument (re-read after the pidfd was opened);
-        3. ``SIGTERM`` can be delivered through the pidfd.
+        3. ``SIGINT`` can be delivered through the pidfd.
 
         Where any of those cannot be established — no pidfd support, an
         unreadable ``/proc``, a process whose ownership no longer matches —
         nothing is signalled and ``False`` is returned, so the caller reports
-        cleanup failure and keeps the socket directory. ``SIGTERM`` is the
-        signal ``pg_ctl stop -m fast`` sends; nothing here uses ``SIGKILL`` or
-        a process-name lookup.
+        cleanup failure and keeps the socket directory. ``SIGINT`` is the
+        *fast* shutdown request (``pg_ctl stop -m fast``); ``SIGTERM`` asks for
+        *smart* shutdown, which waits for connected clients and can therefore
+        outlive this bounded wait. Nothing here uses ``SIGKILL`` or a
+        process-name lookup.
         """
         for pid in sorted(pids):
             try:
@@ -446,7 +448,7 @@ class _ScratchCluster:
                     # It exited (or was never this fixture's): nothing to send.
                     continue
                 try:
-                    _send_signal_via_pidfd(fd, signal.SIGTERM)
+                    _send_signal_via_pidfd(fd, signal.SIGINT)
                 except ProcessLookupError:
                     # It exited between the check and the signal.
                     continue
@@ -1462,7 +1464,7 @@ def test_timed_out_launch_without_a_pid_file_is_stopped_by_its_own_pid(
         raise AssertionError("the start timeout was replaced or re-raised")
     if opened != [4321]:
         raise AssertionError(f"unexpected pidfd opens: {opened!r}")
-    if signalled != [(900 + 4321, signal.SIGTERM)]:
+    if signalled != [(900 + 4321, signal.SIGINT)]:
         raise AssertionError(f"unexpected signals: {signalled!r}")
     if closed != [900 + 4321]:
         raise AssertionError(f"the pidfd was not closed: {closed!r}")
@@ -2061,7 +2063,7 @@ def test_a_signal_uses_the_pidfd_not_the_numeric_pid(tmp_path, monkeypatch):
         )
     if opened != [4321]:
         raise AssertionError(f"unexpected pidfd opens: {opened!r}")
-    if signalled != [(777, signal.SIGTERM)]:
+    if signalled != [(777, signal.SIGINT)]:
         raise AssertionError(
             f"the signal did not travel through the pidfd: {signalled!r}"
         )
@@ -2203,7 +2205,7 @@ def test_pending_launch_with_unknown_status_uses_ownership_discovery(
         raise AssertionError(
             f"a resolvable launch was reported unproven: {exc.value.__notes__!r}"
         )
-    if signalled != [(900 + 4321, signal.SIGTERM)]:
+    if signalled != [(900 + 4321, signal.SIGINT)]:
         raise AssertionError(
             f"the pending postmaster was not stopped by its own pid: {signalled!r}"
         )
@@ -2321,7 +2323,7 @@ def test_a_pidfd_close_failure_keeps_the_sockets_for_an_unproven_launch(
         raise AssertionError(f"the raised cleanup failure was not reported: {message}")
     if opened != [4321]:
         raise AssertionError(f"the pending postmaster was never pinned: {opened!r}")
-    if signalled != [(900 + 4321, signal.SIGTERM)]:
+    if signalled != [(900 + 4321, signal.SIGINT)]:
         raise AssertionError(f"the pending postmaster was not signalled: {signalled!r}")
     if closed != [900 + 4321]:
         raise AssertionError(f"the pidfd close was not attempted: {closed!r}")
@@ -2429,7 +2431,12 @@ def test_real_proc_discovery_and_pidfd_signal_only_the_fixture(tmp_path, monkeyp
             [
                 str(fake_postgres),
                 "-c",
-                "import time; time.sleep(120)",
+                # Restore the default SIGINT handler so the fast-shutdown
+                # signal really terminates the process by the signal (Python
+                # would otherwise turn it into KeyboardInterrupt and exit 1).
+                "import signal, time; "
+                "signal.signal(signal.SIGINT, signal.SIG_DFL); "
+                "time.sleep(120)",
                 "-D",
                 str(data),
             ]
@@ -2461,9 +2468,9 @@ def test_real_proc_discovery_and_pidfd_signal_only_the_fixture(tmp_path, monkeyp
             )
         if not cluster._stop_owned_postmasters({ours.pid}):
             raise AssertionError("the fixture's own postmaster was not stopped")
-        if ours.wait(timeout=10) != -signal.SIGTERM:
+        if ours.wait(timeout=10) != -signal.SIGINT:
             raise AssertionError(
-                f"the fixture's postmaster did not receive SIGTERM: {ours.returncode}"
+                f"the fixture's postmaster did not receive SIGINT: {ours.returncode}"
             )
         if theirs.poll() is not None:
             raise AssertionError(

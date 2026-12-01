@@ -6,8 +6,8 @@ derived URL produces, read through the same parsers the fixture uses
 
 The regression these tests lock in: ``_derived_url`` used to *drop* query-form
 ``user``/``password`` while replacing the database, so a working administrator
-URL such as ``postgresql:///postgres?user=admin&password=...&host=...`` lost the
-credentials that had just connected successfully.
+URL such as ``postgresql://db.example/postgres?user=admin&password=...`` lost
+the credentials that had just connected successfully.
 
 The rejection tests lock in the opposite boundary: only a plain
 ``postgresql://`` URI whose effective endpoint and credentials this fixture can
@@ -96,7 +96,6 @@ def test_database_only_derivation_keeps_the_effective_credentials():
     [
         f"postgresql://admin:{ADMIN_SECRET}@db.example:5432/postgres",
         f"postgresql://db.example:5432/postgres?user=admin&password={ADMIN_SECRET}",
-        f"postgresql:///postgres?user=admin&password={ADMIN_SECRET}",
     ],
 )
 def test_role_url_replaces_the_administrator_credentials(original):
@@ -202,20 +201,38 @@ def test_query_form_password_with_an_encoded_plus_keeps_its_value():
     assert _effective(derived)["password"] == "a+b"
 
 
-def test_query_only_credentials_keep_their_libpq_meaning():
+def test_hostless_admin_url_is_refused_before_derivation():
+    """A hostless URL reaches libpq's default socket, so it is never derived.
+
+    Credentials supplied only through query parameters used to be kept in the
+    query so that an authority without a host kept working. Such a URL connects
+    over the default Unix socket to whatever server answers there, which means
+    provisioning could create roles and databases on a server the URL never
+    named; the fixture refuses the form before the version probe instead.
+    """
     original = "postgresql:///postgres?user=admin&password=a%2Bb%20c"
     assert _effective(original)["password"] == "a+b c"
 
-    derived = _replace_database(original, "sn145_run")
+    with pytest.raises(ValueError) as exc:
+        _replace_database(original, "sn145_run")
 
-    effective = _effective(derived)
-    assert effective["user"] == "admin"
-    assert effective["password"] == "a+b c"
-    assert effective["dbname"] == "sn145_run"
-    # No authority host existed, so the credentials stay in the query.
-    query = dict(make_url(derived).query)
-    assert query["user"] == "admin"
-    assert query["password"] == "a+b c"
+    assert "host" in str(exc.value)
+
+
+def test_encoded_database_name_is_not_double_encoded():
+    """The no-override fallback renders libpq's decoded database name.
+
+    ``URL.database`` keeps the encoded text (``qa%20data``) while libpq decodes
+    it (``qa data``); rendering the encoded text again produced
+    ``qa%2520data``, which names a different database.
+    """
+    original = "postgresql://admin@db.example:5432/qa%20data"
+    assert _effective(original)["dbname"] == "qa data"
+
+    derived = _derived_url(original, username="sn145_run_migrator")
+
+    assert _effective(derived)["dbname"] == "qa data"
+    assert _effective(derived)["user"] == "sn145_run_migrator"
 
 
 def test_authority_credentials_with_reserved_characters_round_trip():

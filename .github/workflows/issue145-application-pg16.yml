@@ -182,9 +182,9 @@ jobs:
           # Each minimum is that suite's complete collected population, which
           # includes parametrized cases, measured with the same selection this
           # job runs:
-          #   integration 89 = python -m pytest --collect-only \
+          #   integration 91 = python -m pytest --collect-only \
           #       tests/test_issue145_application_integration.py
-          #   regression 268 = python -m pytest --collect-only \
+          #   regression 273 = python -m pytest --collect-only \
           #       tests/test_migration_serialization.py tests/test_db_migration.py \
           #       tests/test_migration_identity_separation.py \
           #       tests/test_alembic_migrations.py tests/test_alembic_single_head.py \
@@ -202,8 +202,8 @@ jobs:
           # test that added or removed coverage; never lower it to make a run
           # pass.
           python scripts/pytest_gate.py \
-            --suite "integration|89|issue145-application.xml|issue145-application.rc" \
-            --suite "regression|268|issue145-regression.xml|issue145-regression.rc"
+            --suite "integration|91|issue145-application.xml|issue145-application.rc" \
+            --suite "regression|273|issue145-regression.xml|issue145-regression.rc"
 
       - name: Drop leftover test databases and roles
         if: always()

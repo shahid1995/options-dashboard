@@ -232,7 +232,7 @@ def _install_runtime_identity_guard(
             migrator_role,
             stage="the runtime engine's new connection",
         )
-        if signature is not None and signature != _RUNTIME_TARGET_SIGNATURE[0]:
+        if signature is not None and signature != expected:
             problems.append(
                 "the runtime engine's new connection does not reach the same "
                 "PostgreSQL cluster/database identity proven during startup "
@@ -1310,7 +1310,13 @@ def _sqlite_target_identity(url: str | None) -> tuple[str, str, str | None]:
       an error SQLite refuses), and everything from a ``#`` onwards is a
       fragment SQLite ignores. Percent escapes are decoded *after* those
       structural parts are removed, so ``%23`` is a literal ``#`` in the file
-      name while a raw ``#`` ends it.
+      name while a raw ``#`` ends it. A URL that fragments its name *and*
+      declares ``mode``/``cache`` is refused: SQLite drops the fragment, so
+      those options would not apply to the file it opens, and the guard must
+      not record an identity the driver does not produce.
+    * A ``file:`` URI with no decoded file name is refused: the driver opens a
+      fresh temporary database per connection, never the shared one the text
+      of ``?mode=memory&cache=shared`` suggests.
     * The decoded magic name ``:memory:`` always opens private memory, whatever
       a ``mode`` parameter says (``file::memory:?mode=rwc&uri=true`` is still
       memory), so it can never be reported as a file.
@@ -1370,10 +1376,37 @@ def _sqlite_target_identity(url: str | None) -> tuple[str, str, str | None]:
             "?uri=true; refusing an ambiguous target"
         )
     if uri:
+        # A raw ``#`` ends the database-name part of the URI, so every query
+        # option after it is inert for the file SQLite opens. That is harmless
+        # for a fragment-only name (``file:x.db#draft?uri=true`` really opens
+        # ``x.db``), but a URL that *declares* opening options and also
+        # fragments its name asks for a target it does not get. Refuse it
+        # instead of recording one identity for a database the driver opens
+        # differently; ``%23`` keeps a ``#`` in the file name.
+        if "#" in database and (
+            query.get("mode") is not None or query.get("cache") is not None
+        ):
+            raise _config_error(
+                "a SQLite file: URI with a raw '#' fragment cannot also declare "
+                "?mode=/?cache=: SQLite drops the fragment, so those opening "
+                "options would not apply to the file it opens; percent-encode "
+                "the '#' as %23 to keep it in the file name"
+            )
         # SQLite URI processing: the authority and fragment are structural, and
         # only the remaining path is percent-decoded, so ``%20`` in a URI is a
         # space while the same text outside a URI is literal.
         database = _sqlite_uri_filename(database)
+        if not database:
+            # Verified against the pinned driver: a ``file:`` name with no
+            # file part (even with ?mode=memory&cache=shared&uri=true) opens a
+            # *new* temporary database for every connection, so it is not the
+            # named shared database the URL text suggests. An unnamed target
+            # can never be proven shared.
+            raise _config_error(
+                "a SQLite file: URI must name a database: an empty name makes "
+                "SQLite open a separate temporary database per connection, so "
+                "no shared target can be proven"
+            )
 
     declared_mode = query.get("mode")
     if declared_mode is not None and declared_mode not in _SQLITE_MODES:
@@ -1450,7 +1483,9 @@ def _assert_sqlite_migration_target(
     The SQLite path hands Alembic the global runtime engine, so a migration URL
     naming a *different* SQLite file would silently migrate the runtime file
     while the configured target stayed untouched. SQLite keeps the historical
-    single-identity behaviour, which means one database only.
+    single-identity behaviour, which means one database only — and an override
+    in another dialect can never be migrated at all, so it is refused here too,
+    before guarded dispatch and before any engine exists.
 
     A private in-memory runtime target is refused *before* the migration URL's
     dialect is considered: the engine can open several physical connections,
@@ -1471,8 +1506,26 @@ def _assert_sqlite_migration_target(
             "target cannot be the runtime database; use a file target or "
             "a file:...?mode=memory&cache=shared&uri=true target"
         )
-    if not (migration_url or "").lower().startswith("sqlite"):
-        return migration_url
+    stripped = (migration_url or "").strip()
+    if not stripped.lower().startswith("sqlite"):
+        # Alembic is handed the runtime SQLite engine, so an override in any
+        # other dialect can never be migrated: the guarded dispatch would only
+        # fail later, after configuration validation had accepted it. Name the
+        # dialect, never the URL (it may carry credentials).
+        from sqlalchemy.engine import make_url
+
+        if stripped:
+            try:
+                backend = f"the {make_url(stripped).get_backend_name()!r} dialect"
+            except Exception:  # noqa: BLE001 - the message must not echo the URL
+                backend = "an unparseable URL"
+        else:
+            backend = "an empty URL"
+        raise _config_error(
+            "a separate SQLite migration target is not supported: Alembic is "
+            "given the runtime SQLite engine, so a migration override in "
+            f"{backend} can never be migrated (single-identity local behavior)"
+        )
     for candidate in (runtime_url, migration_url):
         if _sqlite_declares_inert_memory(candidate):
             raise _config_error(
@@ -1996,7 +2049,10 @@ def _reset_owner_role(conn) -> None:
         return
     conn.exec_driver_sql("RESET ROLE")
     current = conn.exec_driver_sql("SELECT current_user").scalar()
-    migrator_role = settings.STRIKENOVA_MIGRATOR_ROLE
+    # Same normalization as every other migration-identity check: a configured
+    # role name with surrounding whitespace is the same identity, so comparing
+    # against the raw setting would report a false "RESET ROLE failed".
+    migrator_role = (getattr(settings, "STRIKENOVA_MIGRATOR_ROLE", "") or "").strip()
     if current != migrator_role:
         from app._migration_lease import LeaseError, SQLSTATE_CONFIG
 
