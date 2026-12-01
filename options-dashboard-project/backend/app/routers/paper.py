@@ -280,7 +280,7 @@ async def submit_fill(
     the journal tables, never the authoritative orders/positions/ledger.
     """
     user_id, market_data = require_paper_market_data(db, user)
-    await require_market_open(market_data.token)
+    await require_paper_market_open(market_data)
     trade = handlePaperOrderFill(user_id, order, db)
     return trade
 
@@ -297,7 +297,7 @@ async def submit_leg_close(
     leg has exited. Phase 5.0 positions exit via ``POST /paper/positions/{id}/exit``.
     """
     user_id, market_data = require_paper_market_data(db, user)
-    await require_market_open(market_data.token)
+    await require_paper_market_open(market_data)
     try:
         trade = close_leg(user_id, trade_id, leg_id, body.exit_price, db)
     except TradeNotFoundError:
@@ -483,6 +483,40 @@ def _paper_error(
     return HTTPException(status_code=status, detail=f"{exc.code}: {exc.message}")
 
 
+async def require_paper_market_open(credential: MarketDataCredential) -> None:
+    """Credential-aware market-hours gate for every paper execution/mutation.
+
+    The single policy for paper execution gates. It resolves nothing itself —
+    the caller has already resolved the READ-ONLY market-data credential
+    (Analytics Token first, OAuth/legacy fallback) through
+    :func:`require_paper_market_data` — and it delegates the market-hours
+    decision to the centralized :func:`require_market_open` gate.
+
+    Only an explicitly pinned Analytics Token opts into authentication-rejection
+    propagation: if Upstox rejects that token (401/403 → ``TOKEN_EXPIRED``),
+    the local-calendar fallback must not disguise the rejection as "market
+    closed". The propagated :class:`BrokerError` is mapped to the existing
+    ``MARKET_DATA_UNAUTHORIZED`` paper error (HTTP 502), before the caller can
+    execute or mutate anything. OAuth and legacy credentials keep the
+    historical fallback, and a non-authentication failure (network, timeout,
+    maintenance, upstream unavailability) still falls back to the calendar.
+    The gate stays fail-closed: closed/unknown statuses raise 409 as before.
+
+    Never includes token material — only the credential's provenance.
+    """
+    try:
+        await require_market_open(
+            credential.token,
+            surface_auth_rejection=credential.source == ANALYTICS_SOURCE,
+        )
+    except BrokerError as exc:
+        raise _paper_error(
+            _market_data_error(
+                exc, "Could not verify market status", credential.source
+            )
+        ) from exc
+
+
 @router.post("/executions", response_model=ExecutionOut)
 async def submit_execution(
     request: ExecutionRequestIn,
@@ -497,7 +531,7 @@ async def submit_execution(
     ``client_order_id`` return the original execution without new writes.
     """
     user_id, market_data = require_paper_market_data(db, user)
-    await require_market_open(market_data.token)
+    await require_paper_market_open(market_data)
     try:
         prices = await resolve_market_prices(
             market_data.token, request.symbol, request.legs, source=market_data.source
@@ -523,7 +557,7 @@ async def submit_position_exit(
     atomic position/order/ledger/journal update.
     """
     user_id, market_data = require_paper_market_data(db, user)
-    await require_market_open(market_data.token)
+    await require_paper_market_open(market_data)
     try:
         from app.models import Position as PositionModel
 
@@ -574,7 +608,7 @@ async def submit_execution_exit_all(
     from app.models import StrategyExecution as StrategyExecutionModel
 
     user_id, market_data = require_paper_market_data(db, user)
-    await require_market_open(market_data.token)
+    await require_paper_market_open(market_data)
     execution = db.scalar(
         select(StrategyExecutionModel).where(
             StrategyExecutionModel.user_id == user_id,
@@ -618,7 +652,7 @@ async def submit_exit_all(
     from app.models import Position as PositionModel
 
     user_id, market_data = require_paper_market_data(db, user)
-    await require_market_open(market_data.token)
+    await require_paper_market_open(market_data)
     positions = db.scalars(
         select(PositionModel)
         .where(PositionModel.user_id == user_id, PositionModel.status == "open")
@@ -905,7 +939,7 @@ async def submit_exit_intent(
     # READ-ONLY market data only and is never handed to the execution router.
     user_id, _session_token = require_session(user)
     market_data = require_market_data_credential(db, user)
-    await require_market_open(market_data.token)
+    await require_paper_market_open(market_data)
 
     try:
         # 1. Server-side resolution against authoritative DB state

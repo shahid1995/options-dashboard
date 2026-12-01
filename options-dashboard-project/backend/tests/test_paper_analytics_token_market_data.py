@@ -10,10 +10,11 @@ All Upstox traffic is mocked — no live broker credentials, no real orders.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
@@ -30,11 +31,13 @@ from app.identity import BrokerAuthorization, BrokerConnection, store_analytics_
 from app.main import app
 from app.routers import paper as paper_router
 from app.routers.deps import AuthenticatedUser
+from app.services import market_status as market_status_service
 from app.services import token_store
 from app.services.market_data_authorization import (
     ANALYTICS_SOURCE,
     LEGACY_SESSION_SOURCE,
     OAUTH_SOURCE,
+    MarketDataCredential,
 )
 from tests.test_helpers import create_test_identity
 
@@ -644,3 +647,338 @@ def test_paper_flow_never_calls_broker_order_placement(
     assert place_order.call_count == 0
     assert place_orders.call_count == 0
     assert set(upstox_calls["chain_token"]) == {ANALYTICS_TOKEN}
+
+
+# ---- Authentication rejection must not be disguised as "market closed" ------
+#
+# Every paper execution/mutation route guards with the shared
+# ``paper.require_paper_market_open(credential)`` helper. When the credential
+# is the explicitly pinned read-only Analytics Token and Upstox rejects it
+# (401/403 → TOKEN_EXPIRED), that rejection is surfaced as
+# MARKET_DATA_UNAUTHORIZED (502) instead of the misleading
+# "market is closed" (409) derived from the local calendar. Nothing may be
+# written. OAuth/legacy credentials and genuine upstream failures keep the
+# historical calendar fallback.
+
+@pytest.fixture()
+def closed_calendar():
+    """Force the local NSE calendar fallback to report the market CLOSED."""
+    closed = market_status_service.MarketStatus(
+        status="closed",
+        source="calendar",
+        trade_date="2026-08-15",
+        checked_at="2026-08-15T10:00:00+05:30",
+        message="Local NSE calendar: outside the continuous session window.",
+        segment="INDEX_DERIVATIVES",
+        session_state="CLOSED",
+    )
+    with patch.object(
+        market_status_service, "calendar_status", return_value=closed
+    ):
+        yield closed
+
+
+def _paper_state_counts(db) -> dict:
+    from app.models import PaperOrder, PaperTransaction, Position, StrategyExecution, Trade
+
+    return {
+        "executions": db.query(StrategyExecution).count(),
+        "orders": db.query(PaperOrder).count(),
+        "positions": db.query(Position).count(),
+        "ledger": db.query(PaperTransaction).count(),
+        "trades": db.query(Trade).count(),
+    }
+
+
+def _rejecting_market_status(exc: BrokerError):
+    """Patch the market-status adapter so Upstox raises *exc*.
+
+    Returns the patch, the fake adapter (to prove no chain read happened after
+    the rejection) and the list of credentials actually handed to the broker
+    adapter factory.
+    """
+    adapter = MagicMock()
+    adapter.get_market_status = AsyncMock(side_effect=exc)
+    sent: list[str | None] = []
+
+    def _create(*_args, **kwargs):
+        sent.append(kwargs.get("access_token"))
+        return adapter
+
+    return (
+        patch.object(market_status_service.gateway, "create", side_effect=_create),
+        adapter,
+        sent,
+    )
+
+
+def _auth_rejection() -> BrokerError:
+    return BrokerError(
+        BrokerErrorCode.TOKEN_EXPIRED,
+        "Upstox session expired or unauthorized.",
+        status_code=401,
+    )
+
+
+def _credential(token: str, source: str) -> MarketDataCredential:
+    return MarketDataCredential(
+        token=token, source=source, connection_id=None, broker="UPSTOX"
+    )
+
+
+def _open_position(client, session_id, client_order_id="at-gate-entry-1") -> dict:
+    """Open a real paper position while the market is mocked OPEN."""
+    async def fake_chain(token, instrument_key, expiry):
+        return chain_payload(expiry, QUOTES.get(expiry, {}))
+
+    with patch(
+        "app.routers.paper.get_market_status",
+        new=AsyncMock(return_value=market_status_obj("open")),
+    ), patch(
+        "app.services.upstox.get_option_chain", new=AsyncMock(side_effect=fake_chain)
+    ):
+        resp = execute(client, session_id, exec_payload(client_order_id))
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def _assert_unauthorized(resp) -> None:
+    assert resp.status_code == 502, resp.text
+    detail = resp.json()["detail"]
+    assert detail.startswith("MARKET_DATA_UNAUTHORIZED:"), detail
+    assert "Analytics Token" in detail
+    assert paper_router.MARKET_CLOSED_MSG not in detail
+    assert ANALYTICS_TOKEN not in resp.text
+
+
+def test_shared_gate_propagates_rejection_only_for_analytics_token():
+    """Policy check on the helper itself: only the pinned Analytics Token opts in."""
+    seen: list[bool] = []
+
+    async def fake_status(token, **kwargs):
+        seen.append(kwargs.get("surface_auth_rejection"))
+        if kwargs.get("surface_auth_rejection"):
+            raise _auth_rejection()
+        return market_status_obj("closed")
+
+    with patch("app.routers.paper.get_market_status", new=AsyncMock(side_effect=fake_status)):
+        with pytest.raises(HTTPException) as analytics_error:
+            asyncio.run(
+                paper_router.require_paper_market_open(
+                    _credential(ANALYTICS_TOKEN, ANALYTICS_SOURCE)
+                )
+            )
+        with pytest.raises(HTTPException) as oauth_error:
+            asyncio.run(
+                paper_router.require_paper_market_open(
+                    _credential(OAUTH_BROKER_TOKEN, OAUTH_SOURCE)
+                )
+            )
+
+    assert seen == [True, False]
+    assert analytics_error.value.status_code == 502
+    assert str(analytics_error.value.detail).startswith("MARKET_DATA_UNAUTHORIZED:")
+    assert oauth_error.value.status_code == 409
+    assert oauth_error.value.detail == paper_router.MARKET_CLOSED_MSG
+
+
+def test_rejected_analytics_token_blocks_execution_when_calendar_closed(
+    client, db_session, closed_calendar
+):
+    """POST /paper/executions: 401 must win over "calendar says closed"."""
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    before = _paper_state_counts(db_session)
+    patcher, adapter, sent = _rejecting_market_status(_auth_rejection())
+
+    with patcher:
+        resp = execute(client, session_id)
+
+    _assert_unauthorized(resp)
+    # The pinned Analytics Token was the credential probed, and the gate
+    # stopped before any chain read or write.
+    assert sent == [ANALYTICS_TOKEN]
+    assert adapter.get_option_chain.call_count == 0
+    assert _paper_state_counts(db_session) == before
+
+
+def test_rejected_analytics_token_blocks_position_exit(
+    client, db_session, closed_calendar
+):
+    """POST /paper/positions/{id}/exit shares the same gate."""
+    from app.models import Position
+
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    _open_position(client, session_id)
+    position = db_session.query(Position).filter(Position.net_quantity > 0).one()
+    before = _paper_state_counts(db_session)
+    patcher, adapter, sent = _rejecting_market_status(_auth_rejection())
+
+    with patcher:
+        resp = client.post(
+            f"/paper/positions/{position.id}/exit",
+            headers=headers(session_id),
+            json={"client_order_id": "at-gate-exit-1", "quantity": 1},
+        )
+
+    _assert_unauthorized(resp)
+    assert sent == [ANALYTICS_TOKEN]
+    assert adapter.get_option_chain.call_count == 0
+    assert _paper_state_counts(db_session) == before
+    db_session.expire_all()
+    assert db_session.get(Position, position.id).status == "open"
+
+
+@pytest.mark.parametrize("scope", ["STRATEGY", "ACCOUNT"])
+def test_rejected_analytics_token_blocks_bulk_exits(
+    client, db_session, closed_calendar, scope
+):
+    """Both bulk-exit routes share the same gate."""
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    entry = _open_position(client, session_id)
+    before = _paper_state_counts(db_session)
+    path = (
+        f"/paper/executions/{entry['execution_id']}/exit-all"
+        if scope == "STRATEGY"
+        else "/paper/positions/exit-all"
+    )
+    patcher, adapter, sent = _rejecting_market_status(_auth_rejection())
+
+    with patcher:
+        resp = client.post(
+            path,
+            headers=headers(session_id),
+            json={"client_order_id": f"at-gate-bulk-{scope.lower()}"},
+        )
+
+    _assert_unauthorized(resp)
+    assert sent == [ANALYTICS_TOKEN]
+    assert adapter.get_option_chain.call_count == 0
+    assert _paper_state_counts(db_session) == before
+
+
+def test_rejected_analytics_token_blocks_exit_intent(
+    client, db_session, closed_calendar
+):
+    """POST /paper/exit-intent resolves nothing and routes nothing on rejection."""
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    _open_position(client, session_id, "at-gate-ei-entry")
+    before = _paper_state_counts(db_session)
+    patcher, adapter, sent = _rejecting_market_status(_auth_rejection())
+    mock_router = MagicMock()
+    mock_router.execute_intent = AsyncMock()
+
+    with patcher, patch(
+        "app.services.execution_intent.ExecutionRouter", return_value=mock_router
+    ):
+        resp = client.post(
+            "/paper/exit-intent",
+            headers=headers(session_id),
+            json={
+                "client_order_id": "at-gate-ei-1",
+                "scope": "PORTFOLIO",
+                "quantity_mode": "ALL",
+            },
+        )
+
+    _assert_unauthorized(resp)
+    assert sent == [ANALYTICS_TOKEN]
+    assert adapter.get_option_chain.call_count == 0
+    assert mock_router.execute_intent.await_count == 0
+    assert _paper_state_counts(db_session) == before
+
+
+@pytest.mark.parametrize(
+    "path, body",
+    [
+        (
+            "/paper/fills",
+            {
+                "symbol": "NIFTY",
+                "strategy_tag": "Long Call",
+                "starting_capital": 500000,
+                "legs": [
+                    {
+                        "symbol": "NIFTY",
+                        "action": "buy",
+                        "option_type": "call",
+                        "strike_price": 24350,
+                        "premium": 125.25,
+                        "quantity": 1,
+                        "lot_size": LOT,
+                        "expiration_date": EXPIRY,
+                    }
+                ],
+            },
+        ),
+        ("/paper/trades/1/legs/1/close", {"exit_price": 130.0}),
+    ],
+)
+def test_rejected_analytics_token_blocks_legacy_journal_mutations(
+    client, db_session, closed_calendar, path, body
+):
+    """The legacy journal routes guard through the same credential-aware gate."""
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    before = _paper_state_counts(db_session)
+    patcher, adapter, sent = _rejecting_market_status(_auth_rejection())
+
+    with patcher:
+        resp = client.post(path, headers=headers(session_id), json=body)
+
+    _assert_unauthorized(resp)
+    assert sent == [ANALYTICS_TOKEN]
+    assert adapter.get_option_chain.call_count == 0
+    assert _paper_state_counts(db_session) == before
+
+
+def test_non_auth_market_status_failure_keeps_calendar_fallback(
+    client, db_session, closed_calendar
+):
+    """A genuine network failure still falls back and stays fail-closed."""
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    before = _paper_state_counts(db_session)
+    failure = BrokerError(
+        BrokerErrorCode.NETWORK_ERROR,
+        "Could not reach Upstox: Read timed out.",
+        status_code=502,
+    )
+    patcher, _adapter, sent = _rejecting_market_status(failure)
+
+    with patcher:
+        resp = execute(client, session_id)
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == paper_router.MARKET_CLOSED_MSG
+    assert sent == [ANALYTICS_TOKEN]
+    assert _paper_state_counts(db_session) == before
+
+
+@pytest.mark.parametrize("oauth_token", [OAUTH_BROKER_TOKEN, None])
+def test_oauth_and_legacy_sources_keep_calendar_fallback(
+    client, db_session, closed_calendar, oauth_token
+):
+    """Only the pinned Analytics Token opts into rejection propagation."""
+    session_id, user_id = create_test_identity(db_session, SESSION_TOKEN)
+    if oauth_token:
+        make_connection(db_session, user_id, oauth_token=oauth_token)
+        db_session.commit()
+    before = _paper_state_counts(db_session)
+    patcher, _adapter, sent = _rejecting_market_status(_auth_rejection())
+
+    with patcher:
+        resp = execute(client, session_id)
+
+    # The rejection is neither surfaced nor treated as an auth failure: the
+    # local calendar (closed) decides, exactly as before this change.
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == paper_router.MARKET_CLOSED_MSG
+    assert "MARKET_DATA_UNAUTHORIZED" not in resp.text
+    # The credential probed is the resolved broker credential: the OAuth
+    # authorization when present, otherwise the documented pre-architecture
+    # legacy session-scoped broker token. The Analytics Token is absent here.
+    expected = oauth_token if oauth_token else SESSION_TOKEN
+    assert sent == [expected]
+    assert ANALYTICS_TOKEN not in str(sent)
+    if oauth_token:
+        # Never hand the StrikeNova platform session token to the broker.
+        assert SESSION_TOKEN not in str(sent)
+    assert _paper_state_counts(db_session) == before
