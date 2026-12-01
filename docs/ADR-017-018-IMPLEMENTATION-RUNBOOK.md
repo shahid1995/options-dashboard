@@ -36,7 +36,6 @@ the old behavioural workflow are removed; the new evidence is listed in §9.
 | `MIGRATION_LEASE_WAIT_SECONDS` | no | `180` | Monotonic admission budget across retryable SQLSTATEs |
 | `MIGRATION_LEASE_LOCK_TIMEOUT_MS` | no | `10000` | Server-side `lock_timeout` per attempt |
 | `MIGRATION_BACKFILL_STATEMENT_TIMEOUT_MS` | no | `150000` | Per-user backfill statement timeout |
-| `STRIKENOVA_LEASE_NONCE` | no | random per process | Extra entropy mixed into the owner token; never logged |
 | `STRIKENOVA_MIGRATION_TARGET_ALIASES` | no | empty | Explicit `hostA=hostB` route equivalence for one logical database (e.g. a Neon pooled route and its direct route). Empty means different hosts are different databases. A declaration cannot make two different Neon compute endpoints one target (§2.3) |
 
 Validation is enforced at the settings boundary (positive, bounded integers;
@@ -58,6 +57,23 @@ application objects through **schema-scoped** defaults (`IN SCHEMA public`). A
 *global* default privilege would also cover `migration_internal` and is a
 verification failure (`45004`). Neither topology grants the runtime role
 anything beyond DML.
+
+### 2.2 Where the runtime role is optional, and where it is mandatory
+
+`STRIKENOVA_RUNTIME_ROLE` is **mandatory for a PostgreSQL application or
+operator process**, and optional only inside one helper call:
+
+| Boundary | Blank runtime role | Evidence |
+| --- | --- | --- |
+| `app.db._create_runtime_engine()` (the only PostgreSQL runtime engine, built at import time) | **Refused** with `45004`: `STRIKENOVA_RUNTIME_ROLE and STRIKENOVA_MIGRATOR_ROLE must both be configured on PostgreSQL` | `import app.db` with a PostgreSQL `DATABASE_URL` and a blank role raises; the same import succeeds with the role set |
+| Guarded CLI (`python -m app.migrate`, every subcommand) | **Refused**, because `_bootstrap_engine()` imports `app.db`, which constructs the runtime engine | `bootstrap-lease refused (SQLSTATE 45004): STRIKENOVA_RUNTIME_ROLE and STRIKENOVA_MIGRATOR_ROLE must both be configured ...` |
+| `bootstrap_lease(..., runtime_role="")` / `verify_installation()` | Accepted: the runtime-specific ACL cross-checks are skipped because no runtime identity is named | Documented in `docs/reviews/issue145-final-remediation/REVIEW_ACCEPTANCE_MIGRATION_IDENTITY_2026-11-22.md` |
+
+The helper-level skip is a property of an explicit empty argument, not a
+configuration a serving process can reach: the engine refuses first, so no
+unverified identity can ever serve a query or run a migration through the
+normal import path. No grant, revoke, role or privilege behaviour changes with
+this section.
 
 ### 2.2 The two privilege models in detail
 

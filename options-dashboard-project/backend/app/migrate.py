@@ -58,18 +58,37 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     return 0
 
 
+def _bootstrap_mode(args: argparse.Namespace) -> tuple[str, int | None]:
+    """Resolve the operator's mode flag into exactly one bootstrap action.
+
+    The three mode flags are mutually exclusive, and verification is also the
+    documented default when no flag is given. ``--verify`` is therefore the
+    explicit spelling of that default rather than a fourth behaviour; reading
+    it here (instead of letting it fall through an ``else``) keeps the flag
+    from being inert surface: it selects this function's return value, and
+    ``tests/test_db_migration.py`` asserts the mapping for every input the
+    parser can produce.
+    """
+    if args.verify:
+        return "verify", None
+    if args.close_barrier:
+        return "close_barrier", None
+    if args.upgrade_protocol is not None:
+        return "upgrade", int(args.upgrade_protocol)
+    return "verify", None
+
+
 def cmd_bootstrap(args: argparse.Namespace) -> int:
     from app._migration_lease import bootstrap_lease, read_protocol_info
 
+    mode, upgrade_to = _bootstrap_mode(args)
     engine = _bootstrap_engine()
     try:
         before = _safe_info(read_protocol_info, engine)
-        if args.close_barrier:
+        if mode == "close_barrier":
             report = bootstrap_lease(engine, mode="close_barrier")
-        elif args.upgrade_protocol is not None:
-            report = bootstrap_lease(
-                engine, mode="upgrade", upgrade_to=args.upgrade_protocol
-            )
+        elif mode == "upgrade":
+            report = bootstrap_lease(engine, mode="upgrade", upgrade_to=upgrade_to)
         else:
             report = bootstrap_lease(engine, mode="verify")
         after = _safe_info(read_protocol_info, engine)

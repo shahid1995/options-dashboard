@@ -70,7 +70,6 @@ def _apply_settings(monkeypatch, prov: support.Provisioned) -> None:
     monkeypatch.setattr(settings, "STRIKENOVA_OWNER_ROLE", prov.owner_role)
     monkeypatch.setattr(settings, "STRIKENOVA_MIGRATOR_ROLE", prov.migrator_role)
     monkeypatch.setattr(settings, "STRIKENOVA_RUNTIME_ROLE", prov.app_role)
-    monkeypatch.setattr(settings, "STRIKENOVA_LEASE_NONCE", "")
     monkeypatch.setattr(settings, "MIGRATION_LEASE_TTL_SECONDS", 300.0)
     monkeypatch.setattr(settings, "MIGRATION_LEASE_WAIT_SECONDS", 180.0)
     monkeypatch.setattr(settings, "MIGRATION_LEASE_LOCK_TIMEOUT_MS", 5000)

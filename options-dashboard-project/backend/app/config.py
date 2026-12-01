@@ -163,10 +163,6 @@ class Settings(BaseSettings):
     STRIKENOVA_RUNTIME_ROLE: str = "strikenova_production_app"
     STRIKENOVA_OWNER_ROLE: str = ""
 
-    # Optional per-run nonce used only to correlate a rehearsal's lease
-    # tokens. It is never published and never logged.
-    STRIKENOVA_LEASE_NONCE: str = ""
-
     @field_validator("MIGRATION_LEASE_TTL_SECONDS")
     @classmethod
     def _validate_lease_ttl(cls, v: float) -> float:

@@ -256,3 +256,40 @@ def test_init_db_session_uses_same_engine(monkeypatch, temp_engine):
     with temp_engine.connect() as conn:
         result = conn.execute(select(Position.user_id).distinct())
         assert result.fetchall() == []
+
+
+def test_bootstrap_mode_flags_resolve_to_one_explicit_action():
+    """``--verify`` must be a real selector, not inert CLI surface.
+
+    Verification is the default, so ``--verify`` is the explicit spelling of
+    the default mode; the point of this test is that the flag is read and maps
+    to the same mode the bare command selects, while the other two flags map
+    to their own modes.
+    """
+    from app.migrate import _bootstrap_mode, build_parser
+
+    parser = build_parser()
+
+    assert _bootstrap_mode(parser.parse_args(["bootstrap-lease"])) == ("verify", None)
+    assert _bootstrap_mode(
+        parser.parse_args(["bootstrap-lease", "--verify"])
+    ) == ("verify", None)
+    assert _bootstrap_mode(
+        parser.parse_args(["bootstrap-lease", "--close-barrier"])
+    ) == ("close_barrier", None)
+    assert _bootstrap_mode(
+        parser.parse_args(["bootstrap-lease", "--upgrade-protocol", "2"])
+    ) == ("upgrade", 2)
+
+
+def test_bootstrap_mode_flags_are_mutually_exclusive():
+    """A second mode flag is refused by the parser, so one mode always wins."""
+    from app.migrate import build_parser
+
+    parser = build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["bootstrap-lease", "--verify", "--close-barrier"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["bootstrap-lease", "--verify", "--upgrade-protocol", "2"]
+        )

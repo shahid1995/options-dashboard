@@ -122,14 +122,16 @@ def fingerprint(token: str) -> str:
     return token_hash(token)[:12]
 
 
-def generate_token(nonce_prefix: str = "") -> str:
+def generate_token() -> str:
     """Return a 256-bit owner token (``secrets.token_hex(32)``).
 
-    An optional process nonce prefix is accepted so a rehearsal run can
-    correlate a single run's tokens without ever publishing them; the token
-    still carries at least 128 bits of fresh entropy beyond the prefix.
+    The whole token is 32 fresh random bytes rendered as 64 hex characters:
+    there is no caller-supplied prefix, so no configuration can dilute the
+    entropy. The token is never published or logged — only
+    :func:`fingerprint` (12 hex characters of its SHA-256 hash) may be logged,
+    and the database stores only the hash.
     """
-    return f"{nonce_prefix}{secrets.token_hex(32)}"
+    return secrets.token_hex(32)
 
 
 def _retry_delay(attempt: int) -> float:

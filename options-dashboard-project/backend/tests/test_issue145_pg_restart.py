@@ -655,7 +655,6 @@ def _configure(monkeypatch, cluster: _ScratchCluster) -> None:
     monkeypatch.setattr(settings, "STRIKENOVA_OWNER_ROLE", "")
     monkeypatch.setattr(settings, "STRIKENOVA_MIGRATOR_ROLE", MIGRATOR_ROLE)
     monkeypatch.setattr(settings, "STRIKENOVA_RUNTIME_ROLE", APP_ROLE)
-    monkeypatch.setattr(settings, "STRIKENOVA_LEASE_NONCE", "")
     monkeypatch.setattr(settings, "MIGRATION_LEASE_TTL_SECONDS", 300.0)
     monkeypatch.setattr(settings, "MIGRATION_LEASE_WAIT_SECONDS", 180.0)
     monkeypatch.setattr(settings, "MIGRATION_LEASE_LOCK_TIMEOUT_MS", 5000)

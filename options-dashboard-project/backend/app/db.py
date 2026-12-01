@@ -2271,15 +2271,14 @@ def _run_alembic_migrations(
             post_migration_callback(MigrationWork(engine=engine, lease=None))
         return
 
-    if migration_url.split(":", 1)[0].startswith("cockroachdb"):
-        from app._migration_lease import LeaseError, SQLSTATE_CONFIG
-
-        raise LeaseError(
-            SQLSTATE_CONFIG,
-            "CockroachDB is retired (ADR-019); the ADR-017 lease is "
-            "PostgreSQL-only and no unleased CockroachDB migration path exists",
-        )
-
+    # No dialect guard is needed here: ``assert_guarded_migration_configuration``
+    # has already refused every non-PostgreSQL target with SQLSTATE ``45004``,
+    # ``cockroachdb://`` included (``_parse_migration_target`` rejects it under
+    # ADR-019; ``_is_postgres_url`` is only used to *refuse* a CockroachDB
+    # migration URL paired with a non-PostgreSQL runtime URL). A retired
+    # CockroachDB URL is therefore never a migration target, and the only
+    # remaining path is the PostgreSQL lease below. The legacy CockroachDB
+    # *runtime* engine resolution is untouched.
     _run_guarded_migrations(alembic_cfg, command, logger, post_migration_callback)
 
 
@@ -2385,10 +2384,7 @@ def init_db():
     Called ONCE from the FastAPI lifespan handler. Never called during
     request processing.
     """
-    import logging
     from app import models  # noqa: F401  (registers tables on Base.metadata)
-
-    logger = logging.getLogger(__name__)
 
     # Conservative one-time backfill for pre-existing, provably unambiguous
     # executions. Rows already present are never duplicated. On PostgreSQL it

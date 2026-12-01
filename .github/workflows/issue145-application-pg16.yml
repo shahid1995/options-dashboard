@@ -184,7 +184,7 @@ jobs:
           # job runs:
           #   integration 89 = python -m pytest --collect-only \
           #       tests/test_issue145_application_integration.py
-          #   regression 266 = python -m pytest --collect-only \
+          #   regression 268 = python -m pytest --collect-only \
           #       tests/test_migration_serialization.py tests/test_db_migration.py \
           #       tests/test_migration_identity_separation.py \
           #       tests/test_alembic_migrations.py tests/test_alembic_single_head.py \
@@ -203,7 +203,7 @@ jobs:
           # pass.
           python scripts/pytest_gate.py \
             --suite "integration|89|issue145-application.xml|issue145-application.rc" \
-            --suite "regression|266|issue145-regression.xml|issue145-regression.rc"
+            --suite "regression|268|issue145-regression.xml|issue145-regression.rc"
 
       - name: Drop leftover test databases and roles
         if: always()
