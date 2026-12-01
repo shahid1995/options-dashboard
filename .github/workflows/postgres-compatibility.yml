@@ -23,6 +23,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # One run per workflow + ref: a newer push to the same branch or PR cancels
+  # the stale run instead of stacking another PostgreSQL service container.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   postgres-compatibility:
     name: Backend PostgreSQL compatibility
@@ -152,31 +158,34 @@ jobs:
 
       # A suite that skipped everything would also exit 0. This gate fails the
       # job on a non-zero pytest status, a missing/malformed/inconsistent JUnit
-          # report, on any failure/error/skip, or when the passing count is lower
-          # than the declared minimum. The JUnit XML is the only count source; the
-          # text log above is diagnostics and cannot override it.
-          #
-          # 122 is the complete collected population of the nine files this job
-          # runs, including parametrized cases, measured with the same selection:
-          #   python -m pytest --collect-only \
-          #       tests/test_postgres_compatibility.py \
-          #       tests/test_sqlite_postgres_migration.py \
-          #       tests/test_migrate_sqlite_to_postgres.py \
-          #       tests/test_rehearsal_ci_database.py \
-          #       tests/test_migration_hardening.py \
-          #       tests/test_migration_failure_injection.py \
-          #       tests/test_migration_large_rehearsal.py \
-          #       tests/test_day5_alembic_authority.py \
-          #       tests/test_day6_performance_baseline.py
-          # Re-run that command and update the number together with the test
-          # that added or removed coverage; never lower it to make a run pass.
+      # report, on any failure/error/skip, or when the passing count is lower
+      # than the declared minimum. The JUnit XML is the only count source; the
+      # text log above is diagnostics and cannot override it.
+      #
+      # 122 is the complete collected population of the nine files this job
+      # runs, including parametrized cases, measured with the same selection:
+      #   python -m pytest --collect-only \
+      #       tests/test_postgres_compatibility.py \
+      #       tests/test_sqlite_postgres_migration.py \
+      #       tests/test_migrate_sqlite_to_postgres.py \
+      #       tests/test_rehearsal_ci_database.py \
+      #       tests/test_migration_hardening.py \
+      #       tests/test_migration_failure_injection.py \
+      #       tests/test_migration_large_rehearsal.py \
+      #       tests/test_day5_alembic_authority.py \
+      #       tests/test_day6_performance_baseline.py
+      # Re-run that command and update the number together with the test
+      # that added or removed coverage; never lower it to make a run pass.
       - name: Gate on the actual test results (no false green)
         if: always()
         run: |
           set -uo pipefail
           rc=$(cat postgres-compatibility.rc 2>/dev/null || echo missing)
           echo "pytest exit status: $rc"
-          tail -n 40 postgres-compatibility.log 2>/dev/null || echo "no log produced"
+          # The full tail, not 40 lines: with ``-rs`` the skip reasons live in
+          # the short summary at the end of the run, and a gate that fails only
+          # because of skips must be diagnosable from the log the artifact keeps.
+          tail -n 200 postgres-compatibility.log 2>/dev/null || echo "no log produced"
           python scripts/pytest_gate.py \
             --suite "compatibility|122|postgres-compatibility.xml|postgres-compatibility.rc"
 

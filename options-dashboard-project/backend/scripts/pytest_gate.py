@@ -6,8 +6,8 @@ outcome. This script makes that decision, for **every** suite, from the
 artifacts CI actually produced:
 
     python scripts/pytest_gate.py \
-        --suite 'integration|87|issue145-application.xml|issue145-application.rc' \
-        --suite 'regression|271|issue145-regression.xml|issue145-regression.rc'
+        --suite 'integration|89|issue145-application.xml|issue145-application.rc' \
+        --suite 'regression|266|issue145-regression.xml|issue145-regression.rc'
 
 The minimums above are the complete collected populations of those two suites
 as the workflow selects them, not estimates: each is
@@ -15,7 +15,10 @@ as the workflow selects them, not estimates: each is
 
 A suite passes only when all of the following hold:
 
-* its recorded exit code exists, is readable and is exactly ``0``;
+* its recorded exit code exists, is readable and is exactly ``0`` — a
+  missing, unreadable or non-zero status fails the suite and suppresses its
+  passing count entirely, so a failed suite never prints ``N passed`` beside
+  its error;
 * its JUnit XML report exists and parses;
 * the report has a ``testsuite``/``testsuites`` root with at least one
   ``testsuite`` and every suite carries consistent, non-negative ``tests``,
@@ -241,9 +244,17 @@ def check(suite: Suite, errors: list[str]) -> int | None:
                 fail(f"unreadable pytest exit code {raw!r} in {suite.rc}")
                 exit_code = None
     # Each branch above reported the specific reason, so there is no generic
-    # follow-up line to duplicate it here.
-    if exit_code is not None and exit_code != 0:
+    # follow-up line to duplicate it here. The exit status is acceptance
+    # evidence, not a value this gate may skip: a suite whose recorded status is
+    # missing, unreadable or non-zero has already failed, so it must not go on
+    # to return a passing count either. ``main()`` prints the success-style
+    # line only for a non-``None`` count, so this is what keeps a failed suite
+    # from reporting "N passed" beside its error.
+    if exit_code is None:
+        return None
+    if exit_code != 0:
         fail(f"pytest exited {exit_code}")
+        return None
     if not suite.report.is_file():
         fail(f"no JUnit XML report at {suite.report}")
         return None

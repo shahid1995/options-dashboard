@@ -69,7 +69,7 @@ def test_missing_exit_code_file_fails_once_without_a_duplicate_message(tmp_path)
     suite = gate.Suite(f"unit|3|{report}|{tmp_path / 'missing.rc'}")
 
     # The report itself is valid, so only the exit status fails the suite.
-    assert gate.check(suite, errors) == 3
+    assert gate.check(suite, errors) is None
     assert len(errors) == 1, errors
     assert "no recorded pytest exit code" in errors[0]
 
@@ -92,7 +92,7 @@ def test_unreadable_exit_code_file_fails_the_suite_instead_of_crashing(
     errors: list[str] = []
     suite = gate.Suite(f"unit|3|{report}|{rc}")
 
-    assert gate.check(suite, errors) == 3
+    assert gate.check(suite, errors) is None
     assert len(errors) == 1, errors
     assert "cannot read pytest exit code" in errors[0]
     assert "PermissionError" in errors[0]
@@ -106,7 +106,7 @@ def test_non_integer_exit_code_fails_the_suite(tmp_path):
     errors: list[str] = []
     suite = gate.Suite(f"unit|3|{report}|{rc}")
 
-    assert gate.check(suite, errors) == 3
+    assert gate.check(suite, errors) is None
     assert len(errors) == 1, errors
     assert "unreadable pytest exit code" in errors[0]
 
@@ -120,7 +120,7 @@ def test_recorded_non_zero_exit_code_fails_the_suite(tmp_path):
     suite = gate.Suite(f"unit|3|{report}|{rc}")
 
     # The report itself is valid, so only the exit status fails the suite.
-    assert gate.check(suite, errors) == 3
+    assert gate.check(suite, errors) is None
     assert errors == [f"::error::unit: pytest exited 7"]
 
 
@@ -144,4 +144,39 @@ def test_a_failing_suite_does_not_stop_the_next_one(tmp_path, capsys):
     captured = capsys.readouterr()
     assert status == 1
     assert "::error::first: pytest exited 1" in captured.out
+    # A suite that failed its exit-status check must not also print a
+    # success-style line for the count its report happens to contain.
+    assert "first: 3 passed" not in captured.out
     assert "second: 4 passed (minimum 4)" in captured.out
+
+
+def test_a_suite_without_a_usable_exit_status_prints_no_pass_line(tmp_path, capsys):
+    """A missing exit status fails the suite and never reports its count.
+
+    The report here is perfectly valid, so the old gate returned its passed
+    count and ``main()`` printed ``broken: 3 passed (minimum 3)`` beside the
+    error. The job still exited 1, but the summary line claimed a pass for a
+    suite whose recorded status was never readable.
+    """
+    broken = _write_report(tmp_path / "broken.xml")
+    healthy = _write_report(tmp_path / "healthy.xml", passed=2)
+    healthy_rc = tmp_path / "healthy.rc"
+    healthy_rc.write_text("0\n", encoding="utf-8")
+
+    status = gate.main(
+        [
+            "--suite",
+            f"broken|3|{broken}|{tmp_path / 'absent.rc'}",
+            "--suite",
+            f"healthy|2|{healthy}|{healthy_rc}",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert status == 1
+    assert "::error::broken: no recorded pytest exit code" in captured.out
+    assert "broken: 3 passed" not in captured.out
+    # The later suite is still evaluated, so one broken artifact does not hide
+    # the rest of the job.
+    assert "healthy: 2 passed (minimum 2)" in captured.out
+    assert "all suites passed the gate" not in captured.out

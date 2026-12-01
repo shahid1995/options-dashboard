@@ -707,30 +707,52 @@ def verify_installation(
             problems.append(f"{table} missing constraints {sorted(missing)}")
 
     # Functions: identity arguments from the catalog types, never text.
-    functions = {
-        r.proname: r
-        for r in conn.execute(
-            text(
-                "SELECT p.proname, "
-                " (SELECT array_agg(format_type(t, NULL)) FROM "
-                "    unnest(p.proargtypes::oid[]) WITH ORDINALITY AS u(t, ord)) AS argtypes, "
-                " pg_get_function_result(p.oid) AS result, "
-                " p.proowner::regrole::text AS owner, p.prosecdef, p.proconfig, "
-                " p.proacl::text AS acl "
-                "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
-                "WHERE n.nspname = :schema"
-            ),
-            {"schema": SCHEMA},
-        )
-    }
+    #
+    # Every routine is kept, grouped by name, rather than one row per name. A
+    # name can carry more than one overload, and a name-keyed single value would
+    # silently keep whichever row happened to be read last; verification would
+    # then validate one overload while an extra one of the same protected name
+    # stayed unexamined. The expected *signature* set is what has to match.
+    functions: dict[str, list] = {}
+    for routine in conn.execute(
+        text(
+            "SELECT p.proname, "
+            " pg_get_function_identity_arguments(p.oid) AS identity_args, "
+            " (SELECT array_agg(format_type(t, NULL)) FROM "
+            "    unnest(p.proargtypes::oid[]) WITH ORDINALITY AS u(t, ord)) AS argtypes, "
+            " pg_get_function_result(p.oid) AS result, "
+            " p.proowner::regrole::text AS owner, p.prosecdef, p.proconfig, "
+            " p.proacl::text AS acl "
+            "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+            "WHERE n.nspname = :schema"
+        ),
+        {"schema": SCHEMA},
+    ):
+        functions.setdefault(routine.proname, []).append(routine)
+
     for name, (expected_args, expected_result) in EXPECTED_FUNCTIONS.items():
-        row = functions.get(name)
-        if row is None:
+        rows = functions.get(name)
+        if not rows:
             problems.append(f"function {name} is missing")
             continue
-        actual_args = tuple(row.argtypes or ())
-        if actual_args != expected_args:
-            problems.append(f"{name} args {actual_args} != {expected_args}")
+        matching = [r for r in rows if tuple(r.argtypes or ()) == expected_args]
+        extra = [r for r in rows if tuple(r.argtypes or ()) != expected_args]
+        if matching and extra:
+            # The legitimate signature is present and something else of the
+            # same name sits beside it. Reported by its real argument list, so
+            # the unexpected routine is identifiable instead of merely
+            # counted; it never hides behind the valid overload.
+            problems.append(
+                f"{name} has unexpected overload(s) "
+                f"({', '.join(sorted(r.identity_args or '' for r in extra))})"
+            )
+        if not matching:
+            problems.append(
+                f"{name} args {sorted(tuple(r.argtypes or ()) for r in rows)} "
+                f"!= [{', '.join(expected_args)}]"
+            )
+            continue
+        row = matching[0]
         if row.owner != migrator_role:
             problems.append(f"{name} owner is {row.owner}, expected {migrator_role}")
         if not row.prosecdef:
@@ -2264,6 +2286,7 @@ def _close_barrier(engine: Engine, *, migrator_role: str, lock_timeout: str) -> 
 
             report: dict = {"mode": "close_barrier"}
             _exec_sql(conn, "SAVEPOINT close_probe")
+            held = False
             try:
                 probe = conn.execute(
                     text(
@@ -2279,12 +2302,35 @@ def _close_barrier(engine: Engine, *, migrator_role: str, lock_timeout: str) -> 
                 report["expires_at"] = str(probe.expires_at) if probe is not None else None
             except DBAPIError as exc:
                 if sqlstate_of(exc) != SQLSTATE_LOCK_NOT_AVAILABLE:
+                    # The transaction is aborted, so no further SQL is issued
+                    # here: the caller sees this error, not a failure to
+                    # roll back the probe on top of it.
                     raise LeaseError(sqlstate_of(exc), _sanitize(exc)) from None
+                held = True
                 report["lease_row_lock"] = "held"
                 report["owner_fingerprint"] = None
                 report["expires_at"] = None
-            finally:
+
+            # The probe is unpaired with the barrier update on purpose: what
+            # happens to this savepoint decides whether the lease-row lock the
+            # probe won survives until the barrier is actually closed.
+            if held:
+                # The owner still holds the lease row. Its subtransaction is
+                # aborted, so the savepoint must be rolled back before the
+                # barrier UPDATE can run - and rolling back is exactly what
+                # this mode tolerates: the barrier closes without waiting on a
+                # live owner, which keeps working for the rest of its window.
                 _exec_sql(conn, "ROLLBACK TO SAVEPOINT close_probe")
+            else:
+                # The probe won the lease-row lock. PostgreSQL releases locks
+                # acquired after a savepoint when rolling back to it, so a
+                # ``ROLLBACK TO`` here would hand the row back before the
+                # barrier UPDATE commits, letting a new worker acquire or
+                # enter inside the window this operation exists to close.
+                # Releasing the savepoint merges the subtransaction's lock into
+                # the enclosing one, which is held until this transaction ends
+                # with the barrier already closed.
+                _exec_sql(conn, "RELEASE SAVEPOINT close_probe")
 
             conn.execute(
                 text(
@@ -2296,7 +2342,18 @@ def _close_barrier(engine: Engine, *, migrator_role: str, lock_timeout: str) -> 
 
 
 def _quote_ident(identifier: str | None) -> str:
-    """Quote a role name for the bootstrap REVOKE set."""
+    """Quote a role name for the bootstrap REVOKE set.
+
+    An empty or missing runtime role is the documented optional configuration
+    (an unset runtime role is not constrained by the URL contract), so the
+    REVOKE targets ``PUBLIC`` instead of an absent role. That repeats the
+    ``PUBLIC`` revocation those statements already perform, which is
+    idempotent, and it cannot skip anything: an unset runtime role also means
+    there is no named serving identity to check, and ``app.db`` refuses to
+    build a PostgreSQL runtime engine without one
+    (``_create_runtime_engine``), so the unverified identity can never be the
+    one that serves application traffic.
+    """
     if not identifier:
         return "PUBLIC"
     return '"' + identifier.replace('"', '""') + '"'

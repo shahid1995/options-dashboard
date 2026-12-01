@@ -159,7 +159,6 @@ jobs:
               tests/test_alembic_env_resolution.py \
               tests/test_day5_alembic_authority.py \
               tests/test_leg_exposure.py \
-              tests/test_pytest_gate.py \
               --junitxml=issue145-regression.xml > issue145-regression.log 2>&1
           rc=$?
           echo "$rc" > issue145-regression.rc
@@ -183,21 +182,28 @@ jobs:
           # Each minimum is that suite's complete collected population, which
           # includes parametrized cases, measured with the same selection this
           # job runs:
-          #   integration 87 = python -m pytest --collect-only \
+          #   integration 89 = python -m pytest --collect-only \
           #       tests/test_issue145_application_integration.py
-          #   regression 271 = python -m pytest --collect-only \
+          #   regression 266 = python -m pytest --collect-only \
           #       tests/test_migration_serialization.py tests/test_db_migration.py \
           #       tests/test_migration_identity_separation.py \
           #       tests/test_alembic_migrations.py tests/test_alembic_single_head.py \
           #       tests/test_alembic_env_resolution.py \
-          #       tests/test_day5_alembic_authority.py tests/test_leg_exposure.py \
-          #       tests/test_pytest_gate.py
+          #       tests/test_day5_alembic_authority.py tests/test_leg_exposure.py
+          #
+          # ``tests/test_pytest_gate.py`` is deliberately NOT in this suite. It
+          # unit-tests ``scripts/pytest_gate.py`` and needs no database, so it
+          # lives in the database-less ``pg-support-unit`` job. Keeping it here
+          # made a change to the gate's own coverage compete with migration
+          # coverage for one floor, and made gate-mechanism coverage impossible
+          # to run without the shared PostgreSQL service.
+          #
           # Re-run the matching command and update the number together with the
           # test that added or removed coverage; never lower it to make a run
           # pass.
           python scripts/pytest_gate.py \
-            --suite "integration|87|issue145-application.xml|issue145-application.rc" \
-            --suite "regression|271|issue145-regression.xml|issue145-regression.rc"
+            --suite "integration|89|issue145-application.xml|issue145-application.rc" \
+            --suite "regression|266|issue145-regression.xml|issue145-regression.rc"
 
       - name: Drop leftover test databases and roles
         if: always()
@@ -276,8 +282,13 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+          # The same dependency declarations as the job above, so a lock or
+          # requirement change invalidates this cache too. The 3.13 lock is
+          # never installed here, but listing it keeps the key identical across
+          # jobs instead of silently drifting if this job's version changes.
           cache-dependency-path: |
             options-dashboard-project/backend/requirements.lock
+            options-dashboard-project/backend/requirements-py313.lock
             options-dashboard-project/backend/requirements.txt
             options-dashboard-project/backend/requirements-dev.txt
 
@@ -296,6 +307,7 @@ jobs:
           set +e
           python -m pytest -q \
               tests/test_issue145_pg_support.py \
+              tests/test_pytest_gate.py \
               --junitxml=issue145-support.xml > issue145-support.log 2>&1
           rc=$?
           echo "$rc" > issue145-support.rc
@@ -308,12 +320,17 @@ jobs:
           rc=$(cat issue145-support.rc 2>/dev/null || echo "missing")
           echo "===== issue145-support (exit $rc) ====="
           tail -n 60 issue145-support.log 2>/dev/null || echo "no log produced"
-          # 45 is the module's complete collected population
-          # (``pytest --collect-only tests/test_issue145_pg_support.py``). The
-          # gate fails closed on a missing/non-zero exit status, a failure or
-          # error, ANY skip, or fewer passing tests than this floor.
+          # 51 is this job's complete collected population, measured with the
+          # same selection:
+          #   python -m pytest --collect-only \
+          #       tests/test_issue145_pg_support.py tests/test_pytest_gate.py
+          # The gate fails closed on a missing/non-zero exit status, a failure
+          # or error, ANY skip, or fewer passing tests than this floor.
+          # ``tests/test_pytest_gate.py`` is here rather than in the
+          # PostgreSQL-backed regression suite because it exercises the gate
+          # script itself and has no database dependency.
           python scripts/pytest_gate.py \
-            --suite "support|45|issue145-support.xml|issue145-support.rc"
+            --suite "support|51|issue145-support.xml|issue145-support.rc"
 
       - name: Upload sanitized evidence
         if: always()
@@ -387,6 +404,13 @@ jobs:
           dpkg-deb -x "$deb" "$root"
           # postgres, initdb and pg_ctl all live in this one package; libpq5 is
           # the only runtime dependency a stock ubuntu-24.04 image may lack.
+          # Residual, documented non-determinism: libpq5 comes from the
+          # runner's floating apt index and cannot be pinned to a version the
+          # image is guaranteed to carry (a hard pin would fail every run once
+          # the index moves). It is a client library the server binaries load,
+          # not part of the 16.16 proof itself: the server is the pinned .deb
+          # above and the job asserts its exact ``postgres --version``, so a
+          # libpq5 change cannot silently substitute a different server.
           sudo apt-get install -y --no-install-recommends libpq5
           bindir="$root/usr/lib/postgresql/16/bin"
           for tool in postgres initdb pg_ctl; do
@@ -425,18 +449,26 @@ jobs:
           rc=$(cat issue145-restart.rc 2>/dev/null || echo "missing")
           echo "===== issue145-restart (exit $rc) ====="
           tail -n 60 issue145-restart.log 2>/dev/null || echo "no log produced"
-          # 41 is the module's complete collected population with
+          # 43 is the module's complete collected population with
           # ``ISSUE145_PG_BINDIR`` set, measured with the same selection this
           # job runs:
           #   python -m pytest --collect-only tests/test_issue145_pg_restart.py
-          # That includes the parametrized pidfd cleanup regressions
-          # (four of them) and the cleanup fault-injection tests, which do not
-          # need a server. The gate fails closed on a missing/non-zero exit
-          # status, a failure, an error, ANY skip, or fewer passing tests than
-          # this floor; a deleted or silently skipped restart test lowers the
-          # count below it.
+          # That includes the parametrized pidfd cleanup regressions and the
+          # cleanup fault-injection tests, which do not need a server. The gate
+          # fails closed on a missing/non-zero exit status, a failure, an
+          # error, ANY skip, or fewer passing tests than this floor; a deleted
+          # or silently skipped restart test lowers the count below it.
+          #
+          # Runtime requirement: this floor assumes the runner provides Linux
+          # pidfds (``os.pidfd_open`` and ``signal.pidfd_send_signal``) and a
+          # readable ``/proc``, which ``ubuntu-24.04`` does. Cleanup signals a
+          # postmaster only through a pidfd and fails closed without one, so a
+          # future runner image that dropped pidfd support would fail these
+          # tests rather than skip them - correctly, because the safe cleanup
+          # path could not be proven. Diagnose that as a runner-change, not as
+          # lost coverage.
           python scripts/pytest_gate.py \
-            --suite "restart|41|issue145-restart.xml|issue145-restart.rc"
+            --suite "restart|43|issue145-restart.xml|issue145-restart.rc"
 
       - name: Upload sanitized evidence
         if: always()

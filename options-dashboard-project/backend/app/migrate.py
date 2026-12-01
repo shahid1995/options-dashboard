@@ -142,12 +142,22 @@ def build_parser() -> argparse.ArgumentParser:
     bootstrap = sub.add_parser(
         "bootstrap-lease",
         help="install or verify the migration lease, close the barrier, or upgrade the protocol",
+        description=(
+            "Install or verify the migration lease. --close-barrier closes the "
+            "deployment barrier and leaves it closed; run bootstrap-lease again "
+            "(the default --verify mode) to reopen it, which is required before "
+            "'upgrade head' will run."
+        ),
     )
     mode = bootstrap.add_mutually_exclusive_group()
     mode.add_argument(
         "--close-barrier",
         action="store_true",
-        help="close the deployment barrier without waiting on a live owner",
+        help=(
+            "close the deployment barrier without waiting on a live owner; it "
+            "stays closed, so re-run bootstrap-lease (--verify) to reopen it "
+            "before 'upgrade head'"
+        ),
     )
     mode.add_argument(
         "--upgrade-protocol",

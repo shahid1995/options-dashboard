@@ -523,6 +523,11 @@ class _ScratchCluster:
         stopped or was proven never to have started. When cleanup fails closed
         it stays set, so a second attempt cannot mistake an unproven launch for
         a settled one and remove sockets a live postmaster may still use.
+
+        That protection covers an exception as well as a problem the cleanup
+        recorded itself: a failing pidfd close or any other error inside the
+        cleanup proves no more about a pending launch than an UNKNOWN probe
+        does, so the sockets are kept and the flag stays set for a retry.
         """
         problems: list[str] = []
         keep_sockets = False
@@ -574,6 +579,13 @@ class _ScratchCluster:
         finally:
             if settled:
                 self._launch_pending = False
+            elif self._launch_pending:
+                # An unsettled launch keeps its socket directory whatever
+                # interrupted the cleanup. An exception raised while stopping
+                # the postmaster (a failing pidfd close included) is not
+                # evidence that it stopped, and the sockets it may still be
+                # using must survive for the next attempt to settle.
+                keep_sockets = True
             if not keep_sockets:
                 shutil.rmtree(self.socket_dir, ignore_errors=True)
         if problems:
@@ -2251,6 +2263,143 @@ def test_pending_state_survives_an_unproven_cleanup(tmp_path, monkeypatch):
         )
     if _data_dirs(commands, "stop"):
         raise AssertionError("cleanup stopped a server it could not identify")
+
+
+def test_a_pidfd_close_failure_keeps_the_sockets_for_an_unproven_launch(
+    tmp_path, monkeypatch
+):
+    """A cleanup exception is not proof that a pending launch stopped.
+
+    ``_close_pidfd`` runs in a ``finally`` after the signal was attempted, so
+    its failure escapes ``stop()`` after a postmaster may already have been
+    signalled and while the launch is still unproven. The socket directory must
+    survive that exception, and a second attempt must not remove it either
+    while ownership is still unsettled. Once the process is really gone the
+    same cleanup settles the launch normally.
+    """
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    failure = subprocess.CalledProcessError(1, "pg_ctl")
+    commands = _install_fake_processes(monkeypatch, start_error=failure)
+    alive = {4321}
+    opened: list[int] = []
+    signalled: list[tuple[int, int]] = []
+    closed: list[int] = []
+
+    def _owned(_datadir):
+        return set(alive)
+
+    def _open(pid):
+        opened.append(pid)
+        return 900 + pid
+
+    def _signal(fd, sig):
+        signalled.append((fd, sig))
+
+    def _close(fd):
+        closed.append(fd)
+        raise OSError(9, "Bad file descriptor")
+
+    monkeypatch.setattr(sys.modules[__name__], "_owned_postmaster_pids", _owned)
+    monkeypatch.setattr(sys.modules[__name__], "_open_pidfd", _open)
+    monkeypatch.setattr(sys.modules[__name__], "_send_signal_via_pidfd", _signal)
+    monkeypatch.setattr(sys.modules[__name__], "_close_pidfd", _close)
+    _forbid_bare_pid_signal(monkeypatch)
+    monkeypatch.setattr(sys.modules[__name__], "_PENDING_LAUNCH_SECONDS", 0.05)
+
+    cluster = _ScratchCluster(tmp_path / "cluster")
+    cluster.socket_dir = sockets[0] if sockets else cluster.socket_dir
+    cluster.initdb()
+    with pytest.raises(subprocess.CalledProcessError):
+        cluster.start()
+    if cluster._launch_pending is not True:
+        raise AssertionError("a failed launch must be recorded as pending")
+
+    with pytest.raises(_ClusterCleanupError) as exc:
+        cluster.stop()
+
+    message = str(exc.value)
+    if "cleanup itself failed" not in message or "OSError" not in message:
+        raise AssertionError(f"the raised cleanup failure was not reported: {message}")
+    if opened != [4321]:
+        raise AssertionError(f"the pending postmaster was never pinned: {opened!r}")
+    if signalled != [(900 + 4321, signal.SIGTERM)]:
+        raise AssertionError(f"the pending postmaster was not signalled: {signalled!r}")
+    if closed != [900 + 4321]:
+        raise AssertionError(f"the pidfd close was not attempted: {closed!r}")
+    if cluster._launch_pending is not True:
+        raise AssertionError(
+            "a cleanup that raised cleared the pending launch, so a second "
+            "attempt would treat it as settled"
+        )
+    if not cluster.socket_dir.exists():
+        raise AssertionError(
+            "the socket directory was removed after the cleanup raised while "
+            "the launch was still unproven"
+        )
+
+    # A second attempt is still safe: ownership has not been proven over, so it
+    # must neither stop anything nor remove the sockets.
+    with pytest.raises(_ClusterCleanupError):
+        cluster.stop()
+    if not cluster.socket_dir.exists():
+        raise AssertionError(
+            "a repeated cleanup removed the sockets while the launch was unproven"
+        )
+    if cluster._launch_pending is not True:
+        raise AssertionError("a repeated cleanup cleared the pending launch")
+
+    # The process is now really gone, so the same cleanup settles the launch,
+    # clears the flag and may remove the socket directory.
+    alive.clear()
+    cluster.stop()
+    if cluster._launch_pending is not False:
+        raise AssertionError("a settled launch must clear the pending flag")
+    if cluster.socket_dir.exists():
+        raise AssertionError("a settled launch must remove the socket directory")
+    if _data_dirs(commands, "stop"):
+        raise AssertionError("cleanup stopped a server it could not identify")
+
+
+def test_a_cleanup_exception_keeps_the_sockets_and_the_original_error(
+    tmp_path, monkeypatch
+):
+    """The startup error stays primary while the sockets are kept."""
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    failure = subprocess.CalledProcessError(1, "pg_ctl")
+    _install_fake_processes(monkeypatch, start_error=failure)
+
+    def _owned(_datadir):
+        return {4321}
+
+    def _open(pid):
+        return 900 + pid
+
+    def _signal(_fd, _sig):
+        return None
+
+    def _close(_fd):
+        raise OSError(9, "Bad file descriptor")
+
+    monkeypatch.setattr(sys.modules[__name__], "_owned_postmaster_pids", _owned)
+    monkeypatch.setattr(sys.modules[__name__], "_open_pidfd", _open)
+    monkeypatch.setattr(sys.modules[__name__], "_send_signal_via_pidfd", _signal)
+    monkeypatch.setattr(sys.modules[__name__], "_close_pidfd", _close)
+    _forbid_bare_pid_signal(monkeypatch)
+    monkeypatch.setattr(sys.modules[__name__], "_PENDING_LAUNCH_SECONDS", 0.05)
+
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        with _running_cluster(tmp_path / "cluster"):
+            raise AssertionError("the body must not run after a failed start")
+
+    if exc.value is not failure:
+        raise AssertionError("the cleanup failure replaced the startup error")
+    notes = "\n".join(getattr(exc.value, "__notes__", []))
+    if "cleanup also failed" not in notes:
+        raise AssertionError(f"the cleanup failure was dropped: {notes!r}")
+    if len(sockets) != 1 or not sockets[0].exists():
+        raise AssertionError(
+            "the socket directory was removed although the launch was unproven"
+        )
 
 
 @pytest.mark.skipif(

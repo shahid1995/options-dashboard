@@ -1255,6 +1255,150 @@ def test_barrier_close_reports_live_owner_and_blocks_admission(pg):
         engine.dispose()
 
 
+def test_barrier_close_keeps_the_lease_row_lock_until_the_barrier_is_closed(pg):
+    """Closing the barrier must not hand the lease row back mid-window.
+
+    ``close_barrier`` exists to stop admission, and its probe takes the lease
+    row with ``FOR UPDATE NOWAIT``. PostgreSQL releases the locks acquired after
+    a savepoint when it rolls back to that savepoint
+    (https://www.postgresql.org/docs/16/sql-rollback-to.html), so rolling back
+    to the probe's savepoint after a *successful* probe would free the row
+    before the barrier UPDATE commits, and a worker could acquire or enter in
+    that window. The success path therefore releases the savepoint instead.
+
+    The barrier transaction is paused right after that statement. A second
+    connection must still be unable to take the lease row there; with the old
+    unconditional ``ROLLBACK TO SAVEPOINT`` this probe succeeded.
+    """
+    import threading
+
+    _bootstrap(pg)
+    db_module._run_alembic_migrations()
+
+    reached = threading.Event()
+    resume = threading.Event()
+    original_exec_sql = lease_mod._exec_sql
+    paused_on: list[str] = []
+
+    def _pausing_exec_sql(conn, statement, *args, **kwargs):
+        result = original_exec_sql(conn, statement, *args, **kwargs)
+        normalized = " ".join(statement.split()).upper()
+        if normalized in (
+            "RELEASE SAVEPOINT CLOSE_PROBE",
+            "ROLLBACK TO SAVEPOINT CLOSE_PROBE",
+        ):
+            paused_on.append(normalized)
+            reached.set()
+            if not resume.wait(timeout=60):
+                raise AssertionError("the test never resumed the barrier close")
+        return result
+
+    monkeypatch_target = lease_mod
+    saved = monkeypatch_target._exec_sql
+    monkeypatch_target._exec_sql = _pausing_exec_sql
+
+    engine = _engine(pg)
+    outcome: dict = {}
+
+    def _close_barrier():
+        try:
+            outcome["report"] = bootstrap_lease(engine, mode="close_barrier")
+        except BaseException as exc:  # noqa: BLE001 - reported to the test
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=_close_barrier, daemon=True)
+    try:
+        worker.start()
+        if not reached.wait(timeout=60):
+            raise AssertionError("the barrier close never reached its probe")
+        # The barrier transaction is open and the probe already won the row. A
+        # newcomer taking the row here is the defect: it is exactly what
+        # ``lease_acquire_v1`` needs before it can admit a worker.
+        with psycopg.connect(pg.migrator_url, autocommit=True) as intruder:
+            with pytest.raises(psycopg.errors.LockNotAvailable):
+                intruder.execute(
+                    "SELECT 1 FROM migration_internal.migration_lease "
+                    "WHERE lease_name = 'migration-lease' FOR UPDATE NOWAIT"
+                )
+    finally:
+        resume.set()
+        worker.join(timeout=60)
+        monkeypatch_target._exec_sql = saved
+
+    try:
+        if worker.is_alive():
+            raise AssertionError("the barrier close never finished")
+        if "error" in outcome:
+            raise AssertionError(f"close_barrier failed: {outcome['error']!r}")
+        report = outcome.get("report") or {}
+        if report.get("lease_row_lock") != "free":
+            raise AssertionError(f"the probe did not win the row: {report!r}")
+        if paused_on != ["RELEASE SAVEPOINT CLOSE_PROBE"]:
+            raise AssertionError(
+                "the successful probe released its savepoint by rolling back, "
+                f"which would free the lease row: {paused_on!r}"
+            )
+        info = read_protocol_info(engine)
+        if info.barrier_state != "closed":
+            raise AssertionError(f"the barrier did not close: {info!r}")
+    finally:
+        engine.dispose()
+
+
+def test_verification_refuses_an_extra_overload_of_a_protected_function(pg):
+    """An extra overload cannot hide behind the legitimate signature.
+
+    The extra ``lease_enter_v1(text, integer)`` is owned by the migrator and has
+    its ``PUBLIC`` execute privilege revoked, so the ACL verifier accepts it:
+    the refusal has to come from the function-signature check. With the earlier
+    name-keyed mapping one of the two rows silently replaced the other, and
+    verification could validate the real function while ignoring this one.
+    """
+    _bootstrap(pg)
+
+    def _verify():
+        engine = _engine(pg)
+        try:
+            return bootstrap_lease(engine, mode="verify")
+        finally:
+            engine.dispose()
+
+    if _verify().get("installed") != "verified":
+        raise AssertionError("the legitimate installation did not verify")
+
+    with psycopg.connect(pg.migrator_url, autocommit=True) as conn:
+        conn.execute(
+            "CREATE FUNCTION migration_internal.lease_enter_v1(text, integer) "
+            "RETURNS boolean LANGUAGE sql AS 'SELECT false'"
+        )
+        conn.execute(
+            "REVOKE ALL ON FUNCTION "
+            "migration_internal.lease_enter_v1(text, integer) FROM PUBLIC"
+        )
+
+    with pytest.raises(LeaseError) as exc:
+        _verify()
+    message = str(exc.value)
+    if "unexpected overload" not in message:
+        raise AssertionError(
+            f"an extra overload of a protected function was accepted: {message}"
+        )
+    if "text, integer" not in message:
+        raise AssertionError(
+            f"the refusal did not name the unexpected signature: {message}"
+        )
+
+    with psycopg.connect(pg.migrator_url, autocommit=True) as conn:
+        conn.execute(
+            "DROP FUNCTION migration_internal.lease_enter_v1(text, integer)"
+        )
+    if _verify().get("installed") != "verified":
+        raise AssertionError(
+            "the original installation stopped verifying once the overload was "
+            "removed"
+        )
+
+
 def test_verify_refuses_version_mismatch_without_repair(pg):
     _bootstrap(pg)
     before = _info(pg)
