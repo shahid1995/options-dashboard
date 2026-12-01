@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -61,6 +62,38 @@ def test_postgres_url_normalization():
     assert normalize_database_url(explicit) == explicit
     sqlite = "sqlite:////tmp/test.db"
     assert normalize_database_url(sqlite) == sqlite
+
+
+def test_migration_lock_bootstrap_uses_postgres_text_column(postgres_engine, monkeypatch):
+    from app import _migration_lock as migration_lock
+
+    # A unique identifier avoids colliding with the application's real lock table.
+    table_name = f"_migration_lock_test_{uuid.uuid4().hex}"
+    monkeypatch.setattr(migration_lock, "LOCK_TABLE", table_name)
+    connection = migration_lock._connect(str(postgres_engine.url))
+
+    try:
+        migration_lock._ensure_lock_table(connection)
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT data_type FROM information_schema.columns "
+                "WHERE table_schema = current_schema() "
+                "AND table_name = %s AND column_name = %s",
+                (table_name, "locked_by"),
+            )
+            assert cursor.fetchone() == ("text",)
+
+            cursor.execute(f"SELECT _id FROM {table_name}")
+            assert cursor.fetchone() == (True,)
+    finally:
+        try:
+            connection.rollback()
+            with connection.cursor() as cursor:
+                cursor.execute(f"DROP TABLE IF EXISTS {table_name}")
+            connection.commit()
+        finally:
+            connection.close()
 
 
 def test_full_alembic_schema_exists_on_postgres(postgres_engine):
