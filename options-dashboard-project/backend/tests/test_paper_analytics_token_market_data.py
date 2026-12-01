@@ -315,6 +315,28 @@ def test_missing_credential_fails_closed(client, db_session, upstox_calls):
     assert upstox_calls["status_token"] == []
 
 
+def test_market_status_badge_works_without_a_broker_credential(
+    client, db_session, upstox_calls
+):
+    """The informational badge must not 403 a platform-only session.
+
+    Regression guard: the badge used to resolve through the session token and
+    ``get_market_status`` fell back to the local calendar. It needs no broker
+    credential — only paper EXECUTION fails closed (see
+    ``test_missing_credential_fails_closed``).
+    """
+    session_id, _uid = seed_user(
+        db_session, session_token=f"email:{uuid4()}:platformonly"
+    )
+
+    resp = client.get("/paper/market-status", headers=headers(session_id))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["open"] is True
+    # No credential was invented for the badge; the calendar fallback applies.
+    assert upstox_calls["status_token"] == [None]
+
+
 def test_other_users_analytics_token_is_never_used(client, db_session, upstox_calls):
     """Tenant isolation: user A's request never resolves user B's token."""
     session_a, user_a = create_test_identity(db_session, SESSION_TOKEN)

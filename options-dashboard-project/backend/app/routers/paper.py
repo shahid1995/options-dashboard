@@ -95,9 +95,9 @@ def _market_data_not_connected() -> HTTPException:
     return exc
 
 
-def require_market_data_credential(
+def optional_market_data_credential(
     db: Session, user: AuthenticatedUser
-) -> MarketDataCredential:
+) -> MarketDataCredential | None:
     """Resolve the user-scoped READ-ONLY Upstox market-data credential.
 
     Priority (identity still comes from the platform session):
@@ -111,9 +111,9 @@ def require_market_data_credential(
          preserves broker-login behaviour when no Analytics Token exists).
       3. The legacy session-scoped broker token (pre-architecture sessions).
 
-    Raises 403 when the caller has a platform session but no market-data
-    credential at all — the request fails closed instead of calling Upstox
-    without credentials.
+    Returns ``None`` when the caller has a platform session but no
+    market-data credential at all. Callers that need broker data must use
+    :func:`require_market_data_credential` and fail closed.
 
     The returned token is server-side only; it is never logged, returned by
     an endpoint, or attached to an error. It is used exclusively for the
@@ -132,8 +132,17 @@ def require_market_data_credential(
             connection_id=None,
             broker=BROKER_ID_UPSTOX.value,
         )
+    return None
 
-    raise _market_data_not_connected()
+
+def require_market_data_credential(
+    db: Session, user: AuthenticatedUser
+) -> MarketDataCredential:
+    """Fail closed when no market-data credential is available (403)."""
+    credential = optional_market_data_credential(db, user)
+    if credential is None:
+        raise _market_data_not_connected()
+    return credential
 
 
 def require_paper_market_data(
@@ -215,10 +224,16 @@ async def market_status(
     INDEX_DERIVATIVES — the product's NIFTY index-options segment), so a
     cash-segment closing auction can never be mistaken for index-options
     trading. The badge is informational; the execution gate re-resolves the
-    same segment at the exact moment of execution.
+    same segment at the exact moment of execution. It therefore does not
+    require a broker credential: when no market-data credential exists (a
+    platform-only session) the badge resolves from the local calendar, the
+    same fallback ``get_market_status`` applies when Upstox is unreachable.
     """
-    _, market_data = require_paper_market_data(db, user)
-    status = await get_market_status(market_data.token, segment=segment)
+    require_session(user)
+    market_data = optional_market_data_credential(db, user)
+    status = await get_market_status(
+        market_data.token if market_data else None, segment=segment
+    )
     return MarketStatusOut(
         status=status.status,
         source=status.source,
