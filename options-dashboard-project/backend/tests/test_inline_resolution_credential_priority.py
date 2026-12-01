@@ -23,15 +23,9 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pytest
-from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from app.brokers.domain.errors import BrokerError, BrokerErrorCode
-from app.db import Base, get_db
 from app.identity import store_analytics_token
-from app.main import app
 from app.models import (
     BulkExitRecord,
     Leg,
@@ -41,7 +35,6 @@ from app.models import (
     StrategyExecution,
     Trade,
 )
-from app.services import token_store
 from app.services.market_data_authorization import (
     ANALYTICS_SOURCE,
     LEGACY_SESSION_SOURCE,
@@ -56,39 +49,13 @@ from tests.test_paper_analytics_token_market_data import (  # noqa: F401
     QUOTES,
     SESSION_TOKEN,
     chain_payload,
+    client,
+    db_session,
     make_connection,
     seed_user,
 )
 
 OTHER_SESSION_TOKEN = "session-token-secret-FFFF"
-
-
-@pytest.fixture()
-def db_session():
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    Base.metadata.create_all(engine)
-    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
-    session = factory()
-    try:
-        yield session
-    finally:
-        session.close()
-        Base.metadata.drop_all(engine)
-
-
-@pytest.fixture()
-def client(db_session):
-    def override_get_db():
-        yield db_session
-
-    app.dependency_overrides[get_db] = override_get_db
-    try:
-        yield TestClient(app)
-    finally:
-        app.dependency_overrides.clear()
-        token_store.clear_token()
 
 
 @pytest.fixture()
