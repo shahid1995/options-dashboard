@@ -526,9 +526,15 @@ def test_positions_valuation_uses_analytics_token(client, db_session, upstox_cal
     session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
     assert execute(client, session_id).status_code == 200
 
+    # Capture ONLY the option-chain traffic caused by the valuation request.
+    upstox_calls["chain_token"].clear()
+    upstox_calls["quote_token"].clear()
     resp = client.get("/paper/positions/valuation", headers=headers(session_id))
 
     assert resp.status_code == 200, resp.text
+    assert upstox_calls["chain_token"], "valuation never requested the option chain"
+    assert set(upstox_calls["chain_token"]) == {ANALYTICS_TOKEN}
+    assert SESSION_TOKEN not in upstox_calls["chain_token"]
     assert SESSION_TOKEN not in upstox_calls["quote_token"]
 
 
