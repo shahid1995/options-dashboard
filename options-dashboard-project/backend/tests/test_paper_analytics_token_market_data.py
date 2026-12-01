@@ -24,7 +24,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.brokers.domain.errors import BrokerError, BrokerErrorCode
-from app.crypto import encrypt
+from app.crypto import decrypt, encrypt
 from app.db import Base, get_db
 from app.identity import BrokerAuthorization, BrokerConnection, store_analytics_token
 from app.main import app
@@ -240,16 +240,49 @@ def test_analytics_token_is_used_for_paper_market_data(client, db_session, upsto
 
 
 def test_analytics_token_takes_priority_over_oauth(client, db_session, upstox_calls):
-    """Both credentials exist: the Analytics Token wins; no silent switch."""
-    session_id, user_id = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
-    make_connection(db_session, user_id, oauth_token=OAUTH_BROKER_TOKEN, is_default=False)
+    """Both credentials exist on ONE default connection: the Analytics Token wins.
+
+    The OAuth fallback resolver only looks at the user's default connected
+    connection, so the competing OAuth authorization MUST live on that same
+    row. With both credentials valid and resolvable on the default
+    connection, reversing the credential-selection order would make
+    ``require_market_data_credential`` return the OAuth source/token and this
+    test would fail.
+    """
+    session_id, user_id = create_test_identity(db_session, SESSION_TOKEN)
+    # One connection carrying BOTH credentials — the saved Analytics Token
+    # (written through the real save path) and an active OAuth authorization.
+    conn = make_connection(
+        db_session, user_id, oauth_token=OAUTH_BROKER_TOKEN, is_default=True
+    )
+    store_analytics_token(db_session, user_id, "UPSTOX", ANALYTICS_TOKEN)
     db_session.commit()
+
+    # Both credentials are present, valid and on the same default connection:
+    # the fixture is what makes the priority assertion meaningful.
+    connections = db_session.query(BrokerConnection).all()
+    assert len(connections) == 1
+    assert connections[0].id == conn.id
+    assert connections[0].is_default is True
+    assert connections[0].status == "connected"
+    assert connections[0].data_status == "active"
+    assert connections[0].broker_analytics_token_encrypted
+    oauth_auth = (
+        db_session.query(BrokerAuthorization)
+        .filter(BrokerAuthorization.connection_id == conn.id)
+        .one()
+    )
+    assert oauth_auth.status == "active"
+    assert decrypt(oauth_auth.access_token_encrypted) == OAUTH_BROKER_TOKEN
+    assert decrypt(connections[0].broker_analytics_token_encrypted) == ANALYTICS_TOKEN
 
     credential = paper_router.require_market_data_credential(
         db_session, AuthenticatedUser(user_id=user_id, access_token=SESSION_TOKEN)
     )
     assert credential.source == ANALYTICS_SOURCE
     assert credential.token == ANALYTICS_TOKEN
+    assert credential.connection_id == conn.id
+    assert credential.token != OAUTH_BROKER_TOKEN
 
     resp = execute(client, session_id)
     assert resp.status_code == 200, resp.text
@@ -313,6 +346,52 @@ def test_missing_credential_fails_closed(client, db_session, upstox_calls):
     assert "Analytics Token" in resp.json()["detail"]
     assert upstox_calls["chain_token"] == []
     assert upstox_calls["status_token"] == []
+
+
+@pytest.mark.parametrize(
+    "session_token",
+    [
+        f"account:{uuid4()}:issued-account-session",
+        f"email:{uuid4()}:issued-email-session",
+        f"google:{uuid4()}:issued-google-session",
+    ],
+)
+def test_platform_session_identifiers_are_never_sent_to_upstox(
+    client, db_session, upstox_calls, session_token
+):
+    """A session identifier minted by this platform is not a broker credential.
+
+    The legacy fallback is a negative check ("does not look like a platform
+    session"), so every format ``account_security``/SSO actually mint must be
+    recognised — including the ``account:`` form — or it would be handed to
+    Upstox as if it were a legacy broker token.
+    """
+    session_id, _uid = seed_user(db_session, session_token=session_token)
+
+    resp = execute(client, session_id)
+
+    assert resp.status_code == 403, resp.text
+    assert "Analytics Token" in resp.json()["detail"]
+    assert upstox_calls["chain_token"] == []
+    assert upstox_calls["status_token"] == []
+    assert session_token not in resp.text
+
+
+def test_unknown_opaque_token_still_keeps_legacy_compatibility(db_session):
+    """Documented limitation: an unrecognised opaque value is trusted as legacy.
+
+    No positive broker-token discriminator exists in the data model (Upstox
+    tokens are opaque and no BrokerToken row is matchable from the value), so
+    the negative check is retained to avoid breaking pre-architecture users.
+    """
+    _session_id, user_id = create_test_identity(db_session, SESSION_TOKEN)
+    db_session.commit()
+
+    credential = paper_router.require_market_data_credential(
+        db_session, AuthenticatedUser(user_id=user_id, access_token=SESSION_TOKEN)
+    )
+    assert credential.source == LEGACY_SESSION_SOURCE
+    assert credential.token == SESSION_TOKEN
 
 
 def test_market_status_badge_works_without_a_broker_credential(

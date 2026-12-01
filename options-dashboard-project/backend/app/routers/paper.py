@@ -126,6 +126,15 @@ def optional_market_data_credential(
 
     session_token = user.access_token
     if session_token and not is_platform_session_token(session_token):
+        # KNOWN LIMITATION (legacy compatibility): this is a NEGATIVE check.
+        # The data model has no positive marker for a pre-architecture legacy
+        # broker token (no ``BrokerToken`` row can be matched from the token
+        # value at this layer, and Upstox OAuth tokens are opaque base64 with
+        # no documented shape), so an opaque non-platform value keeps being
+        # accepted to avoid breaking existing sessions. The recognised
+        # platform prefixes in ``app.services.platform_session`` are the only
+        # discriminator; keep that list authoritative for every session
+        # format the app issues (``email:``, ``google:``, ``account:``).
         return MarketDataCredential(
             token=session_token,
             source=LEGACY_SESSION_SOURCE,
@@ -174,15 +183,24 @@ def _market_data_error(
     return PaperExecutionError("EXECUTION_FAILED", f"{context}: {exc.message}")
 
 
-async def require_market_open(access_token: str) -> None:
+async def require_market_open(
+    access_token: str, *, surface_auth_rejection: bool = False
+) -> None:
     """Centralized market-hours execution gate.
 
     Every paper order — manual BUY/SELL, strategy-generated, or automated —
     must pass through here before anything is executed, and the check runs at
     the exact moment of execution. A closed or unverifiable market rejects the
     order; an unknown status is never treated as open.
+
+    ``surface_auth_rejection`` forwards to :func:`get_market_status` so a
+    caller that pinned an explicit Analytics Token can report a rejected
+    token instead of a calendar-derived "market closed". The gate stays
+    fail-closed either way.
     """
-    status = await get_market_status(access_token)
+    status = await get_market_status(
+        access_token, surface_auth_rejection=surface_auth_rejection
+    )
     if status.status == "open":
         return
     detail = MARKET_UNKNOWN_MSG if status.status == "unknown" else MARKET_CLOSED_MSG
@@ -885,7 +903,7 @@ async def submit_exit_intent(
 
     # Identity from the platform session; the Analytics Token is used for
     # READ-ONLY market data only and is never handed to the execution router.
-    user_id, oauth_token = require_session(user)
+    user_id, _session_token = require_session(user)
     market_data = require_market_data_credential(db, user)
     await require_market_open(market_data.token)
 
@@ -985,9 +1003,13 @@ async def submit_exit_intent(
 
     intent.targets = priced_targets
 
-    # 5. Execute through the ExecutionRouter
+    # 5. Execute through the ExecutionRouter. Every target already carries a
+    # resolved ``price_override`` (step 3), and the PAPER execution path never
+    # reads the router's broker/session token, so no credential is forwarded:
+    # not the platform session identifier, not the OAuth token, and not the
+    # Analytics Token.
     router = ExecutionRouter(db=db)
-    result = await router.execute_intent(intent, access_token=oauth_token)
+    result = await router.execute_intent(intent, access_token=None)
 
     # 6. Build response
     target_outs = []

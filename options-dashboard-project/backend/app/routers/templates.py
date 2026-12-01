@@ -23,6 +23,7 @@ from app.routers.paper import (
     require_paper_market_data,
     require_session,
 )
+from app.services.market_data_authorization import ANALYTICS_SOURCE
 from app.schemas import (
     ExecutionOut,
     ResolutionLegOut,
@@ -754,7 +755,24 @@ async def execute_template(
     from app.services.paper_execution import PaperExecutionError, execute_strategy
 
     user_id, credential = require_paper_market_data(db, user)
-    await require_market_open(credential.token)
+    try:
+        await require_market_open(
+            credential.token,
+            # A saved Analytics Token is an explicitly pinned credential: if
+            # Upstox rejects it (401/403), report MARKET_DATA_UNAUTHORIZED
+            # instead of letting the local-calendar fallback disguise the
+            # rejection as a "market closed" response. OAuth and legacy
+            # credentials keep the historical fallback, so the badge and the
+            # ordinary paper gates are unchanged, and the gate stays
+            # fail-closed because the exception becomes a 502.
+            surface_auth_rejection=credential.source == ANALYTICS_SOURCE,
+        )
+    except BrokerError as exc:
+        raise _paper_error(
+            _market_data_error(
+                exc, "Could not verify market status", credential.source
+            )
+        ) from exc
 
     template = _get_user_template(db, user_id, template_id)
     legs = _template_to_legs(template)

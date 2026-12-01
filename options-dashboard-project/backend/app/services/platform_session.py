@@ -16,7 +16,15 @@ This module provides a single authoritative check used by:
 # Prefixes used by auth.py for platform-only session tokens.
 # Broker access tokens (from Upstox OAuth) are opaque strings that
 # never start with these prefixes.
-PLATFORM_TOKEN_PREFIXES = ("email:", "google:")
+#
+# ``account:`` is issued by ``account_security.issue_account_session`` (the
+# password-reset/account-session flow). It is a platform session identifier
+# stored in the same in-memory token store as the ``email:``/``google:``
+# sessions, so it MUST be recognised here: every caller of this check uses it
+# as a negative guard ("send this value to the broker only if it is NOT a
+# platform session"), and an unrecognised platform prefix would be shipped to
+# the broker as if it were a legacy OAuth token.
+PLATFORM_TOKEN_PREFIXES = ("email:", "google:", "account:")
 
 
 def is_platform_session_token(token: str | None) -> bool:
@@ -25,9 +33,10 @@ def is_platform_session_token(token: str | None) -> bool:
     Platform session tokens are created by:
     - POST /auth/login-email  →  "email:<user_id>:<random>"
     - POST /auth/google        →  "google:<user_id>:<random>"
+    - account_security.issue_account_session →  "account:<user_id>:<random>"
 
     Broker tokens from Upstox OAuth are base64-encoded strings that
-    never start with ``email:`` or ``google:``.
+    never start with ``email:``, ``google:`` or ``account:``.
     """
     if not isinstance(token, str):
         return False

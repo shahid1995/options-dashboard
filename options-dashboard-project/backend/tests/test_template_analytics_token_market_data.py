@@ -11,6 +11,7 @@ All Upstox traffic is mocked — no live broker credentials, no real orders.
 
 from __future__ import annotations
 
+import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -25,7 +26,10 @@ from app.db import Base, get_db
 from app.identity import store_analytics_token
 from app.main import app
 from app.models import PaperOrder, Position, StrategyExecution
+from app.services import market_status as market_status_service
 from app.services import token_store
+from app.services.market_data_authorization import ANALYTICS_SOURCE
+from app.routers.paper import MARKET_CLOSED_MSG
 from tests.test_helpers import create_test_identity
 
 # Reuse the seeded values and mock helpers from the paper Analytics Token suite.
@@ -117,6 +121,24 @@ def upstox_calls():
         "app.routers.paper.get_market_status", new=AsyncMock(side_effect=fake_status)
     ):
         yield calls
+
+
+@pytest.fixture()
+def closed_calendar():
+    """Force the local NSE calendar fallback to report the market CLOSED."""
+    closed = market_status_service.MarketStatus(
+        status="closed",
+        source="calendar",
+        trade_date="2026-08-15",
+        checked_at="2026-08-15T10:00:00+05:30",
+        message="Local NSE calendar: outside the continuous session window.",
+        segment="INDEX_DERIVATIVES",
+        session_state="CLOSED",
+    )
+    with patch.object(
+        market_status_service, "calendar_status", return_value=closed
+    ):
+        yield closed
 
 
 def headers(session_id: str) -> dict:
@@ -382,6 +404,47 @@ def test_rejected_analytics_token_in_template_resolve_is_actionable(
     }
 
 
+def test_degraded_template_resolution_logs_structured_context(
+    client, db_session, caplog
+):
+    """A swallowed broker failure still leaves a credential-free diagnostic."""
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    template_id = _create_template(client, session_id)
+    failure = BrokerError(
+        BrokerErrorCode.NETWORK_ERROR,
+        f"Upstox unreachable while reading {ANALYTICS_TOKEN}",
+        status_code=502,
+    )
+    caplog.set_level(logging.WARNING)
+
+    with patch(
+        "app.services.upstox.get_option_contracts", new=AsyncMock(side_effect=failure)
+    ), patch(
+        "app.services.upstox.get_option_chain", new=AsyncMock(side_effect=failure)
+    ):
+        resp = client.post(
+            f"/paper/templates/{template_id}/resolve", headers=headers(session_id)
+        )
+
+    # Best-effort behaviour is unchanged: a degraded resolution, not a 5xx.
+    assert resp.status_code == 200, resp.text
+    records = [
+        r
+        for r in caplog.records
+        if getattr(r, "event", None) == "template_resolution.market_data_fetch_failed"
+    ]
+    assert records, caplog.text
+    operations = {record.operation for record in records}
+    assert operations == {"get_option_contracts", "get_option_chain"}
+    for record in records:
+        assert record.credential_source == ANALYTICS_SOURCE
+        assert record.error_code == BrokerErrorCode.NETWORK_ERROR.value
+        assert getattr(record, "symbol", None) == "NIFTY"
+    # Never log the token material itself.
+    assert ANALYTICS_TOKEN not in caplog.text
+    assert SESSION_TOKEN not in caplog.text
+
+
 def test_rejected_analytics_token_in_template_preview_is_actionable(
     client, db_session, upstox_calls
 ):
@@ -494,3 +557,95 @@ def test_exit_intent_market_data_uses_analytics_token(client, db_session, upstox
     assert set(upstox_calls["status_token"]) == {ANALYTICS_TOKEN}
     assert set(upstox_calls["chain_token"]) == {ANALYTICS_TOKEN}
     assert SESSION_TOKEN not in upstox_calls["chain_token"]
+
+    # Every target already carries a resolved price_override and the PAPER
+    # execution path never reads the router's broker token, so NO credential
+    # may be forwarded to the execution router (regression: the platform
+    # session token used to be passed as ``access_token`` here).
+    assert mock_router.execute_intent.await_count == 1
+    router_kwargs = mock_router.execute_intent.call_args.kwargs
+    assert router_kwargs["access_token"] is None
+    forwarded = str(router_kwargs)
+    assert SESSION_TOKEN not in forwarded
+    assert ANALYTICS_TOKEN not in forwarded
+    assert OAUTH_BROKER_TOKEN not in forwarded
+
+
+# ---- Analytics Token rejection vs. market-status fallback -------------------
+
+
+def _market_status_market_exception(exc: BrokerError):
+    """Patch the market-status adapter so Upstox raises *exc*."""
+    adapter = MagicMock()
+    adapter.get_market_status = AsyncMock(side_effect=exc)
+    return patch.object(market_status_service.gateway, "create", return_value=adapter)
+
+
+def test_rejected_analytics_token_surfaces_even_when_calendar_says_closed(
+    client, db_session, closed_calendar
+):
+    """A 401 from market status must not be disguised as "market closed"."""
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    template_id = _create_template(client, session_id)
+    before = _db_counts(db_session)
+    rejection = BrokerError(
+        BrokerErrorCode.TOKEN_EXPIRED,
+        "Upstox session expired or unauthorized.",
+        status_code=401,
+    )
+
+    with _market_status_market_exception(rejection):
+        resp = _execute_template(client, session_id, template_id, "tpl-mstatus-401")
+
+    assert resp.status_code == 502, resp.text
+    detail = resp.json()["detail"]
+    assert detail.startswith("MARKET_DATA_UNAUTHORIZED:"), detail
+    assert "Analytics Token" in detail
+    assert MARKET_CLOSED_MSG not in detail
+    assert ANALYTICS_TOKEN not in resp.text
+    # Fail-closed: nothing was executed.
+    assert _db_counts(db_session) == before
+
+
+def test_non_auth_market_status_failure_still_falls_back_to_calendar(
+    client, db_session, closed_calendar
+):
+    """A genuine upstream failure keeps the local-calendar fallback."""
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    template_id = _create_template(client, session_id)
+    before = _db_counts(db_session)
+    failure = BrokerError(
+        BrokerErrorCode.NETWORK_ERROR,
+        "Could not reach Upstox: Read timed out.",
+        status_code=502,
+    )
+
+    with _market_status_market_exception(failure):
+        resp = _execute_template(client, session_id, template_id, "tpl-mstatus-timeout")
+
+    # The calendar (closed) decided the gate: the fallback still works and the
+    # gate stays fail-closed — no auth diagnostic was invented.
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == MARKET_CLOSED_MSG
+    assert _db_counts(db_session) == before
+
+
+def test_market_status_badge_still_falls_back_after_auth_rejection(
+    client, db_session, closed_calendar
+):
+    """The informational badge keeps its platform-session compatibility."""
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    rejection = BrokerError(
+        BrokerErrorCode.TOKEN_EXPIRED,
+        "Upstox session expired or unauthorized.",
+        status_code=401,
+    )
+
+    with _market_status_market_exception(rejection):
+        resp = client.get("/paper/market-status", headers=headers(session_id))
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["open"] is False
+    assert body["source"] == "calendar"
+    assert ANALYTICS_TOKEN not in resp.text

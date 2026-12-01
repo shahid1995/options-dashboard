@@ -11,6 +11,7 @@ preview/resolve operation. Execution is a separate step via /paper/executions.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
@@ -31,6 +32,8 @@ from app.services.strategy_resolver import (
     sorted_strikes,
     spot_price,
 )
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +77,36 @@ def _rejected_analytics_token(
 def _source_kwarg(credential_source: str | None) -> dict[str, str]:
     """Forward credential provenance only when the caller supplied one."""
     return {"credential_source": credential_source} if credential_source else {}
+
+
+def _log_best_effort_failure(
+    operation: str,
+    exc: BaseException,
+    credential_source: str | None,
+    **context: Any,
+) -> None:
+    """Structured, credential-free diagnostic for a swallowed broker failure.
+
+    The historical best-effort contract returns ``None`` / ``[]`` so a
+    transient upstream failure still renders a partial resolution, but the
+    failure itself must stay observable. Only the canonical error code, the
+    operation and the credential provenance are recorded — never the access
+    token, an Authorization header, a decrypted credential or a URL that
+    could carry one.
+    """
+    error_code = exc.code.value if isinstance(exc, BrokerError) else type(exc).__name__
+    logger.warning(
+        "Template market-data fetch failed; returning a degraded result",
+        extra={
+            "event": "template_resolution.market_data_fetch_failed",
+            "operation": operation,
+            "credential_source": credential_source or "unknown",
+            "error_code": error_code,
+            "upstream_status": getattr(exc, "status_code", None),
+            "best_effort": True,
+            **context,
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -158,8 +191,22 @@ async def fetch_chain_for_expiry(
     except BrokerError as exc:
         if _rejected_analytics_token(exc, credential_source):
             raise MarketDataUnauthorizedError(exc.message) from exc
+        _log_best_effort_failure(
+            "get_option_chain",
+            exc,
+            credential_source,
+            symbol=symbol,
+            expiry=expiry_date,
+        )
         return None
-    except Exception:
+    except Exception as exc:
+        _log_best_effort_failure(
+            "get_option_chain",
+            exc,
+            credential_source,
+            symbol=symbol,
+            expiry=expiry_date,
+        )
         return None
 
 
@@ -186,8 +233,14 @@ async def fetch_available_expiries(
     except BrokerError as exc:
         if _rejected_analytics_token(exc, credential_source):
             raise MarketDataUnauthorizedError(exc.message) from exc
+        _log_best_effort_failure(
+            "get_option_contracts", exc, credential_source, symbol=symbol
+        )
         return []
-    except Exception:
+    except Exception as exc:
+        _log_best_effort_failure(
+            "get_option_contracts", exc, credential_source, symbol=symbol
+        )
         return []
 
 
