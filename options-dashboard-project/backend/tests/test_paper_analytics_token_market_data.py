@@ -1,0 +1,535 @@
+"""Paper trading must use the saved Upstox Analytics Token for market data.
+
+Regression coverage for the credential-selection defect where paper trading
+handed the daily OAuth session token to the Upstox adapter, so a user with a
+valid saved Analytics Token still got
+``Could not load market data for NIFTY: Upstox session expired or unauthorized.``
+
+All Upstox traffic is mocked — no live broker credentials, no real orders.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.brokers.domain.errors import BrokerError, BrokerErrorCode
+from app.crypto import encrypt
+from app.db import Base, get_db
+from app.identity import BrokerAuthorization, BrokerConnection, store_analytics_token
+from app.main import app
+from app.routers import paper as paper_router
+from app.routers.deps import AuthenticatedUser
+from app.services import token_store
+from app.services.market_data_authorization import (
+    ANALYTICS_SOURCE,
+    LEGACY_SESSION_SOURCE,
+    OAUTH_SOURCE,
+)
+from tests.test_helpers import create_test_identity
+
+# Day 34: paper entries go through the genuine Day-28→Day-33 chain so no
+# candidate is fabricated here (same sanctioned seeding as test_paper_execution).
+from tests.day34_seeding import day34_gated_seeding  # noqa: F401  (autouse fixture)
+
+EXPIRY = "2026-08-27"
+LOT = 65
+ANALYTICS_TOKEN = "analytics-token-secret-AAAA"
+OAUTH_BROKER_TOKEN = "oauth-broker-token-secret-BBBB"
+SESSION_TOKEN = "session-token-secret-CCCC"
+
+QUOTES = {EXPIRY: {24350: {"call": 125.25, "put": 90.0}}}
+
+
+def chain_payload(expiry: str, quotes: dict) -> dict:
+    data = []
+    for strike, sides in quotes.items():
+        item = {"strike_price": strike, "underlying_spot_price": 24000.0}
+        item["call_options"] = {"market_data": {"ltp": sides["call"]}, "option_greeks": {}}
+        item["put_options"] = {"market_data": {"ltp": sides["put"]}, "option_greeks": {}}
+        data.append(item)
+    return {"data": data}
+
+
+def market_status_obj(status_value: str = "open") -> SimpleNamespace:
+    return SimpleNamespace(
+        status=status_value,
+        source="test",
+        trade_date="2026-08-14",
+        checked_at="2026-08-14T10:00:00+05:30",
+        message=f"test market status: {status_value}",
+        error=None,
+        segment="INDEX_DERIVATIVES",
+        session_state="OPEN",
+        timezone="Asia/Kolkata",
+        trading_allowed=status_value == "open",
+    )
+
+
+@pytest.fixture()
+def db_session():
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    Base.metadata.create_all(engine)
+    TestSession = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    session = TestSession()
+    try:
+        yield session
+    finally:
+        session.close()
+        Base.metadata.drop_all(engine)
+
+
+@pytest.fixture()
+def client(db_session):
+    def override_get_db():
+        yield db_session
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        yield TestClient(app)
+    finally:
+        app.dependency_overrides.clear()
+        token_store.clear_token()
+
+
+@pytest.fixture()
+def upstox_calls():
+    """Capture the credential Upstox actually received, per endpoint."""
+    calls = {"chain_token": [], "status_token": [], "quote_token": []}
+
+    async def fake_chain(token, instrument_key, expiry):
+        calls["chain_token"].append(token)
+        return chain_payload(expiry, QUOTES.get(expiry, {}))
+
+    async def fake_status(token, *args, **kwargs):
+        calls["status_token"].append(token)
+        return market_status_obj("open")
+
+    async def fake_quotes(token, instrument_keys, *args, **kwargs):
+        calls["quote_token"].append(token)
+        return {"data": {}}
+
+    with patch(
+        "app.services.upstox.get_option_chain", new=AsyncMock(side_effect=fake_chain)
+    ), patch(
+        "app.routers.paper.get_market_status", new=AsyncMock(side_effect=fake_status)
+    ), patch(
+        "app.services.upstox.get_market_quotes", new=AsyncMock(side_effect=fake_quotes)
+    ):
+        yield calls
+
+
+# ---- seeding helpers --------------------------------------------------------
+
+
+def make_connection(
+    db,
+    user_id: str,
+    *,
+    analytics_token: str | None = None,
+    oauth_token: str | None = None,
+    status: str = "connected",
+    data_status: str | None = None,
+    is_default: bool = True,
+) -> BrokerConnection:
+    now = datetime.now(timezone.utc)
+    conn = BrokerConnection(
+        id=str(uuid4()),
+        user_id=user_id,
+        broker="UPSTOX",
+        broker_account_id=f"acct-{uuid4().hex[:8]}",
+        status=status,
+        is_default=is_default,
+        connected_at=now,
+        data_status=data_status or ("active" if analytics_token else "inactive"),
+        data_source="analytics_token" if analytics_token else None,
+        broker_analytics_token_encrypted=(
+            encrypt(analytics_token) if analytics_token else None
+        ),
+    )
+    db.add(conn)
+    db.flush()
+    if oauth_token:
+        db.add(
+            BrokerAuthorization(
+                id=str(uuid4()),
+                connection_id=conn.id,
+                access_token_encrypted=encrypt(oauth_token),
+                access_token_expires_at=now + timedelta(days=1),
+                status="active",
+                method="oauth_callback",
+                issued_at=now,
+            )
+        )
+        db.flush()
+    return conn
+
+
+def seed_user(db, *, session_token: str = SESSION_TOKEN, analytics_token: str | None = None):
+    """Create a user+session; optionally attach a saved Analytics Token."""
+    session_id, user_id = create_test_identity(db, session_token)
+    if analytics_token is not None:
+        make_connection(db, user_id)
+        store_analytics_token(db, user_id, "UPSTOX", analytics_token)
+        db.flush()
+    db.commit()
+    return session_id, user_id
+
+
+def headers(session_id: str) -> dict:
+    return {"X-Session-Id": session_id}
+
+
+def exec_payload(client_order_id: str = "exec-at-1", **overrides) -> dict:
+    payload = {
+        "client_order_id": client_order_id,
+        "symbol": "NIFTY",
+        "strategy_tag": "Long Call",
+        "starting_capital": 500000,
+        "legs": [
+            {
+                "symbol": "NIFTY",
+                "expiration_date": EXPIRY,
+                "strike_price": 24350,
+                "option_type": "call",
+                "action": "buy",
+                "quantity": 1,
+                "lot_size": LOT,
+            }
+        ],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def execute(client, session_id, payload=None):
+    return client.post(
+        "/paper/executions", headers=headers(session_id), json=payload or exec_payload()
+    )
+
+
+# ---- credential resolution --------------------------------------------------
+
+
+def test_analytics_token_is_used_for_paper_market_data(client, db_session, upstox_calls):
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+
+    resp = execute(client, session_id)
+
+    assert resp.status_code == 200, resp.text
+    assert upstox_calls["chain_token"], "option chain was never requested"
+    assert set(upstox_calls["chain_token"]) == {ANALYTICS_TOKEN}
+    assert SESSION_TOKEN not in upstox_calls["chain_token"]
+    assert SESSION_TOKEN not in upstox_calls["status_token"]
+
+
+def test_analytics_token_takes_priority_over_oauth(client, db_session, upstox_calls):
+    """Both credentials exist: the Analytics Token wins; no silent switch."""
+    session_id, user_id = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    make_connection(db_session, user_id, oauth_token=OAUTH_BROKER_TOKEN, is_default=False)
+    db_session.commit()
+
+    credential = paper_router.require_market_data_credential(
+        db_session, AuthenticatedUser(user_id=user_id, access_token=SESSION_TOKEN)
+    )
+    assert credential.source == ANALYTICS_SOURCE
+    assert credential.token == ANALYTICS_TOKEN
+
+    resp = execute(client, session_id)
+    assert resp.status_code == 200, resp.text
+    assert set(upstox_calls["chain_token"]) == {ANALYTICS_TOKEN}
+    assert OAUTH_BROKER_TOKEN not in upstox_calls["chain_token"]
+
+
+def test_oauth_broker_authorization_is_the_fallback(db_session):
+    """No Analytics Token → canonical OAuth broker authorization is used."""
+    _session_id, user_id = create_test_identity(db_session, SESSION_TOKEN)
+    make_connection(db_session, user_id, oauth_token=OAUTH_BROKER_TOKEN)
+    db_session.commit()
+
+    credential = paper_router.require_market_data_credential(
+        db_session, AuthenticatedUser(user_id=user_id, access_token=SESSION_TOKEN)
+    )
+    assert credential.source == OAUTH_SOURCE
+    assert credential.token == OAUTH_BROKER_TOKEN
+
+
+def test_legacy_session_token_is_the_last_resort(db_session):
+    """Pre-architecture sessions with no connection rows keep working."""
+    _session_id, user_id = create_test_identity(db_session, SESSION_TOKEN)
+    db_session.commit()
+
+    credential = paper_router.require_market_data_credential(
+        db_session, AuthenticatedUser(user_id=user_id, access_token=SESSION_TOKEN)
+    )
+    assert credential.source == LEGACY_SESSION_SOURCE
+    assert credential.token == SESSION_TOKEN
+
+
+def test_expired_data_authorization_is_not_used(db_session):
+    """A non-authorized Analytics Token is not a usable credential."""
+    _session_id, user_id = create_test_identity(db_session, SESSION_TOKEN)
+    make_connection(
+        db_session,
+        user_id,
+        analytics_token=ANALYTICS_TOKEN,
+        status="disconnected",
+        data_status="expired",
+    )
+    db_session.commit()
+
+    credential = paper_router.require_market_data_credential(
+        db_session, AuthenticatedUser(user_id=user_id, access_token=SESSION_TOKEN)
+    )
+    assert credential.source == LEGACY_SESSION_SOURCE
+    assert credential.token == SESSION_TOKEN
+
+
+def test_missing_credential_fails_closed(client, db_session, upstox_calls):
+    """A platform-only session has no broker credential: fail closed, no call."""
+    session_id, _uid = seed_user(
+        db_session, session_token=f"email:{uuid4()}:platformonly"
+    )
+
+    resp = execute(client, session_id)
+
+    assert resp.status_code == 403
+    assert "Analytics Token" in resp.json()["detail"]
+    assert upstox_calls["chain_token"] == []
+    assert upstox_calls["status_token"] == []
+
+
+def test_other_users_analytics_token_is_never_used(client, db_session, upstox_calls):
+    """Tenant isolation: user A's request never resolves user B's token."""
+    session_a, user_a = create_test_identity(db_session, SESSION_TOKEN)
+    _session_b, user_b = create_test_identity(db_session, "session-token-secret-DDDD")
+    make_connection(db_session, user_b)
+    store_analytics_token(db_session, user_b, "UPSTOX", ANALYTICS_TOKEN)
+    db_session.commit()
+
+    credential_a = paper_router.require_market_data_credential(
+        db_session, AuthenticatedUser(user_id=user_a, access_token=SESSION_TOKEN)
+    )
+    assert credential_a.source == LEGACY_SESSION_SOURCE
+    assert credential_a.token == SESSION_TOKEN
+
+    credential_b = paper_router.require_market_data_credential(
+        db_session,
+        AuthenticatedUser(user_id=user_b, access_token="session-token-secret-DDDD"),
+    )
+    assert credential_b.source == ANALYTICS_SOURCE
+    assert credential_b.token == ANALYTICS_TOKEN
+
+    resp = execute(client, session_a)
+    assert resp.status_code == 200, resp.text
+    assert ANALYTICS_TOKEN not in upstox_calls["chain_token"]
+    assert set(upstox_calls["chain_token"]) == {SESSION_TOKEN}
+
+
+# ---- failure diagnostics and secret hygiene ---------------------------------
+
+
+def test_rejected_analytics_token_returns_actionable_diagnostic(client, db_session):
+    """A rejected Analytics Token is reported, not silently swapped out."""
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    attempted: list[str] = []
+
+    async def reject(token, instrument_key, expiry):
+        attempted.append(token)
+        raise BrokerError(
+            BrokerErrorCode.TOKEN_EXPIRED,
+            "Upstox session expired or unauthorized.",
+            status_code=401,
+        )
+
+    with patch(
+        "app.services.upstox.get_option_chain", new=AsyncMock(side_effect=reject)
+    ), patch(
+        "app.routers.paper.get_market_status",
+        new=AsyncMock(return_value=market_status_obj("open")),
+    ):
+        resp = execute(client, session_id)
+
+    assert resp.status_code == 502
+    detail = resp.json()["detail"]
+    assert detail.startswith("MARKET_DATA_UNAUTHORIZED:")
+    assert "Analytics Token" in detail
+    # No silent credential switch: one attempt, with the saved token only.
+    assert attempted == [ANALYTICS_TOKEN]
+    assert ANALYTICS_TOKEN not in resp.text
+    assert SESSION_TOKEN not in resp.text
+
+
+def test_no_token_material_in_http_error(client, db_session, caplog):
+    """Responses and logs never carry credential material."""
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+
+    async def reject(token, instrument_key, expiry):
+        raise BrokerError(BrokerErrorCode.TOKEN_EXPIRED, "upstream rejected token")
+
+    with patch(
+        "app.services.upstox.get_option_chain", new=AsyncMock(side_effect=reject)
+    ), patch(
+        "app.routers.paper.get_market_status",
+        new=AsyncMock(return_value=market_status_obj("open")),
+    ):
+        resp = execute(client, session_id)
+
+    text = f"{resp.text}\n{caplog.text}"
+    assert ANALYTICS_TOKEN not in text
+    assert SESSION_TOKEN not in text
+
+
+def test_broker_error_text_does_not_embed_credentials(db_session):
+    err = paper_router._market_data_error(
+        BrokerError(
+            BrokerErrorCode.TOKEN_EXPIRED, "Upstox session expired or unauthorized."
+        ),
+        "Could not load market data for NIFTY",
+        ANALYTICS_SOURCE,
+    )
+    assert err.code == "MARKET_DATA_UNAUTHORIZED"
+    assert ANALYTICS_TOKEN not in err.message
+    assert SESSION_TOKEN not in err.message
+
+
+# ---- market gate and credential use per workflow ----------------------------
+
+
+def test_market_status_endpoint_uses_analytics_token(
+    client, db_session, upstox_calls
+):
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+
+    resp = client.get("/paper/market-status", headers=headers(session_id))
+
+    assert resp.status_code == 200, resp.text
+    assert upstox_calls["status_token"] == [ANALYTICS_TOKEN]
+
+
+def test_market_open_gate_still_blocks_execution(client, db_session):
+    """The market-hours gate is unchanged by the credential fix."""
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    chain = AsyncMock()
+
+    with patch("app.services.upstox.get_option_chain", new=chain), patch(
+        "app.routers.paper.get_market_status",
+        new=AsyncMock(return_value=market_status_obj("closed")),
+    ):
+        resp = execute(client, session_id)
+
+    assert resp.status_code == 409
+    assert "Market is closed" in resp.json()["detail"]
+    assert chain.await_count == 0
+
+
+def test_new_paper_execution_succeeds_with_analytics_token(
+    client, db_session, upstox_calls
+):
+    from app.models import PaperOrder, Position
+
+    session_id, user_id = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+
+    resp = execute(client, session_id)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "FILLED"
+    positions = db_session.query(Position).filter(Position.user_id == user_id).all()
+    assert len(positions) == 1
+    assert positions[0].net_quantity == 1  # lots
+    assert positions[0].lot_size == LOT
+    assert positions[0].average_entry_price == 125.25
+    assert db_session.query(PaperOrder).count() == 1
+    assert set(upstox_calls["chain_token"]) == {ANALYTICS_TOKEN}
+
+
+def test_single_position_exit_uses_analytics_token(client, db_session, upstox_calls):
+    from app.models import Position
+
+    session_id, user_id = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    assert execute(client, session_id).status_code == 200
+    position = (
+        db_session.query(Position).filter(Position.user_id == user_id).one()
+    )
+    upstox_calls["chain_token"].clear()
+
+    resp = client.post(
+        f"/paper/positions/{position.id}/exit",
+        headers=headers(session_id),
+        json={"client_order_id": "exit-at-1", "quantity": 1},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert set(upstox_calls["chain_token"]) == {ANALYTICS_TOKEN}
+    assert SESSION_TOKEN not in upstox_calls["chain_token"]
+
+
+def test_bulk_exit_uses_analytics_token(client, db_session, upstox_calls):
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    assert execute(client, session_id).status_code == 200
+    assert execute(client, session_id, exec_payload("exec-at-2")).status_code == 200
+    upstox_calls["chain_token"].clear()
+
+    resp = client.post(
+        "/paper/positions/exit-all",
+        headers=headers(session_id),
+        json={"client_order_id": "bulk-at-1"},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["failed_count"] == 0
+    assert set(upstox_calls["chain_token"]) == {ANALYTICS_TOKEN}
+
+
+def test_positions_valuation_uses_analytics_token(client, db_session, upstox_calls):
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    assert execute(client, session_id).status_code == 200
+
+    resp = client.get("/paper/positions/valuation", headers=headers(session_id))
+
+    assert resp.status_code == 200, resp.text
+    assert SESSION_TOKEN not in upstox_calls["quote_token"]
+
+
+def test_paper_flow_never_calls_broker_order_placement(
+    client, db_session, upstox_calls
+):
+    """Paper execution is simulated: no real order endpoint may be reached."""
+    from app.brokers.adapters.upstox.adapter import UpstoxAdapter
+
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+
+    with patch.object(
+        UpstoxAdapter, "place_order", side_effect=AssertionError("real order placed")
+    ) as place_order, patch.object(
+        UpstoxAdapter,
+        "place_orders",
+        side_effect=AssertionError("real orders placed"),
+    ) as place_orders:
+        exec_resp = execute(client, session_id)
+        exit_resp = client.post(
+            "/paper/positions/exit-all",
+            headers=headers(session_id),
+            json={"client_order_id": "bulk-at-2"},
+        )
+
+    assert exec_resp.status_code == 200, exec_resp.text
+    assert exit_resp.status_code == 200, exit_resp.text
+    assert place_order.call_count == 0
+    assert place_orders.call_count == 0
+    assert set(upstox_calls["chain_token"]) == {ANALYTICS_TOKEN}
