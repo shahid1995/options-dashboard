@@ -56,6 +56,13 @@ EXPECTED_PROTOCOL_VERSION = 1
 SUPPORTED_PROTOCOL_MIN = 1
 SUPPORTED_PROTOCOL_MAX = 1
 #: Versions from which this binary may perform ``--upgrade-protocol``.
+#:
+#: Deliberately empty: version 1 is the only protocol this release installs
+#: and the only one it understands, so there is no transition to authorize
+#: yet. An empty tuple makes ``--upgrade-protocol`` refuse every source
+#: (SQLSTATE 45006) rather than invent an authorization path for a future
+#: protocol. A release that introduces version 2 adds its predecessor here in
+#: the same change that teaches this binary to speak it.
 AUTHORIZED_UPGRADE_SOURCES: tuple[int, ...] = ()
 
 #: SQLSTATEs (ADR §6.7).

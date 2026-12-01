@@ -153,7 +153,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--upgrade-protocol",
         type=int,
         metavar="N",
-        help="perform the one authorized protocol transition to N",
+        help=(
+            "perform the one authorized protocol transition to N; refused "
+            "unless this release declares the installed version an authorized "
+            "source, and no release declares one yet"
+        ),
     )
     mode.add_argument(
         "--verify",

@@ -24,6 +24,11 @@ name: Issue #145 - ADR-017/018 application integration (PostgreSQL 16.16)
 # keep running the same proof instead of silently losing the gate. Pushes to the
 # implementation branches and to ``main`` run the same job, so the proof also
 # survives the merge itself.
+#
+# ``issue-145-fix`` and ``test/issue145-application-pg16`` are transient: they
+# only exist while Issue #145 is in review. Delete both entries (push branch
+# list) in the change that deletes those branches, so the filter does not rot
+# into dead configuration. ``main`` and the feature base must stay.
 on:
   push:
     branches:
@@ -174,9 +179,25 @@ jobs:
           # report, a failed/errored/skipped test, or fewer passes than the
           # declared minimum. The JUnit XML is the only count source; the text
           # logs above are diagnostics and cannot override it.
+          #
+          # Each minimum is that suite's complete collected population, which
+          # includes parametrized cases, measured with the same selection this
+          # job runs:
+          #   integration 87 = python -m pytest --collect-only \
+          #       tests/test_issue145_application_integration.py
+          #   regression 271 = python -m pytest --collect-only \
+          #       tests/test_migration_serialization.py tests/test_db_migration.py \
+          #       tests/test_migration_identity_separation.py \
+          #       tests/test_alembic_migrations.py tests/test_alembic_single_head.py \
+          #       tests/test_alembic_env_resolution.py \
+          #       tests/test_day5_alembic_authority.py tests/test_leg_exposure.py \
+          #       tests/test_pytest_gate.py
+          # Re-run the matching command and update the number together with the
+          # test that added or removed coverage; never lower it to make a run
+          # pass.
           python scripts/pytest_gate.py \
-            --suite "integration|80|issue145-application.xml|issue145-application.rc" \
-            --suite "regression|186|issue145-regression.xml|issue145-regression.rc"
+            --suite "integration|87|issue145-application.xml|issue145-application.rc" \
+            --suite "regression|271|issue145-regression.xml|issue145-regression.rc"
 
       - name: Drop leftover test databases and roles
         if: always()
@@ -404,14 +425,18 @@ jobs:
           rc=$(cat issue145-restart.rc 2>/dev/null || echo "missing")
           echo "===== issue145-restart (exit $rc) ====="
           tail -n 60 issue145-restart.log 2>/dev/null || echo "no log produced"
-          # 26 is the module's complete collected population with
-          # ``ISSUE145_PG_BINDIR`` set (``pytest --collect-only`` on the
-          # supported PostgreSQL 16.16 job), including the three cleanup
-          # regressions for a timed-out launch. The gate fails closed on a
-          # missing/non-zero exit status, a failure, an error, ANY skip, or
-          # fewer passing tests than this floor.
+          # 41 is the module's complete collected population with
+          # ``ISSUE145_PG_BINDIR`` set, measured with the same selection this
+          # job runs:
+          #   python -m pytest --collect-only tests/test_issue145_pg_restart.py
+          # That includes the parametrized pidfd cleanup regressions
+          # (four of them) and the cleanup fault-injection tests, which do not
+          # need a server. The gate fails closed on a missing/non-zero exit
+          # status, a failure, an error, ANY skip, or fewer passing tests than
+          # this floor; a deleted or silently skipped restart test lowers the
+          # count below it.
           python scripts/pytest_gate.py \
-            --suite "restart|26|issue145-restart.xml|issue145-restart.rc"
+            --suite "restart|41|issue145-restart.xml|issue145-restart.rc"
 
       - name: Upload sanitized evidence
         if: always()

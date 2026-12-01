@@ -150,6 +150,16 @@ _PENDING_LAUNCH_SECONDS = 10.0
 _PENDING_LAUNCH_POLL_SECONDS = 0.05
 
 
+#: The process table this module reads. A module-level seam so the cleanup
+#: regressions can drive the real discovery code against a controlled tree
+#: instead of only replacing the discovery function itself.
+PROC_ROOT = pathlib.Path("/proc")
+
+
+class _PidfdUnavailable(RuntimeError):
+    """The mechanism needed to signal a process without a PID-reuse race."""
+
+
 def _owned_postmaster_pids(datadir: pathlib.Path) -> set[int] | None:
     """The pids of postmasters started with exactly this data directory.
 
@@ -161,25 +171,36 @@ def _owned_postmaster_pids(datadir: pathlib.Path) -> set[int] | None:
     shared CI service container is never included (and their backends, whose
     command line is ``postgres: ...``, never match ``postgres`` itself).
 
-    Returns ``None`` where that question cannot be answered (no ``/proc``), so
-    "unknown" is never read as "no postmaster".
+    Returns ``None`` where that question cannot be answered, so "unknown" is
+    never read as "no postmaster". Unknown covers a missing or unreadable
+    ``/proc``, a table with no process entries at all, and any process entry
+    that cannot be read (an access failure says nothing about the rest of the
+    table). A process that disappears mid-enumeration is not unknown: a
+    process that no longer exists cannot be this fixture's postmaster.
     """
-    proc = pathlib.Path("/proc")
-    if not proc.is_dir():
-        return None
-    wanted = os.path.realpath(datadir)
+    proc = PROC_ROOT
     try:
+        if not proc.is_dir():
+            return None
         entries = list(proc.iterdir())
     except OSError:
         return None
+    wanted = os.path.realpath(datadir)
     found: set[int] = set()
+    process_entries = 0
     for entry in entries:
         if not entry.name.isdigit():
             continue
+        process_entries += 1
         try:
             raw = (entry / "cmdline").read_bytes()
-        except OSError:
+        except FileNotFoundError:
+            # The process exited while the table was being read.
             continue
+        except OSError:
+            # Permission denied, or any other access failure: the answer is
+            # unknown, never an empty set.
+            return None
         argv = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
         if not argv or pathlib.Path(argv[0]).name != "postgres":
             continue
@@ -187,7 +208,47 @@ def _owned_postmaster_pids(datadir: pathlib.Path) -> set[int] | None:
             if argument == "-D" and os.path.realpath(argv[index + 1]) == wanted:
                 found.add(int(entry.name))
                 break
+    if process_entries == 0:
+        # No process table was actually read, so nothing was proven.
+        return None
     return found
+
+
+def _open_pidfd(pid: int) -> int:
+    """Pin *pid* so a recycled number can never be signalled instead.
+
+    A pidfd refers to the process that existed when it was opened, not to the
+    number it was given, so the signal that follows cannot reach a different
+    process even if this one exits and its pid is reused.
+
+    Raises :class:`ProcessLookupError` when the process is already gone and
+    :class:`_PidfdUnavailable` when the platform cannot provide the safe
+    mechanism, which makes the caller fail closed instead of falling back to
+    ``os.kill`` on a bare pid.
+    """
+    opener = getattr(os, "pidfd_open", None)
+    if opener is None or getattr(signal, "pidfd_send_signal", None) is None:
+        raise _PidfdUnavailable(
+            "this platform has no pidfd support (os.pidfd_open and "
+            "signal.pidfd_send_signal are required)"
+        )
+    try:
+        return opener(pid)
+    except ProcessLookupError:
+        raise
+    except OSError as exc:
+        raise _PidfdUnavailable(
+            f"pidfd_open({pid}) is unavailable: {type(exc).__name__}: {exc}"
+        ) from exc
+
+
+def _send_signal_via_pidfd(fd: int, sig: int) -> None:
+    """``SIGTERM`` the process the pidfd refers to, never a bare pid."""
+    signal.pidfd_send_signal(fd, sig)
+
+
+def _close_pidfd(fd: int) -> None:
+    os.close(fd)
 
 
 class _ScratchCluster:
@@ -331,15 +392,19 @@ class _ScratchCluster:
         pids: set[int] | None = None
         while True:
             state = self._status()
-            if state is not _ClusterState.STOPPED:
+            if state in (_ClusterState.RUNNING, _ClusterState.UNINITIALIZED):
                 return state
+            # A launch that cannot be classified from ``pg_ctl status`` 
+            # (STOPPED because no pid file exists yet, or UNKNOWN because the
+            # probe failed) is classified from process ownership instead: the
+            # exact ``-D`` argument ties a postmaster to this fixture.
             pids = _owned_postmaster_pids(self.data)
             if pids is not None and not pids:
                 return _ClusterState.STOPPED
             if time.monotonic() >= deadline:
                 break
             time.sleep(_PENDING_LAUNCH_POLL_SECONDS)
-        if not pids:
+        if pids is None:
             # No pid file and no way to look for the process itself.
             return _ClusterState.UNKNOWN
         if self._stop_owned_postmasters(pids):
@@ -349,27 +414,52 @@ class _ScratchCluster:
     def _stop_owned_postmasters(self, pids: set[int]) -> bool:
         """Stop postmasters whose ``-D`` is this fixture's own directory.
 
-        Only pids that :func:`_owned_postmaster_pids` tied to this data
-        directory are signalled, and that ownership is re-read immediately
-        before each signal so a recycled pid is never hit. ``SIGTERM`` is what
-        ``pg_ctl stop -m fast`` sends. Returns whether every one of them exited
-        within the bounded window, which is also when the socket resources stop
-        being used.
+        Fail closed. A pid is signalled only when all of the following hold:
+
+        1. a pidfd can be opened for it, which pins *that* process, so a pid
+           reused after the process exits can never be signalled instead;
+        2. the process the pidfd refers to is still discovered with exactly
+           this fixture's ``-D`` argument (re-read after the pidfd was opened);
+        3. ``SIGTERM`` can be delivered through the pidfd.
+
+        Where any of those cannot be established — no pidfd support, an
+        unreadable ``/proc``, a process whose ownership no longer matches —
+        nothing is signalled and ``False`` is returned, so the caller reports
+        cleanup failure and keeps the socket directory. ``SIGTERM`` is the
+        signal ``pg_ctl stop -m fast`` sends; nothing here uses ``SIGKILL`` or
+        a process-name lookup.
         """
         for pid in sorted(pids):
-            current = _owned_postmaster_pids(self.data)
-            if current is not None and pid not in current:
+            try:
+                fd = _open_pidfd(pid)
+            except _PidfdUnavailable:
+                return False
+            except ProcessLookupError:
+                # The process already exited: never signal it.
                 continue
             try:
-                os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                continue
-            except OSError:
-                return False
+                current = _owned_postmaster_pids(self.data)
+                if current is None:
+                    # Ownership cannot be re-established: do not signal.
+                    return False
+                if pid not in current:
+                    # It exited (or was never this fixture's): nothing to send.
+                    continue
+                try:
+                    _send_signal_via_pidfd(fd, signal.SIGTERM)
+                except ProcessLookupError:
+                    # It exited between the check and the signal.
+                    continue
+                except OSError:
+                    return False
+            finally:
+                _close_pidfd(fd)
         deadline = time.monotonic() + _PENDING_LAUNCH_SECONDS
         while True:
             remaining = _owned_postmaster_pids(self.data)
-            if remaining is not None and not remaining:
+            if remaining is None:
+                return False
+            if not remaining:
                 return True
             if time.monotonic() >= deadline:
                 return False
@@ -421,35 +511,47 @@ class _ScratchCluster:
         socket directory is removed only after the shutdown attempt and its
         verification, and always, including on failure — except when a launch
         that could not be ruled out may still own it.
+
+        A pending launch is protected whatever the first probe answers. One
+        "not running" answer is not proof after a launch whose waiter went
+        away (the postmaster may not have written ``postmaster.pid`` yet), and
+        neither is an UNKNOWN probe. ``pg_ctl stop`` reaches a server only
+        through that pid file, so a launch that cannot be classified is
+        resolved through exact process ownership instead.
+
+        The pending flag is cleared only when the cluster is conclusively
+        stopped or was proven never to have started. When cleanup fails closed
+        it stays set, so a second attempt cannot mistake an unproven launch for
+        a settled one and remove sockets a live postmaster may still use.
         """
         problems: list[str] = []
         keep_sockets = False
+        settled = False
         try:
             state = self._status()
             reported = None
-            unproven_launch = False
-            if state is _ClusterState.STOPPED and self._launch_pending:
-                # One "not running" answer is not proof after a launch whose
-                # waiter went away: the postmaster may not have written its pid
-                # file yet.
+            if self._launch_pending:
                 state = self._settle_pending_launch()
-                unproven_launch = state is _ClusterState.UNKNOWN
-            if unproven_launch:
-                # ``pg_ctl stop`` finds a server through ``postmaster.pid``, so
-                # it cannot address this case, and its "not running" answer
-                # would be the same non-proof again. The launch is reported as
-                # unproven and the socket directory is left in place rather
-                # than removed while a postmaster may still be using it.
-                keep_sockets = True
-                problems.append(
-                    f"the scratch cluster at {self.data} could not be confirmed "
-                    "stopped: a launch that timed out may still be starting a "
-                    "postmaster that has not written its pid file"
-                )
-            elif state in (_ClusterState.RUNNING, _ClusterState.UNKNOWN):
+                if state is _ClusterState.UNKNOWN:
+                    # ``pg_ctl stop`` finds a server through
+                    # ``postmaster.pid``, so it cannot address this case, and
+                    # its "not running" answer would be the same non-proof
+                    # again. The launch is reported as unproven and the socket
+                    # directory is kept rather than removed while a postmaster
+                    # may still be using it.
+                    keep_sockets = True
+                    problems.append(
+                        f"the scratch cluster at {self.data} could not be "
+                        "confirmed stopped: a launch may still be starting a "
+                        "postmaster that cannot be tied to this fixture"
+                    )
+            if not problems and state in (
+                _ClusterState.RUNNING,
+                _ClusterState.UNKNOWN,
+            ):
                 reported = self._shutdown()
                 state = self._status()
-            if not unproven_launch and state not in (
+            if not problems and state not in (
                 _ClusterState.STOPPED,
                 _ClusterState.UNINITIALIZED,
             ):
@@ -460,13 +562,18 @@ class _ScratchCluster:
                     f"the scratch cluster at {self.data} could not be confirmed "
                     f"stopped: {detail}"
                 )
+            settled = not problems and state in (
+                _ClusterState.STOPPED,
+                _ClusterState.UNINITIALIZED,
+            )
         except Exception as exc:  # keep the caller's exception authoritative
             problems.append(
                 "the scratch cluster cleanup itself failed: "
                 f"{type(exc).__name__}: {exc}"
             )
         finally:
-            self._launch_pending = False
+            if settled:
+                self._launch_pending = False
             if not keep_sockets:
                 shutil.rmtree(self.socket_dir, ignore_errors=True)
         if problems:
@@ -1261,13 +1368,13 @@ def test_delayed_start_after_a_timed_out_launch_is_still_stopped(tmp_path, monke
     def _owned(_datadir):
         return {4321}
 
-    def _kill(_pid, _sig):
+    def _signal(_fd, _sig):
         raise AssertionError(
             "the postmaster publishes its pid file before cleanup gives up on it"
         )
 
     monkeypatch.setattr(sys.modules[__name__], "_owned_postmaster_pids", _owned)
-    monkeypatch.setattr(os, "kill", _kill)
+    monkeypatch.setattr(sys.modules[__name__], "_send_signal_via_pidfd", _signal)
 
     with pytest.raises(subprocess.TimeoutExpired) as exc:
         with _running_cluster(tmp_path / "cluster"):
@@ -1306,16 +1413,31 @@ def test_timed_out_launch_without_a_pid_file_is_stopped_by_its_own_pid(
     failure = subprocess.TimeoutExpired("pg_ctl", 120)
     commands = _install_fake_processes(monkeypatch, start_error=failure)
     alive = {4321}
+    opened: list[int] = []
     signalled: list[tuple[int, int]] = []
+    closed: list[int] = []
 
     def _owned(_datadir):
         return set(alive)
 
-    def _kill(pid, sig):
-        signalled.append((pid, sig))
-        alive.discard(pid)
+    def _open(pid):
+        opened.append(pid)
+        return 900 + pid
+
+    def _signal(fd, sig):
+        signalled.append((fd, sig))
+        alive.discard(fd - 900)
+
+    def _close(fd):
+        closed.append(fd)
+
+    def _kill(*_args):
+        raise AssertionError("a bare pid must never be signalled")
 
     monkeypatch.setattr(sys.modules[__name__], "_owned_postmaster_pids", _owned)
+    monkeypatch.setattr(sys.modules[__name__], "_open_pidfd", _open)
+    monkeypatch.setattr(sys.modules[__name__], "_send_signal_via_pidfd", _signal)
+    monkeypatch.setattr(sys.modules[__name__], "_close_pidfd", _close)
     monkeypatch.setattr(os, "kill", _kill)
     monkeypatch.setattr(
         sys.modules[__name__], "_PENDING_LAUNCH_SECONDS", 0.2
@@ -1327,8 +1449,12 @@ def test_timed_out_launch_without_a_pid_file_is_stopped_by_its_own_pid(
 
     if exc.value is not failure:
         raise AssertionError("the start timeout was replaced or re-raised")
-    if signalled != [(4321, signal.SIGTERM)]:
+    if opened != [4321]:
+        raise AssertionError(f"unexpected pidfd opens: {opened!r}")
+    if signalled != [(900 + 4321, signal.SIGTERM)]:
         raise AssertionError(f"unexpected signals: {signalled!r}")
+    if closed != [900 + 4321]:
+        raise AssertionError(f"the pidfd was not closed: {closed!r}")
     if _data_dirs(commands, "stop"):
         raise AssertionError(
             "a cluster without a pid file must not be stopped through pg_ctl: "
@@ -1658,3 +1784,545 @@ def test_cleanup_failure_never_replaces_the_test_exception(tmp_path, monkeypatch
     if any(path.exists() for path in sockets):
         raise AssertionError(f"the socket directory survived: {sockets!r}")
     _assert_only_scratch_cluster_touched(commands, tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Process ownership: discovery, pidfd signalling and fail-closed cleanup
+# ---------------------------------------------------------------------------
+#
+# Cleanup must never signal a number it cannot tie to this fixture's own
+# postmaster. The discovery code runs against a controlled ``/proc`` tree, so
+# "unknown" is proven to stay unknown rather than becoming "no process", and
+# the signalling code runs against a controlled pidfd seam, so every signal is
+# proven to travel through a descriptor that pins one specific process.
+
+
+def _fake_proc(monkeypatch, root: pathlib.Path, *, processes, unreadable=()):
+    """Install a controlled process table and point discovery at it.
+
+    ``processes`` maps a pid to its argv, so a test can describe exactly the
+    postmaster it expects discovery to find. A pid in ``unreadable`` gets a
+    ``cmdline`` directory instead of a file, which makes the read fail with an
+    ``OSError`` the way a permission denial does.
+    """
+    proc = root / "proc"
+    proc.mkdir(parents=True, exist_ok=True)
+    for pid, argv in processes.items():
+        entry = proc / str(pid)
+        entry.mkdir()
+        payload = b"\0".join(part.encode("utf-8") for part in argv)
+        (entry / "cmdline").write_bytes(payload + b"\0")
+    for pid in unreadable:
+        entry = proc / str(pid)
+        entry.mkdir()
+        (entry / "cmdline").mkdir()
+    monkeypatch.setattr(sys.modules[__name__], "PROC_ROOT", proc)
+    return proc
+
+
+def _forbid_bare_pid_signal(monkeypatch) -> None:
+    """Fail the test if anything signals a bare pid instead of a pidfd."""
+
+    def _kill(*_args, **_kwargs):
+        raise AssertionError("a bare pid must never be signalled")
+
+    monkeypatch.setattr(os, "kill", _kill)
+
+
+def _install_pidfd_seams(monkeypatch, *, opened, signalled, closed):
+    """Record pidfd opens, signals and closes through the real call sites."""
+
+    def _open(pid):
+        opened.append(pid)
+        return 900 + pid
+
+    def _signal(fd, sig):
+        signalled.append((fd, sig))
+
+    def _close(fd):
+        closed.append(fd)
+
+    monkeypatch.setattr(sys.modules[__name__], "_open_pidfd", _open)
+    monkeypatch.setattr(sys.modules[__name__], "_send_signal_via_pidfd", _signal)
+    monkeypatch.setattr(sys.modules[__name__], "_close_pidfd", _close)
+
+
+def test_discovery_matches_only_the_exact_postgres_and_data_directory(
+    tmp_path, monkeypatch
+):
+    """Only ``postgres`` itself with exactly this ``-D`` is this fixture's."""
+    datadir = tmp_path / "data"
+    datadir.mkdir()
+    other = tmp_path / "other-data"
+    other.mkdir()
+    _fake_proc(
+        monkeypatch,
+        tmp_path,
+        processes={
+            11: ["/usr/lib/postgresql/16/bin/postgres", "-D", str(datadir)],
+            12: ["postgres", "-D", str(other)],
+            13: ["postgres", "-D", str(datadir), "-p", "1"],
+            14: ["postgres: checkpointer", "-D", str(datadir)],
+            15: ["python3", "-c", "pass", "-D", str(datadir)],
+        },
+    )
+
+    found = _owned_postmaster_pids(datadir)
+    if found != {11, 13}:
+        raise AssertionError(
+            f"discovery did not match exactly the fixture's postmasters: {found!r}"
+        )
+
+
+def test_unreadable_process_entry_leaves_ownership_unknown(tmp_path, monkeypatch):
+    """A permission failure is unknown ownership, never an empty process set."""
+    datadir = tmp_path / "data"
+    datadir.mkdir()
+    _fake_proc(
+        monkeypatch,
+        tmp_path,
+        processes={11: ["postgres", "-D", str(datadir)]},
+        unreadable=(12,),
+    )
+
+    if _owned_postmaster_pids(datadir) is not None:
+        raise AssertionError(
+            "an unreadable process entry was reported as a complete process set"
+        )
+
+
+def test_missing_or_empty_ownership_scan_is_unknown(tmp_path, monkeypatch):
+    """An unavailable or empty process table proves nothing about ownership."""
+    datadir = tmp_path / "data"
+    datadir.mkdir()
+
+    monkeypatch.setattr(sys.modules[__name__], "PROC_ROOT", tmp_path / "absent")
+    if _owned_postmaster_pids(datadir) is not None:
+        raise AssertionError("a missing /proc was reported as an empty process set")
+
+    empty = tmp_path / "proc"
+    empty.mkdir()
+    monkeypatch.setattr(sys.modules[__name__], "PROC_ROOT", empty)
+    if _owned_postmaster_pids(datadir) is not None:
+        raise AssertionError("an empty /proc was reported as an empty process set")
+
+
+def test_a_process_that_disappears_mid_enumeration_is_not_unknown(
+    tmp_path, monkeypatch
+):
+    """A process that exited during the scan is gone, not unknown."""
+    datadir = tmp_path / "data"
+    datadir.mkdir()
+    proc = _fake_proc(
+        monkeypatch, tmp_path, processes={11: ["python3", "-c", "pass"]}
+    )
+    # A pid whose entry exists but whose cmdline can no longer be read: this is
+    # exactly what a process that exited during enumeration looks like.
+    (proc / "12").mkdir()
+
+    found = _owned_postmaster_pids(datadir)
+    if found != set():
+        raise AssertionError(
+            "a process that exited during enumeration must not make the scan "
+            f"unknown: {found!r}"
+        )
+
+
+def test_unknown_ownership_never_signals_and_keeps_the_sockets(
+    tmp_path, monkeypatch
+):
+    """An unprovable ownership scan must not signal the previously seen pid."""
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    failure = subprocess.CalledProcessError(1, "pg_ctl")
+    commands = _install_fake_processes(monkeypatch, start_error=failure)
+    opened: list[int] = []
+    signalled: list[tuple[int, int]] = []
+    closed: list[int] = []
+
+    def _owned(_datadir):
+        return None
+
+    monkeypatch.setattr(sys.modules[__name__], "_owned_postmaster_pids", _owned)
+    _install_pidfd_seams(
+        monkeypatch, opened=opened, signalled=signalled, closed=closed
+    )
+    _forbid_bare_pid_signal(monkeypatch)
+    monkeypatch.setattr(sys.modules[__name__], "_PENDING_LAUNCH_SECONDS", 0.05)
+
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        with _running_cluster(tmp_path / "cluster"):
+            raise AssertionError("the body must not run after a failed start")
+
+    if exc.value is not failure:
+        raise AssertionError("the start failure was replaced or re-raised")
+    notes = "\n".join(getattr(exc.value, "__notes__", []))
+    if "could not be confirmed stopped" not in notes:
+        raise AssertionError(f"an unproven launch was reported as stopped: {notes!r}")
+    if opened or signalled:
+        raise AssertionError(
+            "unknown ownership still opened a pidfd or signalled a pid: "
+            f"opened={opened!r} signalled={signalled!r}"
+        )
+    if _data_dirs(commands, "stop"):
+        raise AssertionError("cleanup stopped a server it could not identify")
+    if len(sockets) != 1 or not sockets[0].exists():
+        raise AssertionError(
+            "the socket directory was removed while ownership was unknown"
+        )
+
+
+def test_a_pid_that_is_no_longer_owned_is_never_signalled(tmp_path, monkeypatch):
+    """A pid observed earlier but no longer owned receives no signal."""
+    cluster = _ScratchCluster(tmp_path / "cluster")
+    opened: list[int] = []
+    signalled: list[tuple[int, int]] = []
+    closed: list[int] = []
+
+    def _owned(_datadir):
+        return set()
+
+    monkeypatch.setattr(sys.modules[__name__], "_owned_postmaster_pids", _owned)
+    _install_pidfd_seams(
+        monkeypatch, opened=opened, signalled=signalled, closed=closed
+    )
+    _forbid_bare_pid_signal(monkeypatch)
+    try:
+        if cluster._stop_owned_postmasters({4321}) is not True:
+            raise AssertionError("an already-empty ownership scan is a settled stop")
+        # The pidfd is opened first (that is what pins one process), but the
+        # process it pins is no longer owned, so nothing is signalled.
+        if opened != [4321] or signalled:
+            raise AssertionError(
+                "a pid that is no longer owned was signalled: "
+                f"opened={opened!r} signalled={signalled!r}"
+            )
+        if closed != [900 + 4321]:
+            raise AssertionError(f"the pidfd was not closed: {closed!r}")
+    finally:
+        cluster.stop()
+
+
+def test_a_signal_uses_the_pidfd_not_the_numeric_pid(tmp_path, monkeypatch):
+    """The signal follows the descriptor, so a reused pid cannot be hit."""
+    cluster = _ScratchCluster(tmp_path / "cluster")
+    order: list[str] = []
+    opened: list[int] = []
+    signalled: list[tuple[int, int]] = []
+    closed: list[int] = []
+
+    def _open(pid):
+        opened.append(pid)
+        order.append("pidfd")
+        return 777
+
+    def _signal(fd, sig):
+        signalled.append((fd, sig))
+        order.append("signal")
+
+    def _close(fd):
+        closed.append(fd)
+
+    def _owned_until_gone(_datadir):
+        # Still owned until the signal is sent, empty afterwards, so the stop
+        # is verified empty by the same call that revalidates ownership.
+        order.append("revalidate")
+        return {4321} if not signalled else set()
+
+    monkeypatch.setattr(
+        sys.modules[__name__], "_owned_postmaster_pids", _owned_until_gone
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_open_pidfd", _open)
+    monkeypatch.setattr(sys.modules[__name__], "_send_signal_via_pidfd", _signal)
+    monkeypatch.setattr(sys.modules[__name__], "_close_pidfd", _close)
+    _forbid_bare_pid_signal(monkeypatch)
+    monkeypatch.setattr(sys.modules[__name__], "_PENDING_LAUNCH_SECONDS", 0.05)
+    try:
+        if cluster._stop_owned_postmasters({4321}) is not True:
+            raise AssertionError("the owned postmaster was not reported stopped")
+    finally:
+        monkeypatch.setattr(sys.modules[__name__], "_owned_postmaster_pids", lambda _d: set())
+        cluster.stop()
+
+    if order[:3] != ["pidfd", "revalidate", "signal"]:
+        raise AssertionError(
+            "ownership must be revalidated between the pidfd open and the "
+            f"signal: {order!r}"
+        )
+    if opened != [4321]:
+        raise AssertionError(f"unexpected pidfd opens: {opened!r}")
+    if signalled != [(777, signal.SIGTERM)]:
+        raise AssertionError(
+            f"the signal did not travel through the pidfd: {signalled!r}"
+        )
+    if closed != [777]:
+        raise AssertionError(f"the pidfd was not closed exactly once: {closed!r}")
+
+
+@pytest.mark.parametrize(
+    ("script", "send_error", "expected"),
+    [
+        # stopped: revalidated, signalled, verified empty
+        ([{4321}, set()], None, True),
+        # ownership lost before the signal: nothing is sent
+        ([set(), set()], None, True),
+        # ownership cannot be re-established: fail closed
+        ([None], None, False),
+        # the signal itself cannot be delivered: fail closed
+        ([{4321}], OSError("the pidfd cannot be signalled"), False),
+    ],
+    ids=["stopped", "gone-before-signal", "unknown", "send-error"],
+)
+def test_pidfd_is_closed_on_every_path(
+    tmp_path, monkeypatch, script, send_error, expected
+):
+    """Every path that opens a pidfd closes it, whatever the outcome."""
+    cluster = _ScratchCluster(tmp_path / "cluster")
+    opened: list[int] = []
+    signalled: list[tuple[int, int]] = []
+    closed: list[int] = []
+    owned_script = list(script)
+
+    def _owned(_datadir):
+        return owned_script.pop(0) if owned_script else set()
+
+    def _open(pid):
+        opened.append(pid)
+        return 4242
+
+    def _signal(fd, sig):
+        if send_error is not None:
+            raise send_error
+        signalled.append((fd, sig))
+
+    def _close(fd):
+        closed.append(fd)
+
+    monkeypatch.setattr(sys.modules[__name__], "_owned_postmaster_pids", _owned)
+    monkeypatch.setattr(sys.modules[__name__], "_open_pidfd", _open)
+    monkeypatch.setattr(sys.modules[__name__], "_send_signal_via_pidfd", _signal)
+    monkeypatch.setattr(sys.modules[__name__], "_close_pidfd", _close)
+    _forbid_bare_pid_signal(monkeypatch)
+    monkeypatch.setattr(sys.modules[__name__], "_PENDING_LAUNCH_SECONDS", 0.05)
+    try:
+        outcome = cluster._stop_owned_postmasters({4321})
+        if outcome is not expected:
+            raise AssertionError(
+                f"unexpected stop outcome {outcome!r}, expected {expected!r}"
+            )
+        if opened != [4321]:
+            raise AssertionError(f"unexpected pidfd opens: {opened!r}")
+        if closed != [4242]:
+            raise AssertionError(
+                f"the pidfd was not closed on this path: {closed!r}"
+            )
+        if send_error is not None and signalled:
+            raise AssertionError("a failed signal was recorded as delivered")
+    finally:
+        monkeypatch.setattr(
+            sys.modules[__name__], "_owned_postmaster_pids", lambda _d: set()
+        )
+        cluster.stop()
+
+
+def test_missing_pidfd_support_fails_closed_without_signalling(
+    tmp_path, monkeypatch
+):
+    """Without pidfds nothing is signalled: the numeric-pid race is refused."""
+    cluster = _ScratchCluster(tmp_path / "cluster")
+    monkeypatch.delattr(os, "pidfd_open", raising=False)
+    monkeypatch.delattr(signal, "pidfd_send_signal", raising=False)
+    _forbid_bare_pid_signal(monkeypatch)
+
+    def _owned(_datadir):
+        raise AssertionError("ownership must not be consulted without pidfds")
+
+    monkeypatch.setattr(sys.modules[__name__], "_owned_postmaster_pids", _owned)
+    try:
+        if cluster._stop_owned_postmasters({4321}) is not False:
+            raise AssertionError("missing pidfd support did not fail closed")
+    finally:
+        monkeypatch.setattr(
+            sys.modules[__name__], "_owned_postmaster_pids", lambda _d: set()
+        )
+        cluster.stop()
+
+
+def test_pending_launch_with_unknown_status_uses_ownership_discovery(
+    tmp_path, monkeypatch
+):
+    """An UNKNOWN probe after a launch is resolved, not read as stopped."""
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    failure = subprocess.CalledProcessError(1, "pg_ctl")
+    commands = _install_fake_processes(
+        monkeypatch, start_error=failure, status_script=[PG_CTL_UNREADABLE]
+    )
+    alive = {4321}
+    opened: list[int] = []
+    signalled: list[tuple[int, int]] = []
+    closed: list[int] = []
+
+    def _owned(_datadir):
+        return set(alive)
+
+    def _signal(fd, sig):
+        signalled.append((fd, sig))
+        alive.discard(fd - 900)
+
+    def _open(pid):
+        opened.append(pid)
+        return 900 + pid
+
+    def _close(fd):
+        closed.append(fd)
+
+    monkeypatch.setattr(sys.modules[__name__], "_owned_postmaster_pids", _owned)
+    monkeypatch.setattr(sys.modules[__name__], "_open_pidfd", _open)
+    monkeypatch.setattr(sys.modules[__name__], "_send_signal_via_pidfd", _signal)
+    monkeypatch.setattr(sys.modules[__name__], "_close_pidfd", _close)
+    _forbid_bare_pid_signal(monkeypatch)
+    monkeypatch.setattr(sys.modules[__name__], "_PENDING_LAUNCH_SECONDS", 0.05)
+
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        with _running_cluster(tmp_path / "cluster"):
+            raise AssertionError("the body must not run after a failed start")
+
+    if exc.value is not failure:
+        raise AssertionError("the start failure was replaced or re-raised")
+    if getattr(exc.value, "__notes__", []):
+        raise AssertionError(
+            f"a resolvable launch was reported unproven: {exc.value.__notes__!r}"
+        )
+    if signalled != [(900 + 4321, signal.SIGTERM)]:
+        raise AssertionError(
+            f"the pending postmaster was not stopped by its own pid: {signalled!r}"
+        )
+    if closed != [900 + 4321]:
+        raise AssertionError(f"the pidfd was not closed: {closed!r}")
+    if _data_dirs(commands, "stop"):
+        raise AssertionError(
+            "a postmaster without a pid file must not be stopped through pg_ctl"
+        )
+    if any(path.exists() for path in sockets):
+        raise AssertionError(f"the socket directory survived: {sockets!r}")
+
+
+def test_pending_state_survives_an_unproven_cleanup(tmp_path, monkeypatch):
+    """Cleanup that cannot prove the launch is over keeps it pending.
+
+    A second attempt must not treat the launch as settled and remove the socket
+    directory a possibly live postmaster still uses.
+    """
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    failure = subprocess.CalledProcessError(1, "pg_ctl")
+    commands = _install_fake_processes(monkeypatch, start_error=failure)
+
+    def _owned(_datadir):
+        return None
+
+    monkeypatch.setattr(sys.modules[__name__], "_owned_postmaster_pids", _owned)
+    _forbid_bare_pid_signal(monkeypatch)
+    monkeypatch.setattr(sys.modules[__name__], "_PENDING_LAUNCH_SECONDS", 0.05)
+
+    cluster = _ScratchCluster(tmp_path / "cluster")
+    cluster.socket_dir = sockets[0] if sockets else cluster.socket_dir
+    cluster.initdb()
+    with pytest.raises(subprocess.CalledProcessError):
+        cluster.start()
+    if cluster._launch_pending is not True:
+        raise AssertionError("a failed launch must be recorded as pending")
+
+    with pytest.raises(_ClusterCleanupError):
+        cluster.stop()
+    if cluster._launch_pending is not True:
+        raise AssertionError(
+            "an unproven cleanup cleared the pending launch, so a second "
+            "attempt would treat it as settled"
+        )
+    if not cluster.socket_dir.exists():
+        raise AssertionError(
+            "the socket directory was removed while the launch was unproven"
+        )
+
+    with pytest.raises(_ClusterCleanupError):
+        cluster.stop()
+    if not cluster.socket_dir.exists():
+        raise AssertionError(
+            "a repeated cleanup removed the sockets while ownership was unknown"
+        )
+    if _data_dirs(commands, "stop"):
+        raise AssertionError("cleanup stopped a server it could not identify")
+
+
+@pytest.mark.skipif(
+    not pathlib.Path("/proc").is_dir()
+    or not hasattr(os, "pidfd_open")
+    or not hasattr(signal, "pidfd_send_signal"),
+    reason="real /proc discovery and pidfd signalling need Linux pidfds",
+)
+def test_real_proc_discovery_and_pidfd_signal_only_the_fixture(tmp_path, monkeypatch):
+    """The real ``/proc`` and the real pidfd stop exactly one process.
+
+    Two child processes carry the ``postgres`` executable name with a
+    controlled ``-D`` argument. Discovery must find only the one whose ``-D``
+    is this fixture's directory, and the signal sent through the real pidfd
+    must terminate that process alone — no name matching, no broad kill.
+    """
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_postgres = bindir / "postgres"
+    fake_postgres.symlink_to(sys.executable)
+    datadir = tmp_path / "data"
+    datadir.mkdir()
+    other = tmp_path / "other-data"
+    other.mkdir()
+
+    def _spawn(data: pathlib.Path) -> subprocess.Popen:
+        return subprocess.Popen(
+            [
+                str(fake_postgres),
+                "-c",
+                "import time; time.sleep(120)",
+                "-D",
+                str(data),
+            ]
+        )
+
+    ours = _spawn(datadir)
+    theirs = _spawn(other)
+    sockets = _track_socket_dirs(monkeypatch, tmp_path)
+    cluster = _ScratchCluster(tmp_path / "cluster")
+    cluster.data = datadir
+    if sockets:
+        cluster.socket_dir = sockets[0]
+    try:
+        deadline = time.monotonic() + 10.0
+        found: set[int] | None = None
+        while time.monotonic() < deadline:
+            found = _owned_postmaster_pids(datadir)
+            if found:
+                break
+            time.sleep(0.05)
+        if not found or ours.pid not in found:
+            raise AssertionError(
+                f"real /proc discovery did not find the fixture's postmaster: {found!r}"
+            )
+        if theirs.pid in found:
+            raise AssertionError(
+                "discovery matched a process with a different -D directory: "
+                f"{found!r}"
+            )
+        if not cluster._stop_owned_postmasters({ours.pid}):
+            raise AssertionError("the fixture's own postmaster was not stopped")
+        if ours.wait(timeout=10) != -signal.SIGTERM:
+            raise AssertionError(
+                f"the fixture's postmaster did not receive SIGTERM: {ours.returncode}"
+            )
+        if theirs.poll() is not None:
+            raise AssertionError(
+                "a process with a different -D directory was terminated too"
+            )
+    finally:
+        for proc in (ours, theirs):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)

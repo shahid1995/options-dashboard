@@ -61,10 +61,12 @@ jobs:
           # any step can print it. The service container uses the same value.
           pg_password="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-pgcompat"
           echo "::add-mask::${pg_password}"
-          {
-            echo "ISSUE145_PG_ADMIN_URL=postgresql://postgres:${pg_password}@127.0.0.1:5432/postgres"
-            echo "TEST_DATABASE_URL=postgresql+psycopg://postgres:${pg_password}@127.0.0.1:5432/strikenova_test"
-          } >> "$GITHUB_ENV"
+          # ISSUE145_PG_ADMIN_URL is the only connection variable the suites
+          # below consume: each provisions and drops its own uniquely named
+          # database/role through tests/issue145_pg_support.py. No
+          # TEST_DATABASE_URL is exported, so no test can silently connect to
+          # the shared service database instead of its own disposable one.
+          echo "ISSUE145_PG_ADMIN_URL=postgresql://postgres:${pg_password}@127.0.0.1:5432/postgres" >> "$GITHUB_ENV"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -101,6 +103,33 @@ jobs:
       # named databases/roles provisioned from ISSUE145_PG_ADMIN_URL. The
       # admin URL is used only to CREATE/DROP those resources and to seed the
       # import fixtures: no test engine connects as the cluster superuser.
+      #
+      # ``tests/test_migration_rehearsal_postgres.py`` is deliberately absent.
+      # It exercised the retired ADR-017 renewal-thread lease
+      # (``app._migration_lock``: ``try_acquire``/``LeaseRenewer``/
+      # ``release``/``wait_for_release``), and that module no longer exists;
+      # ``tests/test_migration_serialization.py::TestRetiredDesign`` asserts it
+      # is gone. Restoring the file would re-import a deleted module, not
+      # restore coverage. Its still-relevant invariants are covered here:
+      #   resolver prefers the migration identity over DATABASE_URL
+      #     -> test_migration_identity_separation.py,
+      #        app._migration_lease fail-closed identity rules
+      #   acquire -> persisted ownership -> renew -> block -> release
+      #     -> test_issue145_application_integration.py
+      #        (test_lease_and_ddl_share_one_physical_connection,
+      #        test_expired_lease_takeover_and_superseded_entry)
+      #   two real OS processes contend and the loser fails closed
+      #     -> test_issue145_application_integration.py
+      #        (test_two_process_startup_serializes_the_per_user_backfill)
+      #   a holder killed mid-flight is only taken over after expiry
+      #     -> test_issue145_application_integration.py
+      #        (test_killed_backfill_worker_recovers_after_expiry)
+      #   the full Alembic chain applies through the resolver's target
+      #     -> test_issue145_application_integration.py
+      #        (test_cli_upgrade_head_runs_guarded,
+      #        test_concurrent_first_installation_is_idempotent)
+      # The first and last of those run in the PostgreSQL 16.16 application
+      # job above, so no invariant of the removed file is left unexercised.
       # The exit status is captured first and the step ends with `exit 0` only
       # so the gate step below can always run; the gate is what decides the
       # job outcome.
@@ -123,9 +152,24 @@ jobs:
 
       # A suite that skipped everything would also exit 0. This gate fails the
       # job on a non-zero pytest status, a missing/malformed/inconsistent JUnit
-      # report, on any failure/error/skip, or when the passing count is lower
-      # than the declared minimum. The JUnit XML is the only count source; the
-      # text log above is diagnostics and cannot override it.
+          # report, on any failure/error/skip, or when the passing count is lower
+          # than the declared minimum. The JUnit XML is the only count source; the
+          # text log above is diagnostics and cannot override it.
+          #
+          # 122 is the complete collected population of the nine files this job
+          # runs, including parametrized cases, measured with the same selection:
+          #   python -m pytest --collect-only \
+          #       tests/test_postgres_compatibility.py \
+          #       tests/test_sqlite_postgres_migration.py \
+          #       tests/test_migrate_sqlite_to_postgres.py \
+          #       tests/test_rehearsal_ci_database.py \
+          #       tests/test_migration_hardening.py \
+          #       tests/test_migration_failure_injection.py \
+          #       tests/test_migration_large_rehearsal.py \
+          #       tests/test_day5_alembic_authority.py \
+          #       tests/test_day6_performance_baseline.py
+          # Re-run that command and update the number together with the test
+          # that added or removed coverage; never lower it to make a run pass.
       - name: Gate on the actual test results (no false green)
         if: always()
         run: |

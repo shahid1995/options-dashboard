@@ -6,8 +6,12 @@ outcome. This script makes that decision, for **every** suite, from the
 artifacts CI actually produced:
 
     python scripts/pytest_gate.py \
-        --suite 'integration|80|issue145-application.xml|issue145-application.rc' \
-        --suite 'regression|181|issue145-regression.xml|issue145-regression.rc'
+        --suite 'integration|87|issue145-application.xml|issue145-application.rc' \
+        --suite 'regression|271|issue145-regression.xml|issue145-regression.rc'
+
+The minimums above are the complete collected populations of those two suites
+as the workflow selects them, not estimates: each is
+``pytest --collect-only <selection> | tail -1`` on the same interpreter.
 
 A suite passes only when all of the following hold:
 
