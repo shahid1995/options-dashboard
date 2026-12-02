@@ -83,6 +83,13 @@ def _rejected_analytics_token(
     )
 
 
+def _credential_source_kwargs(
+    credential_source: str | None,
+) -> dict[str, str]:
+    """Omit the optional keyword for legacy callers without provenance."""
+    return {"credential_source": credential_source} if credential_source else {}
+
+
 def _log_best_effort_failure(
     operation: str,
     exc: BaseException,
@@ -402,13 +409,13 @@ async def resolve_legs(
 
     if has_dynamic_expiry or not fixed_expiries:
         all_expiries = await fetch_available_expiries(
-            access_token, symbol, credential_source=credential_source
+            access_token, symbol, **_credential_source_kwargs(credential_source)
         )
     else:
         # Fetch the broker expiry list even for fixed legs so we can
         # validate that every requested fixed expiry actually exists.
         broker_expiries = await fetch_available_expiries(
-            access_token, symbol, credential_source=credential_source
+            access_token, symbol, **_credential_source_kwargs(credential_source)
         )
         if broker_expiries:
             all_expiries = broker_expiries
@@ -436,7 +443,7 @@ async def resolve_legs(
     # Fetch chains for each needed expiry
     for expiry in all_expiries:
         chain = await fetch_chain_for_expiry(
-            access_token, symbol, expiry, credential_source=credential_source
+            access_token, symbol, expiry, **_credential_source_kwargs(credential_source)
         )
         if chain is not None:
             chains[expiry] = chain
