@@ -52,6 +52,7 @@ jobs:
         run: >-
           python -m pytest -q
           tests/test_postgres_compatibility.py
+          tests/test_migration_serialization.py
           tests/test_sqlite_postgres_migration.py
           tests/test_migrate_sqlite_to_postgres.py
           tests/test_rehearsal_ci_database.py
