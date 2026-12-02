@@ -11,13 +11,15 @@ preview/resolve operation. Execution is a separate step via /paper/executions.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
 from app.brokers.domain.enums import BROKER_ID_UPSTOX
-from app.brokers.domain.errors import BrokerError
+from app.brokers.domain.errors import BrokerError, BrokerErrorCode
 from app.brokers.gateway import gateway
+from app.services.market_data_authorization import ANALYTICS_SOURCE
 from app.services.strategy_resolver import (
     ExpiryMode,
     LegFormula,
@@ -30,6 +32,81 @@ from app.services.strategy_resolver import (
     sorted_strikes,
     spot_price,
 )
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+
+
+class MarketDataUnauthorizedError(BrokerError):
+    """Upstox rejected the read-only credential while resolving a template.
+
+    Raised instead of returning ``None`` / ``[]`` when the caller states that
+    the credential is an explicitly configured Analytics Token. Without this,
+    an expired or revoked Analytics Token surfaced as "no prices available",
+    which hides the real, actionable cause (save a new Analytics Token) and
+    invites a silent OAuth substitution.
+
+    The message is the broker's own safe text; token material is never
+    attached or interpolated.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(BrokerErrorCode.TOKEN_EXPIRED, message)
+
+
+def _rejected_analytics_token(
+    exc: BrokerError, credential_source: str | None
+) -> bool:
+    """Whether ``exc`` is an auth rejection of an explicit Analytics Token.
+
+    Only an explicit Analytics Token is treated this way: OAuth and legacy
+    session credentials keep the historical best-effort behaviour so callers
+    outside this path (e.g. the OAuth-only inline resolve route) do not change
+    status codes.
+    """
+    return (
+        credential_source == ANALYTICS_SOURCE
+        and exc.code in BrokerErrorCode.SESSION_CODES
+    )
+
+
+def _source_kwarg(credential_source: str | None) -> dict[str, str]:
+    """Forward credential provenance only when the caller supplied one."""
+    return {"credential_source": credential_source} if credential_source else {}
+
+
+def _log_best_effort_failure(
+    operation: str,
+    exc: BaseException,
+    credential_source: str | None,
+    **context: Any,
+) -> None:
+    """Structured, credential-free diagnostic for a swallowed broker failure.
+
+    The historical best-effort contract returns ``None`` / ``[]`` so a
+    transient upstream failure still renders a partial resolution, but the
+    failure itself must stay observable. Only the canonical error code, the
+    operation and the credential provenance are recorded — never the access
+    token, an Authorization header, a decrypted credential or a URL that
+    could carry one.
+    """
+    error_code = exc.code.value if isinstance(exc, BrokerError) else type(exc).__name__
+    logger.warning(
+        "Template market-data fetch failed; returning a degraded result",
+        extra={
+            "event": "template_resolution.market_data_fetch_failed",
+            "operation": operation,
+            "credential_source": credential_source or "unknown",
+            "error_code": error_code,
+            "upstream_status": getattr(exc, "status_code", None),
+            "best_effort": True,
+            **context,
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -94,10 +171,15 @@ async def fetch_chain_for_expiry(
     access_token: str,
     symbol: str,
     expiry_date: str,
+    *,
+    credential_source: str | None = None,
 ) -> dict | None:
     """Fetch the canonical transformed chain for one (symbol, expiry).
 
-    Returns the canonical chain dict or None on broker error.
+    Returns the canonical chain dict or None on broker error. A rejected
+    Analytics Token is not a "missing chain": it raises
+    :class:`MarketDataUnauthorizedError` so the caller can report the real
+    cause instead of NO_PRICES.
     """
     from app.brokers.adapters.upstox.mapper import transform_chain
 
@@ -106,15 +188,40 @@ async def fetch_chain_for_expiry(
         raw = await adapter.get_option_chain(symbol, expiry_date)
         # get_option_chain returns the canonical transformed chain already
         return raw
-    except (BrokerError, Exception):
+    except BrokerError as exc:
+        if _rejected_analytics_token(exc, credential_source):
+            raise MarketDataUnauthorizedError(exc.message) from exc
+        _log_best_effort_failure(
+            "get_option_chain",
+            exc,
+            credential_source,
+            symbol=symbol,
+            expiry=expiry_date,
+        )
+        return None
+    except Exception as exc:
+        _log_best_effort_failure(
+            "get_option_chain",
+            exc,
+            credential_source,
+            symbol=symbol,
+            expiry=expiry_date,
+        )
         return None
 
 
 async def fetch_available_expiries(
     access_token: str,
     symbol: str,
+    *,
+    credential_source: str | None = None,
 ) -> list[str]:
-    """Fetch the list of listed expiry dates for a symbol."""
+    """Fetch the list of listed expiry dates for a symbol.
+
+    Returns [] when the broker cannot provide expiries. A rejected Analytics
+    Token raises :class:`MarketDataUnauthorizedError` instead, so an auth
+    failure is never disguised as an empty expiry list.
+    """
     from app.brokers.adapters.upstox.mapper import broker_key_for
 
     try:
@@ -123,7 +230,17 @@ async def fetch_available_expiries(
         result = await adapter.get_option_contracts(symbol)
         expiries = result.get("expiries", [])
         return sorted(expiries)
-    except (BrokerError, Exception):
+    except BrokerError as exc:
+        if _rejected_analytics_token(exc, credential_source):
+            raise MarketDataUnauthorizedError(exc.message) from exc
+        _log_best_effort_failure(
+            "get_option_contracts", exc, credential_source, symbol=symbol
+        )
+        return []
+    except Exception as exc:
+        _log_best_effort_failure(
+            "get_option_contracts", exc, credential_source, symbol=symbol
+        )
         return []
 
 
@@ -222,6 +339,8 @@ async def resolve_legs(
     legs: list[dict],
     template_id: int | None = None,
     template_name: str | None = None,
+    *,
+    credential_source: str | None = None,
 ) -> ResolutionResult:
     """Resolve a list of legs against live broker chain data.
 
@@ -231,6 +350,12 @@ async def resolve_legs(
     3. Resolves each leg using the 6.8A resolver
     4. Extracts live prices from the resolved chain
     5. Returns fully resolved legs with market data
+
+    ``access_token`` is whatever the caller's canonical market-data
+    credential resolution produced (saved Analytics Token first, OAuth
+    fallback). ``credential_source`` is that credential's provenance: when it
+    is ``ANALYTICS_SOURCE`` and Upstox rejects the token, this raises
+    :class:`MarketDataUnauthorizedError` rather than reporting NO_PRICES.
 
     CRITICAL: This NEVER creates execution records. It is read-only.
     """
@@ -261,12 +386,18 @@ async def resolve_legs(
     chains: dict[str, dict] = {}  # expiry -> chain data
     pre_check_errors: list[str] = []
 
+    source_kwarg = _source_kwarg(credential_source)
+
     if has_dynamic_expiry or not fixed_expiries:
-        all_expiries = await fetch_available_expiries(access_token, symbol)
+        all_expiries = await fetch_available_expiries(
+            access_token, symbol, **source_kwarg
+        )
     else:
         # Fetch the broker expiry list even for fixed legs so we can
         # validate that every requested fixed expiry actually exists.
-        broker_expiries = await fetch_available_expiries(access_token, symbol)
+        broker_expiries = await fetch_available_expiries(
+            access_token, symbol, **source_kwarg
+        )
         if broker_expiries:
             all_expiries = broker_expiries
             # Validate each fixed expiry against the broker list
@@ -292,7 +423,9 @@ async def resolve_legs(
 
     # Fetch chains for each needed expiry
     for expiry in all_expiries:
-        chain = await fetch_chain_for_expiry(access_token, symbol, expiry)
+        chain = await fetch_chain_for_expiry(
+            access_token, symbol, expiry, **source_kwarg
+        )
         if chain is not None:
             chains[expiry] = chain
 
