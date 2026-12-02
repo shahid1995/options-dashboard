@@ -16,6 +16,27 @@ import { chainState } from "@/lib/chainState";
 const WATCHLIST_KEY = "options_dashboard_watchlist_v1";
 const ALERTS_KEY = "options_dashboard_alerts_v1";
 
+/* Presentation helpers — formatting only, never new analytics. */
+function fmtDecimal(value, decimals = 2) {
+  if (value == null || value === "") return "—";
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "—";
+  return n.toFixed(decimals);
+}
+
+function formatExpiry(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
+}
+
+function chgClass(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n === 0) return "sn-chg";
+  return n > 0 ? "sn-chg sn-chg-up" : "sn-chg sn-chg-down";
+}
+
 export default function Dashboard() {
   const [loggedIn, setLoggedIn] = useState(null);
   const [symbol, setSymbol] = useState("NIFTY");
@@ -216,7 +237,7 @@ export default function Dashboard() {
   }
   if (sessionExpired || expirySessionExpired) return <SessionExpired />;
   if ((error || expiryError) && !chain) return <Centered>Something went wrong: {error || expiryError}</Centered>;
-  if (!chain) return <Centered>Loading chain…</Centered>;
+  if (!chain) return <DashboardSkeleton isMobile={isMobile} />;
 
   const useCompact = compact || isMobile;
   const feedIsStale = chainSt.key === "stale" || chainSt.key === "stale-with-error";
@@ -240,8 +261,26 @@ export default function Dashboard() {
 
   const colCount = useCompact ? 9 : 21;
 
+  const totalOI = totals ? totals.callOI + totals.putOI : 0;
+  const callShare = totalOI > 0 ? (totals.callOI / totalOI) * 100 : 0;
+  const putShare = totalOI > 0 ? (totals.putOI / totalOI) * 100 : 0;
+
+  const jumpToAtm = () => {
+    const container = scrollRef.current;
+    if (!container) return;
+    const el = container.querySelector('[data-atm="true"]');
+    if (!el) return;
+    const offset =
+      el.getBoundingClientRect().top -
+      container.getBoundingClientRect().top +
+      container.scrollTop -
+      container.clientHeight / 2 +
+      el.clientHeight / 2;
+    container.scrollTo({ top: Math.max(0, offset), behavior: "smooth" });
+  };
+
   return (
-    <div className="sn-dashboard-page" style={{ padding: isMobile ? 10 : 20, "--sn-text": C.text, "--sn-muted": C.muted, "--sn-faint": C.faint, "--sn-surface": C.surface, "--sn-border": C.border, "--sn-gold": C.gold, "--sn-green": C.green, "--sn-red": C.red }}>
+    <div className="sn-dashboard-page" style={{ padding: isMobile ? 10 : 20, "--sn-text": C.text, "--sn-muted": C.muted, "--sn-faint": C.faint, "--sn-surface": C.surface, "--sn-surface2": C.surface2, "--sn-border": C.border, "--sn-gold": C.gold, "--sn-green": C.green, "--sn-red": C.red }}>
       <TopNav active="chain" />
 
       {/* Day 44: successful-but-stale states — with or without a feed error. */}
@@ -270,9 +309,12 @@ export default function Dashboard() {
 
       <header className="sn-dashboard-hero">
         <div className="sn-dashboard-heading">
-          <div className="sn-dashboard-eyebrow">MARKET INTELLIGENCE <span>／</span> DERIVATIVES</div>
+          <div className="sn-dashboard-eyebrow">MARKET INTELLIGENCE <span>／</span> {symbol}</div>
           <h1>Option Chain</h1>
-          <p>Read positioning, participation and option pricing across calls and puts.</p>
+          <p>
+            {expiry ? `${formatExpiry(expiry)} expiry` : "Awaiting expiry"} ·{" "}
+            {chain.chain.length.toLocaleString("en-IN")} strikes · Calls left, puts right
+          </p>
         </div>
         <div className={`sn-feed-status sn-feed-status-${feedIsStale ? "stale" : "current"}`}>
           <span className="sn-feed-status-dot" />
@@ -286,16 +328,16 @@ export default function Dashboard() {
 
       <section className="sn-dashboard-controls" aria-label="Option chain controls">
         <div className="sn-symbol-control">
-          <span className="sn-control-label">SELECT MARKET</span>
+          <span className="sn-control-label">INDEX</span>
           <SymbolTabs symbol={symbol} onChange={setSymbol} />
         </div>
         <div className="sn-dashboard-control-actions">
           <label className="sn-expiry-control">
-            <span className="sn-control-label">EXPIRY DATE</span>
+            <span className="sn-control-label">EXPIRY</span>
             <select aria-label="Option expiry date" value={expiry ?? ""} onChange={(e) => setExpiry(e.target.value)} className="sn-expiry-select">
               {expiries.map((exp) => (
                 <option key={exp} value={exp}>
-                  {exp}
+                  {formatExpiry(exp)}
                 </option>
               ))}
             </select>
@@ -311,19 +353,52 @@ export default function Dashboard() {
 
       <section className="sn-market-summary" aria-label="Market summary">
         <div className="sn-market-summary-heading">
-          <div>
-            <span className="sn-dashboard-eyebrow">MARKET SNAPSHOT</span>
-            <p>Key indicators for {symbol}</p>
-          </div>
-          <span className="sn-market-summary-meta">{chain.chain.length.toLocaleString("en-IN")} strikes in current chain</span>
+          <span className="sn-dashboard-eyebrow">MARKET SNAPSHOT</span>
+          <span className="sn-market-summary-meta">
+            {symbol} · {expiry ? formatExpiry(expiry) : "—"} · {chain.chain.length.toLocaleString("en-IN")} strikes
+          </span>
         </div>
         <div className="sn-market-metric-grid">
-          {spot != null && <MarketSummaryCard label="SPOT PRICE" value={fmtIN(spot, 2)} detail="Underlying index" tone="gold" />}
-          <MarketSummaryCard label="PCR · OPEN INTEREST" value={pcr != null ? pcr.toFixed(2) : "—"} detail="Put OI ÷ Call OI" />
-          <MarketSummaryCard label="MAX PAIN" value={maxPain != null ? fmtIN(maxPain) : "—"} detail="OI-derived strike" tone="gold" />
-          <MarketSummaryCard label="IMPLIED VOLATILITY" value="—" detail="Summary not available" tone="violet" />
-          {totals && <MarketSummaryCard label="CALL OPEN INTEREST" value={fmtIN(totals.callOI)} detail="Total call contracts" tone="call" />}
-          {totals && <MarketSummaryCard label="PUT OPEN INTEREST" value={fmtIN(totals.putOI)} detail="Total put contracts" tone="put" />}
+          <article className="sn-metric-cell sn-metric-cell-spot">
+            <span className="sn-metric-label">SPOT</span>
+            <strong className="sn-metric-value">{spot != null ? fmtIN(spot, 2) : "—"}</strong>
+            <span className="sn-metric-detail">{symbol} underlying</span>
+          </article>
+          <article className="sn-metric-cell">
+            <span className="sn-metric-label">PUT–CALL RATIO</span>
+            <strong className="sn-metric-value">{pcr != null ? pcr.toFixed(2) : "—"}</strong>
+            <span className="sn-metric-detail">Put OI ÷ call OI</span>
+          </article>
+          <article className="sn-metric-cell sn-metric-cell-pain">
+            <span className="sn-metric-label">MAX PAIN</span>
+            <strong className="sn-metric-value">{maxPain != null ? fmtIN(maxPain) : "—"}</strong>
+            <span className="sn-metric-detail">OI-derived expiry strike</span>
+          </article>
+          <article className="sn-metric-cell">
+            <span className="sn-metric-label">AT THE MONEY</span>
+            <strong className="sn-metric-value">{atmStrike != null ? fmtIN(atmStrike) : "—"}</strong>
+            <span className="sn-metric-detail">Nearest strike to spot</span>
+          </article>
+          <article className="sn-metric-cell sn-metric-cell-call">
+            <span className="sn-metric-label">CALL OPEN INTEREST</span>
+            <strong className="sn-metric-value">{totals ? fmtIN(totals.callOI) : "—"}</strong>
+            <span className="sn-metric-share" aria-hidden="true">
+              <i style={{ width: `${callShare}%` }} />
+            </span>
+            <span className="sn-metric-detail">
+              {totalOI > 0 ? `${callShare.toFixed(0)}% of chain OI` : "Total call contracts"}
+            </span>
+          </article>
+          <article className="sn-metric-cell sn-metric-cell-put">
+            <span className="sn-metric-label">PUT OPEN INTEREST</span>
+            <strong className="sn-metric-value">{totals ? fmtIN(totals.putOI) : "—"}</strong>
+            <span className="sn-metric-share" aria-hidden="true">
+              <i style={{ width: `${putShare}%` }} />
+            </span>
+            <span className="sn-metric-detail">
+              {totalOI > 0 ? `${putShare.toFixed(0)}% of chain OI` : "Total put contracts"}
+            </span>
+          </article>
         </div>
       </section>
 
@@ -333,78 +408,85 @@ export default function Dashboard() {
             <div>
               <span className="sn-dashboard-eyebrow">OPTIONS MARKET</span>
               <h2>{symbol} option chain</h2>
-              <p>Calls on the left · Strike price in the centre · Puts on the right</p>
+              <p>
+                {expiry ? `${formatExpiry(expiry)} expiry` : "—"} · Calls, strike and puts aligned per row
+              </p>
             </div>
-            <div className="sn-chain-legend" aria-label="Option side legend">
-              <span className="sn-chain-legend-call">CALLS</span>
-              <span className="sn-chain-legend-put">PUTS</span>
+            <div className="sn-chain-actions">
+              {atmStrike != null && (
+                <span className="sn-chain-chip sn-chain-chip-atm">ATM <b>{fmtIN(atmStrike)}</b></span>
+              )}
+              {maxPain != null && (
+                <span className="sn-chain-chip sn-chain-chip-mp">MAX PAIN <b>{fmtIN(maxPain)}</b></span>
+              )}
+              {atmStrike != null && (
+                <button type="button" className="sn-chain-jump" onClick={jumpToAtm}>
+                  Jump to ATM
+                </button>
+              )}
             </div>
           </div>
           <div ref={scrollRef} className="sn-chain-scroll">
-            <table className={`sn-chain-table${useCompact ? " sn-chain-table-compact" : ""}`} style={{ width: "100%", borderCollapse: "collapse", whiteSpace: "nowrap" }}>
-            <thead className="sn-chain-table-head" style={{ position: "sticky", top: 0, background: C.surface, zIndex: 1 }}>
-              <tr className="sn-chain-group-header" style={{ color: C.muted, fontSize: 10.5 }}>
-                <th colSpan={(colCount - 1) / 2} style={{ padding: "8px 6px", textAlign: "center", color: C.green, borderBottom: `1px solid ${C.border}` }}>CALLS</th>
-                <th style={{ borderBottom: `1px solid ${C.border}` }}></th>
-                <th colSpan={(colCount - 1) / 2} style={{ padding: "8px 6px", textAlign: "center", color: C.red, borderBottom: `1px solid ${C.border}` }}>PUTS</th>
+            <table className={`sn-chain-table${useCompact ? " sn-chain-table-compact" : ""}`}>
+            <thead className="sn-chain-table-head">
+              <tr className="sn-chain-group-header">
+                <th colSpan={(colCount - 1) / 2} className="sn-chain-group-call">CALLS</th>
+                <th className="sn-chain-group-strike" aria-label="Strike price"></th>
+                <th colSpan={(colCount - 1) / 2} className="sn-chain-group-put">PUTS</th>
               </tr>
               {useCompact ? (
-                <tr className="sn-chain-column-header" style={{ color: C.muted, fontSize: 10.5 }}>
-                  <th style={{ padding: 6 }}></th>
-                  <th style={{ padding: 6 }}>OI</th>
-                  <th style={{ padding: 6 }}>Chg OI</th>
-                  <th style={{ padding: 6, fontWeight: 700 }}>LTP</th>
-                  <th style={{ padding: 6, textAlign: "center", color: C.gold }}>Strike</th>
-                  <th style={{ padding: 6, fontWeight: 700 }}>LTP</th>
-                  <th style={{ padding: 6 }}>Chg OI</th>
-                  <th style={{ padding: 6 }}>OI</th>
-                  <th style={{ padding: 6 }}></th>
+                <tr className="sn-chain-column-header">
+                  <th aria-label="Watch"></th>
+                  <th title="Change in open interest">Chg OI</th>
+                  <th title="Open interest">OI</th>
+                  <th className="sn-col-ltp">LTP</th>
+                  <th className="sn-col-strike">STRIKE</th>
+                  <th className="sn-col-ltp">LTP</th>
+                  <th title="Open interest">OI</th>
+                  <th title="Change in open interest">Chg OI</th>
+                  <th aria-label="Watch"></th>
                 </tr>
               ) : (
-                <tr className="sn-chain-column-header" style={{ color: C.muted, fontSize: 10.5 }}>
-                  <th style={{ padding: 6 }}></th>
-                  <th style={{ padding: 6 }}>OI</th>
-                  <th style={{ padding: 6 }}>Chg OI</th>
-                  <th style={{ padding: 6 }}>Volume</th>
-                  <th style={{ padding: 6 }}>IV</th>
-                  <th style={{ padding: 6 }}>Vega</th>
-                  <th style={{ padding: 6 }}>Theta</th>
-                  <th style={{ padding: 6 }}>Gamma</th>
-                  <th style={{ padding: 6 }}>Delta</th>
-                  <th style={{ padding: 6, fontWeight: 700 }}>LTP</th>
-                  <th style={{ padding: 6, textAlign: "center", color: C.gold }}>Strike</th>
-                  <th style={{ padding: 6, fontWeight: 700 }}>LTP</th>
-                  <th style={{ padding: 6 }}>Delta</th>
-                  <th style={{ padding: 6 }}>Gamma</th>
-                  <th style={{ padding: 6 }}>Theta</th>
-                  <th style={{ padding: 6 }}>Vega</th>
-                  <th style={{ padding: 6 }}>IV</th>
-                  <th style={{ padding: 6 }}>Volume</th>
-                  <th style={{ padding: 6 }}>Chg OI</th>
-                  <th style={{ padding: 6 }}>OI</th>
-                  <th style={{ padding: 6 }}></th>
+                <tr className="sn-chain-column-header">
+                  <th aria-label="Watch"></th>
+                  <th>Delta</th>
+                  <th>Gamma</th>
+                  <th>Theta</th>
+                  <th>Vega</th>
+                  <th>IV</th>
+                  <th>Volume</th>
+                  <th>Chg OI</th>
+                  <th title="Open interest">OI</th>
+                  <th className="sn-col-ltp">LTP</th>
+                  <th className="sn-col-strike">STRIKE</th>
+                  <th className="sn-col-ltp">LTP</th>
+                  <th title="Open interest">OI</th>
+                  <th>Chg OI</th>
+                  <th>Volume</th>
+                  <th>IV</th>
+                  <th>Vega</th>
+                  <th>Theta</th>
+                  <th>Gamma</th>
+                  <th>Delta</th>
+                  <th aria-label="Watch"></th>
                 </tr>
               )}
             </thead>
             <tbody>
+              {tableItems.length === 0 && (
+                <tr>
+                  <td colSpan={colCount} className="sn-chain-empty">
+                    No strikes returned for this expiry. The chain populates as soon as the feed delivers {symbol} contracts.
+                  </td>
+                </tr>
+              )}
               {tableItems.map((item, idx) =>
                 item.kind === "spot" ? (
                   <tr key={`spot-${idx}`} className="sn-spot-marker-row">
-                    <td colSpan={colCount} style={{ padding: 0 }}>
-                      <div className="sn-spot-marker-content"
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          gap: 10,
-                          padding: "6px 0",
-                          background: "rgba(201,161,90,0.08)",
-                          borderTop: `1px dashed ${C.gold}`,
-                          borderBottom: `1px dashed ${C.gold}`,
-                        }}
-                      >
-                        <span style={{ fontSize: 10.5, color: C.gold, letterSpacing: 1, fontWeight: 700 }}>SPOT</span>
-                        <span style={{ fontSize: 13, color: C.gold, fontWeight: 700 }}>{fmtIN(item.value, 2)}</span>
+                    <td colSpan={colCount}>
+                      <div className="sn-spot-marker-content">
+                        <span className="sn-spot-marker-label">SPOT</span>
+                        <span className="sn-spot-marker-value">{fmtIN(item.value, 2)}</span>
                       </div>
                     </td>
                   </tr>
@@ -425,11 +507,20 @@ export default function Dashboard() {
               )}
             </tbody>
           </table>
+          </div>
         </div>
 
-                </div>
+        <div className="sn-dashboard-support">
+          <div className="sn-gex-panel">
+            <GexProfileChart
+              analytics={gexAnalytics}
+              latestSnapshot={gexSnapshot}
+              atmStrike={atmStrike}
+              isMobile={isMobile}
+            />
+          </div>
 
-        <div className="sn-watchlist-panel" aria-label="Watchlist and alerts">
+          <div className="sn-watchlist-panel" aria-label="Watchlist and alerts">
           <div className="sn-panel-heading sn-watchlist-heading">
             <div>
               <span className="sn-dashboard-eyebrow">PERSONAL MONITORING</span>
@@ -440,10 +531,11 @@ export default function Dashboard() {
           </div>
           {enrichedWatchlist.length === 0 ? (
             <div className="sn-watchlist-empty">
-              Tap the star next to any strike to pin it here, then set price alerts on it.
+              <span aria-hidden="true">☆</span>
+              Star a strike in the chain to pin it here, then set a price alert on it.
             </div>
           ) : (
-            <div style={{ padding: 8 }}>
+            <div className="sn-watchlist-list">
               {enrichedWatchlist.map((w) => (
                 <WatchlistItem
                   key={`${w.symbol}-${w.strike}-${w.type}-${w.expiry}`}
@@ -458,15 +550,7 @@ export default function Dashboard() {
               ))}
             </div>
           )}
-        </div>
-
-        <div className="sn-gex-panel">
-          <GexProfileChart
-            analytics={gexAnalytics}
-            latestSnapshot={gexSnapshot}
-            atmStrike={atmStrike}
-            isMobile={isMobile}
-          />
+          </div>
         </div>
       </div>
 
@@ -474,32 +558,42 @@ export default function Dashboard() {
   );
 }
 
-/* Metric component kept for internal table cells and watchlist items */
-function MarketSummaryCard({ label, value, detail, tone = "neutral" }) {
+function DashboardSkeleton({ isMobile }) {
   return (
-    <article className={`sn-market-card sn-market-card-${tone}`}>
-      <span className="sn-market-card-label">{label}</span>
-      <strong className="sn-market-card-value">{value ?? "—"}</strong>
-      <span className="sn-market-card-detail">{detail}</span>
-    </article>
-  );
-}
-
-function InlineMetric({ label, value, color, hint }) {
-  return (
-    <span title={hint} style={{ color: C.muted }}>
-      {label}: <span style={{ color: color || C.text, fontWeight: 600 }}>{value}</span>
-    </span>
+    <div
+      className={`sn-dashboard-page sn-dashboard-skeleton${isMobile ? " sn-dashboard-skeleton-mobile" : ""}`}
+      style={{ padding: isMobile ? 10 : 20, "--sn-surface": C.surface, "--sn-surface2": C.surface2, "--sn-border": C.border, "--sn-gold": C.gold }}
+      aria-busy="true"
+    >
+      <div className="sn-skeleton-hero">
+        <div>
+          <div className="sn-skeleton-block sn-skeleton-eyebrow" />
+          <div className="sn-skeleton-block sn-skeleton-title" />
+        </div>
+        <div className="sn-skeleton-block sn-skeleton-status" />
+      </div>
+      <div className="sn-skeleton-strip">
+        {[0, 1, 2, 3, 4, 5].map((i) => (
+          <div key={i} className="sn-skeleton-block" />
+        ))}
+      </div>
+      <div className="sn-skeleton-panel">
+        <div className="sn-skeleton-block sn-skeleton-panel-head" />
+        {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
+          <div key={i} className="sn-skeleton-line" />
+        ))}
+      </div>
+      <span className="sn-skeleton-caption">Loading option chain…</span>
+    </div>
   );
 }
 
 function OICell({ oi, oiMax, side }) {
   const pct = oiMax > 0 && oi != null ? Math.min(100, (oi / oiMax) * 100) : 0;
-  const barColor = side === "call" ? "rgba(225,82,82,0.25)" : "rgba(76,175,125,0.25)";
   return (
-    <td className="sn-oi-cell" style={{ padding: 6, position: "relative" }}>
-      <div style={{ position: "absolute", top: 2, bottom: 2, [side === "call" ? "right" : "left"]: 0, width: `${pct}%`, background: barColor, borderRadius: 2 }} />
-      <span style={{ position: "relative" }}>{fmtIN(oi)}</span>
+    <td className={`sn-oi-cell sn-oi-cell-${side}`}>
+      <span className="sn-oi-bar" aria-hidden="true" style={{ width: `${pct}%` }} />
+      <span className="sn-oi-value">{fmtIN(oi)}</span>
     </td>
   );
 }
@@ -508,50 +602,47 @@ function Row({ row, compact, oiMax, isATM, isMaxPain, isWatchedCall, isWatchedPu
   const c = row.call;
   const p = row.put;
   return (
-    <tr
-      className="sn-chain-row"
-      data-atm={isATM ? "true" : undefined}
-      data-max-pain={isMaxPain ? "true" : undefined}
-      style={{
-        borderTop: `1px solid ${C.border}`,
-        background: isATM ? "rgba(201,161,90,0.06)" : "transparent",
-      }}
-    >
-      <td style={{ padding: 6, textAlign: "center" }}>
-        <StarButton active={isWatchedCall} onClick={onToggleCall} />
+    <tr className="sn-chain-row" data-atm={isATM ? "true" : undefined} data-max-pain={isMaxPain ? "true" : undefined}>
+      <td className="sn-star-cell">
+        <StarButton active={isWatchedCall} onClick={onToggleCall} label={`Watch call at ${row.strike}`} />
       </td>
+      {!compact && (
+        <>
+          <td className="sn-num">{fmtDecimal(c.delta, 3)}</td>
+          <td className="sn-num">{fmtDecimal(c.gamma, 5)}</td>
+          <td className="sn-num">{fmtDecimal(c.theta, 2)}</td>
+          <td className="sn-num">{fmtDecimal(c.vega, 2)}</td>
+          <td className="sn-num">{fmtDecimal(c.iv, 2)}</td>
+          <td className="sn-num">{fmtIN(c.volume)}</td>
+        </>
+      )}
+      <td className={chgClass(c.chg_oi)}>{fmtChg(c.chg_oi)}</td>
       <OICell oi={c.oi} oiMax={oiMax} side="call" />
-      <td style={{ padding: 6, color: c.chg_oi > 0 ? C.green : c.chg_oi < 0 ? C.red : C.muted }}>{fmtChg(c.chg_oi)}</td>
-      {!compact && (
-        <>
-          <td style={{ padding: 6 }}>{fmtIN(c.volume)}</td>
-          <td style={{ padding: 6 }}>{c.iv ?? "-"}</td>
-          <td style={{ padding: 6 }}>{c.vega ?? "-"}</td>
-          <td style={{ padding: 6 }}>{c.theta ?? "-"}</td>
-          <td style={{ padding: 6 }}>{c.gamma ?? "-"}</td>
-          <td style={{ padding: 6 }}>{c.delta ?? "-"}</td>
-        </>
-      )}
-      <td style={{ padding: 6, color: C.green, fontWeight: 600 }}>{c.ltp ?? "-"}</td>
-      <td style={{ padding: 6, textAlign: "center", fontWeight: 700 }}>
-        {fmtIN(row.strike)}
-        {isMaxPain && <span title="Max pain strike" style={{ color: C.gold, marginLeft: 4, fontSize: 10 }}>◆</span>}
+      <td className="sn-ltp sn-ltp-call">{fmtDecimal(c.ltp, 2)}</td>
+      <td className="sn-strike-cell">
+        <span className="sn-strike-value">{fmtIN(row.strike)}</span>
+        {isATM && (
+          <span className="sn-strike-tag sn-strike-tag-atm" title="At the money">ATM</span>
+        )}
+        {isMaxPain && (
+          <span className="sn-strike-tag sn-strike-tag-mp" title="Max pain strike">MP</span>
+        )}
       </td>
-      <td style={{ padding: 6, color: C.red, fontWeight: 600 }}>{p.ltp ?? "-"}</td>
+      <td className="sn-ltp sn-ltp-put">{fmtDecimal(p.ltp, 2)}</td>
+      <OICell oi={p.oi} oiMax={oiMax} side="put" />
+      <td className={chgClass(p.chg_oi)}>{fmtChg(p.chg_oi)}</td>
       {!compact && (
         <>
-          <td style={{ padding: 6 }}>{p.delta ?? "-"}</td>
-          <td style={{ padding: 6 }}>{p.gamma ?? "-"}</td>
-          <td style={{ padding: 6 }}>{p.theta ?? "-"}</td>
-          <td style={{ padding: 6 }}>{p.vega ?? "-"}</td>
-          <td style={{ padding: 6 }}>{p.iv ?? "-"}</td>
-          <td style={{ padding: 6 }}>{fmtIN(p.volume)}</td>
+          <td className="sn-num">{fmtIN(p.volume)}</td>
+          <td className="sn-num">{fmtDecimal(p.iv, 2)}</td>
+          <td className="sn-num">{fmtDecimal(p.vega, 2)}</td>
+          <td className="sn-num">{fmtDecimal(p.theta, 2)}</td>
+          <td className="sn-num">{fmtDecimal(p.gamma, 5)}</td>
+          <td className="sn-num">{fmtDecimal(p.delta, 3)}</td>
         </>
       )}
-      <td style={{ padding: 6, color: p.chg_oi > 0 ? C.green : p.chg_oi < 0 ? C.red : C.muted }}>{fmtChg(p.chg_oi)}</td>
-      <OICell oi={p.oi} oiMax={oiMax} side="put" />
-      <td style={{ padding: 6, textAlign: "center" }}>
-        <StarButton active={isWatchedPut} onClick={onTogglePut} />
+      <td className="sn-star-cell">
+        <StarButton active={isWatchedPut} onClick={onTogglePut} label={`Watch put at ${row.strike}`} />
       </td>
     </tr>
   );
@@ -571,39 +662,53 @@ function WatchlistItem({ item, alerts, onRemove, onAddAlert, onRemoveAlert }) {
   };
 
   return (
-    <div style={{ padding: "8px 8px", fontSize: 12.5, borderBottom: `1px solid ${C.border}` }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-        <div>
-          <div>
-            {item.symbol ?? "NIFTY"} {item.strike} {item.type === "call" ? "CE" : "PE"}
-          </div>
-          <div style={{ fontSize: 10.5, color: C.muted }}>{item.expiry}</div>
+    <div className="sn-watch-item">
+      <div className="sn-watch-item-main">
+        <div className="sn-watch-item-id">
+          <span className="sn-watch-item-name">
+            {item.symbol ?? "NIFTY"} <b>{item.strike}</b> {item.type === "call" ? "CE" : "PE"}
+          </span>
+          <span className="sn-watch-item-expiry">{formatExpiry(item.expiry)}</span>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <span style={{ color: item.type === "call" ? C.green : C.red }}>{item.ltp != null ? item.ltp : "—"}</span>
-          <button onClick={() => setShowForm((s) => !s)} title="Add price alert" style={{ background: "none", border: "none", color: showForm ? C.gold : C.muted, cursor: "pointer", fontSize: 13 }}>
+        <div className="sn-watch-item-actions">
+          <span className={`sn-watch-item-ltp sn-watch-item-ltp-${item.type}`}>
+            {item.ltp != null ? fmtDecimal(item.ltp, 2) : "—"}
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowForm((s) => !s)}
+            title="Add price alert"
+            aria-label="Add price alert"
+            className={`sn-watch-icon${showForm ? " is-active" : ""}`}
+          >
             ⏰
           </button>
-          <button onClick={onRemove} style={{ background: "none", border: "none", color: C.muted, cursor: "pointer", fontSize: 14 }}>
+          <button
+            type="button"
+            onClick={onRemove}
+            title="Remove from watchlist"
+            aria-label="Remove from watchlist"
+            className="sn-watch-icon"
+          >
             ×
           </button>
         </div>
       </div>
 
       {alerts.map((a) => (
-        <div key={a.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, color: a.triggeredAt ? C.gold : C.muted, marginTop: 4 }}>
+        <div key={a.id} className={`sn-watch-alert${a.triggeredAt ? " is-fired" : ""}`}>
           <span>
             {a.condition === "above" ? "≥" : "≤"} {a.level} {a.triggeredAt ? "· fired" : ""}
           </span>
-          <button onClick={() => onRemoveAlert(a.id)} style={{ background: "none", border: "none", color: C.faint, cursor: "pointer", fontSize: 12 }}>
+          <button type="button" onClick={() => onRemoveAlert(a.id)} aria-label="Remove alert" className="sn-watch-icon">
             ×
           </button>
         </div>
       ))}
 
       {showForm && (
-        <div style={{ display: "flex", gap: 6, marginTop: 6, alignItems: "center" }}>
-          <select value={condition} onChange={(e) => setCondition(e.target.value)} style={{ background: C.surface2, color: C.text, border: `1px solid ${C.border}`, borderRadius: 4, padding: "3px 4px", fontSize: 11 }}>
+        <div className="sn-watch-form">
+          <select value={condition} onChange={(e) => setCondition(e.target.value)} aria-label="Alert condition">
             <option value="above">LTP ≥</option>
             <option value="below">LTP ≤</option>
           </select>
@@ -612,9 +717,9 @@ function WatchlistItem({ item, alerts, onRemove, onAddAlert, onRemoveAlert }) {
             value={level}
             onChange={(e) => setLevel(e.target.value)}
             placeholder="price"
-            style={{ width: 70, background: C.surface2, color: C.text, border: `1px solid ${C.border}`, borderRadius: 4, padding: "3px 5px", fontSize: 11 }}
+            aria-label="Alert price level"
           />
-          <button onClick={submit} style={{ fontSize: 11, color: C.gold, background: "none", border: `1px solid ${C.gold}`, borderRadius: 4, padding: "3px 8px", cursor: "pointer" }}>
+          <button type="button" onClick={submit}>
             Set
           </button>
         </div>
@@ -623,9 +728,16 @@ function WatchlistItem({ item, alerts, onRemove, onAddAlert, onRemoveAlert }) {
   );
 }
 
-function StarButton({ active, onClick }) {
+function StarButton({ active, onClick, label }) {
   return (
-    <button onClick={onClick} style={{ background: "none", border: "none", cursor: "pointer", fontSize: 14, color: active ? C.gold : C.muted }}>
+    <button
+      type="button"
+      onClick={onClick}
+      title={label}
+      aria-label={label}
+      aria-pressed={active}
+      className={`sn-star${active ? " is-active" : ""}`}
+    >
       {active ? "★" : "☆"}
     </button>
   );
