@@ -309,9 +309,21 @@ class TestIdentityRules:
             )
 
     def test_lock_falls_back_to_runtime_url_when_unset(self):
+        from sqlalchemy.engine import make_url
+
         s = Settings(DATABASE_URL="postgresql://runtime:pw@h:26257/app")
-        with patch("app.db.settings", s):
-            assert db_module._migration_lock_url() == str(db_module.engine.url)
+        runtime_url = make_url(
+            "postgresql+psycopg://runtime:test-password@h:26257/app"
+        )
+        expected = runtime_url.render_as_string(hide_password=False)
+
+        with patch("app.db.settings", s), patch.object(
+            db_module, "engine", MagicMock(url=runtime_url)
+        ):
+            lock_url = db_module._migration_lock_url()
+
+        assert lock_url == expected
+        assert make_url(lock_url).password == runtime_url.password
 
     def test_runtime_identity_not_used_for_ddl_when_separated(self):
         s = Settings(

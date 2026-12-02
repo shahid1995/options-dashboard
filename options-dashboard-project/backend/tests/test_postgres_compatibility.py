@@ -254,3 +254,128 @@ def test_postgres_unique_constraint_allows_multiple_non_default_connections(post
     finally:
         session.rollback()
         session.close()
+
+
+def test_runtime_url_fallback_preserves_credentials_during_real_init_db(
+    postgres_engine, monkeypatch, caplog
+):
+    """A fresh password-protected PostgreSQL DB starts without a migrator URL.
+
+    ADR-016 keeps STRIKENOVA_MIGRATION_DATABASE_URL optional. In that mode,
+    the migration lock must receive the original runtime credentials rather
+    than SQLAlchemy's password-redacted URL string.
+    """
+    import app.db as db_module
+    from alembic.script import ScriptDirectory
+    from sqlalchemy.engine import make_url
+
+    database_name = f"issue155_startup_{uuid.uuid4().hex[:16]}"
+    admin_engine = create_engine(
+        postgres_engine.url.set(database="postgres"), pool_pre_ping=True
+    )
+    startup_engine = None
+    database_created = False
+
+    try:
+        # CREATE DATABASE runs outside a transaction, on this disposable CI
+        # PostgreSQL service only.
+        with admin_engine.connect() as connection:
+            connection = connection.execution_options(isolation_level="AUTOCOMMIT")
+            connection.exec_driver_sql(f'CREATE DATABASE "{database_name}"')
+        database_created = True
+
+        startup_url = postgres_engine.url.set(database=database_name)
+        startup_engine = create_engine(startup_url, pool_pre_ping=True)
+        monkeypatch.setattr(db_module, "engine", startup_engine)
+        monkeypatch.setattr(
+            db_module, "SessionLocal", sessionmaker(bind=startup_engine)
+        )
+        monkeypatch.setattr(
+            db_module.settings, "STRIKENOVA_MIGRATION_DATABASE_URL", None
+        )
+
+        from app.db import init_db
+
+        # Exercise the real startup path first. Before the fix, the lock
+        # connection fails password authentication because str(engine.url)
+        # replaces the configured password with SQLAlchemy's "***" mask.
+        init_db()
+
+        lock_url = db_module._migration_lock_url()
+        assert make_url(lock_url).password == startup_url.password
+
+        config = Config(str(ROOT / "alembic.ini"))
+        config.set_main_option("script_location", str(ROOT / "alembic"))
+        expected_head = ScriptDirectory.from_config(config).get_current_head()
+
+        with startup_engine.connect() as connection:
+            first_revision = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            lock_type = connection.execute(
+                text(
+                    "SELECT data_type FROM information_schema.columns "
+                    "WHERE table_schema = 'public' "
+                    "AND table_name = '_migration_lock' "
+                    "AND column_name = 'locked_by'"
+                )
+            ).scalar_one()
+            lock_row = connection.execute(
+                text(
+                    "SELECT _id, locked_by, acquired_at, expires_at "
+                    "FROM _migration_lock"
+                )
+            ).one()
+            first_tables = tuple(
+                connection.execute(
+                    text(
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = 'public' "
+                        "AND table_type = 'BASE TABLE' ORDER BY table_name"
+                    )
+                ).scalars()
+            )
+
+        assert first_revision == expected_head
+        assert lock_type == "text"
+        assert tuple(lock_row) == (True, None, None, None)
+        assert len(first_tables) >= 50
+
+        # A second full startup must be safe and leave the schema unchanged.
+        init_db()
+        with startup_engine.connect() as connection:
+            second_revision = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            second_tables = tuple(
+                connection.execute(
+                    text(
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = 'public' "
+                        "AND table_type = 'BASE TABLE' ORDER BY table_name"
+                    )
+                ).scalars()
+            )
+            second_lock_row = connection.execute(
+                text(
+                    "SELECT _id, locked_by, acquired_at, expires_at "
+                    "FROM _migration_lock"
+                )
+            ).one()
+
+        assert second_revision == expected_head
+        assert second_tables == first_tables
+        assert tuple(second_lock_row) == (True, None, None, None)
+
+        # Credentials are never emitted by the startup/lock diagnostics.
+        assert f":{startup_url.password}@" not in caplog.text
+    finally:
+        if startup_engine is not None:
+            startup_engine.dispose()
+        if database_created:
+            with admin_engine.connect() as connection:
+                connection = connection.execution_options(isolation_level="AUTOCOMMIT")
+                connection.exec_driver_sql(
+                    f'DROP DATABASE IF EXISTS "{database_name}" WITH (FORCE)'
+                )
+        admin_engine.dispose()
