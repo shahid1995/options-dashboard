@@ -2093,6 +2093,11 @@ def apply_migrator_privilege_restrictions(conn) -> int:
     does not use this path: its objects are owned by the separate owner role
     and its privileges come from the §8.3 grants.
 
+    Every object name comes from the module's fixed
+    ``_TOPOLOGY_A_RESTRICTED_TABLES``/``_TOPOLOGY_A_RESTRICTED_SEQUENCES``
+    tuples and is quoted as an identifier by ``_quote_role``; nothing
+    configurable or caller-supplied reaches these statements.
+
     Returns the number of objects whose privileges were restricted. Only
     ordinary table/sequence privileges are revoked (see
     ``_TOPOLOGY_A_RESTRICTED_TABLES``), together with ``REFERENCES`` and
@@ -2110,7 +2115,16 @@ def apply_migrator_privilege_restrictions(conn) -> int:
     restricted = 0
     for table, privileges in _TOPOLOGY_A_RESTRICTED_TABLES:
         relation = f"public.{_quote_role(table)}"
-        if conn.exec_driver_sql(f"SELECT to_regclass('{relation}')").scalar() is None:
+        # The catalog lookup binds the relation instead of interpolating it into
+        # a SQL string literal. ``relation`` is built from the fixed
+        # ``_TOPOLOGY_A_RESTRICTED_TABLES`` tuple and quoted as an identifier,
+        # so no caller can reach this line with a name of its own; binding it
+        # anyway keeps the literal-quoting model (double every ``'``) out of the
+        # statement text entirely, so the lookup cannot depend on no name ever
+        # containing a quote.
+        if conn.execute(
+            text("SELECT to_regclass(:relation)"), {"relation": relation}
+        ).scalar() is None:
             continue
         conn.exec_driver_sql(
             f"REVOKE {', '.join(privileges)} ON TABLE {relation} FROM {migrator}"
@@ -2353,6 +2367,18 @@ def run_startup_backfill(work: MigrationWork) -> None:
     enumerates users in a short committed transaction, then processes one
     user per protected transaction whose FIRST statement is ``enter`` and
     whose last statement before ``COMMIT`` is a second ``enter``.
+
+    The enumeration transaction is deliberately **not** leased and is not a
+    protected write transaction: it is a read-only ``SELECT DISTINCT`` that is
+    committed before any per-user work starts, as the transaction boundaries in
+    the ADR-017/018 runbook §3 specify ("user enumeration is committed first;
+    each user then gets its own transaction whose first statement is
+    ``enter_lease``"). The ownership invariant is stated per *user*
+    transaction, and it holds: every transaction that writes holds the lease
+    from its first statement. The only work on this connection before the
+    enumeration is the read-only §8.3 privilege verification, which also writes
+    nothing and is rolled back; the enumeration then runs in a fresh
+    transaction on the same migration-identity connection.
     """
     import logging
 

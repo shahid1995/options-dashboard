@@ -101,6 +101,16 @@ def _render_url(parsed, *, database, user, password, pairs) -> str:
     conninfo of the result matches the effective conninfo of the original for
     everything the rewrite does not deliberately replace (SSL mode, timeout,
     ``options``, application name, ...).
+
+    The host is the one component written verbatim, because SQLAlchemy keeps it
+    the way the URI spelled it: ``make_url`` returns the authority's host
+    **without** percent-decoding it (``[fe80::1%25eth0]`` -> ``fe80::1%25eth0``,
+    ``db%2Eexample`` -> ``db%2Eexample``), and libpq decodes it once when the
+    derived URI is parsed. Re-encoding it here would therefore double-encode:
+    libpq would receive the zone identifier as ``fe80::1%25eth0`` instead of
+    ``fe80::1%eth0`` and the derived URL would name a different host than the
+    admin URL. ``test_ipv6_host_with_a_zone_identifier_round_trips`` locks the
+    round trip through libpq's own parser.
     """
     url = f"{parsed.drivername}://"
     if user is not None or password is not None:
@@ -292,7 +302,10 @@ class Provisioned:
                 "STRIKENOVA_MIGRATOR_ROLE": self.migrator_role,
                 "STRIKENOVA_RUNTIME_ROLE": self.app_role,
                 "STRIKENOVA_ENV": "",
-                "PYTHONPATH": os.getcwd(),
+                # The backend directory, not the pytest process's cwd: a
+                # subprocess must be able to import ``app`` whatever directory
+                # the caller happened to run from (``run_cli`` also sets this).
+                "PYTHONPATH": str(BACKEND_DIR),
             }
         )
         env.update(overrides)
@@ -707,14 +720,17 @@ def grant_backfill_privileges(prov: Provisioned) -> None:
 def drop(prov: Provisioned) -> None:
     """Drop this fixture's database and its roles.
 
-    A role that cannot be dropped must not stop the remaining drops: a role
+    A drop that cannot be performed must not stop the remaining drops: a role
     still referenced by a grant or a default privilege used to abort the loop
     and leave the roles after it behind, with nothing recording which one
-    failed. Every role is attempted, the failures are collected, and one error
-    naming the surviving roles is raised after the last attempt, so a caller
-    (including the best-effort cleanup in :func:`_cleanup_after_failure`) still
-    sees a single exception. Role names are fixture identifiers, never
-    credentials.
+    failed. The same is true of the database drop itself — a ``DROP DATABASE``
+    refused with "being accessed by other users" (or lacking the privilege)
+    used to raise before any role was attempted, leaving every role behind.
+    The database and each role are therefore attempted independently, every
+    failure is collected, and one error naming the surviving objects is raised
+    after the last attempt, so a caller (including the best-effort cleanup in
+    :func:`_cleanup_after_failure`) still sees a single exception. Object
+    names are fixture identifiers, never credentials.
     """
     failures: list[tuple[str, psycopg.Error]] = []
     with psycopg.connect(prov.admin_url, autocommit=True) as conn:
@@ -727,12 +743,16 @@ def drop(prov: Provisioned) -> None:
         # the drop: a session that reconnects in that window would otherwise
         # make DROP DATABASE fail (leaving the roles behind) with "being
         # accessed by other users". PostgreSQL 16 supports it, and it can only
-        # reach this fixture's own uniquely named database.
-        conn.execute(
-            sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
-                sql.Identifier(prov.database)
+        # reach this fixture's own uniquely named database. A failure is kept
+        # rather than raised so the role drops below still run.
+        try:
+            conn.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
+                    sql.Identifier(prov.database)
+                )
             )
-        )
+        except psycopg.Error as exc:
+            failures.append((prov.database, exc))
         roles = [prov.app_role, prov.migrator_role]
         if prov.owner_role:
             roles.append(prov.owner_role)
@@ -744,9 +764,9 @@ def drop(prov: Provisioned) -> None:
             except psycopg.Error as exc:
                 failures.append((role, exc))
     if failures:
-        names = ", ".join(role for role, _exc in failures)
+        names = ", ".join(name for name, _exc in failures)
         raise RuntimeError(
-            f"could not drop disposable role(s) {names} for {prov.database}; "
+            f"could not drop disposable object(s) {names} for {prov.database}; "
             "each remaining role was still attempted"
         ) from failures[0][1]
 

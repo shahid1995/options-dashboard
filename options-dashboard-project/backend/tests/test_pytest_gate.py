@@ -289,3 +289,42 @@ def test_a_malformed_minimum_names_the_offending_spec_and_value(tmp_path, capsys
     assert status == 2
     assert "support|many|" in captured.err
     assert "'many'" in captured.err
+
+
+def test_a_report_with_an_unknown_encoding_fails_the_suite_instead_of_crashing(
+    tmp_path,
+):
+    """A declaration expat cannot honour is a gate failure, not a traceback.
+
+    ``ET.fromstring`` raises ``LookupError`` (``unknown encoding: ...``) for an
+    XML declaration naming an encoding the parser does not know, and
+    ``ValueError`` on runtimes where a conflicting multi-byte declaration is
+    rejected before parsing. Neither is an ``ET.ParseError``, so before the fix
+    they escaped ``check()`` — which only catches ``GateError`` — and crashed
+    the gate with a traceback that also skipped every later suite. This test
+    drives the same path and asserts the report is refused and the next suite
+    is still evaluated.
+    """
+    broken = tmp_path / "broken.xml"
+    broken.write_text(
+        '<?xml version="1.0" encoding="bogus"?>'
+        '<testsuite name="pytest" tests="1" failures="0" errors="0" skipped="0">'
+        '<testcase name="a"/></testsuite>',
+        encoding="utf-8",
+    )
+    broken_rc = tmp_path / "broken.rc"
+    broken_rc.write_text("0\n", encoding="utf-8")
+    healthy = _write_report(tmp_path / "healthy.xml")
+    healthy_rc = tmp_path / "healthy.rc"
+    healthy_rc.write_text("0\n", encoding="utf-8")
+
+    errors: list[str] = []
+    broken_suite = gate.Suite(f"broken|1|{broken}|{broken_rc}")
+
+    # Refused through the gate's own error path: no exception escapes.
+    assert gate.check(broken_suite, errors) is None
+    assert any("not well-formed XML" in message for message in errors)
+    assert any(message.startswith("::error::broken:") for message in errors)
+
+    # Processing continued: the following suite is still evaluated and passes.
+    assert gate.check(gate.Suite(f"healthy|3|{healthy}|{healthy_rc}"), errors) == 3

@@ -436,6 +436,18 @@ python -m app.migrate status                        # read-only snapshot
   a verified bootstrap (`--verify`) once the owner has quiesced.
 * Interrupting any command rolls the open transaction back; `status` and
   `--verify` hold the lease row lock briefly and release it on commit.
+* `upgrade head` applies the **schema only**: the Alembic chain and the §8.3
+  topology/privilege step, in the one leased transaction. The startup exposure
+  backfill is not a CLI step. Application startup runs it through
+  `app.db.init_db(post_migration_callback=run_startup_backfill)`, one protected
+  transaction per user under the same lease (§3). The split is deliberate:
+  `upgrade head` is the bootstrap step of §5.1 and §5.4 and must work on an
+  empty database, where the runtime grants the backfill needs do not exist
+  yet; the backfill is idempotent and lease-guarded, so a schema-only CLI run
+  followed by a normal application start reaches the committed state a startup
+  migration produces. An operator who needs the backfill applied runs the
+  application (or `python -c 'from app.db import init_db; init_db()'` for a
+  one-shot pass) — never a second, unbackfilled migration path.
 
 CLI and startup use the **migration** identity, never the runtime identity.
 

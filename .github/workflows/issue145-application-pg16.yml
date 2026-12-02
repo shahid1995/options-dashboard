@@ -320,7 +320,7 @@ jobs:
           rc=$(cat issue145-support.rc 2>/dev/null || echo "missing")
           echo "===== issue145-support (exit $rc) ====="
           tail -n 60 issue145-support.log 2>/dev/null || echo "no log produced"
-          # 63 is this job's complete collected population, measured with the
+          # 67 is this job's complete collected population, measured with the
           # same selection:
           #   python -m pytest --collect-only \
           #       tests/test_issue145_pg_support.py tests/test_pytest_gate.py
@@ -330,7 +330,7 @@ jobs:
           # PostgreSQL-backed regression suite because it exercises the gate
           # script itself and has no database dependency.
           python scripts/pytest_gate.py \
-            --suite "support|63|issue145-support.xml|issue145-support.rc"
+            --suite "support|67|issue145-support.xml|issue145-support.rc"
 
       - name: Upload sanitized evidence
         if: always()

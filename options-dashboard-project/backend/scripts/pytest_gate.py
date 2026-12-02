@@ -6,8 +6,8 @@ outcome. This script makes that decision, for **every** suite, from the
 artifacts CI actually produced:
 
     python scripts/pytest_gate.py \
-        --suite 'integration|89|issue145-application.xml|issue145-application.rc' \
-        --suite 'regression|268|issue145-regression.xml|issue145-regression.rc'
+        --suite 'integration|91|issue145-application.xml|issue145-application.rc' \
+        --suite 'regression|273|issue145-regression.xml|issue145-regression.rc'
 
 The minimums above are the complete collected populations of those two suites
 as the workflow selects them, not estimates: each is
@@ -135,7 +135,13 @@ def _reject_declarations(raw: bytes, path: pathlib.Path) -> None:
 
     A malformed document raises ``ExpatError``; it is left to
     ``ET.fromstring`` below, which reports the precise parse failure and is
-    the only path that accepts a report.
+    the only path that accepts a report. ``LookupError``/``ValueError`` are
+    left to it for the same reason: an XML declaration naming an encoding
+    expat does not know raises ``LookupError`` (``unknown encoding: ...``)
+    here, before any element is seen, and a conflicting multi-byte declaration
+    is rejected with ``ValueError`` on some runtimes. Both are the *document's*
+    problem, not a declaration, and ``_read_report`` converts them into a
+    controlled ``GateError`` instead of letting them escape as a traceback.
     """
     parser = expat.ParserCreate()
 
@@ -148,7 +154,7 @@ def _reject_declarations(raw: bytes, path: pathlib.Path) -> None:
     parser.ExternalEntityRefHandler = _refuse
     try:
         parser.Parse(raw, True)
-    except expat.ExpatError:
+    except (expat.ExpatError, LookupError, ValueError):
         pass
 
 
@@ -171,7 +177,16 @@ def _read_report(path: pathlib.Path) -> tuple[int, int, int, int]:
     _reject_declarations(raw, path)
     try:
         root = ET.fromstring(raw)
-    except ET.ParseError as exc:
+    except (ET.ParseError, ValueError, LookupError) as exc:
+        # ``ET.fromstring`` raises more than ``ParseError`` for a document whose
+        # XML declaration cannot be honoured: a conflicting ``encoding``
+        # attribute raises ``ValueError`` on some runtimes and an encoding expat
+        # does not know raises ``LookupError`` (``unknown encoding: ...``).
+        # Neither is a ``GateError``, so without this they would escape
+        # ``check()`` as an unhandled traceback that hides every later suite —
+        # the failure mode the surrounding code exists to prevent. Converting
+        # them keeps the gate fail-closed and controlled: the report is refused
+        # with the parser's own message, and processing continues.
         raise GateError(f"{path} is not well-formed XML ({exc})") from None
 
     if root.tag == "testsuite":

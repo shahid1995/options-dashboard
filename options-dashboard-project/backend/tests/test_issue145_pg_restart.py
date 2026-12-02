@@ -2426,7 +2426,7 @@ def test_real_proc_discovery_and_pidfd_signal_only_the_fixture(tmp_path, monkeyp
     other = tmp_path / "other-data"
     other.mkdir()
 
-    def _spawn(data: pathlib.Path) -> subprocess.Popen:
+    def _spawn(data: pathlib.Path, ready: pathlib.Path) -> subprocess.Popen:
         return subprocess.Popen(
             [
                 str(fake_postgres),
@@ -2434,22 +2434,43 @@ def test_real_proc_discovery_and_pidfd_signal_only_the_fixture(tmp_path, monkeyp
                 # Restore the default SIGINT handler so the fast-shutdown
                 # signal really terminates the process by the signal (Python
                 # would otherwise turn it into KeyboardInterrupt and exit 1).
-                "import signal, time; "
+                # The marker is written only after the handler is installed: a
+                # process is discoverable through ``/proc`` from the instant it
+                # is exec'd, so signalling as soon as discovery answers raced
+                # this child's interpreter startup and could deliver SIGINT
+                # while ``site`` was still importing (exit 1 instead of
+                # ``-SIGINT``). Waiting for the marker makes the signal land on
+                # a process that is actually ready for it, which is what this
+                # test is about — not how fast the interpreter boots.
+                "import pathlib, signal, time; "
                 "signal.signal(signal.SIGINT, signal.SIG_DFL); "
+                f"pathlib.Path({str(ready)!r}).write_text('ready'); "
                 "time.sleep(120)",
                 "-D",
                 str(data),
             ]
         )
 
-    ours = _spawn(datadir)
-    theirs = _spawn(other)
+    ours_ready = bindir / "ours.ready"
+    theirs_ready = bindir / "theirs.ready"
+    ours = _spawn(datadir, ours_ready)
+    theirs = _spawn(other, theirs_ready)
     sockets = _track_socket_dirs(monkeypatch, tmp_path)
     cluster = _ScratchCluster(tmp_path / "cluster")
     cluster.data = datadir
     if sockets:
         cluster.socket_dir = sockets[0]
     try:
+        # Both children must have installed the SIGINT handler before anything
+        # is discovered or signalled; see ``_spawn``.
+        ready_deadline = time.monotonic() + 30.0
+        for marker in (ours_ready, theirs_ready):
+            while not marker.exists():
+                if time.monotonic() >= ready_deadline:
+                    raise AssertionError(
+                        f"a launched child never became ready: {marker.name}"
+                    )
+                time.sleep(0.02)
         deadline = time.monotonic() + 10.0
         found: set[int] | None = None
         while time.monotonic() < deadline:

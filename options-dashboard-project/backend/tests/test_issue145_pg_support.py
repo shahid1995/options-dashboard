@@ -23,6 +23,7 @@ from sqlalchemy.engine import make_url
 
 from tests import issue145_pg_support as pg_support
 from tests.issue145_pg_support import (
+    BACKEND_DIR,
     Provisioned,
     _derived_url,
     _replace_database,
@@ -850,3 +851,89 @@ def test_cleanup_after_failure_still_attaches_the_single_drop_error(monkeypatch)
     assert CLEANUP_NOTE in notes[0]
     assert "RuntimeError" in notes[0]
     assert ADMIN_SECRET not in notes[0]
+
+
+class _DatabaseDropFailure(_RecordingConnection):
+    """A connection double whose ``DROP DATABASE`` is refused."""
+
+    def execute(self, statement, params=None):
+        rendered = _render(statement)
+        self.statements.append(rendered)
+        if rendered.startswith("DROP DATABASE"):
+            raise pg_support.psycopg.errors.ObjectInUse(
+                "database is being accessed by other users"
+            )
+        return self
+
+
+def test_drop_still_attempts_every_role_when_the_database_drop_fails(monkeypatch):
+    """A refused database drop must not leave every role behind.
+
+    ``DROP DATABASE`` used to run outside the per-role ``try``, so one refusal
+    (a reconnecting session despite ``FORCE``, or a missing privilege) raised
+    before the first ``DROP ROLE`` and left all three roles on the server with
+    nothing recording it.
+    """
+    statements: list[str] = []
+    prov = Provisioned(
+        f"postgresql://admin:{ADMIN_SECRET}@db.example/postgres", "sn145_drop"
+    )
+
+    monkeypatch.setattr(
+        pg_support.psycopg,
+        "connect",
+        lambda *args, **kwargs: _DatabaseDropFailure(statements),
+    )
+
+    with pytest.raises(RuntimeError) as exc:
+        pg_support.drop(prov)
+
+    message = str(exc.value)
+    # The error names the surviving database and keeps the single-exception
+    # contract the best-effort cleanup relies on.
+    assert prov.database in message
+    assert "each remaining role was still attempted" in message
+    assert ADMIN_SECRET not in message
+    assert "postgresql://" not in message
+    assert isinstance(exc.value.__cause__, pg_support.psycopg.errors.ObjectInUse)
+
+    # Every role drop was still attempted, after the failed database drop.
+    drops = [statement for statement in statements if statement.startswith("DROP ROLE")]
+    assert len(drops) == 3
+    for role in (prov.app_role, prov.migrator_role, prov.owner_role):
+        assert any(role in statement for statement in drops)
+
+
+def test_env_pythonpath_points_at_the_backend_directory_from_any_cwd(
+    tmp_path, monkeypatch
+):
+    """A subprocess started through ``env()`` must import ``app`` from anywhere.
+
+    ``PYTHONPATH`` used to be ``os.getcwd()``, which only worked when pytest
+    happened to run from ``backend/``.
+    """
+    prov = Provisioned(
+        f"postgresql://admin:{ADMIN_SECRET}@db.example/postgres", "sn145_env"
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert tmp_path != BACKEND_DIR
+    assert prov.env()["PYTHONPATH"] == str(BACKEND_DIR)
+
+
+def test_ipv6_host_with_a_zone_identifier_round_trips():
+    """The derived URL must keep libpq's effective host unchanged.
+
+    SQLAlchemy keeps the authority host exactly as the URI spelled it (it does
+    not percent-decode ``%25``), so the derived URL must write it back
+    verbatim. Re-encoding the host — the tempting "encode every component"
+    fix — would double-encode the zone identifier and make libpq read
+    ``fe80::1%25eth0`` instead of ``fe80::1%eth0``.
+    """
+    original = "postgresql://admin@[fe80::1%25eth0]:5432/postgres"
+    derived = _role_url("sn145_app", ROLE_SECRET, original, "sn145_run")
+
+    assert make_url(derived).host == "fe80::1%25eth0"
+    assert _effective(derived)["host"] == _effective(original)["host"]
+    assert _effective(derived)["host"] == "fe80::1%eth0"
+

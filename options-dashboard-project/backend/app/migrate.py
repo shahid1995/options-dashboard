@@ -13,6 +13,19 @@ lease, runs Alembic inside the protected transaction and releases. A bare
 ``alembic upgrade head`` against PostgreSQL fails closed in ``alembic/env.py``
 because there is no lease admission and no way to prove ownership.
 
+``upgrade`` applies the **schema only** — the Alembic chain plus the
+ADR §8.3 topology/privilege step, in one leased transaction. It deliberately
+does not run the startup exposure backfill: application startup does that
+through ``app.db.init_db(post_migration_callback=run_startup_backfill)``, one
+protected transaction per user under the same lease (runbook §3). The split is
+intentional and safe. ``upgrade head`` is the bootstrap step of runbook §5.1
+and §5.4 and must work on an empty database, where the runtime grants the
+backfill depends on do not exist yet. The backfill is idempotent and
+lease-guarded, so a schema-only CLI run followed by a normal application start
+reaches the committed state a startup migration would have produced; running
+it from the CLI as well would only repeat that work on every operator
+invocation.
+
 ``bootstrap-lease`` installs the protocol objects on a genuinely empty
 database or verifies an existing installation. Verification never changes the
 installed protocol version; only ``--upgrade-protocol`` may, and only for a
