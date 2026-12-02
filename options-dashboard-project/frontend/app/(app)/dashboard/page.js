@@ -427,6 +427,8 @@ export default function Dashboard() {
           </table>
         </div>
 
+                </div>
+
         <div className="sn-watchlist-panel" aria-label="Watchlist and alerts">
           <div className="sn-panel-heading sn-watchlist-heading">
             <div>
