@@ -294,14 +294,15 @@ def test_runtime_url_fallback_preserves_credentials_during_real_init_db(
             db_module.settings, "STRIKENOVA_MIGRATION_DATABASE_URL", None
         )
 
-        # This assertion verifies the fallback itself retains the password
-        # in memory; the real startup below proves the URL can authenticate.
-        lock_url = db_module._migration_lock_url()
-        assert make_url(lock_url).password == startup_url.password
-
         from app.db import init_db
 
+        # Exercise the real startup path first. Before the fix, the lock
+        # connection fails password authentication because str(engine.url)
+        # replaces the configured password with SQLAlchemy's "***" mask.
         init_db()
+
+        lock_url = db_module._migration_lock_url()
+        assert make_url(lock_url).password == startup_url.password
 
         config = Config(str(ROOT / "alembic.ini"))
         config.set_main_option("script_location", str(ROOT / "alembic"))
