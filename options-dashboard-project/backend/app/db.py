@@ -316,7 +316,10 @@ def _migration_lock_url() -> str:
     migration_url = getattr(settings, "STRIKENOVA_MIGRATION_DATABASE_URL", None)
     if migration_url:
         return normalize_database_url(migration_url)
-    return str(engine.url)
+    # SQLAlchemy's str(URL) masks the password. The lease helper passes this
+    # URL directly to psycopg, so preserve credentials in memory for that
+    # connection only; the value is never logged or included in diagnostics.
+    return engine.url.render_as_string(hide_password=False)
 
 
 def _run_alembic_migrations() -> None:
