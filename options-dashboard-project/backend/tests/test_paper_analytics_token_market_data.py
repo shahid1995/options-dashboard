@@ -480,7 +480,6 @@ def test_rejected_analytics_token_returns_actionable_diagnostic(client, db_sessi
     assert SESSION_TOKEN not in resp.text
 
 
-
 def test_auth_required_analytics_rejection_preserves_error_classification():
     """All canonical session-auth codes get the Analytics Token diagnostic.
 

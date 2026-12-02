@@ -241,7 +241,12 @@ async def fetch_available_expiries(
         return sorted(expiries)
     except BrokerError as exc:
         if _rejected_analytics_token(exc, credential_source):
-            raise MarketDataUnauthorizedError(exc.message) from exc
+            raise MarketDataUnauthorizedError(
+                exc.message,
+                code=exc.code,
+                status_code=exc.status_code,
+                metadata=exc.metadata,
+            ) from exc
         _log_best_effort_failure(
             "get_option_contracts", exc, credential_source, symbol=symbol
         )
