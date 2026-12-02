@@ -408,7 +408,7 @@ async def resolve_legs(
         # Fetch the broker expiry list even for fixed legs so we can
         # validate that every requested fixed expiry actually exists.
         broker_expiries = await fetch_available_expiries(
-            access_token, symbol, **source_kwarg
+            access_token, symbol, credential_source=credential_source
         )
         if broker_expiries:
             all_expiries = broker_expiries
@@ -436,7 +436,7 @@ async def resolve_legs(
     # Fetch chains for each needed expiry
     for expiry in all_expiries:
         chain = await fetch_chain_for_expiry(
-            access_token, symbol, expiry, **source_kwarg
+            access_token, symbol, expiry, credential_source=credential_source
         )
         if chain is not None:
             chains[expiry] = chain
