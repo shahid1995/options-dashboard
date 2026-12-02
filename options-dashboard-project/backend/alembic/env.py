@@ -142,6 +142,11 @@ def run_migrations_online() -> None:
         return
 
     connectable = config.attributes.get("connectable")
+    # An engine built here is owned here and must be disposed even when
+    # opening its connection or running the migrations raises. A caller's
+    # ``connectable`` stays caller-owned: disposing it would tear down a pool
+    # (or an in-memory SQLite database) the caller is still using.
+    owned_engine = None
     if connectable is None:
         url = _resolve_database_url()
         configuration = config.get_section(config.config_ini_section, {})
@@ -160,9 +165,14 @@ def run_migrations_online() -> None:
                 prefix="sqlalchemy.",
                 poolclass=pool.NullPool,
             )
+        owned_engine = connectable
 
-    with connectable.connect() as opened:
-        _run_on_connection(opened, lease_guard)
+    try:
+        with connectable.connect() as opened:
+            _run_on_connection(opened, lease_guard)
+    finally:
+        if owned_engine is not None:
+            owned_engine.dispose()
 
 
 if context.is_offline_mode():

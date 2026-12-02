@@ -7,7 +7,7 @@ artifacts CI actually produced:
 
     python scripts/pytest_gate.py \
         --suite 'integration|91|issue145-application.xml|issue145-application.rc' \
-        --suite 'regression|273|issue145-regression.xml|issue145-regression.rc'
+        --suite 'regression|276|issue145-regression.xml|issue145-regression.rc'
 
 The minimums above are the complete collected populations of those two suites
 as the workflow selects them, not estimates: each is
@@ -274,6 +274,14 @@ def check(suite: Suite, errors: list[str]) -> int | None:
     # line only for a non-``None`` count, so this is what keeps a failed suite
     # from reporting "N passed" beside its error.
     if exit_code is None:
+        return None
+    if exit_code == 5:
+        # pytest collected nothing. It writes no ``--junitxml`` report in that
+        # case, so a report left by an earlier run says nothing about this one:
+        # reading it would report another run's tests as this run's result.
+        # The suite fails here, before any report is opened, and the message
+        # names the real cause instead of a bare ``pytest exited 5``.
+        fail("pytest collected no tests (exit 5); nothing was verified")
         return None
     if exit_code != 0:
         fail(f"pytest exited {exit_code}")

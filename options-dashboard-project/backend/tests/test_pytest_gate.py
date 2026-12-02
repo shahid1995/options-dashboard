@@ -98,6 +98,53 @@ def test_unreadable_exit_code_file_fails_the_suite_instead_of_crashing(
     assert "PermissionError" in errors[0]
 
 
+def test_exit_code_five_names_no_collection_and_fails_the_suite(tmp_path):
+    """pytest exits 5 when it collected nothing, and writes no report.
+
+    The report beside it here is valid but left over from an earlier run, so
+    reading it would report another run's passing tests as this run's result.
+    """
+    stale = _write_report(tmp_path / "stale.xml", passed=3)
+    rc = tmp_path / "suite.rc"
+    rc.write_text("5\n", encoding="utf-8")
+
+    errors: list[str] = []
+    suite = gate.Suite(f"unit|3|{stale}|{rc}")
+
+    assert gate.check(suite, errors) is None
+    assert errors == [
+        "::error::unit: pytest collected no tests (exit 5); nothing was verified"
+    ]
+
+
+def test_exit_code_five_reports_no_count_and_still_evaluates_later_suites(
+    tmp_path, capsys
+):
+    empty = _write_report(tmp_path / "empty.xml", passed=3)
+    empty_rc = tmp_path / "empty.rc"
+    empty_rc.write_text("5\n", encoding="utf-8")
+    healthy = _write_report(tmp_path / "healthy.xml", passed=2)
+    healthy_rc = tmp_path / "healthy.rc"
+    healthy_rc.write_text("0\n", encoding="utf-8")
+
+    status = gate.main(
+        [
+            "--suite",
+            f"empty|3|{empty}|{empty_rc}",
+            "--suite",
+            f"healthy|2|{healthy}|{healthy_rc}",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert status == 1
+    assert "::error::empty: pytest collected no tests (exit 5)" in captured.out
+    # The stale report's count must never be printed as this suite's result.
+    assert "empty: 3 passed" not in captured.out
+    assert "healthy: 2 passed (minimum 2)" in captured.out
+    assert "all suites passed the gate" not in captured.out
+
+
 def test_non_integer_exit_code_fails_the_suite(tmp_path):
     report = _write_report(tmp_path / "suite.xml")
     rc = tmp_path / "suite.rc"

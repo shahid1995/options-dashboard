@@ -50,6 +50,15 @@ concurrency:
 permissions:
   contents: read
 
+# One definition of the disposable PostgreSQL superuser password. Both the
+# service container (``POSTGRES_PASSWORD``) and the step that builds the admin
+# URL (``PG_SERVICE_PASSWORD``) read this single workflow-level value, so the
+# two can never drift apart: a ``jobs.<job_id>.env`` map cannot reference
+# another entry in the same map, and this is the only scope whose value the
+# ``env`` context exposes to both ``services.*.env`` and ``steps.*.env``.
+env:
+  ISSUE145_PG_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-issue145
+
 jobs:
   application-integration:
     name: PostgreSQL 16.16 application lease integration
@@ -63,7 +72,7 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_DB: postgres
-          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-issue145
+          POSTGRES_PASSWORD: ${{ env.ISSUE145_PG_PASSWORD }}
         ports:
           - 5432:5432
         options: >-
@@ -109,7 +118,7 @@ jobs:
 
       - name: Configure disposable PostgreSQL connection
         env:
-          PG_SERVICE_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-issue145
+          PG_SERVICE_PASSWORD: ${{ env.ISSUE145_PG_PASSWORD }}
         run: |
           echo "::add-mask::$PG_SERVICE_PASSWORD"
           printf 'ISSUE145_PG_ADMIN_URL=postgresql://postgres:%s@127.0.0.1:5432/postgres\n' "$PG_SERVICE_PASSWORD" >> "$GITHUB_ENV"
@@ -138,7 +147,7 @@ jobs:
           STRIKENOVA_ENV: ""
         run: |
           set +e
-          python -m pytest -q \
+          python -m pytest -q -rs \
               tests/test_issue145_application_integration.py \
               --junitxml=issue145-application.xml > issue145-application.log 2>&1
           rc=$?
@@ -150,7 +159,7 @@ jobs:
           STRIKENOVA_ENV: ""
         run: |
           set +e
-          python -m pytest -q \
+          python -m pytest -q -rs \
               tests/test_migration_serialization.py \
               tests/test_db_migration.py \
               tests/test_migration_identity_separation.py \
@@ -184,7 +193,7 @@ jobs:
           # job runs:
           #   integration 91 = python -m pytest --collect-only \
           #       tests/test_issue145_application_integration.py
-          #   regression 273 = python -m pytest --collect-only \
+          #   regression 276 = python -m pytest --collect-only \
           #       tests/test_migration_serialization.py tests/test_db_migration.py \
           #       tests/test_migration_identity_separation.py \
           #       tests/test_alembic_migrations.py tests/test_alembic_single_head.py \
@@ -203,7 +212,7 @@ jobs:
           # pass.
           python scripts/pytest_gate.py \
             --suite "integration|91|issue145-application.xml|issue145-application.rc" \
-            --suite "regression|273|issue145-regression.xml|issue145-regression.rc"
+            --suite "regression|276|issue145-regression.xml|issue145-regression.rc"
 
       - name: Drop leftover test databases and roles
         if: always()
@@ -305,7 +314,7 @@ jobs:
           ISSUE145_PG_ADMIN_URL: ""
         run: |
           set +e
-          python -m pytest -q \
+          python -m pytest -q -rs \
               tests/test_issue145_pg_support.py \
               tests/test_pytest_gate.py \
               --junitxml=issue145-support.xml > issue145-support.log 2>&1
@@ -320,7 +329,7 @@ jobs:
           rc=$(cat issue145-support.rc 2>/dev/null || echo "missing")
           echo "===== issue145-support (exit $rc) ====="
           tail -n 60 issue145-support.log 2>/dev/null || echo "no log produced"
-          # 67 is this job's complete collected population, measured with the
+          # 70 is this job's complete collected population, measured with the
           # same selection:
           #   python -m pytest --collect-only \
           #       tests/test_issue145_pg_support.py tests/test_pytest_gate.py
@@ -330,7 +339,7 @@ jobs:
           # PostgreSQL-backed regression suite because it exercises the gate
           # script itself and has no database dependency.
           python scripts/pytest_gate.py \
-            --suite "support|67|issue145-support.xml|issue145-support.rc"
+            --suite "support|70|issue145-support.xml|issue145-support.rc"
 
       - name: Upload sanitized evidence
         if: always()
@@ -435,7 +444,7 @@ jobs:
           STRIKENOVA_ENV: ""
         run: |
           set +e
-          python -m pytest -q \
+          python -m pytest -q -rs \
               tests/test_issue145_pg_restart.py \
               --junitxml=issue145-restart.xml > issue145-restart.log 2>&1
           rc=$?
@@ -449,7 +458,7 @@ jobs:
           rc=$(cat issue145-restart.rc 2>/dev/null || echo "missing")
           echo "===== issue145-restart (exit $rc) ====="
           tail -n 60 issue145-restart.log 2>/dev/null || echo "no log produced"
-          # 43 is the module's complete collected population with
+          # 45 is the module's complete collected population with
           # ``ISSUE145_PG_BINDIR`` set, measured with the same selection this
           # job runs:
           #   python -m pytest --collect-only tests/test_issue145_pg_restart.py
@@ -468,7 +477,7 @@ jobs:
           # path could not be proven. Diagnose that as a runner-change, not as
           # lost coverage.
           python scripts/pytest_gate.py \
-            --suite "restart|43|issue145-restart.xml|issue145-restart.rc"
+            --suite "restart|45|issue145-restart.xml|issue145-restart.rc"
 
       - name: Upload sanitized evidence
         if: always()

@@ -26,6 +26,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import create_engine
 from alembic.config import Config
 from alembic.runtime import migration as alembic_migration
 from alembic.runtime.environment import EnvironmentContext
@@ -94,6 +95,39 @@ def _exec_env_py_offline(cfg, settings_obj, spy=None) -> str:
     return captured["url"]
 
 
+class _RecordingEngine:
+    """A connectable that records ``connect``/``dispose`` instead of leaking."""
+
+    def __init__(self, url: str) -> None:
+        self._engine = create_engine(url)
+        self.connected = 0
+        self.disposed = 0
+
+    def connect(self):
+        self.connected += 1
+        return self._engine.connect()
+
+    def dispose(self) -> None:
+        self.disposed += 1
+        self._engine.dispose()
+
+
+def _exec_env_py_online(cfg, connectable, migration_fn=None) -> None:
+    """Execute the real env.py in online mode against ``connectable``.
+
+    ``env.py`` builds its engine with ``from sqlalchemy import
+    engine_from_config``, resolved at the module's own import time, so patching
+    that attribute is what makes the engine this run "created" observable
+    without touching a real endpoint.
+    """
+    script = ScriptDirectory.from_config(cfg)
+    env_ctx = EnvironmentContext(
+        cfg, script, fn=migration_fn or (lambda *_args: []), as_sql=False
+    )
+    with env_ctx, patch("sqlalchemy.engine_from_config", lambda *a, **k: connectable):
+        runpy.run_path(str(ENV_PY), run_name="alembic_env_online_under_test")
+
+
 class TestEnvPyDelegatesToSharedResolver:
     @pytest.fixture(autouse=True)
     def _no_alembic_env_vars(self, monkeypatch):
@@ -156,3 +190,64 @@ class TestEnvPyDelegatesToSharedResolver:
             raise AssertionError(
                 f"expected explicit ini URL to win through env.py, got {url}"
             )
+
+
+class _UnusedConnectable:
+    """Fails the test if env.py builds an engine it was never asked for."""
+
+    def connect(self):  # pragma: no cover - only reached on a regression
+        raise AssertionError("env.py built its own engine")
+
+    def dispose(self):  # pragma: no cover - only reached on a regression
+        raise AssertionError("env.py built its own engine")
+
+
+class TestLocallyCreatedEngineIsDisposed:
+    """A ``NullPool`` engine still owns a dialect and DBAPI resources.
+
+    ``with connectable.connect()`` closes the connection, but when
+    ``run_migrations_online`` built the engine itself nothing disposed it, so
+    the resources survived until garbage collection (and, for a file-backed
+    SQLite database, so could the handle). The disposal has to happen on the
+    failure path too, or a failed migration leaks the engine as well.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _no_url_env_vars(self, monkeypatch):
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.delenv("STRIKENOVA_MIGRATION_DATABASE_URL", raising=False)
+
+    @pytest.mark.parametrize("failure", [None, "migration"])
+    def test_env_py_disposes_the_engine_it_created(self, tmp_path, failure):
+        url = f"sqlite:///{tmp_path / 'engine.db'}"
+        engine = _RecordingEngine(url)
+        cfg = _env_cfg(url)
+        ran: list[bool] = []
+
+        def migration_fn(*_args):
+            ran.append(True)
+            if failure == "migration":
+                raise RuntimeError("simulated migration failure")
+            return []
+
+        if failure is None:
+            _exec_env_py_online(cfg, engine, migration_fn)
+        else:
+            with pytest.raises(RuntimeError, match="simulated migration failure"):
+                _exec_env_py_online(cfg, engine, migration_fn)
+
+        assert ran == [True], "the migration did not run, so disposal is untested"
+        assert engine.connected == 1
+        assert engine.disposed == 1, "a locally created engine must be disposed"
+
+    def test_env_py_leaves_a_caller_supplied_connectable_alone(self, tmp_path):
+        """A caller's engine is caller-owned: disposing it would break its pool."""
+        url = f"sqlite:///{tmp_path / 'caller.db'}"
+        engine = _RecordingEngine(url)
+        cfg = _env_cfg(url)
+        cfg.attributes["connectable"] = engine
+
+        _exec_env_py_online(cfg, _UnusedConnectable())
+
+        assert engine.connected == 1
+        assert engine.disposed == 0, "a caller-supplied engine is not ours to dispose"

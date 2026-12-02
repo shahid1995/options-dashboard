@@ -251,6 +251,28 @@ def test_authority_credentials_with_reserved_characters_round_trip():
     assert effective["sslmode"] == "require"
 
 
+def test_a_literal_percent_sequence_in_an_authority_password_survives_derivation():
+    """The userinfo is decoded once by SQLAlchemy and encoded once by the fixture.
+
+    ``make_url`` (SQLAlchemy 2.0.43) already percent-decodes ``username`` and
+    ``password``, so the value this fixture re-encodes is the text libpq will
+    use. Decoding it again before encoding would turn a password that really
+    is ``s%40cr%20t`` into ``s@cr t`` and derive credentials that no longer
+    authenticate, which is why the derivation below is a round trip through
+    libpq's own parser rather than a string check.
+    """
+    original = "postgresql://admin:s%2540cr%2520t@db.example:5432/postgres"
+    assert _effective(original)["password"] == "s%40cr%20t"
+
+    # No credential override: this is the admin-database derivation path.
+    derived = _replace_database(original, "sn145_run")
+
+    effective = _effective(derived)
+    assert effective["user"] == "admin"
+    assert effective["password"] == "s%40cr%20t"
+    assert effective["dbname"] == "sn145_run"
+
+
 def test_role_url_replaces_the_credentials_and_keeps_other_options():
     original = (
         "postgresql://admin:superseded@db.example:5432/postgres"

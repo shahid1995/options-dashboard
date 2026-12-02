@@ -1151,6 +1151,62 @@ def _track_socket_dirs(monkeypatch, tmp_path):
     return created
 
 
+def _reap_started_children(processes) -> list[str]:
+    """Kill and reap every child this fixture actually started.
+
+    ``None`` entries are children whose spawn never returned; they are skipped
+    rather than treated as failures. Every other child is attempted even when
+    an earlier one cannot be cleaned, because one unreapable process must not
+    leave the rest of the fixture running. Returns one short description per
+    child that could not be cleaned, and never raises: the caller decides how
+    to report a failure that happens while it is already handling another one.
+    """
+    problems: list[str] = []
+    for proc in processes:
+        if proc is None:
+            continue
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+        except BaseException as exc:  # noqa: BLE001 - every child is attempted
+            problems.append(
+                f"pid {getattr(proc, 'pid', 'unknown')} ({type(exc).__name__})"
+            )
+    return problems
+
+
+def _run_with_children(spawn_first, spawn_second, body):
+    """Run ``body`` with two child processes and always reap what was started.
+
+    The spawns happen inside the ``try`` and every later setup step belongs to
+    ``body``, so a failure after the first child exists — including the second
+    spawn itself — still reaches the cleanup. Before this, the spawns ran ahead
+    of the ``try/finally`` and a failure there left the first child running for
+    the rest of the session.
+    """
+    first = None
+    second = None
+    try:
+        first = spawn_first()
+        second = spawn_second()
+        return body(first, second)
+    finally:
+        problems = _reap_started_children((first, second))
+        if problems:
+            message = (
+                "fixture child-process cleanup failed for "
+                + ", ".join(problems)
+                + "; a process may still be running"
+            )
+            active = sys.exc_info()[1]
+            if active is None:
+                raise RuntimeError(message)
+            # A test failure is already propagating: keep it primary and attach
+            # the cleanup problem, exactly as ``drop()`` reports its own.
+            active.add_note(message)
+
+
 class _StatusProbeFailure:
     """A scripted ``pg_ctl status`` probe that raises instead of answering."""
 
@@ -2409,6 +2465,71 @@ def test_a_cleanup_exception_keeps_the_sockets_and_the_original_error(
     or not hasattr(signal, "pidfd_send_signal"),
     reason="real /proc discovery and pidfd signalling need Linux pidfds",
 )
+class _RecordedChild:
+    """A child-process double that records the cleanup calls made on it."""
+
+    def __init__(self, pid: int, *, kill_fails: bool = False) -> None:
+        self.pid = pid
+        self.killed = 0
+        self.waited: list[float | None] = []
+        self.running = True
+        self._kill_fails = kill_fails
+
+    def poll(self):
+        return None if self.running else 0
+
+    def kill(self) -> None:
+        self.killed += 1
+        if self._kill_fails:
+            raise ProcessLookupError("simulated kill failure")
+        self.running = False
+
+    def wait(self, timeout=None):
+        self.waited.append(timeout)
+        return 0
+
+
+def test_a_failed_second_spawn_still_cleans_up_the_first_child():
+    """The first child is reaped even when the second spawn never starts.
+
+    Setup used to run ahead of the ``try/finally``, so an exception here left
+    the process started moments earlier running for the rest of the session.
+    """
+    first = _RecordedChild(pid=4242)
+    attempts: list[str] = []
+
+    def spawn_first():
+        attempts.append("first")
+        return first
+
+    def spawn_second():
+        attempts.append("second")
+        raise OSError("simulated spawn failure")
+
+    with pytest.raises(OSError, match="simulated spawn failure"):
+        _run_with_children(
+            spawn_first, spawn_second, lambda _a, _b: pytest.fail("body ran")
+        )
+
+    assert attempts == ["first", "second"]
+    assert first.killed == 1
+    assert first.waited == [10]
+
+
+def test_cleanup_attempts_every_child_when_one_cannot_be_killed():
+    """A child that refuses to die must not strand the other one."""
+    stuck = _RecordedChild(pid=1, kill_fails=True)
+    healthy = _RecordedChild(pid=2)
+
+    problems = _reap_started_children((None, stuck, healthy))
+
+    assert stuck.killed == 1
+    assert healthy.killed == 1
+    assert healthy.waited == [10]
+    assert len(problems) == 1
+    assert problems[0].startswith("pid 1 ")
+
+
 def test_real_proc_discovery_and_pidfd_signal_only_the_fixture(tmp_path, monkeypatch):
     """The real ``/proc`` and the real pidfd stop exactly one process.
 
@@ -2453,14 +2574,15 @@ def test_real_proc_discovery_and_pidfd_signal_only_the_fixture(tmp_path, monkeyp
 
     ours_ready = bindir / "ours.ready"
     theirs_ready = bindir / "theirs.ready"
-    ours = _spawn(datadir, ours_ready)
-    theirs = _spawn(other, theirs_ready)
-    sockets = _track_socket_dirs(monkeypatch, tmp_path)
-    cluster = _ScratchCluster(tmp_path / "cluster")
-    cluster.data = datadir
-    if sockets:
-        cluster.socket_dir = sockets[0]
-    try:
+
+    def body(ours: subprocess.Popen, theirs: subprocess.Popen) -> None:
+        # Setup after the spawns lives here, inside the cleanup scope: a
+        # failure in it must still reap the children that already exist.
+        sockets = _track_socket_dirs(monkeypatch, tmp_path)
+        cluster = _ScratchCluster(tmp_path / "cluster")
+        cluster.data = datadir
+        if sockets:
+            cluster.socket_dir = sockets[0]
         # Both children must have installed the SIGINT handler before anything
         # is discovered or signalled; see ``_spawn``.
         ready_deadline = time.monotonic() + 30.0
@@ -2497,8 +2619,9 @@ def test_real_proc_discovery_and_pidfd_signal_only_the_fixture(tmp_path, monkeyp
             raise AssertionError(
                 "a process with a different -D directory was terminated too"
             )
-    finally:
-        for proc in (ours, theirs):
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=10)
+
+    _run_with_children(
+        lambda: _spawn(datadir, ours_ready),
+        lambda: _spawn(other, theirs_ready),
+        body,
+    )

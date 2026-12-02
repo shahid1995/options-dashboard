@@ -166,6 +166,14 @@ class Settings(BaseSettings):
     @field_validator("MIGRATION_LEASE_TTL_SECONDS")
     @classmethod
     def _validate_lease_ttl(cls, v: float) -> float:
+        # This field validator only bounds the TTL on its own. The *effective*
+        # lower bound is higher: ``MIGRATION_BACKFILL_STATEMENT_TIMEOUT_MS``
+        # must stay strictly below ``TTL * 1000``, so a TTL below the configured
+        # statement timeout is rejected afterwards by
+        # ``_validate_statement_timeout_below_lease_ttl`` (with both values in
+        # its message) rather than by this check. The minimum is therefore not
+        # a fixed number and is not duplicated here.
+        #
         # ``math.isfinite`` is explicit: NaN compares false against every
         # bound, so an ordering test alone is easy to get wrong, and infinity
         # would otherwise be the only value the upper bound catches.
