@@ -6,6 +6,7 @@ import { useChainFeed } from "@/lib/useChainFeed";
 import { putCallRatio, maxPainStrike, maxOI, oiTotals } from "@/lib/analytics";
 import { makeAlert, evaluateAlerts, describeAlert } from "@/lib/alerts";
 import { C, TopNav, SymbolTabs, Centered, SessionExpired, fmtIN, fmtChg, useIsMobile } from "@/lib/ui";
+import { COLOR } from "@/components/public/tokens";
 import { useRouter } from "next/navigation";
 import { loadJSON, saveJSON } from "@/lib/storage";
 import { useGexCapture } from "@/lib/useGexCapture";
@@ -246,6 +247,10 @@ export default function Dashboard() {
     : mode === "live"
       ? "Live market feed"
       : "Market data polling";
+  // Derived once so the hero badge and the banner can never disagree.
+  let feedModeLabel = "POLLING";
+  if (feedIsStale) feedModeLabel = "DELAYED";
+  else if (mode === "live") feedModeLabel = "LIVE";
 
   // Build table rows (highest strike first) with a spot-marker row inserted
   // at the right position
@@ -280,11 +285,11 @@ export default function Dashboard() {
   };
 
   return (
-    <div className="sn-dashboard-page" style={{ padding: isMobile ? 10 : 20, "--sn-text": C.text, "--sn-muted": C.muted, "--sn-faint": C.faint, "--sn-surface": C.surface, "--sn-surface2": C.surface2, "--sn-border": C.border, "--sn-gold": C.gold, "--sn-green": C.green, "--sn-red": C.red }}>
+    <div className="sn-dashboard-page" style={{ padding: isMobile ? 10 : 20, "--sn-text": C.text, "--sn-muted": C.muted, "--sn-faint": C.faint, "--sn-surface": C.surface, "--sn-surface2": C.surface2, "--sn-border": C.border, "--sn-gold": C.gold, "--sn-green": C.green, "--sn-red": C.red, "--sn-violet": COLOR.intelligence }}>
       <TopNav active="chain" />
 
       {/* Day 44: successful-but-stale states — with or without a feed error. */}
-      {(chainSt.key === "stale" || chainSt.key === "stale-with-error") && (
+      {feedIsStale && (
         <div className="sn-dashboard-banner sn-dashboard-banner-stale">
           {chainSt.key === "stale-with-error"
             ? `Live update failed: ${chainSt.detail} — showing the last loaded data.`
@@ -322,7 +327,7 @@ export default function Dashboard() {
             <strong>{feedStatusLabel}</strong>
             <span>{lastUpdated ? `Updated ${lastUpdated.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}` : "Waiting for the first market update"}</span>
           </div>
-          <span className="sn-feed-status-mode">{mode === "live" && !feedIsStale ? "LIVE" : feedIsStale ? "DELAYED" : "POLLING"}</span>
+          <span className="sn-feed-status-mode">{feedModeLabel}</span>
         </div>
       </header>
 
