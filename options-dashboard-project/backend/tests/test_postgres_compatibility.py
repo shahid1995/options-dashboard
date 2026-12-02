@@ -242,3 +242,35 @@ def test_postgres_unique_constraint_allows_multiple_non_default_connections(post
     finally:
         session.rollback()
         session.close()
+
+
+def test_importer_rehearsal_grants_only_what_the_importer_uses(
+    postgres_target, postgres_engine
+):
+    """The importer helper must not widen the sequence matrix beyond its needs.
+
+    ``provision_schema_ready`` runs ``grant_importer_write_privileges``. That
+    helper used to grant ``ALL`` on the exposure sequence, which is wider than
+    the importer exercises; it now grants exactly ``USAGE`` (the ``nextval``
+    inside ``INSERT ... RETURNING id``) and ``UPDATE`` (the ``setval`` sequence
+    repair in ``tools/migrate_sqlite_to_postgres.py``), and resolves the
+    sequence from the catalog instead of assuming its physical name.
+    """
+    with postgres_engine.connect() as connection:
+        sequence = connection.execute(
+            text("SELECT pg_get_serial_sequence('public.strategy_leg_exposures', 'id')")
+        ).scalar()
+        assert sequence
+        effective = {
+            privilege: connection.execute(
+                text("SELECT has_sequence_privilege(:role, :seq, :priv)"),
+                {
+                    "role": postgres_target.migrator_role,
+                    "seq": sequence,
+                    "priv": privilege,
+                },
+            ).scalar_one()
+            for privilege in ("USAGE", "SELECT", "UPDATE")
+        }
+
+    assert effective == {"USAGE": True, "SELECT": False, "UPDATE": True}

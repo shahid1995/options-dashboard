@@ -2843,9 +2843,11 @@ def test_logical_target_refuses_when_the_identifier_is_revoked(pg_ready_a):
         _assert_sqlstate(exc, "45004")
         if "system_identifier" not in str(exc.value):
             raise AssertionError(f"unexpected refusal: {exc.value}")
-        if db_module._RUNTIME_TARGET_SIGNATURE[0] is not None:
+        if db_module._RUNTIME_TARGET_SIGNATURE[0] is not saved:
             raise AssertionError(
-                "an unproven target must not be published as the runtime reference"
+                "a failed re-proof must leave the previously proven reference "
+                "in place (fail closed) instead of disabling the runtime "
+                "target check"
             )
     finally:
         _admin_exec(
@@ -2853,6 +2855,58 @@ def test_logical_target_refuses_when_the_identifier_is_revoked(pg_ready_a):
             "GRANT EXECUTE ON FUNCTION pg_control_system() TO PUBLIC",
         )
         db_module._RUNTIME_TARGET_SIGNATURE[0] = saved
+
+
+def test_failed_reproof_keeps_the_previous_reference_and_a_retry_republishes(
+    pg_ready_a, monkeypatch
+):
+    """A failed re-proof must not disarm the runtime guard in the same process.
+
+    ``_RUNTIME_TARGET_SIGNATURE`` is the reference the runtime engine's connect
+    listener compares every new connection against. It used to be cleared
+    before the re-proof, so an exception in either preflight connection left it
+    empty and a same-process retry then opened runtime connections with no
+    target comparison at all. It is now published only after a fully
+    successful proof, so the previous proven reference stays armed and the
+    retry republishes it.
+    """
+    from sqlalchemy import create_engine
+
+    proven_engine = db_module._migration_engine()
+    proven_engine.dispose()
+    proven = db_module._RUNTIME_TARGET_SIGNATURE[0]
+    if proven is None:
+        raise AssertionError("the guarded preflight did not publish a reference")
+
+    values = iter(["7710572404024957629", "7710894975794810555"])
+    monkeypatch.setattr(
+        db_module, "_cluster_system_identifier", lambda conn: next(values)
+    )
+    failing = create_engine(db_module.normalize_database_url(pg_ready_a.migrator_url))
+    try:
+        with pytest.raises(LeaseError) as exc:
+            db_module._verify_logical_target(failing)
+    finally:
+        failing.dispose()
+    _assert_sqlstate(exc, "45004")
+    if db_module._RUNTIME_TARGET_SIGNATURE[0] is not proven:
+        raise AssertionError(
+            "a failed re-proof must keep the previously proven reference armed, "
+            f"got {db_module._RUNTIME_TARGET_SIGNATURE[0]!r}"
+        )
+
+    monkeypatch.undo()
+    retried = db_module._migration_engine()
+    try:
+        republished = db_module._RUNTIME_TARGET_SIGNATURE[0]
+    finally:
+        retried.dispose()
+    if republished is None:
+        raise AssertionError("the same-process retry did not publish a reference")
+    if republished != proven:
+        raise AssertionError(
+            f"the retry proved a different target: {republished!r} != {proven!r}"
+        )
 
 
 def test_logical_target_refuses_an_empty_cluster_identifier(

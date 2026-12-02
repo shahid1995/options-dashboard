@@ -31,6 +31,11 @@ database or verifies an existing installation. Verification never changes the
 installed protocol version; only ``--upgrade-protocol`` may, and only for a
 declared authorized source. ``status`` is read-only.
 
+A database that was migrated by the pre-lease legacy path cannot be adopted
+in place: ``bootstrap-lease`` refuses when ``public.alembic_version`` already
+exists, because from the catalog that state is indistinguishable from an
+out-of-order install. See the runbook §5.2 for the operational consequence.
+
 No command here ever prints a raw owner token or a connection string.
 """
 
@@ -50,10 +55,38 @@ def _setup_logging() -> None:
 
 
 def _bootstrap_engine():
-    """Engine for the migration identity (never the runtime identity)."""
+    """Engine for the migration identity (never the runtime identity).
+
+    ``_migration_engine()`` parses configuration, builds the engine and opens
+    connections to prove the target, so it can fail before a command runs at
+    all. Such a failure can carry the connection URL: ``create_engine`` echoes
+    the URL it could not parse, and a driver's connection error quotes the
+    DSN it was handed. Letting it escape would contradict this module's
+    promise that no command prints a connection string, so a setup failure is
+    translated into the same typed, sanitized refusal the rest of the CLI
+    uses. Only the exception type and, when the driver provides it, the
+    SQLSTATE are reported: the message itself is discarded rather than
+    filtered, because it cannot be proven credential-free.
+    """
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app._migration_lease import LeaseError, SQLSTATE_CONFIG, sqlstate_of
     from app.db import _migration_engine
 
-    return _migration_engine()
+    try:
+        return _migration_engine()
+    except LeaseError:
+        # Already a sanitized, typed refusal (identity, target or privilege).
+        raise
+    except (SQLAlchemyError, ValueError, ImportError, OSError) as exc:
+        state = sqlstate_of(exc)
+        detail = f"SQLSTATE {state}; " if state else ""
+        raise LeaseError(
+            SQLSTATE_CONFIG,
+            "cannot build the migration engine: "
+            f"{type(exc).__name__} ({detail}the exception message is withheld "
+            "because it can contain the connection string)",
+        ) from None
 
 
 def cmd_upgrade(args: argparse.Namespace) -> int:

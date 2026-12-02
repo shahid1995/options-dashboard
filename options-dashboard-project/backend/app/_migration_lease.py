@@ -2169,7 +2169,16 @@ def _first_install(
     migrator_role: str,
     runtime_role: str | None,
 ) -> dict:
-    """ADR §9.2.1 — create, seed, install, revoke, verify, then open/ready."""
+    """ADR §9.2.1 — create, seed, install, revoke, verify, then open/ready.
+
+    ``public.alembic_version`` is part of the emptiness check on purpose. A
+    lease installation whose Alembic chain already ran is out of order, and a
+    database migrated by the pre-lease legacy path presents exactly the same
+    catalog state, so the two cannot be told apart from the server. Refusing
+    is therefore the fail-closed answer rather than an oversight; runbook §5.2
+    records the consequence (a pre-lease database is not adoptable in place)
+    and the supported fresh-database path.
+    """
     schema_present = conn.execute(
         text("SELECT to_regnamespace(:schema) IS NOT NULL"), {"schema": SCHEMA}
     ).scalar()

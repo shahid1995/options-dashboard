@@ -12,6 +12,7 @@ These tests verify:
 - The backfill session uses the correct engine
 """
 
+import json
 import os
 
 import pytest
@@ -293,3 +294,258 @@ def test_bootstrap_mode_flags_are_mutually_exclusive():
         parser.parse_args(
             ["bootstrap-lease", "--verify", "--upgrade-protocol", "2"]
         )
+
+
+# --- Third OpenCodeReview round: operator CLI and §8.3 helper boundaries -----
+
+
+def test_alias_declaration_refuses_wildcards_and_accepts_literal_pairs(monkeypatch):
+    """Wildcards are refused by the one check that needs to; literals group.
+
+    The wildcard clause used to repeat ``not left or not right`` after an
+    earlier block had already raised for exactly that condition, so the
+    redundant half was dead and misleading. Only the character check remains;
+    this test pins both sides of its behaviour.
+    """
+    import app.db as db_module
+    from app._migration_lease import LeaseError
+
+    monkeypatch.setattr(
+        db_module.settings,
+        "STRIKENOVA_MIGRATION_TARGET_ALIASES",
+        "ep-x-pooler.eu.aws.neon.tech=ep-x.eu.aws.neon.tech",
+    )
+    assert db_module._declared_endpoint_aliases() == {
+        "ep-x-pooler.eu.aws.neon.tech": {
+            "ep-x-pooler.eu.aws.neon.tech",
+            "ep-x.eu.aws.neon.tech",
+        }
+    }
+
+    for invalid in (
+        "*.example.com=direct.example.com",
+        "db.example.com/path=direct.example.com",
+        "db example.com=direct.example.com",
+        "onlyone.example.com",
+        "same.example.com=same.example.com",
+    ):
+        monkeypatch.setattr(
+            db_module.settings, "STRIKENOVA_MIGRATION_TARGET_ALIASES", invalid
+        )
+        with pytest.raises(LeaseError) as exc:
+            db_module._declared_endpoint_aliases()
+        assert "STRIKENOVA_MIGRATION_TARGET_ALIASES" in str(exc.value)
+
+
+class _ScalarConnection:
+    """Connection double for the §8.3 Topology A restriction (no server)."""
+
+    def __init__(self, sequence, *, table_present=True):
+        self.sequence = sequence
+        self.table_present = table_present
+        self.queries = []
+        self.executed = []
+        self._last = None
+
+    def execute(self, statement, params=None):
+        text = str(statement)
+        self.queries.append((text, dict(params or {})))
+        if "to_regclass" in text:
+            self._last = (1,) if self.table_present else (None,)
+        elif "pg_get_serial_sequence" in text:
+            self._last = (self.sequence,)
+        else:
+            self._last = (None,)
+        return self
+
+    def scalar(self):
+        return self._last[0]
+
+    def exec_driver_sql(self, statement, *args, **kwargs):
+        self.executed.append(statement)
+        return self
+
+
+def test_sequence_lookup_is_bound_and_a_missing_sequence_fails_loudly(monkeypatch):
+    """The catalog lookup binds the relation and a missing sequence refuses.
+
+    The table name used to be interpolated into a SQL string literal. It now
+    travels as a bind parameter, and a table that exists without the id
+    sequence the §8.3 restriction applies to is a schema that does not meet
+    the contract instead of a silently skipped revoke.
+    """
+    from app import db as db_module
+    from app._migration_lease import LeaseError
+
+    monkeypatch.setattr(db_module.settings, "STRIKENOVA_OWNER_ROLE", "")
+    monkeypatch.setattr(
+        db_module.settings, "STRIKENOVA_MIGRATOR_ROLE", "sn_test_migrator"
+    )
+
+    conn = _ScalarConnection("public.strategy_leg_exposures_id_seq")
+    assert db_module.apply_migrator_privilege_restrictions(conn) == 4
+
+    lookups = [
+        (text, params)
+        for text, params in conn.queries
+        if "pg_get_serial_sequence" in text
+    ]
+    assert len(lookups) == 1
+    statement, params = lookups[0]
+    assert ":relation" in statement
+    assert "public.strategy_leg_exposures" not in statement
+    assert params == {"relation": 'public."strategy_leg_exposures"'}
+    assert any(
+        "GRANT USAGE ON SEQUENCE public.strategy_leg_exposures_id_seq" in statement
+        for statement in conn.executed
+    )
+
+    missing = _ScalarConnection(None)
+    with pytest.raises(LeaseError) as exc:
+        db_module.apply_migrator_privilege_restrictions(missing)
+    assert "no id sequence" in str(exc.value)
+    assert not [s for s in missing.executed if "SEQUENCE" in s]
+
+
+def test_a_table_the_chain_never_created_is_still_skipped(monkeypatch):
+    """Only a present table without a sequence is a contract failure."""
+    from app import db as db_module
+
+    monkeypatch.setattr(db_module.settings, "STRIKENOVA_OWNER_ROLE", "")
+    monkeypatch.setattr(
+        db_module.settings, "STRIKENOVA_MIGRATOR_ROLE", "sn_test_migrator"
+    )
+    conn = _ScalarConnection("public.strategy_leg_exposures_id_seq", table_present=False)
+
+    assert db_module.apply_migrator_privilege_restrictions(conn) == 0
+    assert conn.executed == []
+
+
+def _operational_error(message: str, sqlstate: str = "08006"):
+    from sqlalchemy.exc import OperationalError
+
+    original = Exception(message)
+    original.sqlstate = sqlstate
+    return OperationalError("SELECT 1", {}, original)
+
+
+def test_cli_never_prints_a_connection_string_when_engine_setup_fails(
+    monkeypatch, capsys
+):
+    """Engine construction failures must be sanitized at the CLI boundary.
+
+    ``_bootstrap_engine()`` used to run outside the command's exception
+    handling, so a bad or unreachable URL escaped as a traceback whose message
+    could contain the DSN (``create_engine`` echoes the URL it cannot parse).
+    The module promises no command ever prints a connection string.
+    """
+    from app import db as db_module
+    from app import migrate
+
+    secret = "s3cret-engine-pw"
+
+    def failing_engine():
+        raise _operational_error(
+            "connection to server failed for "
+            f"postgresql://postgres:{secret}@127.0.0.1:1/postgres"
+        )
+
+    monkeypatch.setattr(db_module, "_migration_engine", failing_engine)
+
+    for argv in (["bootstrap-lease"], ["status"]):
+        assert migrate.main(argv) == 1
+        captured = capsys.readouterr()
+        printed = captured.out + captured.err
+        assert secret not in printed
+        assert "postgresql://" not in printed
+        # Useful, safe diagnostics survive: the type and the SQLSTATE.
+        assert "OperationalError" in printed
+        assert "SQLSTATE 08006" in printed
+
+
+class _StatusRow:
+    def __init__(self, mapping):
+        self._mapping = mapping
+
+
+class _StatusResult:
+    def __init__(self, row):
+        self._row = row
+
+    def first(self):
+        return self._row
+
+
+class _StatusConnection:
+    def __init__(self, row):
+        self._row = row
+
+    def execute(self, *args, **kwargs):
+        return _StatusResult(self._row)
+
+    def commit(self):
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+
+class _StatusEngine:
+    def __init__(self, row):
+        self._row = row
+
+    def connect(self):
+        return _StatusConnection(self._row)
+
+    def dispose(self):
+        return None
+
+
+def test_status_prints_only_the_documented_public_surface(monkeypatch, capsys):
+    """``status`` must never expose the lease token or its stored hash."""
+    from types import SimpleNamespace
+
+    from app import _migration_lease, migrate
+
+    columns = (
+        "owner_fingerprint",
+        "owner_role",
+        "acquired_at",
+        "expires_at",
+        "released_at",
+        "generation",
+        "protocol_version",
+    )
+    row = _StatusRow({column: f"value-{column}" for column in columns})
+
+    monkeypatch.setattr(migrate, "_bootstrap_engine", lambda: _StatusEngine(row))
+    monkeypatch.setattr(
+        _migration_lease,
+        "read_protocol_info",
+        lambda engine: SimpleNamespace(
+            installed_version=1,
+            min_supported_version=1,
+            max_supported_version=1,
+            barrier_state="open",
+            bootstrap_state="ready",
+        ),
+    )
+
+    assert migrate.main(["status"]) == 0
+
+    printed = capsys.readouterr().out
+    report = json.loads(printed)
+    assert set(report) == {
+        "installed_version",
+        "min_supported_version",
+        "max_supported_version",
+        "barrier_state",
+        "bootstrap_state",
+        "lease_row",
+    }
+    assert set(report["lease_row"]) == set(columns)
+    assert "token" not in printed
+    assert "hash" not in printed

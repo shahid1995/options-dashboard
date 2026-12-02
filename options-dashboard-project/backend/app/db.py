@@ -1,5 +1,6 @@
 import os
 import re
+import threading
 from dataclasses import dataclass
 from typing import Callable
 
@@ -198,7 +199,16 @@ def _runtime_identity_problems(
 #: restart or Neon compute suspend/wake does not change this value, so a
 #: reconnection after either is accepted; a different cluster or database is
 #: not.
+#:
+#: Lifecycle: the holder is written in exactly two places in
+#: ``_verify_logical_target`` — emptied while a target is being (re-)proven and
+#: set once that proof fully succeeds — plus the restore that runs when the
+#: proof fails. ``_RUNTIME_TARGET_STATE_LOCK`` serializes those three
+#: transitions so a failed proof can never overwrite a newer successful one;
+#: the connect listener only reads the value, and a single list-item read is
+#: atomic, so it needs no lock (it sees either a complete tuple or ``None``).
 _RUNTIME_TARGET_SIGNATURE: list = [None]
+_RUNTIME_TARGET_STATE_LOCK = threading.Lock()
 
 
 def _install_runtime_identity_guard(
@@ -1025,7 +1035,7 @@ def _declared_endpoint_aliases() -> dict[str, set[str]]:
                 "STRIKENOVA_MIGRATION_TARGET_ALIASES must declare two distinct, "
                 "non-empty hosts per entry"
             )
-        if any(ch in left + right for ch in "*/ ") or not left or not right:
+        if any(ch in left + right for ch in "*/ "):
             raise _config_error(
                 "STRIKENOVA_MIGRATION_TARGET_ALIASES must name literal hosts, "
                 "not patterns or wildcards"
@@ -1696,8 +1706,6 @@ def _verify_logical_target(
     Errors raised here never include a URL: only the failing attribute and the
     observation are reported.
     """
-    from sqlalchemy.pool import NullPool
-
     runtime_url = _runtime_url_from_settings()
     if not runtime_url or not _is_postgres_url(runtime_url):
         raise _config_error(
@@ -1708,9 +1716,39 @@ def _verify_logical_target(
         runtime_url, label="DATABASE_URL"
     ).database
 
-    # A previous proof must never authorize this one: clear the runtime
-    # reference while the target is re-proven, then publish the new evidence.
-    _RUNTIME_TARGET_SIGNATURE[0] = None
+    # A previous proof must never authorize this one, so the runtime reference
+    # is emptied while the target is re-proven: the runtime connection opened
+    # below is itself part of the proof and may legitimately reach a different
+    # database than an earlier proof in this process did. The previous value is
+    # kept so it can be restored if the proof fails: leaving the holder empty
+    # would silently disable the per-connection target check for every later
+    # connection, and a same-process retry would then open connections with no
+    # target comparison at all. Restoring it is the fail-closed choice — the
+    # process keeps refusing connections to any unproven target — and the
+    # restore is guarded so it can never overwrite a newer, fully proven value.
+    with _RUNTIME_TARGET_STATE_LOCK:
+        previous_signature = _RUNTIME_TARGET_SIGNATURE[0]
+        _RUNTIME_TARGET_SIGNATURE[0] = None
+    try:
+        _prove_logical_target_runtime_identity(
+            runtime_url, migration_engine, expected_database, signature_holder
+        )
+    except BaseException:
+        with _RUNTIME_TARGET_STATE_LOCK:
+            if _RUNTIME_TARGET_SIGNATURE[0] is None:
+                _RUNTIME_TARGET_SIGNATURE[0] = previous_signature
+        raise
+
+
+def _prove_logical_target_runtime_identity(
+    runtime_url: str,
+    migration_engine,
+    expected_database: str,
+    signature_holder: list | None,
+) -> None:
+    """Compare what the migration and runtime connections report (see above)."""
+    from sqlalchemy.pool import NullPool
+
     with migration_engine.connect() as conn:
         observed = _logical_target_identity(conn)
         migration_started = _postmaster_start_epoch_us(conn)
@@ -1775,8 +1813,11 @@ def _verify_logical_target(
     if signature_holder is not None:
         signature_holder[0] = observed
     # The runtime engine's guard reads the same proof on every new connection,
-    # including pool reconnects, restarts and provider failover.
-    _RUNTIME_TARGET_SIGNATURE[0] = runtime_observed
+    # including pool reconnects, restarts and provider failover. One item
+    # assignment under the state lock: it can neither be interleaved with the
+    # clear/restore pair above nor leave a half-published value.
+    with _RUNTIME_TARGET_STATE_LOCK:
+        _RUNTIME_TARGET_SIGNATURE[0] = runtime_observed
 
 
 def _verified_runtime_role() -> str:
@@ -2138,11 +2179,35 @@ def apply_migrator_privilege_restrictions(conn) -> int:
         )
         restricted += 1
     for table in _TOPOLOGY_A_RESTRICTED_SEQUENCES:
-        sequence = conn.exec_driver_sql(
-            f"SELECT pg_get_serial_sequence('public.{table}', 'id')"
+        relation = f"public.{_quote_role(table)}"
+        # A table the chain never created has no sequence to restrict, exactly
+        # as the table loop above skips it. Once the table *does* exist the
+        # sequence is part of the schema contract, so a missing one is a
+        # schema that does not match it and fails loudly below rather than
+        # leaving the migrator's sequence privileges unrestricted while the
+        # verifier still expects ``USAGE`` only.
+        if conn.execute(
+            text("SELECT to_regclass(:relation)"), {"relation": relation}
+        ).scalar() is None:
+            continue
+        # The catalog lookup binds the relation instead of interpolating it
+        # into a SQL string literal, so the statement text cannot depend on no
+        # name ever containing a quote. ``relation`` comes from the fixed
+        # ``_TOPOLOGY_A_RESTRICTED_SEQUENCES`` tuple and is identifier-quoted,
+        # so nothing caller-supplied reaches the statement either way.
+        sequence = conn.execute(
+            text("SELECT pg_get_serial_sequence(:relation, 'id')"),
+            {"relation": relation},
         ).scalar()
         if not sequence:
-            continue
+            from app._migration_lease import LeaseError, SQLSTATE_CONFIG
+
+            raise LeaseError(
+                SQLSTATE_CONFIG,
+                f"{relation} has no id sequence; the ADR §8.3 sequence "
+                "restriction cannot be applied to a schema that does not "
+                "match the contract",
+            )
         conn.exec_driver_sql(f"REVOKE ALL ON SEQUENCE {sequence} FROM {migrator}")
         conn.exec_driver_sql(f"GRANT USAGE ON SEQUENCE {sequence} TO {migrator}")
         restricted += 1

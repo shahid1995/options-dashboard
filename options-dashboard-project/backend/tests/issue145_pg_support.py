@@ -189,9 +189,17 @@ def _reject_ambiguous_target_parameters(url: str) -> None:
     instead, which is what lets this run before anything connects: the same
     check inside :func:`_derived_url` only runs once the caller asks for a
     derived URL, which is after provisioning DDL has already happened.
-    """
-    from sqlalchemy.engine import make_url
 
+    The database keys are compared through :func:`_query_pairs` rather than
+    ``make_url(...).query`` because the two disagree on ``+``: SQLAlchemy's
+    query parser treats it as a space (``urllib.parse.parse_qsl`` form
+    encoding), while libpq — the component that actually connects — keeps it
+    literal. ``?dbname=a+b&database=a%20b`` is therefore one value to
+    SQLAlchemy and two different databases to libpq, and only the raw pairs
+    show that. :func:`_query_pairs` percent-decodes without touching ``+``,
+    the same way libpq does, so an equivalent duplicate (``a%20b`` against
+    ``a b``) is still accepted.
+    """
     counts = Counter(key.lower() for key, _value in _query_pairs(url))
     repeated = sorted(key for key in _REPLACED_QUERY_KEYS if counts[key] > 1)
     if repeated:
@@ -200,10 +208,11 @@ def _reject_ambiguous_target_parameters(url: str) -> None:
             f"{repeated} in its query string; the effective value cannot be "
             "established safely"
         )
-    query = {
-        str(key).lower(): value for key, value in (make_url(url).query or {}).items()
+    named_databases = {
+        key.lower(): value
+        for key, value in _query_pairs(url)
+        if key.lower() in _DATABASE_QUERY_KEYS
     }
-    named_databases = {key: query[key] for key in _DATABASE_QUERY_KEYS if key in query}
     if len(set(named_databases.values())) > 1:
         raise ValueError(
             "the disposable PostgreSQL admin URL names the database twice "
@@ -654,6 +663,22 @@ def grant_importer_write_privileges(prov: Provisioned) -> None:
     migration identity — so they explicitly re-grant exactly the privileges
     the importer needs.
 
+    The sequence grant is the exact minimum the importer path needs, and no
+    more: ``USAGE`` for the ``nextval`` inside every ``INSERT ... RETURNING id``
+    and ``UPDATE`` because ``tools/migrate_sqlite_to_postgres.py`` repairs
+    every sequence with ``setval`` after the copy. ``SELECT`` (which would
+    expose ``last_value`` for reading) and ``TRUNCATE`` are not granted, so the
+    ``ALL`` this helper used to grant is narrowed to the two privileges the
+    importer actually exercises. ``USAGE`` alone is not enough: ``setval``
+    requires ``UPDATE``, and the importer rehearsals would fail ``42501`` on
+    the sequence repair if the helper granted only ``USAGE``.
+
+    The sequence is resolved from the catalog with ``pg_get_serial_sequence``
+    — the same way ``app.db`` and the verifier resolve it — so it is the
+    object the contract names even if the physical sequence was renamed, and a
+    missing one is a schema that does not meet the contract rather than a
+    grant silently skipped.
+
     This is a documented, test-only concession on a throwaway database: the
     application never re-grants, the startup backfill runs restricted, and the
     §8.3 matrix itself is asserted by
@@ -676,12 +701,41 @@ def grant_importer_write_privileges(prov: Provisioned) -> None:
                 sql.Identifier(prov.migrator_role),
             )
         )
+        # The importer's exact needs: USAGE for `nextval` in
+        # `INSERT ... RETURNING id`, UPDATE for the `setval` sequence repair in
+        # tools/migrate_sqlite_to_postgres.py. Nothing else (no SELECT, no
+        # TRUNCATE), so this helper cannot silently widen the matrix beyond
+        # what the importer actually exercises.
+        # ``sequence`` is the catalog-resolved, already-quoted name, so it is
+        # composed as SQL text and only the role is an identifier parameter.
         conn.execute(
-            sql.SQL("GRANT ALL ON SEQUENCE public.{} TO {}").format(
-                sql.Identifier("strategy_leg_exposures_id_seq"),
+            sql.SQL("GRANT USAGE, UPDATE ON SEQUENCE {} TO {}").format(
+                sql.SQL(_exposure_sequence(conn)),
                 sql.Identifier(prov.migrator_role),
             )
         )
+
+
+def _exposure_sequence(conn) -> str:
+    """Resolve ``public.strategy_leg_exposures.id``'s sequence from the catalog.
+
+    The physical sequence name is not assumed: it is resolved the same way
+    ``app.db`` and the §8.3 verifier resolve it, so a renamed or re-created
+    serial sequence is still the object a grant targets. A missing sequence is
+    a schema that does not meet the contract, and skipping the grant would
+    leave the rehearsal asserting a privilege matrix it never applied.
+    """
+    row = conn.execute(
+        "SELECT pg_get_serial_sequence('public.strategy_leg_exposures', 'id')"
+    ).fetchone()
+    sequence = row[0] if row else None
+    if not sequence:
+        raise RuntimeError(
+            "public.strategy_leg_exposures has no id sequence; the ADR §8.3 "
+            "sequence grant cannot be applied to a schema that does not "
+            "match the contract"
+        )
+    return sequence
 
 
 def grant_backfill_privileges(prov: Provisioned) -> None:

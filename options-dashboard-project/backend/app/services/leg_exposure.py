@@ -326,6 +326,14 @@ def backfill_exposures(db: Session, user_id: str) -> int:
     ``maintain_exposure_on_exit`` leaves it untouched — safe). Idempotent:
     rows already present for an order are never duplicated. Returns the
     number of rows created.
+
+    The transaction boundary belongs to the caller (ADR §7.3): the rows are
+    flushed, never committed here. On PostgreSQL the startup path wraps each
+    user in one protected transaction whose first statement is lease entry and
+    whose last statement before COMMIT refreshes the lease, so committing here
+    would break that contract. The flushed rows are visible to this session's
+    own queries as soon as the call returns; a direct caller that wants them
+    to survive its session must commit or roll back itself.
     """
     created = 0
     positions = list(
@@ -375,10 +383,8 @@ def backfill_exposures(db: Session, user_id: str) -> int:
             db, user_id, position.strategy_execution_id, entry_orders, position.updated_at or position.opened_at
         )
         created += len(new_rows)
-    # The transaction boundary belongs to the caller (ADR §7.3). On PostgreSQL
-    # the startup path wraps each user in one protected transaction whose first
-    # statement is lease entry and whose last statement before COMMIT refreshes
-    # the lease; a commit here would break that contract.
+    # Flush only: the caller owns the transaction boundary (ADR §7.3 and the
+    # docstring above).
     db.flush()
     return created
 

@@ -24,6 +24,7 @@ from sqlalchemy.engine import make_url
 from tests import issue145_pg_support as pg_support
 from tests.issue145_pg_support import (
     BACKEND_DIR,
+    TOPOLOGY_A,
     Provisioned,
     _derived_url,
     _replace_database,
@@ -959,3 +960,119 @@ def test_ipv6_host_with_a_zone_identifier_round_trips():
     assert _effective(derived)["host"] == _effective(original)["host"]
     assert _effective(derived)["host"] == "fe80::1%eth0"
 
+
+
+def test_plus_stays_literal_in_a_database_query_value():
+    """``+`` is a space to SQLAlchemy but a literal character to libpq.
+
+    ``?dbname=a+b&database=a%20b`` therefore names ONE database to
+    ``make_url(...).query`` and TWO different databases to the component that
+    actually connects. The ambiguity check reads the raw query pairs for
+    exactly this reason; reading SQLAlchemy's decoded view collapsed the two
+    values into one and accepted the URL.
+    """
+    url = "postgresql://admin@db.example:5432/postgres?dbname=a+b&database=a%20b"
+
+    assert make_url(url).query == {"dbname": "a b", "database": "a b"}
+    assert _effective(
+        "postgresql://admin@db.example:5432/postgres?dbname=a+b"
+    )["dbname"] == "a+b"
+
+    with pytest.raises(ValueError) as exc:
+        _replace_database(url, "sn145_run")
+
+    message = str(exc.value)
+    assert "names the database twice" in message
+    assert "dbname" in message and "database" in message
+    # No query value (and no credential) is echoed back.
+    assert "a+b" not in message
+    assert "a b" not in message
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # One selector, literal '+'.
+        "postgresql://admin@db.example/postgres?dbname=a+b",
+        # One selector, the same value percent-encoded.
+        "postgresql://admin@db.example/postgres?dbname=a%2Bb",
+        # One selector with an encoded space.
+        "postgresql://admin@db.example/postgres?dbname=a%20b",
+        # Two selectors naming the same database: still unambiguous.
+        "postgresql://admin@db.example/postgres?dbname=a%20b&database=a%20b",
+        "postgresql://admin@db.example/postgres?dbname=a+b&database=a%2Bb",
+    ],
+)
+def test_single_or_equivalent_database_selectors_stay_accepted(url):
+    derived = _replace_database(url, "sn145_run")
+
+    assert _effective(derived)["dbname"] == "sn145_run"
+
+
+class _SequenceConnection:
+    """A connection double that answers the sequence lookup from a catalog value."""
+
+    def __init__(self, sequence):
+        self.sequence = sequence
+        self.queries: list[str] = []
+        self.statements: list[str] = []
+
+    def execute(self, statement, params=None):
+        text = statement if isinstance(statement, str) else _render(statement)
+        if "pg_get_serial_sequence" in text:
+            self.queries.append(text)
+            return self
+        self.statements.append(text)
+        return self
+
+    def fetchone(self):
+        return (self.sequence,)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+
+def test_importer_grant_resolves_the_sequence_and_grants_only_what_it_uses(
+    monkeypatch,
+):
+    """The grant follows ``pg_get_serial_sequence`` and never widens to ALL.
+
+    ``USAGE`` covers ``nextval`` for ``INSERT ... RETURNING id`` and ``UPDATE``
+    covers the importer's ``setval`` sequence repair. ``ALL`` (and therefore
+    ``SELECT``/``TRUNCATE``) is not part of that minimum.
+    """
+    fake = _SequenceConnection("public.renamed_exposure_seq")
+    prov = Provisioned(
+        "postgresql://admin@db.example/postgres", "sn145_seq", TOPOLOGY_A
+    )
+    monkeypatch.setattr(pg_support.psycopg, "connect", lambda *a, **k: fake)
+
+    pg_support.grant_importer_write_privileges(prov)
+
+    assert any("pg_get_serial_sequence" in query for query in fake.queries)
+    sequence_grants = [
+        statement for statement in fake.statements if "SEQUENCE" in statement
+    ]
+    assert sequence_grants == [
+        "GRANT USAGE, UPDATE ON SEQUENCE public.renamed_exposure_seq "
+        'TO "sn145_seq_migrator"'
+    ]
+    assert all("GRANT ALL" not in statement for statement in fake.statements)
+
+
+def test_importer_grant_fails_loudly_when_the_sequence_is_missing(monkeypatch):
+    """A missing sequence is a schema-contract failure, not a skipped grant."""
+    fake = _SequenceConnection(None)
+    prov = Provisioned(
+        "postgresql://admin@db.example/postgres", "sn145_seq", TOPOLOGY_A
+    )
+    monkeypatch.setattr(pg_support.psycopg, "connect", lambda *a, **k: fake)
+
+    with pytest.raises(RuntimeError) as exc:
+        pg_support.grant_importer_write_privileges(prov)
+
+    assert "no id sequence" in str(exc.value)
+    assert not [statement for statement in fake.statements if "SEQUENCE" in statement]

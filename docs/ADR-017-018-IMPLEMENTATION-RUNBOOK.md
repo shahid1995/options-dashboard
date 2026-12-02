@@ -523,6 +523,24 @@ exist yet; the startup backfill only becomes possible after step 6.
 catalog or ACL problem, stop: no automatic repair is performed by design.
 Re-run `bootstrap-lease` only when the installation is genuinely absent.
 
+**A database migrated by the pre-lease (legacy bare-Alembic) path is not
+adoptable in place.** `bootstrap-lease` refuses (`45004`) with "partial or
+out-of-order installation detected" when `public.alembic_version` already
+exists, and that check covers `alembic_version` deliberately: from the catalog,
+a database whose Alembic chain already ran without a lease looks exactly like a
+lease installation performed out of order (Alembic first, bootstrap second),
+which is the condition the guard exists to stop. Because the two states cannot
+be told apart from the server, the fail-closed answer is to refuse.
+
+Operational consequence: an existing PostgreSQL database that was migrated by
+bare `alembic upgrade head` cannot be bootstrapped, adopted or verified by the
+guarded CLI, and no in-place recovery exists. Dropping `public.alembic_version`
+or the schema to get past the check is **not** a supported recovery — the
+Alembic chain would then try to create objects that already exist. The
+supported route for such a database is a new, empty database bootstrapped per
+§5.1 with the existing data carried over through a reviewed data-only
+migration. This is recorded as a known limitation in §10.
+
 ### 5.3 Protocol upgrade and barrier
 
 1. `bootstrap-lease --close-barrier`; confirm the reported
@@ -800,6 +818,14 @@ workflows invoke them, with `--junitxml` plus the recorded pytest exit status
 passed to `scripts/pytest_gate.py`.
 
 ## 10. Known limitations
+
+* **No in-place adoption of a pre-lease database.** `bootstrap-lease` refuses a
+  database where `public.alembic_version` already exists, because that state is
+  indistinguishable from an out-of-order (Alembic-before-bootstrap) install.
+  A database created by the legacy bare-`alembic upgrade head` path therefore
+  needs a fresh database bootstrapped under the lease (§5.1) and a data-only
+  carry-over; removing `alembic_version` to satisfy the check is not a
+  supported recovery (§5.2).
 
 * Concurrent first installation on a genuinely empty database is exercised with
   sequential cold starts plus a dedicated bootstrap-contention test; a

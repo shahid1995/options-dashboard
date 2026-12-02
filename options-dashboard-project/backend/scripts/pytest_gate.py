@@ -7,7 +7,7 @@ artifacts CI actually produced:
 
     python scripts/pytest_gate.py \
         --suite 'integration|91|issue145-application.xml|issue145-application.rc' \
-        --suite 'regression|276|issue145-regression.xml|issue145-regression.rc'
+        --suite 'regression|282|issue145-regression.xml|issue145-regression.rc'
 
 The minimums above are the complete collected populations of those two suites
 as the workflow selects them, not estimates: each is

@@ -1103,6 +1103,13 @@ def test_unreadable_identifier_fails_closed_after_a_restart(cluster, monkeypatch
     _configure(monkeypatch, cluster)
     engine = db_module._migration_engine()
     engine.dispose()
+    # The first proof published a reference. A failed re-proof must leave that
+    # proven reference armed (it is restart-stable, so it is still this
+    # target) instead of emptying the holder, which would disable the
+    # per-connection target check for every later connection.
+    proven = db_module._RUNTIME_TARGET_SIGNATURE[0]
+    if proven is None:
+        raise AssertionError("the first preflight did not publish a reference")
     cluster.restart()
     cluster.admin_exec(
         "REVOKE EXECUTE ON FUNCTION pg_control_system() FROM PUBLIC",
@@ -1115,9 +1122,11 @@ def test_unreadable_identifier_fails_closed_after_a_restart(cluster, monkeypatch
         message = str(exc.value)
         if "grant EXECUTE on pg_control_system()" not in message:
             raise AssertionError(f"the refusal must name the remedy: {message}")
-        if db_module._RUNTIME_TARGET_SIGNATURE[0] is not None:
+        if db_module._RUNTIME_TARGET_SIGNATURE[0] is not proven:
             raise AssertionError(
-                "an unproven target must not be published as the runtime reference"
+                "a failed re-proof must keep the previously proven reference "
+                "armed, not publish an unproven target or disable the check: "
+                f"{db_module._RUNTIME_TARGET_SIGNATURE[0]!r}"
             )
     finally:
         cluster.admin_exec(
