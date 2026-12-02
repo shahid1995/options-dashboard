@@ -6,7 +6,6 @@ import { putCallRatio, maxPainStrike, maxOI, oiTotals } from "@/lib/analytics";
 import { makeAlert, evaluateAlerts, describeAlert } from "@/lib/alerts";
 import { C, TopNav, SymbolTabs, Centered, SessionExpired, fmtIN, fmtChg, useIsMobile } from "@/lib/ui";
 import { useRouter } from "next/navigation";
-import { MetricCard } from "@/components/app/styles";
 import { loadJSON, saveJSON } from "@/lib/storage";
 import { useGexCapture } from "@/lib/useGexCapture";
 import GexProfileChart from "@/components/GexProfileChart";
@@ -219,6 +218,12 @@ export default function Dashboard() {
   if (!chain) return <Centered>Loading chain…</Centered>;
 
   const useCompact = compact || isMobile;
+  const feedIsStale = chainSt.key === "stale" || chainSt.key === "stale-with-error";
+  const feedStatusLabel = feedIsStale
+    ? "Last available snapshot"
+    : mode === "live"
+      ? "Live market feed"
+      : "Market data polling";
 
   // Build table rows (highest strike first) with a spot-marker row inserted
   // at the right position
@@ -235,12 +240,12 @@ export default function Dashboard() {
   const colCount = useCompact ? 9 : 21;
 
   return (
-    <div style={{ padding: isMobile ? 10 : 20 }}>
+    <div className="sn-dashboard-page" style={{ padding: isMobile ? 10 : 20 }}>
       <TopNav active="chain" />
 
       {/* Day 44: successful-but-stale states — with or without a feed error. */}
       {(chainSt.key === "stale" || chainSt.key === "stale-with-error") && (
-        <div style={{ marginBottom: 12, padding: "8px 12px", borderRadius: 6, border: `1px solid ${C.gold}`, background: "rgba(201,161,90,0.08)", color: C.gold, fontSize: 12 }}>
+        <div className="sn-dashboard-banner sn-dashboard-banner-stale">
           {chainSt.key === "stale-with-error"
             ? `Live update failed: ${chainSt.detail} — showing the last loaded data.`
             : "Live data is delayed — the feed has not updated recently. Showing the last received snapshot."}
@@ -250,7 +255,7 @@ export default function Dashboard() {
       {firedToasts.length > 0 && (
         <div style={{ marginBottom: 12 }}>
           {firedToasts.map((f) => (
-            <div key={f.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: "rgba(201,161,90,0.12)", border: `1px solid ${C.gold}`, borderRadius: 8, padding: "8px 12px", fontSize: 12.5, marginBottom: 6 }}>
+            <div key={f.id} className="sn-dashboard-banner sn-dashboard-banner-alert">
               <span>
                 <span style={{ color: C.gold, fontWeight: 700 }}>ALERT</span> {describeAlert(f)} — LTP {f.ltp}
               </span>
@@ -262,62 +267,88 @@ export default function Dashboard() {
         </div>
       )}
 
-      <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12, flexWrap: "wrap" }}>
-        <h1 style={{ fontSize: 20, margin: 0 }}>Option Chain</h1>
-        <SymbolTabs symbol={symbol} onChange={setSymbol} />
-        <select
-          value={expiry ?? ""}
-          onChange={(e) => setExpiry(e.target.value)}
-          style={{ background: C.surface, color: C.text, border: `1px solid ${C.border}`, borderRadius: 6, padding: "6px 10px" }}
-        >
-          {expiries.map((exp) => (
-            <option key={exp} value={exp}>
-              {exp}
-            </option>
-          ))}
-        </select>
-        {!isMobile && (
-          <label style={{ fontSize: 11.5, color: C.muted, display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-            <input type="checkbox" checked={compact} onChange={(e) => setCompact(e.target.checked)} />
-            Compact
+      <header className="sn-dashboard-hero">
+        <div className="sn-dashboard-heading">
+          <div className="sn-dashboard-eyebrow">MARKET INTELLIGENCE <span>／</span> DERIVATIVES</div>
+          <h1>Option Chain</h1>
+          <p>Read positioning, participation and option pricing across calls and puts.</p>
+        </div>
+        <div className={`sn-feed-status sn-feed-status-${feedIsStale ? "stale" : "current"}`}>
+          <span className="sn-feed-status-dot" />
+          <div>
+            <strong>{feedStatusLabel}</strong>
+            <span>{lastUpdated ? `Updated ${lastUpdated.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}` : "Waiting for the first market update"}</span>
+          </div>
+          <span className="sn-feed-status-mode">{mode === "live" && !feedIsStale ? "LIVE" : feedIsStale ? "DELAYED" : "POLLING"}</span>
+        </div>
+      </header>
+
+      <section className="sn-dashboard-controls" aria-label="Option chain controls">
+        <div className="sn-symbol-control">
+          <span className="sn-control-label">SELECT MARKET</span>
+          <SymbolTabs symbol={symbol} onChange={setSymbol} />
+        </div>
+        <div className="sn-dashboard-control-actions">
+          <label className="sn-expiry-control">
+            <span className="sn-control-label">EXPIRY DATE</span>
+            <select aria-label="Option expiry date" value={expiry ?? ""} onChange={(e) => setExpiry(e.target.value)} className="sn-expiry-select">
+              {expiries.map((exp) => (
+                <option key={exp} value={exp}>
+                  {exp}
+                </option>
+              ))}
+            </select>
           </label>
-        )}
-        {lastUpdated && (
-          <span style={{ color: C.muted, fontSize: 11, marginLeft: "auto" }}>
-            <span style={{ display: "inline-block", width: 6, height: 6, borderRadius: 3, background: chainSt.key === "current" ? C.green : C.gold, marginRight: 6 }} />
-            {chainSt.key === "stale" || chainSt.key === "stale-with-error" ? "Stale" : mode === "live" ? "Live" : "Polling"} · {lastUpdated.toLocaleTimeString("en-IN")}
-          </span>
-        )}
-      </div>
+          {!isMobile && (
+            <label className="sn-compact-control">
+              <input type="checkbox" checked={compact} onChange={(e) => setCompact(e.target.checked)} />
+              <span>Compact view</span>
+            </label>
+          )}
+        </div>
+      </section>
 
-      {/* Phase E: Market Intelligence metrics — PCR coloring fixed to neutral */}
-      <div style={{ display: "grid", gridTemplateColumns: isMobile ? "repeat(2, 1fr)" : "repeat(auto-fill, minmax(150px, 1fr))", gap: 8, marginBottom: 14 }}>
-        {spot != null && (
-          <MetricCard label="SPOT" value={fmtIN(spot, 2)} color={C.gold} hint="Underlying price" />
-        )}
-        <MetricCard
-          label="PCR (OI)"
-          value={pcr != null ? pcr.toFixed(2) : "—"}
-          color={C.text}
-          hint="Put OI ÷ Call OI · Structural ratio"
-        />
-        <MetricCard label="MAX PAIN" value={maxPain != null ? fmtIN(maxPain) : "—"} color={C.gold} hint="Writer-wins strike" />
-        <MetricCard label="IV" value="—" color={C.faint} hint="Coming in Phase 2.2" />
-        {totals && <MetricCard label="CALL OI" value={fmtIN(totals.callOI)} color={C.text} hint="Total call open interest" />}
-        {totals && <MetricCard label="PUT OI" value={fmtIN(totals.putOI)} color={C.text} hint="Total put open interest" />}
-      </div>
+      <section className="sn-market-summary" aria-label="Market summary">
+        <div className="sn-market-summary-heading">
+          <div>
+            <span className="sn-dashboard-eyebrow">MARKET SNAPSHOT</span>
+            <p>Key indicators for {symbol}</p>
+          </div>
+          <span className="sn-market-summary-meta">{chain.chain.length.toLocaleString("en-IN")} strikes in current chain</span>
+        </div>
+        <div className="sn-market-metric-grid">
+          {spot != null && <MarketSummaryCard label="SPOT PRICE" value={fmtIN(spot, 2)} detail="Underlying index" tone="gold" />}
+          <MarketSummaryCard label="PCR · OPEN INTEREST" value={pcr != null ? pcr.toFixed(2) : "—"} detail="Put OI ÷ Call OI" />
+          <MarketSummaryCard label="MAX PAIN" value={maxPain != null ? fmtIN(maxPain) : "—"} detail="OI-derived strike" tone="gold" />
+          <MarketSummaryCard label="IMPLIED VOLATILITY" value="—" detail="Summary not available" tone="violet" />
+          {totals && <MarketSummaryCard label="CALL OPEN INTEREST" value={fmtIN(totals.callOI)} detail="Total call contracts" tone="call" />}
+          {totals && <MarketSummaryCard label="PUT OPEN INTEREST" value={fmtIN(totals.putOI)} detail="Total put contracts" tone="put" />}
+        </div>
+      </section>
 
-      <div style={{ display: "flex", gap: 16, alignItems: "flex-start", flexWrap: "wrap" }}>
-        <div ref={scrollRef} style={{ flex: 3, minWidth: isMobile ? "100%" : 480, background: C.surface, border: `1px solid ${C.border}`, borderRadius: 10, overflow: "auto", maxHeight: 560 }}>
-          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5, whiteSpace: "nowrap" }}>
-            <thead style={{ position: "sticky", top: 0, background: C.surface, zIndex: 1 }}>
-              <tr style={{ color: C.muted, fontSize: 10.5 }}>
+      <div className="sn-dashboard-workspace">
+        <div className="sn-chain-panel" aria-label="Option chain">
+          <div className="sn-panel-heading">
+            <div>
+              <span className="sn-dashboard-eyebrow">OPTIONS MARKET</span>
+              <h2>{symbol} option chain</h2>
+              <p>Calls on the left · Strike price in the centre · Puts on the right</p>
+            </div>
+            <div className="sn-chain-legend" aria-label="Option side legend">
+              <span className="sn-chain-legend-call">CALLS</span>
+              <span className="sn-chain-legend-put">PUTS</span>
+            </div>
+          </div>
+          <div ref={scrollRef} className="sn-chain-scroll">
+            <table className={`sn-chain-table${useCompact ? " sn-chain-table-compact" : ""}`} style={{ width: "100%", borderCollapse: "collapse", whiteSpace: "nowrap" }}>
+            <thead className="sn-chain-table-head" style={{ position: "sticky", top: 0, background: C.surface, zIndex: 1 }}>
+              <tr className="sn-chain-group-header" style={{ color: C.muted, fontSize: 10.5 }}>
                 <th colSpan={(colCount - 1) / 2} style={{ padding: "8px 6px", textAlign: "center", color: C.green, borderBottom: `1px solid ${C.border}` }}>CALLS</th>
                 <th style={{ borderBottom: `1px solid ${C.border}` }}></th>
                 <th colSpan={(colCount - 1) / 2} style={{ padding: "8px 6px", textAlign: "center", color: C.red, borderBottom: `1px solid ${C.border}` }}>PUTS</th>
               </tr>
               {useCompact ? (
-                <tr style={{ color: C.muted, fontSize: 10.5 }}>
+                <tr className="sn-chain-column-header" style={{ color: C.muted, fontSize: 10.5 }}>
                   <th style={{ padding: 6 }}></th>
                   <th style={{ padding: 6 }}>OI</th>
                   <th style={{ padding: 6 }}>Chg OI</th>
@@ -329,7 +360,7 @@ export default function Dashboard() {
                   <th style={{ padding: 6 }}></th>
                 </tr>
               ) : (
-                <tr style={{ color: C.muted, fontSize: 10.5 }}>
+                <tr className="sn-chain-column-header" style={{ color: C.muted, fontSize: 10.5 }}>
                   <th style={{ padding: 6 }}></th>
                   <th style={{ padding: 6 }}>OI</th>
                   <th style={{ padding: 6 }}>Chg OI</th>
@@ -357,9 +388,9 @@ export default function Dashboard() {
             <tbody>
               {tableItems.map((item, idx) =>
                 item.kind === "spot" ? (
-                  <tr key={`spot-${idx}`}>
+                  <tr key={`spot-${idx}`} className="sn-spot-marker-row">
                     <td colSpan={colCount} style={{ padding: 0 }}>
-                      <div
+                      <div className="sn-spot-marker-content"
                         style={{
                           display: "flex",
                           alignItems: "center",
@@ -395,12 +426,17 @@ export default function Dashboard() {
           </table>
         </div>
 
-        <div style={{ flex: 1, minWidth: isMobile ? "100%" : 240, background: C.surface, border: `1px solid ${C.border}`, borderRadius: 10 }}>
-          <div style={{ padding: "10px 14px", borderBottom: `1px solid ${C.border}`, fontSize: 12, color: C.muted, letterSpacing: 0.5 }}>
-            WATCHLIST &amp; ALERTS
+        <div className="sn-watchlist-panel" aria-label="Watchlist and alerts">
+          <div className="sn-panel-heading sn-watchlist-heading">
+            <div>
+              <span className="sn-dashboard-eyebrow">PERSONAL MONITORING</span>
+              <h2>Watchlist &amp; alerts</h2>
+              <p>Strikes you are tracking</p>
+            </div>
+            <span className="sn-watchlist-count">{enrichedWatchlist.length}</span>
           </div>
           {enrichedWatchlist.length === 0 ? (
-            <div style={{ padding: 16, fontSize: 12, color: C.muted }}>
+            <div className="sn-watchlist-empty">
               Tap the star next to any strike to pin it here, then set price alerts on it.
             </div>
           ) : (
@@ -421,18 +457,31 @@ export default function Dashboard() {
           )}
         </div>
 
-        <GexProfileChart
-          analytics={gexAnalytics}
-          latestSnapshot={gexSnapshot}
-          atmStrike={atmStrike}
-          isMobile={isMobile}
-        />
+        <div className="sn-gex-panel">
+          <GexProfileChart
+            analytics={gexAnalytics}
+            latestSnapshot={gexSnapshot}
+            atmStrike={atmStrike}
+            isMobile={isMobile}
+          />
+        </div>
       </div>
+        ${styleBlock}
     </div>
   );
 }
 
 /* Metric component kept for internal table cells and watchlist items */
+function MarketSummaryCard({ label, value, detail, tone = "neutral" }) {
+  return (
+    <article className={`sn-market-card sn-market-card-${tone}`}>
+      <span className="sn-market-card-label">{label}</span>
+      <strong className="sn-market-card-value">{value ?? "—"}</strong>
+      <span className="sn-market-card-detail">{detail}</span>
+    </article>
+  );
+}
+
 function InlineMetric({ label, value, color, hint }) {
   return (
     <span title={hint} style={{ color: C.muted }}>
@@ -445,7 +494,7 @@ function OICell({ oi, oiMax, side }) {
   const pct = oiMax > 0 && oi != null ? Math.min(100, (oi / oiMax) * 100) : 0;
   const barColor = side === "call" ? "rgba(225,82,82,0.25)" : "rgba(76,175,125,0.25)";
   return (
-    <td style={{ padding: 6, position: "relative" }}>
+    <td className="sn-oi-cell" style={{ padding: 6, position: "relative" }}>
       <div style={{ position: "absolute", top: 2, bottom: 2, [side === "call" ? "right" : "left"]: 0, width: `${pct}%`, background: barColor, borderRadius: 2 }} />
       <span style={{ position: "relative" }}>{fmtIN(oi)}</span>
     </td>
@@ -457,7 +506,9 @@ function Row({ row, compact, oiMax, isATM, isMaxPain, isWatchedCall, isWatchedPu
   const p = row.put;
   return (
     <tr
+      className="sn-chain-row"
       data-atm={isATM ? "true" : undefined}
+      data-max-pain={isMaxPain ? "true" : undefined}
       style={{
         borderTop: `1px solid ${C.border}`,
         background: isATM ? "rgba(201,161,90,0.06)" : "transparent",
