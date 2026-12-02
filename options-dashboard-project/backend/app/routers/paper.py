@@ -172,9 +172,8 @@ def require_market_data_credential(
 def require_paper_market_data(
     db: Session, user: AuthenticatedUser
 ) -> tuple[str, MarketDataCredential]:
-    """Resolve (user_id, market-data credential) for a paper request."""
-    user_id, _oauth_token = require_session(user)
-    return user_id, require_market_data_credential(db, user)
+    """Resolve (user_id, market-data credential) for an authenticated paper request."""
+    return user.user_id, require_market_data_credential(db, user)
 
 
 def _market_data_error(
