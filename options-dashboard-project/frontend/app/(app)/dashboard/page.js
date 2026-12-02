@@ -19,7 +19,7 @@ const ALERTS_KEY = "options_dashboard_alerts_v1";
 
 /* Presentation helpers — formatting only, never new analytics. */
 function fmtDecimal(value, decimals = 2) {
-  if (value == null || value === "") return "—";
+  if (value === null || value === undefined || value === "") return "—";
   const n = Number(value);
   if (!Number.isFinite(n)) return "—";
   return n.toFixed(decimals);
@@ -136,7 +136,7 @@ export default function Dashboard() {
 
   // Center the view on the ATM strike once per symbol+expiry (not on every refresh)
   useEffect(() => {
-    if (!chain || !scrollRef.current || atmStrike == null) return;
+    if (!chain || !scrollRef.current || atmStrike === null || atmStrike === undefined) return;
     const key = `${symbol}-${expiry}`;
     if (centeredKey === key) return;
     const el = scrollRef.current.querySelector('[data-atm="true"]');
@@ -566,7 +566,7 @@ export default function Dashboard() {
 function DashboardSkeleton({ isMobile }) {
   return (
     <div
-      className={`sn-dashboard-page sn-dashboard-skeleton${isMobile ? " sn-dashboard-skeleton-mobile" : ""}`}
+      className="sn-dashboard-page sn-dashboard-skeleton"
       style={{ padding: isMobile ? 10 : 20, "--sn-surface": C.surface, "--sn-surface2": C.surface2, "--sn-border": C.border, "--sn-gold": C.gold }}
       aria-busy="true"
     >

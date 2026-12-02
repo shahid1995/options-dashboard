@@ -1201,11 +1201,13 @@
     border-top: 1px solid var(--sn-hairline);
   }
 
-  .sn-metric-cell:nth-child(3n + 1) {
+  /* Six cells in two columns: even children open a second column and keep the
+     divider, odd children start a row and take none. */
+  .sn-metric-cell:nth-child(even) {
     border-left: 1px solid var(--sn-hairline);
   }
 
-  .sn-metric-cell:nth-child(2n + 1) {
+  .sn-metric-cell:nth-child(odd) {
     border-left: none;
   }
 
@@ -1213,14 +1215,15 @@
     border-top: none;
   }
 
+  /* Undo the three-column rule: the third cell opens the second row here. */
+  .sn-metric-cell:nth-child(3) {
+    border-top: 1px solid var(--sn-hairline);
+  }
+
   .sn-metric-value {
     font-size: 17px;
   }
 
-  .sn-metric-cell-spot {
-    grid-column: 1 / -1;
-    border-left: none;
-  }
 
   .sn-panel-heading {
     padding: 10px 11px;
