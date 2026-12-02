@@ -63,20 +63,14 @@ def _rejected_analytics_token(
 ) -> bool:
     """Whether ``exc`` is an auth rejection of an explicit Analytics Token.
 
-    Only an explicit Analytics Token is treated this way: OAuth and legacy
-    session credentials keep the historical best-effort behaviour so callers
-    outside this path (e.g. the OAuth-only inline resolve route) do not change
-    status codes.
+    Only an explicit Analytics Token opts into this actionable failure.
+    OAuth and legacy session credentials keep their historical best-effort
+    behaviour; callers that do not pass Analytics-Token provenance are unchanged.
     """
     return (
         credential_source == ANALYTICS_SOURCE
         and exc.code in BrokerErrorCode.SESSION_CODES
     )
-
-
-def _source_kwarg(credential_source: str | None) -> dict[str, str]:
-    """Forward credential provenance only when the caller supplied one."""
-    return {"credential_source": credential_source} if credential_source else {}
 
 
 def _log_best_effort_failure(
@@ -386,11 +380,9 @@ async def resolve_legs(
     chains: dict[str, dict] = {}  # expiry -> chain data
     pre_check_errors: list[str] = []
 
-    source_kwarg = _source_kwarg(credential_source)
-
     if has_dynamic_expiry or not fixed_expiries:
         all_expiries = await fetch_available_expiries(
-            access_token, symbol, **source_kwarg
+            access_token, symbol, credential_source=credential_source
         )
     else:
         # Fetch the broker expiry list even for fixed legs so we can

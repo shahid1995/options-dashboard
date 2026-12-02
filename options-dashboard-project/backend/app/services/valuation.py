@@ -279,7 +279,6 @@ async def resolve_live_valuation(
 
     # (sym, exp, strike, type) → (LTP, quote_timestamp | None)
     price_data: dict[tuple[str, str, float, str], tuple[float | None, str | None]] = {}
-    chain_errors: list[str] = []
 
     if not access_token:
         # No read-only market-data credential (platform-only session): do not
@@ -288,7 +287,6 @@ async def resolve_live_valuation(
         for p in positions:
             key = (p.symbol.upper(), p.expiry, p.strike, p.option_type)
             price_data[key] = (None, None)
-        chain_errors.append("market_data_credential_unavailable")
     else:
         # Resolve LTP + quote_timestamp via the existing broker adapter.
         adapter = gateway.create(BROKER_ID_UPSTOX, access_token=access_token)
@@ -307,16 +305,10 @@ async def resolve_live_valuation(
                         price_data[key] = (
                             ltp if ltp is not None and ltp > 0 else None, qts
                         )
-                        if ltp is None or ltp <= 0:
-                            chain_errors.append(
-                                f"{p.symbol} {p.strike:g} "
-                                f"{p.option_type.upper()} ({p.expiry})"
-                            )
                 except Exception as exc:
                     for p in pos_list:
                         key = (p.symbol.upper(), p.expiry, p.strike, p.option_type)
                         price_data[key] = (None, None)
-                    chain_errors.append(f"chain_fetch_failed:{type(exc).__name__}")
                     logger.warning(
                         "paper_valuation_chain_fetch_failed symbol=%s expiry=%s "
                         "error_type=%s",
@@ -328,7 +320,6 @@ async def resolve_live_valuation(
             for p in positions:
                 key = (p.symbol.upper(), p.expiry, p.strike, p.option_type)
                 price_data[key] = (None, None)
-            chain_errors.append(f"broker_unavailable:{type(exc).__name__}")
             logger.warning(
                 "paper_valuation_broker_unavailable error_type=%s",
                 type(exc).__name__,

@@ -13,7 +13,6 @@ from app.routers.deps import AuthenticatedUser, CurrentUser
 from app.routers.paper import (
     _market_data_error,
     require_market_data_credential,
-    require_session,
 )
 from app.schemas import (
     ResolutionInlineRequestIn,
@@ -58,7 +57,6 @@ async def resolve_inline(
         resolve_legs,
     )
 
-    user_id, _platform_session_token = require_session(user)
     credential = require_market_data_credential(db, user)
 
     # Convert schema legs to dicts
