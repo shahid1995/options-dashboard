@@ -36,7 +36,8 @@ python -m pytest tests/<file> -q      # focused
   `tests/test_day3_security.py`, `tests/test_google_auth.py`,
   `tests/test_identity_linking.py`, `tests/test_gex_security.py`.
 - **Database safety set:** `test_postgres_compatibility.py`,
-  `test_sqlite_postgres_migration.py`, `test_migrate_sqlite_to_postgres.py`,
+  `test_migration_serialization.py`, `test_sqlite_postgres_migration.py`,
+  `test_migrate_sqlite_to_postgres.py`,
   `test_rehearsal_ci_database.py`, `test_migration_hardening.py`,
   `test_migration_failure_injection.py`, `test_migration_large_rehearsal.py`,
   `test_day5_alembic_authority.py`, `test_day6_performance_baseline.py`, plus
