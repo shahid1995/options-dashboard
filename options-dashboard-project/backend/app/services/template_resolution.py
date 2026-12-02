@@ -54,8 +54,18 @@ class MarketDataUnauthorizedError(BrokerError):
     attached or interpolated.
     """
 
-    def __init__(self, message: str) -> None:
-        super().__init__(BrokerErrorCode.TOKEN_EXPIRED, message)
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: BrokerErrorCode = BrokerErrorCode.TOKEN_EXPIRED,
+        status_code: int | None = None,
+        metadata: dict | None = None,
+    ) -> None:
+        """Preserve the broker's canonical auth code and safe diagnostics."""
+        super().__init__(
+            code, message, status_code=status_code, metadata=metadata
+        )
 
 
 def _rejected_analytics_token(
@@ -184,7 +194,12 @@ async def fetch_chain_for_expiry(
         return raw
     except BrokerError as exc:
         if _rejected_analytics_token(exc, credential_source):
-            raise MarketDataUnauthorizedError(exc.message) from exc
+            raise MarketDataUnauthorizedError(
+                exc.message,
+                code=exc.code,
+                status_code=exc.status_code,
+                metadata=exc.metadata,
+            ) from exc
         _log_best_effort_failure(
             "get_option_chain",
             exc,

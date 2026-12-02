@@ -480,6 +480,40 @@ def test_rejected_analytics_token_returns_actionable_diagnostic(client, db_sessi
     assert SESSION_TOKEN not in resp.text
 
 
+
+def test_auth_required_analytics_rejection_preserves_error_classification():
+    """All canonical session-auth codes get the Analytics Token diagnostic.
+
+    Preserve the broker's original code/status/metadata when wrapping the
+    rejection, and map AUTH_REQUIRED as well as TOKEN_EXPIRED before any
+    paper execution path can turn it into a generic execution failure.
+    """
+    from app.services.template_resolution import MarketDataUnauthorizedError
+
+    broker_error = BrokerError(
+        BrokerErrorCode.AUTH_REQUIRED,
+        "Broker authorization is required.",
+        status_code=403,
+        metadata={"provider": "upstox", "request_id": "req-safe-123"},
+    )
+    wrapped = MarketDataUnauthorizedError(
+        broker_error.message,
+        code=broker_error.code,
+        status_code=broker_error.status_code,
+        metadata=broker_error.metadata,
+    )
+
+    assert wrapped.code is BrokerErrorCode.AUTH_REQUIRED
+    assert wrapped.status_code == 403
+    assert wrapped.metadata == {"provider": "upstox", "request_id": "req-safe-123"}
+
+    paper_error = paper_router._market_data_error(
+        wrapped, "Could not load market data", ANALYTICS_SOURCE
+    )
+    assert paper_error.code == "MARKET_DATA_UNAUTHORIZED"
+    assert "Analytics Token" in paper_error.message
+    assert "req-safe-123" not in paper_error.message
+
 def test_no_token_material_in_http_error(client, db_session, caplog):
     """Responses and logs never carry credential material."""
     import logging

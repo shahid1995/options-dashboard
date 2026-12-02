@@ -186,7 +186,7 @@ def _market_data_error(
     silently retrying with another credential. Neither branch ever includes
     token material — only the credential's provenance is named.
     """
-    if exc.code == BrokerErrorCode.TOKEN_EXPIRED and source == ANALYTICS_SOURCE:
+    if exc.code in BrokerErrorCode.SESSION_CODES and source == ANALYTICS_SOURCE:
         return PaperExecutionError(
             "MARKET_DATA_UNAUTHORIZED",
             f"{context}: Upstox rejected your saved Analytics Token (it may be "
