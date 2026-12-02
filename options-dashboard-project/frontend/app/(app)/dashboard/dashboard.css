@@ -7,7 +7,6 @@
    are kept route-local and never replace a solid accent. */
 
 .sn-dashboard-page {
-  --sn-pad: 20px;
   --sn-radius: 14px;
   --sn-hairline: rgba(255, 255, 255, 0.06);
   max-width: 1480px;
@@ -796,12 +795,10 @@
   align-items: start;
 }
 
+/* GexProfileChart supplies its own ChartContainer card, so this only guards
+   against the chart's intrinsic width in the support row. */
 .sn-gex-panel {
   min-width: 0;
-  border: 1px solid var(--sn-border);
-  border-radius: var(--sn-radius);
-  background: var(--sn-surface);
-  overflow: hidden;
 }
 
 .sn-watchlist-panel {
@@ -942,6 +939,11 @@
   background: rgba(201, 161, 90, 0.1);
 }
 
+.sn-watch-icon:focus-visible {
+  outline: 2px solid var(--sn-gold);
+  outline-offset: 1px;
+}
+
 .sn-watch-alert {
   display: flex;
   align-items: center;
@@ -999,6 +1001,11 @@
 
 .sn-watch-form button:hover {
   background: rgba(201, 161, 90, 0.12);
+}
+
+.sn-watch-form button:focus-visible {
+  outline: 2px solid var(--sn-gold);
+  outline-offset: 1px;
 }
 
 /* ── Loading skeleton ────────────────────────────────────────────── */
@@ -1125,6 +1132,12 @@
     grid-template-columns: repeat(3, 1fr);
   }
 
+  .sn-skeleton-strip {
+    grid-template-columns: repeat(3, 1fr);
+    grid-auto-rows: 1fr;
+    height: 132px;
+  }
+
   .sn-metric-cell {
     border-top: 1px solid var(--sn-hairline);
   }
@@ -1149,10 +1162,6 @@
 }
 
 @media (max-width: 680px) {
-  .sn-dashboard-page {
-    --sn-pad: 10px;
-  }
-
   .sn-dashboard-hero {
     flex-direction: column;
     align-items: stretch;
@@ -1194,6 +1203,11 @@
 
   .sn-market-metric-grid {
     grid-template-columns: repeat(2, 1fr);
+  }
+
+  .sn-skeleton-strip {
+    grid-template-columns: repeat(2, 1fr);
+    height: 198px;
   }
 
   .sn-metric-cell {

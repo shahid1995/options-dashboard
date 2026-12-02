@@ -34,8 +34,8 @@ function formatExpiry(iso) {
 
 function chgClass(value) {
   const n = Number(value);
-  if (!Number.isFinite(n) || n === 0) return "sn-chg";
-  return n > 0 ? "sn-chg sn-chg-up" : "sn-chg sn-chg-down";
+  if (!Number.isFinite(n) || n === 0) return "sn-num";
+  return n > 0 ? "sn-num sn-chg-up" : "sn-num sn-chg-down";
 }
 
 export default function Dashboard() {
@@ -242,11 +242,9 @@ export default function Dashboard() {
 
   const useCompact = compact || isMobile;
   const feedIsStale = chainSt.key === "stale" || chainSt.key === "stale-with-error";
-  const feedStatusLabel = feedIsStale
-    ? "Last available snapshot"
-    : mode === "live"
-      ? "Live market feed"
-      : "Market data polling";
+  let feedStatusLabel = "Market data polling";
+  if (feedIsStale) feedStatusLabel = "Last available snapshot";
+  else if (mode === "live") feedStatusLabel = "Live market feed";
   // Derived once so the hero badge and the banner can never disagree.
   let feedModeLabel = "POLLING";
   if (feedIsStale) feedModeLabel = "DELAYED";
