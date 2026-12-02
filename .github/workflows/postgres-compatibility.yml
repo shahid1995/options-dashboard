@@ -64,7 +64,6 @@ jobs:
 
       - name: Run paper Analytics Token and credential-boundary regressions
         run: |
-          python -m pytest -q tests/test_inline_resolution_credential_priority.py
           python -m pytest -q tests/test_paper_analytics_token_market_data.py tests/test_template_analytics_token_market_data.py tests/test_inline_resolution_credential_priority.py tests/test_resolution.py tests/test_resolution_chain_selection.py tests/test_resolution_service.py
           python -m pytest -q tests/test_platform_session_no_broker.py tests/test_session_token_separation.py tests/test_broker_authorization.py tests/test_auth_security_gaps.py tests/test_template_execution_integration.py
           python -m compileall -q app tests
