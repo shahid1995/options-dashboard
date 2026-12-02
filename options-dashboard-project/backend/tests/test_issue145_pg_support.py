@@ -1010,7 +1010,11 @@ def test_single_or_equivalent_database_selectors_stay_accepted(url):
 
 
 class _SequenceConnection:
-    """A connection double that answers the sequence lookup from a catalog value."""
+    """A connection double that answers the sequence lookup from catalog values.
+
+    ``sequence`` is the ``(relname, nspname)`` pair the catalog query returns,
+    or ``None`` for a schema with no serial sequence.
+    """
 
     def __init__(self, sequence):
         self.sequence = sequence
@@ -1026,7 +1030,7 @@ class _SequenceConnection:
         return self
 
     def fetchone(self):
-        return (self.sequence,)
+        return self.sequence
 
     def __enter__(self):
         return self
@@ -1044,7 +1048,7 @@ def test_importer_grant_resolves_the_sequence_and_grants_only_what_it_uses(
     covers the importer's ``setval`` sequence repair. ``ALL`` (and therefore
     ``SELECT``/``TRUNCATE``) is not part of that minimum.
     """
-    fake = _SequenceConnection("public.renamed_exposure_seq")
+    fake = _SequenceConnection(("renamed_exposure_seq", "public"))
     prov = Provisioned(
         "postgresql://admin@db.example/postgres", "sn145_seq", TOPOLOGY_A
     )
@@ -1056,8 +1060,10 @@ def test_importer_grant_resolves_the_sequence_and_grants_only_what_it_uses(
     sequence_grants = [
         statement for statement in fake.statements if "SEQUENCE" in statement
     ]
+    # The schema and relation are two identifier parameters, so the catalog
+    # values can never be spliced into the statement as SQL text.
     assert sequence_grants == [
-        "GRANT USAGE, UPDATE ON SEQUENCE public.renamed_exposure_seq "
+        'GRANT USAGE, UPDATE ON SEQUENCE "public"."renamed_exposure_seq" '
         'TO "sn145_seq_migrator"'
     ]
     assert all("GRANT ALL" not in statement for statement in fake.statements)

@@ -50,14 +50,18 @@ concurrency:
 permissions:
   contents: read
 
-# One definition of the disposable PostgreSQL superuser password. Both the
-# service container (``POSTGRES_PASSWORD``) and the step that builds the admin
-# URL (``PG_SERVICE_PASSWORD``) read this single workflow-level value, so the
-# two can never drift apart: a ``jobs.<job_id>.env`` map cannot reference
-# another entry in the same map, and this is the only scope whose value the
-# ``env`` context exposes to both ``services.*.env`` and ``steps.*.env``.
-env:
-  ISSUE145_PG_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-issue145
+# The disposable PostgreSQL superuser password is derived in place from the
+# ``github`` context, and there is deliberately no workflow-level ``env:``: that
+# scope injects the value into *every* job — including ``pg-support-unit``,
+# which must never need a server, and ``restart-runtime-reconnect``, which runs
+# its own ``initdb``. A ``jobs.<job_id>.env`` entry cannot be used either,
+# because ``services.*.env`` does not receive the ``env`` context; it receives
+# ``github``. Both consumers (the service container's ``POSTGRES_PASSWORD`` and
+# the step that builds the admin URL) therefore derive the same value from the
+# same supported expressions, so the two cannot drift apart, and no static
+# password is stored anywhere. The value is disposable and predictable: it
+# guards an ephemeral localhost container for one run attempt and cannot reach
+# Neon, Render, staging or production.
 
 jobs:
   application-integration:
@@ -72,7 +76,7 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_DB: postgres
-          POSTGRES_PASSWORD: ${{ env.ISSUE145_PG_PASSWORD }}
+          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-issue145
         ports:
           - 5432:5432
         options: >-
@@ -117,11 +121,25 @@ jobs:
             -r requirements.lock
 
       - name: Configure disposable PostgreSQL connection
+        # The first step that holds the value, and the only one besides the
+        # service container: an ``add-mask`` call only affects log output
+        # produced after it, so masking here is accurate — checkout, setup and
+        # dependency installation never receive the value at all. No step prints
+        # the environment.
         env:
-          PG_SERVICE_PASSWORD: ${{ env.ISSUE145_PG_PASSWORD }}
+          PG_SERVICE_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-issue145
         run: |
           echo "::add-mask::$PG_SERVICE_PASSWORD"
           printf 'ISSUE145_PG_ADMIN_URL=postgresql://postgres:%s@127.0.0.1:5432/postgres\n' "$PG_SERVICE_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Wait for the PostgreSQL service to accept connections
+        # ``pg_isready`` in the container's health check does not guarantee the
+        # job's mapped port is reachable when this step starts. A bounded retry
+        # keeps that race from turning into a red job before pytest runs (and
+        # therefore before any ``.rc`` or JUnit report exists). Only transient
+        # connection failures are retried; a credential/configuration error
+        # fails immediately and prints no DSN.
+        run: python scripts/wait_for_postgres.py
 
       - name: Require PostgreSQL 16.16 exactly
         run: |
@@ -188,17 +206,14 @@ jobs:
           # declared minimum. The JUnit XML is the only count source; the text
           # logs above are diagnostics and cannot override it.
           #
-          # Each minimum is that suite's complete collected population, which
-          # includes parametrized cases, measured with the same selection this
-          # job runs:
-          #   integration 92 = python -m pytest --collect-only \
-          #       tests/test_issue145_application_integration.py
-          #   regression 282 = python -m pytest --collect-only \
-          #       tests/test_migration_serialization.py tests/test_db_migration.py \
-          #       tests/test_migration_identity_separation.py \
-          #       tests/test_alembic_migrations.py tests/test_alembic_single_head.py \
-          #       tests/test_alembic_env_resolution.py \
-          #       tests/test_day5_alembic_authority.py tests/test_leg_exposure.py
+          # The floors are not repeated here. Each suite's minimum lives in
+          # exactly one version-controlled file, ``scripts/pytest_floors.json``,
+          # which ``pytest_gate.py`` reads by suite label; this invocation names
+          # the suites and their artifacts only. A floor is the suite's complete
+          # collected population including parametrized cases
+          # (``pytest --collect-only <selection> | tail -1``), committed by hand
+          # and never derived from a test run, so a run whose tests disappeared
+          # cannot lower its own acceptance threshold.
           #
           # ``tests/test_pytest_gate.py`` is deliberately NOT in this suite. It
           # unit-tests ``scripts/pytest_gate.py`` and needs no database, so it
@@ -211,8 +226,8 @@ jobs:
           # test that added or removed coverage; never lower it to make a run
           # pass.
           python scripts/pytest_gate.py \
-            --suite "integration|92|issue145-application.xml|issue145-application.rc" \
-            --suite "regression|282|issue145-regression.xml|issue145-regression.rc"
+            --suite "integration|issue145-application.xml|issue145-application.rc" \
+            --suite "regression|issue145-regression.xml|issue145-regression.rc"
 
       - name: Drop leftover test databases and roles
         if: always()
@@ -236,7 +251,13 @@ jobs:
             options-dashboard-project/backend/issue145-application.rc
             options-dashboard-project/backend/issue145-regression.rc
             options-dashboard-project/backend/scripts/pytest_gate.py
-          if-no-files-found: warn
+            options-dashboard-project/backend/scripts/pytest_floors.json
+          # ``error``, not ``warn``: a run that fails before writing its log,
+          # XML or .rc must surface the missing evidence instead of silently
+          # uploading nothing. The gate step runs before this one and prints the
+          # diagnostics, so the original failure is never concealed; this only
+          # makes its missing evidence visible too.
+          if-no-files-found: error
           retention-days: 14
 
   # Connection-string contract for the disposable fixture. This job has no
@@ -289,6 +310,7 @@ jobs:
               tests/test_issue145_pg_support.py \
               tests/test_pytest_gate.py \
               tests/test_workflow_sn145_cleanup.py \
+              tests/test_wait_for_postgres.py \
               --junitxml=issue145-support.xml > issue145-support.log 2>&1
           rc=$?
           echo "$rc" > issue145-support.rc
@@ -301,20 +323,18 @@ jobs:
           rc=$(cat issue145-support.rc 2>/dev/null || echo "missing")
           echo "===== issue145-support (exit $rc) ====="
           tail -n 60 issue145-support.log 2>/dev/null || echo "no log produced"
-          # 83 is this job's complete collected population, measured with the
-          # same selection:
-          #   python -m pytest --collect-only \
-          #       tests/test_issue145_pg_support.py tests/test_pytest_gate.py \
-          #       tests/test_workflow_sn145_cleanup.py
-          # The gate fails closed on a missing/non-zero exit status, a failure
-          # or error, ANY skip, or fewer passing tests than this floor.
+          # The floor lives in ``scripts/pytest_floors.json`` (single source,
+          # keyed by suite label), never here. The gate fails closed on a
+          # missing/non-zero exit status, a failure or error, ANY skip, or
+          # fewer passing tests than the configured floor.
           # ``tests/test_pytest_gate.py`` is here rather than in the
           # PostgreSQL-backed regression suite because it exercises the gate
-          # script itself and has no database dependency, and
+          # script itself and has no database dependency,
           # ``tests/test_workflow_sn145_cleanup.py`` covers the shared cleanup
-          # script the workflows call: none of them needs a server.
+          # script the workflows call, and ``tests/test_wait_for_postgres.py``
+          # covers the readiness helper: none of them needs a server.
           python scripts/pytest_gate.py \
-            --suite "support|83|issue145-support.xml|issue145-support.rc"
+            --suite "support|issue145-support.xml|issue145-support.rc"
 
       - name: Upload sanitized evidence
         if: always()
@@ -325,7 +345,7 @@ jobs:
             options-dashboard-project/backend/issue145-support.log
             options-dashboard-project/backend/issue145-support.xml
             options-dashboard-project/backend/issue145-support.rc
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
 
   # Isolated restart job. It deliberately has NO ``services:`` block: it must
@@ -433,15 +453,15 @@ jobs:
           rc=$(cat issue145-restart.rc 2>/dev/null || echo "missing")
           echo "===== issue145-restart (exit $rc) ====="
           tail -n 60 issue145-restart.log 2>/dev/null || echo "no log produced"
-          # 45 is the module's complete collected population with
-          # ``ISSUE145_PG_BINDIR`` set, measured with the same selection this
-          # job runs:
-          #   python -m pytest --collect-only tests/test_issue145_pg_restart.py
-          # That includes the parametrized pidfd cleanup regressions and the
-          # cleanup fault-injection tests, which do not need a server. The gate
-          # fails closed on a missing/non-zero exit status, a failure, an
-          # error, ANY skip, or fewer passing tests than this floor; a deleted
-          # or silently skipped restart test lowers the count below it.
+          # The floor lives in ``scripts/pytest_floors.json`` (single source,
+          # keyed by suite label); this invocation names the suite and its
+          # artifacts only. The floor is the module's complete collected
+          # population with ``ISSUE145_PG_BINDIR`` set, including the
+          # parametrized pidfd cleanup regressions and the cleanup
+          # fault-injection tests, which do not need a server. The gate fails
+          # closed on a missing/non-zero exit status, a failure, an error, ANY
+          # skip, or fewer passing tests than the configured floor; a deleted or
+          # silently skipped restart test lowers the count below it.
           #
           # Runtime requirement: this floor assumes the runner provides Linux
           # pidfds (``os.pidfd_open`` and ``signal.pidfd_send_signal``) and a
@@ -452,7 +472,7 @@ jobs:
           # path could not be proven. Diagnose that as a runner-change, not as
           # lost coverage.
           python scripts/pytest_gate.py \
-            --suite "restart|45|issue145-restart.xml|issue145-restart.rc"
+            --suite "restart|issue145-restart.xml|issue145-restart.rc"
 
       - name: Upload sanitized evidence
         if: always()
@@ -463,5 +483,5 @@ jobs:
             options-dashboard-project/backend/issue145-restart.log
             options-dashboard-project/backend/issue145-restart.xml
             options-dashboard-project/backend/issue145-restart.rc
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14

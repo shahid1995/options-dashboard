@@ -753,14 +753,24 @@ def verify_installation(
                         f"{table}.{name} is {columns[name]}, expected {signature}"
                     )
 
+        # Constraints are scoped to THIS table's relation OID, not just to the
+        # schema. Constraint names are unique per relation, not per schema, so a
+        # same-named constraint on the other protocol table would otherwise
+        # satisfy this table's expected set and mask a missing one — a
+        # fail-open in a verifier that is meant to be strict. The relation is
+        # resolved from the bound schema/table parameters; nothing here is
+        # interpolated into the statement text.
         constraints = {
             r.conname
             for r in conn.execute(
                 text(
                     "SELECT conname FROM pg_constraint "
-                    "WHERE connamespace = cast(:schema AS regnamespace)"
+                    "WHERE conrelid = ("
+                    "  SELECT c.oid FROM pg_class c "
+                    "  JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "  WHERE n.nspname = :schema AND c.relname = :table)"
                 ),
-                {"schema": SCHEMA},
+                {"schema": SCHEMA, "table": table},
             )
             if r.conname in EXPECTED_CONSTRAINTS[table]
         }
@@ -871,6 +881,12 @@ def _acl_problems(conn: Connection, runtime_role: str | None) -> list[str]:
     """No PUBLIC (grantee 0) and no runtime-role grants on lease objects."""
     problems: list[str] = []
     runtime_oid = _role_oid(conn, runtime_role) if runtime_role else None
+    if runtime_role and runtime_oid is None:
+        # A configured runtime identity that does not exist is a verifier
+        # problem, not an installation to accept because the privilege probes
+        # had nothing to inspect (and not a raw ``role does not exist`` DBAPI
+        # error from those probes either).
+        problems.append(f"runtime identity {runtime_role!r} does not exist")
 
     for row in conn.execute(
         text(
@@ -950,6 +966,12 @@ def _schema_acl_problems(conn: Connection, runtime_role: str | None) -> list[str
         return [f"schema {SCHEMA} is missing"]
 
     runtime_oid = _role_oid(conn, runtime_role) if runtime_role else None
+    if runtime_role and runtime_oid is None:
+        # A missing role is reported once by ``_acl_problems``; the effective
+        # privilege probes below must not run with a role name that does not
+        # exist, because ``has_schema_privilege``/``pg_has_role`` raise a raw
+        # PostgreSQL error for it instead of returning false.
+        return problems
     for row in conn.execute(
         text(
             "SELECT a.grantee, a.privilege_type "
@@ -965,7 +987,7 @@ def _schema_acl_problems(conn: Connection, runtime_role: str | None) -> list[str
             f"schema {SCHEMA} grants {row.privilege_type} to {grantee}"
         )
 
-    if runtime_role:
+    if runtime_oid is not None:
         for privilege in ("USAGE", "CREATE"):
             effective = conn.execute(
                 text("SELECT has_schema_privilege(:runtime, :schema, :priv)"),

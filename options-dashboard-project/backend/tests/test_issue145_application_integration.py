@@ -216,8 +216,16 @@ def test_cli_upgrade_head_runs_guarded(pg):
     result = run_module(pg, ["app.migrate", "upgrade", "head"])
     if result.returncode != 0:
         raise AssertionError(f"guarded upgrade failed: {result.stderr[-3000:]}")
-    if "lease acquired" not in result.stdout:
+    # The success line is deliberately path-neutral (the SQLite path has no
+    # distributed lease), so it proves nothing about leasing. The lease's use is
+    # proved below from database state: the row is released, generation 1 and
+    # protocol 1.
+    if "migration upgrade head: OK" not in result.stdout:
         raise AssertionError(f"unexpected CLI output: {result.stdout}")
+    if "lease acquired" in result.stdout:
+        raise AssertionError(
+            "the SQLite-safe success line must not claim a distributed lease"
+        )
     with psycopg.connect(pg.admin_database_url) as conn:
         revision = conn.execute("SELECT version_num FROM alembic_version").fetchone()
     if revision is None:
@@ -3874,3 +3882,298 @@ def test_effective_public_create_is_refused(pg_ready):
         _admin_exec(pg_ready, "REVOKE CREATE ON SCHEMA public FROM PUBLIC")
     # The refusal is gone once the inherited PUBLIC grant is removed.
     _verify_application_matrix(pg_ready)
+
+
+# ---------------------------------------------------------------------------
+# Runtime target guard lifecycle
+#
+# The published target is only ever replaced by a fully proven value. It is
+# never emptied while a target is re-proven, so an ordinary runtime connection
+# opened during the re-proof window is still compared with the last trusted
+# target instead of observing an empty holder and skipping the comparison.
+# Only the dedicated, unpooled proof connection is exempt from that comparison.
+# ---------------------------------------------------------------------------
+
+import threading  # noqa: E402 - grouped with the tests that use it
+
+
+def _live_target_signature(prov: support.Provisioned):
+    from sqlalchemy import create_engine
+
+    engine = create_engine(db_module.normalize_database_url(prov.migrator_url))
+    try:
+        with engine.connect() as conn:
+            signature = db_module._logical_target_identity(conn)
+            conn.rollback()
+    finally:
+        engine.dispose()
+    return signature
+
+
+def _runtime_url(prov: support.Provisioned) -> str:
+    return db_module.normalize_database_url(prov.app_url)
+
+
+def test_unproven_target_refuses_an_ordinary_runtime_connection(pg_ready):
+    """An absent signature is not permission to skip the target comparison."""
+    saved = db_module._RUNTIME_TARGET_SIGNATURE[0]
+    db_module._RUNTIME_TARGET_SIGNATURE[0] = None
+    try:
+        engine = db_module._create_runtime_engine(_runtime_url(pg_ready))
+        try:
+            with pytest.raises(LeaseError) as exc:
+                with engine.connect() as conn:
+                    conn.exec_driver_sql("SELECT 1")
+        finally:
+            engine.dispose()
+        _assert_sqlstate(exc, "45004")
+        message = str(exc.value)
+        if "no PostgreSQL cluster/database target has been proven" not in message:
+            raise AssertionError(f"unexpected refusal: {message}")
+        if pg_ready.app_password in message:
+            raise AssertionError("the refusal leaked a password")
+    finally:
+        db_module._RUNTIME_TARGET_SIGNATURE[0] = saved
+
+
+def test_ordinary_runtime_connection_during_reproof_uses_the_last_trusted_target(
+    pg_ready, monkeypatch
+):
+    """The re-proof window must not disarm the guard for ordinary connections.
+
+    The proof is paused after it has observed both connections and before it
+    publishes anything (``_postmaster_start_epoch_us`` is read once per proof
+    connection: call 1 is the migration connection, call 2 is the proof
+    connection, and both precede the publish). While it is paused the published
+    target is still the last trusted value, so an ordinary runtime connection
+    opened in that window must still be compared with it and refused. The proof
+    then completes and publishes the newly proven target.
+    """
+    from sqlalchemy import create_engine
+
+    live = _live_target_signature(pg_ready)
+    stale = (live[0], live[1], "stale-cluster-identifier")
+    saved = db_module._RUNTIME_TARGET_SIGNATURE[0]
+    real_started = db_module._postmaster_start_epoch_us
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+
+    def _paused_started(conn):
+        calls.append(len(calls) + 1)
+        if len(calls) == 2:
+            entered.set()
+            if not release.wait(60):
+                raise AssertionError("the proof was never released")
+        return real_started(conn)
+
+    db_module._RUNTIME_TARGET_SIGNATURE[0] = stale
+    monkeypatch.setattr(db_module, "_postmaster_start_epoch_us", _paused_started)
+    proof_engine = create_engine(
+        db_module.normalize_database_url(pg_ready.migrator_url)
+    )
+    failures: list[BaseException] = []
+
+    def _run_proof():
+        try:
+            db_module._verify_logical_target(proof_engine)
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            failures.append(exc)
+
+    worker = threading.Thread(target=_run_proof, name="target-reproof")
+    worker.start()
+    try:
+        if not entered.wait(60):
+            raise AssertionError("the proof never reached its runtime observation")
+        # Still the last trusted (stale) target while the proof is running.
+        if db_module._RUNTIME_TARGET_SIGNATURE[0] is not stale:
+            raise AssertionError(
+                "the re-proof published a target before the proof finished: "
+                f"{db_module._RUNTIME_TARGET_SIGNATURE[0]!r}"
+            )
+        engine = db_module._create_runtime_engine(_runtime_url(pg_ready))
+        try:
+            with pytest.raises(LeaseError) as exc:
+                with engine.connect() as conn:
+                    conn.exec_driver_sql("SELECT 1")
+        finally:
+            engine.dispose()
+        _assert_sqlstate(exc, "45004")
+        if "unproven target" not in str(exc.value):
+            raise AssertionError(
+                "the ordinary connection was not compared with the last trusted "
+                f"target: {exc.value}"
+            )
+        # Two proof observations happened: the migration connection and the
+        # proof connection (the barrier paused on the second one).
+        if calls[:2] != [1, 2]:
+            raise AssertionError(
+                f"the barrier did not pause inside the proof after its second "
+                f"observation: {calls} (failures: {failures!r})"
+            )
+    finally:
+        release.set()
+        worker.join(60)
+        proof_engine.dispose()
+        # Read the published value before restoring the fixture's reference, so
+        # the assertion below sees what the proof published.
+        published_after = db_module._RUNTIME_TARGET_SIGNATURE[0]
+        db_module._RUNTIME_TARGET_SIGNATURE[0] = saved
+
+    if failures:
+        raise AssertionError(f"the re-proof failed: {failures!r}")
+    if published_after is stale:
+        raise AssertionError("the successful re-proof did not publish a new target")
+    if published_after != live:
+        raise AssertionError(
+            "the re-proof published a target other than its own observation: "
+            f"{published_after!r} != {live!r}"
+        )
+
+
+def test_target_proof_connections_must_be_unpooled(pg_ready):
+    """The bypass cannot be attached to a pooled engine."""
+    with pytest.raises(ValueError, match="NullPool"):
+        db_module._create_runtime_engine(
+            _runtime_url(pg_ready), target_proof_connection=True
+        )
+
+
+def test_an_older_proof_cannot_overwrite_a_newer_published_target(pg_ready):
+    """A slow, older proof may succeed but must not move the target backwards."""
+    from sqlalchemy import create_engine
+
+    live = _live_target_signature(pg_ready)
+    saved_signature = db_module._RUNTIME_TARGET_SIGNATURE[0]
+    with db_module._RUNTIME_TARGET_STATE_LOCK:
+        saved_sequence = db_module._RUNTIME_TARGET_PROOF_SEQUENCE[0]
+        db_module._RUNTIME_TARGET_PROOF_SEQUENCE[0] = 7
+    runtime_url = _runtime_url(pg_ready)
+    expected_database = db_module._parse_migration_target(
+        runtime_url, label="DATABASE_URL"
+    ).database
+    engine = create_engine(db_module.normalize_database_url(pg_ready.migrator_url))
+    try:
+        db_module._prove_logical_target_runtime_identity(
+            runtime_url, engine, expected_database, None, 6
+        )
+        if db_module._RUNTIME_TARGET_SIGNATURE[0] is not saved_signature:
+            raise AssertionError(
+                "a superseded proof overwrote the published target: "
+                f"{db_module._RUNTIME_TARGET_SIGNATURE[0]!r}"
+            )
+        db_module._prove_logical_target_runtime_identity(
+            runtime_url, engine, expected_database, None, 7
+        )
+        if db_module._RUNTIME_TARGET_SIGNATURE[0] != live:
+            raise AssertionError(
+                "the newest proof did not publish its observation: "
+                f"{db_module._RUNTIME_TARGET_SIGNATURE[0]!r} != {live!r}"
+            )
+    finally:
+        engine.dispose()
+        with db_module._RUNTIME_TARGET_STATE_LOCK:
+            db_module._RUNTIME_TARGET_SIGNATURE[0] = saved_signature
+            db_module._RUNTIME_TARGET_PROOF_SEQUENCE[0] = saved_sequence
+
+
+# ---------------------------------------------------------------------------
+# Verifier correctness: table-scoped constraints and a missing runtime role
+# ---------------------------------------------------------------------------
+
+
+def _verify_installation(conn, *, runtime_role: str) -> None:
+    lease_mod.verify_installation(
+        conn,
+        migrator_role=(settings.STRIKENOVA_MIGRATOR_ROLE or "").strip(),
+        runtime_role=runtime_role,
+        expected_version=EXPECTED_PROTOCOL_VERSION,
+    )
+
+
+def test_verifier_refuses_a_constraint_moved_to_the_other_table(pg_ready):
+    """A same-named constraint on the other table must not mask a missing one.
+
+    Constraint names are unique per relation, not per schema, so a verifier
+    that filtered by ``connamespace`` alone would accept this installation.
+    """
+    engine = _engine(pg_ready)
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql(
+                "ALTER TABLE migration_internal.migration_lease "
+                "DROP CONSTRAINT migration_lease_singleton_ck"
+            )
+            conn.exec_driver_sql(
+                "ALTER TABLE migration_internal.lease_protocol "
+                "ADD CONSTRAINT migration_lease_singleton_ck CHECK (true)"
+            )
+            with pytest.raises(LeaseError) as exc:
+                _verify_installation(
+                    conn, runtime_role=settings.STRIKENOVA_RUNTIME_ROLE
+                )
+            conn.rollback()
+    finally:
+        engine.dispose()
+    _assert_sqlstate(exc, "45004")
+    message = str(exc.value)
+    wanted = "migration_lease missing constraints ['migration_lease_singleton_ck']"
+    if wanted not in message:
+        raise AssertionError(f"the verifier did not refuse the moved constraint: {message}")
+
+    # The rollback restored the real installation, so it now verifies cleanly.
+    engine = _engine(pg_ready)
+    try:
+        with engine.connect() as conn:
+            _verify_installation(conn, runtime_role=settings.STRIKENOVA_RUNTIME_ROLE)
+            conn.rollback()
+    finally:
+        engine.dispose()
+
+
+def test_verifier_reports_a_missing_runtime_role_as_a_lease_error(pg_ready):
+    """A nonexistent runtime role is a verifier problem, not a raw DBAPI error."""
+    engine = _engine(pg_ready)
+    try:
+        with engine.connect() as conn:
+            with pytest.raises(LeaseError) as exc:
+                _verify_installation(conn, runtime_role="sn145_absent_runtime_role")
+            conn.rollback()
+    finally:
+        engine.dispose()
+    _assert_sqlstate(exc, "45004")
+    message = str(exc.value)
+    if "sn145_absent_runtime_role" not in message or "does not exist" not in message:
+        raise AssertionError(f"unexpected verifier refusal: {message}")
+
+
+def test_topology_b_backfill_grants_follow_a_renamed_sequence(pg_ready):
+    """The Topology B grant resolves the serial sequence from the catalog."""
+    renamed = "sn145_renamed_exposures_seq"
+    decoy = "sn145_decoy_sequence"
+    _admin_exec(
+        pg_ready,
+        f"ALTER SEQUENCE public.strategy_leg_exposures_id_seq RENAME TO {renamed}",
+    )
+    _admin_exec(pg_ready, f"CREATE SEQUENCE public.{decoy}")
+    try:
+        support.grant_backfill_privileges(pg_ready)
+        with _admin(pg_ready) as conn:
+            granted = conn.execute(
+                "SELECT has_sequence_privilege(%s, %s, 'USAGE')",
+                (pg_ready.migrator_role, f"public.{renamed}"),
+            ).fetchone()[0]
+            decoy_granted = conn.execute(
+                "SELECT has_sequence_privilege(%s, %s, 'USAGE')",
+                (pg_ready.migrator_role, f"public.{decoy}"),
+            ).fetchone()[0]
+        if granted is not True:
+            raise AssertionError("the renamed sequence did not receive USAGE")
+        if decoy_granted is not False:
+            raise AssertionError("the grant spilled onto an unrelated sequence")
+    finally:
+        _admin_exec(pg_ready, f"DROP SEQUENCE public.{decoy}")
+        _admin_exec(
+            pg_ready,
+            f"ALTER SEQUENCE public.{renamed} RENAME TO strategy_leg_exposures_id_seq",
+        )

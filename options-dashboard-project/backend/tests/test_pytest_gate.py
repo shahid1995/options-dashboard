@@ -375,3 +375,106 @@ def test_a_report_with_an_unknown_encoding_fails_the_suite_instead_of_crashing(
 
     # Processing continued: the following suite is still evaluated and passes.
     assert gate.check(gate.Suite(f"healthy|3|{healthy}|{healthy_rc}"), errors) == 3
+
+
+# ---------------------------------------------------------------------------
+# One authoritative floor configuration
+#
+# The floors are no longer repeated in each workflow's ``--suite`` spec: the
+# workflow names a suite label and its artifacts, and the gate reads the
+# minimum from ``scripts/pytest_floors.json``. These tests pin that contract:
+# every required suite has exactly one positive floor, a three-part spec uses
+# it, and anything ambiguous about the file fails closed.
+# ---------------------------------------------------------------------------
+
+import json  # noqa: E402 - grouped with the tests that use it
+
+REQUIRED_SUITES = {
+    "integration",
+    "regression",
+    "support",
+    "restart",
+    "compatibility",
+}
+
+
+def _floors(tmp_path, document):
+    path = tmp_path / "floors.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+def _spec_files(tmp_path, passed=5):
+    report = _write_report(tmp_path / "report.xml", passed=passed)
+    rc = tmp_path / "report.rc"
+    rc.write_text("0", encoding="utf-8")
+    return report, rc
+
+
+def test_the_committed_floors_cover_every_required_suite():
+    floors = gate.load_floors(gate._FLOORS_PATH)
+    assert set(floors) == REQUIRED_SUITES
+    for label, value in floors.items():
+        assert isinstance(value, int) and not isinstance(value, bool), label
+        assert value > 0, label
+
+
+def test_a_three_part_spec_uses_the_configured_floor(tmp_path):
+    report, rc = _spec_files(tmp_path, passed=5)
+    floors = _floors(tmp_path, {"support": 5})
+    assert (
+        gate.main(["--floors", str(floors), "--suite", f"support|{report}|{rc}"])
+        == 0
+    )
+
+
+def test_a_three_part_spec_below_the_configured_floor_fails(tmp_path, capsys):
+    report, rc = _spec_files(tmp_path, passed=5)
+    floors = _floors(tmp_path, {"support": 6})
+    status = gate.main(["--floors", str(floors), "--suite", f"support|{report}|{rc}"])
+    assert status == 1
+    output = capsys.readouterr().out
+    assert "only 5 test(s) passed, expected at least 6" in output
+
+
+def test_a_three_part_spec_without_a_configured_floor_is_rejected(tmp_path, capsys):
+    report, rc = _spec_files(tmp_path)
+    floors = _floors(tmp_path, {"support": 1})
+    status = gate.main(
+        ["--floors", str(floors), "--suite", f"integration|{report}|{rc}"]
+    )
+    assert status == 2
+    assert "has no floor in the floors file" in capsys.readouterr().err
+
+
+def test_a_malformed_floors_file_fails_closed(tmp_path, capsys):
+    path = tmp_path / "floors.json"
+    path.write_text("{not json", encoding="utf-8")
+    report, rc = _spec_files(tmp_path)
+    status = gate.main(["--floors", str(path), "--suite", f"support|{report}|{rc}"])
+    assert status == 2
+    assert "not valid JSON" in capsys.readouterr().err
+
+
+def test_a_non_positive_floor_is_rejected(tmp_path, capsys):
+    floors = _floors(tmp_path, {"support": 0})
+    report, rc = _spec_files(tmp_path)
+    status = gate.main(["--floors", str(floors), "--suite", f"support|{report}|{rc}"])
+    assert status == 2
+    assert "non-positive floor" in capsys.readouterr().err
+
+
+def test_an_empty_floors_file_is_rejected(tmp_path, capsys):
+    floors = _floors(tmp_path, {})
+    report, rc = _spec_files(tmp_path)
+    status = gate.main(["--floors", str(floors), "--suite", f"support|{report}|{rc}"])
+    assert status == 2
+    assert "declares no suites" in capsys.readouterr().err
+
+
+def test_a_missing_floors_file_is_rejected(tmp_path, capsys):
+    report, rc = _spec_files(tmp_path)
+    missing = tmp_path / "absent.json"
+    status = gate.main(["--floors", str(missing), "--suite", f"support|{report}|{rc}"])
+    assert status == 2
+    assert "cannot read the floors file" in capsys.readouterr().err

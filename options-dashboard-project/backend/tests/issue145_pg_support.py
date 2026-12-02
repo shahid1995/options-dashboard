@@ -95,7 +95,12 @@ def _encode(value: str) -> str:
 
 
 def _render_url(parsed, *, database, user, password, pairs) -> str:
-    """Render a derived ``postgresql://`` URL from the values libpq receives.
+    """Render a derived ``postgresql://``-style URL from the values libpq receives.
+
+    The scheme is whatever the admin URL used: ``make_url`` keeps ``postgres``
+    and ``postgresql`` distinct in ``drivername``, both are accepted by
+    :func:`_require_url_form`, and libpq accepts both in a connection URI, so
+    the derived URL keeps the caller's scheme rather than normalising it.
 
     Every component is written from an already-decoded value, so the effective
     conninfo of the result matches the effective conninfo of the original for
@@ -201,7 +206,12 @@ def _reject_ambiguous_target_parameters(url: str) -> None:
     ``a b``) is still accepted.
     """
     counts = Counter(key.lower() for key, _value in _query_pairs(url))
-    repeated = sorted(key for key in _REPLACED_QUERY_KEYS if counts[key] > 1)
+    # ``.get(key, 0)`` is explicit: a key absent from the URL has count zero.
+    # ``Counter.__missing__`` would return the same value, but the intent must
+    # not depend on that implicit behaviour if ``counts`` ever changes type.
+    repeated = sorted(
+        key for key in _REPLACED_QUERY_KEYS if counts.get(key, 0) > 1
+    )
     if repeated:
         raise ValueError(
             "the disposable PostgreSQL admin URL repeats "
@@ -706,36 +716,41 @@ def grant_importer_write_privileges(prov: Provisioned) -> None:
         # tools/migrate_sqlite_to_postgres.py. Nothing else (no SELECT, no
         # TRUNCATE), so this helper cannot silently widen the matrix beyond
         # what the importer actually exercises.
-        # ``sequence`` is the catalog-resolved, already-quoted name, so it is
-        # composed as SQL text and only the role is an identifier parameter.
+        # The sequence is composed from its catalog-resolved schema and relation
+        # name as two identifier parameters — never from a name string treated
+        # as SQL.
         conn.execute(
             sql.SQL("GRANT USAGE, UPDATE ON SEQUENCE {} TO {}").format(
-                sql.SQL(_exposure_sequence(conn)),
+                sql.Identifier(*_exposure_sequence(conn)),
                 sql.Identifier(prov.migrator_role),
             )
         )
 
 
-def _exposure_sequence(conn) -> str:
+def _exposure_sequence(conn) -> tuple[str, str]:
     """Resolve ``public.strategy_leg_exposures.id``'s sequence from the catalog.
 
-    The physical sequence name is not assumed: it is resolved the same way
-    ``app.db`` and the §8.3 verifier resolve it, so a renamed or re-created
-    serial sequence is still the object a grant targets. A missing sequence is
-    a schema that does not meet the contract, and skipping the grant would
-    leave the rehearsal asserting a privilege matrix it never applied.
+    The physical sequence name is not assumed: ``pg_get_serial_sequence`` names
+    the object the contract refers to even after a rename or a re-creation, and
+    the schema/name pair is then read back from ``pg_class``/``pg_namespace``
+    so callers can compose it as ``sql.Identifier(schema, name)`` instead of
+    treating a database-returned string as SQL. A missing sequence is a schema
+    that does not meet the contract, and skipping the grant would leave the
+    rehearsal asserting a privilege matrix it never applied.
     """
     row = conn.execute(
-        "SELECT pg_get_serial_sequence('public.strategy_leg_exposures', 'id')"
+        "SELECT c.relname, n.nspname "
+        "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE c.oid = to_regclass("
+        "  pg_get_serial_sequence('public.strategy_leg_exposures', 'id'))"
     ).fetchone()
-    sequence = row[0] if row else None
-    if not sequence:
+    if not row or len(row) < 2 or not row[0] or not row[1]:
         raise RuntimeError(
             "public.strategy_leg_exposures has no id sequence; the ADR §8.3 "
             "sequence grant cannot be applied to a schema that does not "
             "match the contract"
         )
-    return sequence
+    return str(row[1]), str(row[0])
 
 
 def grant_backfill_privileges(prov: Provisioned) -> None:
@@ -763,9 +778,13 @@ def grant_backfill_privileges(prov: Provisioned) -> None:
                 sql.Identifier(prov.migrator_role),
             )
         )
+        # Resolved from the catalog exactly as Topology A does, so a renamed
+        # serial sequence is still the object the §8.3 contract names, and a
+        # missing one fails loudly here instead of targeting a relation that
+        # does not exist.
         conn.execute(
-            sql.SQL("GRANT USAGE ON SEQUENCE public.{} TO {}").format(
-                sql.Identifier("strategy_leg_exposures_id_seq"),
+            sql.SQL("GRANT USAGE ON SEQUENCE {} TO {}").format(
+                sql.Identifier(*_exposure_sequence(conn)),
                 sql.Identifier(prov.migrator_role),
             )
         )

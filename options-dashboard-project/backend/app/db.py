@@ -194,25 +194,41 @@ def _runtime_identity_problems(
 #: The restart-stable cluster/database identity proven by startup preflight.
 #: The runtime engine is created at import time, before any connection can be
 #: proven, so the listener reads this shared holder on every new connection:
-#: empty means "not proven yet" (the principal is still checked), set means
-#: every later runtime connection must reach exactly that target. A PostgreSQL
-#: restart or Neon compute suspend/wake does not change this value, so a
-#: reconnection after either is accepted; a different cluster or database is
-#: not.
+#: set means every later runtime connection must reach exactly that target; the
+#: empty initial value means "no target has ever been proven in this process",
+#: which fails closed — an unproven holder is never permission to skip the
+#: comparison. A PostgreSQL restart or Neon compute suspend/wake does not change
+#: this value, so a reconnection after either is accepted; a different cluster
+#: or database is not.
 #:
-#: Lifecycle: the holder is written in exactly two places in
-#: ``_verify_logical_target`` — emptied while a target is being (re-)proven and
-#: set once that proof fully succeeds — plus the restore that runs when the
-#: proof fails. ``_RUNTIME_TARGET_STATE_LOCK`` serializes those three
-#: transitions so a failed proof can never overwrite a newer successful one;
-#: the connect listener only reads the value, and a single list-item read is
-#: atomic, so it needs no lock (it sees either a complete tuple or ``None``).
+#: Lifecycle: this holder is only ever **published to a fully proven value**,
+#: under ``_RUNTIME_TARGET_STATE_LOCK``, by
+#: :func:`_prove_logical_target_runtime_identity`. It is never emptied while a
+#: target is being re-proven, so an ordinary runtime connection opened during a
+#: re-proof is still compared against the last trusted target instead of
+#: observing an empty holder and skipping the comparison. Only the dedicated
+#: proof connection (``target_proof_connection=True``) — a ``NullPool`` engine
+#: created inside the proof and disposed immediately — is allowed to reach a
+#: candidate target without being compared against the old one, because its
+#: observation is itself the input to the comparison and it is never pooled or
+#: reused for application traffic.
+#:
+#: A failed proof writes nothing, so the previous proven target stays armed and
+#: a same-process retry still proves a target rather than disarming the guard.
+#: ``_RUNTIME_TARGET_PROOF_SEQUENCE`` orders proofs: only the newest proof may
+#: publish, so a slow, older proof that finishes late cannot roll the published
+#: target back to a stale observation.
 _RUNTIME_TARGET_SIGNATURE: list = [None]
 _RUNTIME_TARGET_STATE_LOCK = threading.Lock()
+_RUNTIME_TARGET_PROOF_SEQUENCE: list = [0]
 
 
 def _install_runtime_identity_guard(
-    engine_, runtime_role: str, migrator_role: str
+    engine_,
+    runtime_role: str,
+    migrator_role: str,
+    *,
+    target_proof_connection: bool = False,
 ) -> None:
     """Verify the real principal of EVERY runtime DBAPI connection.
 
@@ -220,19 +236,45 @@ def _install_runtime_identity_guard(
     pool member that authenticated as another login (for example through a
     ``?user=`` query parameter) would then serve application traffic while the
     privilege verifier still inspected the configured runtime role.
+
+    ``target_proof_connection`` is the **only** mode that does not compare the
+    connection against the published target. It exists for the single
+    throwaway connection :func:`_prove_logical_target_runtime_identity` opens
+    while proving a target: that connection is supposed to reach the candidate
+    target, so comparing it against the previously published one would reject
+    every legitimate target change. The mode is never available to the
+    application engine — :func:`_create_runtime_engine` refuses it unless the
+    engine is unpooled — and the proof engine is disposed immediately, so no
+    connection created here can ever serve application traffic.
+
+    The published target is read exactly once, under
+    ``_RUNTIME_TARGET_STATE_LOCK``, and that single snapshot drives both the
+    empty-holder decision and the comparison, so a concurrent publish cannot
+    make one connection's check disagree with itself. The lock is not held
+    across the identity query: the query proves the *connection*, while the
+    snapshot is already fixed.
     """
     from sqlalchemy import event
 
     @event.listens_for(engine_, "connect")
     def _verify_runtime_identity(dbapi_connection, _record):
         cursor = dbapi_connection.cursor()
+        expected = None
         signature = None
         try:
-            cursor.execute(_RUNTIME_IDENTITY_SQL)
-            observed = cursor.fetchone()
-            expected = _RUNTIME_TARGET_SIGNATURE[0]
-            if expected is not None:
-                signature = _dbapi_logical_identity(cursor)
+            if target_proof_connection:
+                # The proof connection is classified, not compared: its
+                # observation is what the caller compares with the migration
+                # connection. It still proves the principal below.
+                cursor.execute(_RUNTIME_IDENTITY_SQL)
+                observed = cursor.fetchone()
+            else:
+                with _RUNTIME_TARGET_STATE_LOCK:
+                    expected = _RUNTIME_TARGET_SIGNATURE[0]
+                cursor.execute(_RUNTIME_IDENTITY_SQL)
+                observed = cursor.fetchone()
+                if expected is not None:
+                    signature = _dbapi_logical_identity(cursor)
         finally:
             cursor.close()
             dbapi_connection.rollback()
@@ -242,27 +284,44 @@ def _install_runtime_identity_guard(
             migrator_role,
             stage="the runtime engine's new connection",
         )
-        if signature is not None and signature != expected:
-            problems.append(
-                "the runtime engine's new connection does not reach the same "
-                "PostgreSQL cluster/database identity proven during startup "
-                f"preflight (observed database {signature[0]!r}); refusing to "
-                "serve application queries on an unproven target"
-            )
+        if not target_proof_connection:
+            if expected is None:
+                # Fail closed: an empty holder means no target has been proven
+                # in this process yet, not that any target is acceptable.
+                problems.append(
+                    "no PostgreSQL cluster/database target has been proven for "
+                    "this process yet, so the runtime engine's new connection "
+                    "cannot be compared with one; refusing to serve application "
+                    "queries on an unproven target"
+                )
+            elif signature is not None and signature != expected:
+                problems.append(
+                    "the runtime engine's new connection does not reach the same "
+                    "PostgreSQL cluster/database identity proven during startup "
+                    f"preflight (observed database {signature[0]!r}); refusing to "
+                    "serve application queries on an unproven target"
+                )
         if problems:
             # Never embed the URL or password: only the observed identity and
             # the configured role names appear here.
             _raise_config_error("; ".join(problems))
 
 
-def _create_runtime_engine(url: str, **kwargs):
+def _create_runtime_engine(url: str, *, target_proof_connection: bool = False, **kwargs):
     """Build a runtime engine whose every new connection is identity-checked.
 
     ``STRIKENOVA_RUNTIME_ROLE`` is mandatory on PostgreSQL: the whole point of
     the guard is that the authenticated principal is the named runtime
     identity, so an unnamed identity fails closed instead of skipping the
     check.
+
+    ``target_proof_connection`` is reserved for the target proof itself. It is
+    refused unless the engine is unpooled (``NullPool``): a pooled engine could
+    hand a bypassed connection back to application traffic, which is exactly
+    what the ordinary runtime path must never do.
     """
+    from sqlalchemy.pool import NullPool
+
     runtime_role = (getattr(settings, "STRIKENOVA_RUNTIME_ROLE", "") or "").strip()
     migrator_role = (getattr(settings, "STRIKENOVA_MIGRATOR_ROLE", "") or "").strip()
     if not runtime_role or not migrator_role:
@@ -271,8 +330,18 @@ def _create_runtime_engine(url: str, **kwargs):
             "configured on PostgreSQL so the authenticated runtime principal "
             "can be proven distinct from the migration identity"
         )
+    if target_proof_connection and kwargs.get("poolclass") is not NullPool:
+        raise ValueError(
+            "a target-proof connection must use NullPool so it can never be "
+            "pooled and reused for application traffic"
+        )
     eng = create_engine(url, **kwargs)
-    _install_runtime_identity_guard(eng, runtime_role, migrator_role)
+    _install_runtime_identity_guard(
+        eng,
+        runtime_role,
+        migrator_role,
+        target_proof_connection=target_proof_connection,
+    )
     return eng
 
 
@@ -1716,28 +1785,31 @@ def _verify_logical_target(
         runtime_url, label="DATABASE_URL"
     ).database
 
-    # A previous proof must never authorize this one, so the runtime reference
-    # is emptied while the target is re-proven: the runtime connection opened
-    # below is itself part of the proof and may legitimately reach a different
-    # database than an earlier proof in this process did. The previous value is
-    # kept so it can be restored if the proof fails: leaving the holder empty
-    # would silently disable the per-connection target check for every later
-    # connection, and a same-process retry would then open connections with no
-    # target comparison at all. Restoring it is the fail-closed choice — the
-    # process keeps refusing connections to any unproven target — and the
-    # restore is guarded so it can never overwrite a newer, fully proven value.
+    # The published runtime reference is deliberately NOT touched here. A
+    # previous proof must never authorize this one, and that is now enforced by
+    # giving the proof connection its own scope instead of emptying the shared
+    # holder: the runtime connection opened below is the target proof and is
+    # allowed to reach a different target without being compared against the
+    # old one, while every ordinary runtime connection opened while this runs
+    # is still compared against the last trusted target. Emptying the holder
+    # here (the previous design) left a window in which an ordinary connection
+    # observed ``None`` and skipped the comparison entirely, and could stay
+    # pooled after the old value was restored.
+    #
+    # Each proof takes a monotonically increasing sequence under the state lock;
+    # only the newest one may publish, so a slow older proof cannot overwrite a
+    # newer successful one. A failed proof publishes nothing at all, which
+    # leaves the previous proven target armed.
     with _RUNTIME_TARGET_STATE_LOCK:
-        previous_signature = _RUNTIME_TARGET_SIGNATURE[0]
-        _RUNTIME_TARGET_SIGNATURE[0] = None
-    try:
-        _prove_logical_target_runtime_identity(
-            runtime_url, migration_engine, expected_database, signature_holder
-        )
-    except BaseException:
-        with _RUNTIME_TARGET_STATE_LOCK:
-            if _RUNTIME_TARGET_SIGNATURE[0] is None:
-                _RUNTIME_TARGET_SIGNATURE[0] = previous_signature
-        raise
+        _RUNTIME_TARGET_PROOF_SEQUENCE[0] += 1
+        proof_sequence = _RUNTIME_TARGET_PROOF_SEQUENCE[0]
+    _prove_logical_target_runtime_identity(
+        runtime_url,
+        migration_engine,
+        expected_database,
+        signature_holder,
+        proof_sequence,
+    )
 
 
 def _prove_logical_target_runtime_identity(
@@ -1745,8 +1817,15 @@ def _prove_logical_target_runtime_identity(
     migration_engine,
     expected_database: str,
     signature_holder: list | None,
+    proof_sequence: int,
 ) -> None:
-    """Compare what the migration and runtime connections report (see above)."""
+    """Compare what the migration and runtime connections report (see above).
+
+    ``proof_sequence`` is the ordering token taken by the caller under
+    ``_RUNTIME_TARGET_STATE_LOCK``. The result is published only if this is
+    still the newest proof, so a proof that finishes after a newer one cannot
+    replace it.
+    """
     from sqlalchemy.pool import NullPool
 
     with migration_engine.connect() as conn:
@@ -1754,8 +1833,16 @@ def _prove_logical_target_runtime_identity(
         migration_started = _postmaster_start_epoch_us(conn)
         conn.rollback()
 
+    # This is the only connection permitted to inspect a candidate target
+    # without being compared against the previously published one: it is the
+    # observation the comparison below is built from. The guard still proves
+    # the runtime principal, `NullPool` means it cannot be pooled, and the
+    # engine is disposed immediately after the observation.
     runtime_engine = _create_runtime_engine(
-        runtime_url, poolclass=NullPool, pool_pre_ping=True
+        runtime_url,
+        poolclass=NullPool,
+        pool_pre_ping=True,
+        target_proof_connection=True,
     )
     try:
         with runtime_engine.connect() as conn:
@@ -1814,10 +1901,14 @@ def _prove_logical_target_runtime_identity(
         signature_holder[0] = observed
     # The runtime engine's guard reads the same proof on every new connection,
     # including pool reconnects, restarts and provider failover. One item
-    # assignment under the state lock: it can neither be interleaved with the
-    # clear/restore pair above nor leave a half-published value.
+    # assignment under the state lock: it can neither be interleaved with a
+    # concurrent publish nor leave a half-published value. The sequence check is
+    # what keeps a slow, older proof from overwriting a newer successful one;
+    # a superseded proof still succeeded (the caller's own engine is proven) but
+    # must not move the shared reference backwards.
     with _RUNTIME_TARGET_STATE_LOCK:
-        _RUNTIME_TARGET_SIGNATURE[0] = runtime_observed
+        if proof_sequence == _RUNTIME_TARGET_PROOF_SEQUENCE[0]:
+            _RUNTIME_TARGET_SIGNATURE[0] = runtime_observed
 
 
 def _verified_runtime_role() -> str:
@@ -2155,16 +2246,21 @@ def apply_migrator_privilege_restrictions(conn) -> int:
     migrator = _quote_role(migrator_role)
     restricted = 0
     for table, privileges in _TOPOLOGY_A_RESTRICTED_TABLES:
+        # Two distinct forms on purpose. ``to_regclass`` parses its argument as
+        # a textual name (the same rules an unquoted reference follows), so it
+        # gets the plain ``public.<name>`` form; the DDL below is an identifier
+        # position and gets the quoted form. Passing the quoted form to
+        # ``to_regclass`` only works while every name is lowercase and needs no
+        # quoting — that is true of these fixed constants, but it is not a
+        # property the lookup should depend on. Both are built from the fixed
+        # ``_TOPOLOGY_A_RESTRICTED_TABLES`` tuple.
+        canonical = f"public.{table}"
         relation = f"public.{_quote_role(table)}"
         # The catalog lookup binds the relation instead of interpolating it into
-        # a SQL string literal. ``relation`` is built from the fixed
-        # ``_TOPOLOGY_A_RESTRICTED_TABLES`` tuple and quoted as an identifier,
-        # so no caller can reach this line with a name of its own; binding it
-        # anyway keeps the literal-quoting model (double every ``'``) out of the
-        # statement text entirely, so the lookup cannot depend on no name ever
-        # containing a quote.
+        # a SQL string literal, so the statement text cannot depend on no name
+        # ever containing a quote.
         if conn.execute(
-            text("SELECT to_regclass(:relation)"), {"relation": relation}
+            text("SELECT to_regclass(:relation)"), {"relation": canonical}
         ).scalar() is None:
             continue
         conn.exec_driver_sql(
@@ -2179,6 +2275,9 @@ def apply_migrator_privilege_restrictions(conn) -> int:
         )
         restricted += 1
     for table in _TOPOLOGY_A_RESTRICTED_SEQUENCES:
+        # See the table loop above: the catalog lookup takes the canonical
+        # textual name, the DDL takes the identifier-quoted one.
+        canonical = f"public.{table}"
         relation = f"public.{_quote_role(table)}"
         # A table the chain never created has no sequence to restrict, exactly
         # as the table loop above skips it. Once the table *does* exist the
@@ -2187,17 +2286,16 @@ def apply_migrator_privilege_restrictions(conn) -> int:
         # leaving the migrator's sequence privileges unrestricted while the
         # verifier still expects ``USAGE`` only.
         if conn.execute(
-            text("SELECT to_regclass(:relation)"), {"relation": relation}
+            text("SELECT to_regclass(:relation)"), {"relation": canonical}
         ).scalar() is None:
             continue
-        # The catalog lookup binds the relation instead of interpolating it
-        # into a SQL string literal, so the statement text cannot depend on no
-        # name ever containing a quote. ``relation`` comes from the fixed
-        # ``_TOPOLOGY_A_RESTRICTED_SEQUENCES`` tuple and is identifier-quoted,
-        # so nothing caller-supplied reaches the statement either way.
+        # ``pg_get_serial_sequence`` parses its first argument the same way
+        # ``to_regclass`` does, so it receives the canonical name; the name it
+        # returns is a catalog value and is identifier-quoted by the server when
+        # needed, which is what the REVOKE/GRANT below require.
         sequence = conn.execute(
             text("SELECT pg_get_serial_sequence(:relation, 'id')"),
-            {"relation": relation},
+            {"relation": canonical},
         ).scalar()
         if not sequence:
             from app._migration_lease import LeaseError, SQLSTATE_CONFIG

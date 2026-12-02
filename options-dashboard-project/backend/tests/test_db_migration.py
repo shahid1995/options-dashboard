@@ -394,9 +394,19 @@ def test_sequence_lookup_is_bound_and_a_missing_sequence_fails_loudly(monkeypatc
     statement, params = lookups[0]
     assert ":relation" in statement
     assert "public.strategy_leg_exposures" not in statement
-    assert params == {"relation": 'public."strategy_leg_exposures"'}
+    # ``pg_get_serial_sequence`` parses its argument as a textual name, so it
+    # receives the canonical unquoted form. The identifier-quoted form is what
+    # the DDL below uses (and what a future name needing quoting would need).
+    assert params == {"relation": "public.strategy_leg_exposures"}
     assert any(
         "GRANT USAGE ON SEQUENCE public.strategy_leg_exposures_id_seq" in statement
+        for statement in conn.executed
+    )
+    # The REVOKE/GRANT statements target the quoted relation, not the canonical
+    # lookup form: the two roles are deliberately different.
+    assert any(
+        'REVOKE ALL ON SEQUENCE public."strategy_leg_exposures"' not in statement
+        and "REVOKE ALL ON SEQUENCE public.strategy_leg_exposures_id_seq" in statement
         for statement in conn.executed
     )
 

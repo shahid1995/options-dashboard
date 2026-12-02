@@ -6,12 +6,21 @@ outcome. This script makes that decision, for **every** suite, from the
 artifacts CI actually produced:
 
     python scripts/pytest_gate.py \
-        --suite 'integration|91|issue145-application.xml|issue145-application.rc' \
-        --suite 'regression|282|issue145-regression.xml|issue145-regression.rc'
+        --suite 'integration|issue145-application.xml|issue145-application.rc' \
+        --suite 'regression|issue145-regression.xml|issue145-regression.rc'
 
-The minimums above are the complete collected populations of those two suites
-as the workflow selects them, not estimates: each is
-``pytest --collect-only <selection> | tail -1`` on the same interpreter.
+A three-part ``--suite`` spec takes its minimum from the version-controlled
+floor file (``scripts/pytest_floors.json`` next to this script, or ``--floors
+PATH``). The workflows therefore name a suite and its artifacts only; the
+integer floor exists in exactly one place. A four-part spec
+(``label|MIN|xml|rc``) is still accepted for an ad-hoc check and carries its own
+explicit minimum.
+
+The floors are the complete collected populations of those suites as the
+workflows select them, not estimates: each is
+``pytest --collect-only <selection> | tail -1`` on the same interpreter. They
+are committed by hand and never derived from a test run, because a floor read
+back from the run would silently drop when tests disappear.
 
 A suite passes only when all of the following hold:
 
@@ -45,6 +54,7 @@ gate itself was invoked incorrectly.
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import sys
 import xml.etree.ElementTree as ET
@@ -53,6 +63,11 @@ import xml.parsers.expat as expat
 #: The largest report the gate will read. A CI report is far smaller; the cap
 #: keeps a corrupt or hostile artifact from consuming the runner's memory.
 _MAX_REPORT_BYTES = 64 * 1024 * 1024
+
+#: The authoritative minimum-passed floors, one per required suite. This file is
+#: the single source: the workflows pass a suite label and its artifact paths,
+#: and this gate refuses to run a required suite without a configured floor.
+_FLOORS_PATH = pathlib.Path(__file__).resolve().with_name("pytest_floors.json")
 
 
 class GateError(Exception):
@@ -212,24 +227,74 @@ def _read_report(path: pathlib.Path) -> tuple[int, int, int, int]:
     return totals[0], totals[1], totals[2], totals[3]
 
 
-class Suite:
-    def __init__(self, spec: str) -> None:
-        parts = spec.split("|")
-        if len(parts) != 4:
-            raise ValueError(
-                f"invalid --suite {spec!r}: expected 'label|min_passed|xml|rc'"
+def load_floors(path: pathlib.Path) -> dict[str, int]:
+    """Read and validate the version-controlled floor configuration.
+
+    Fail closed on anything ambiguous: a missing/unreadable/malformed file, a
+    non-object document, an empty label, a non-integer (``bool`` included) or
+    non-positive floor. A floor of zero would make a completely empty suite
+    indistinguishable from a real one.
+    """
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise GateError(f"cannot read the floors file {path} ({type(exc).__name__})") from None
+    try:
+        document = json.loads(raw)
+    except ValueError as exc:
+        raise GateError(f"the floors file {path} is not valid JSON ({exc})") from None
+    if not isinstance(document, dict):
+        raise GateError(f"the floors file {path} must contain a JSON object")
+    floors: dict[str, int] = {}
+    for label, value in document.items():
+        if not isinstance(label, str) or not label.strip():
+            raise GateError(f"the floors file {path} has an empty suite label")
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise GateError(
+                f"the floors file {path} has a non-integer floor for {label!r}"
             )
-        label, minimum, report, rc = parts
-        self.label = label.strip()
-        try:
-            self.minimum = int(minimum)
-        except ValueError:
-            # ``int()``'s own message names the value but not which --suite it
-            # came from, and an operator pasting several specs needs to know
-            # which one to fix.
+        if value <= 0:
+            raise GateError(
+                f"the floors file {path} has a non-positive floor for {label!r}"
+            )
+        floors[label.strip()] = value
+    if not floors:
+        raise GateError(f"the floors file {path} declares no suites")
+    return floors
+
+
+class Suite:
+    def __init__(self, spec: str, floors: dict[str, int] | None = None) -> None:
+        parts = spec.split("|")
+        if len(parts) not in (3, 4):
             raise ValueError(
-                f"invalid --suite {spec!r}: {minimum!r} is not an integer minimum"
-            ) from None
+                f"invalid --suite {spec!r}: expected 'label|xml|rc' "
+                "(floor from the floors file) or 'label|min_passed|xml|rc'"
+            )
+        if len(parts) == 4:
+            label, minimum, report, rc = parts
+        else:
+            label, report, rc = parts
+            minimum = None
+        self.label = label.strip()
+        if minimum is None:
+            configured = (floors or {}).get(self.label)
+            if configured is None:
+                raise ValueError(
+                    f"invalid --suite {spec!r}: {self.label!r} has no floor in the "
+                    "floors file; add it there rather than repeating a number here"
+                )
+            self.minimum = configured
+        else:
+            try:
+                self.minimum = int(minimum)
+            except ValueError:
+                # ``int()``'s own message names the value but not which --suite
+                # it came from, and an operator pasting several specs needs to
+                # know which one to fix.
+                raise ValueError(
+                    f"invalid --suite {spec!r}: {minimum!r} is not an integer minimum"
+                ) from None
         self.report = pathlib.Path(report.strip())
         self.rc = pathlib.Path(rc.strip())
 
@@ -325,13 +390,28 @@ def main(argv: list[str] | None = None) -> int:
         "--suite",
         action="append",
         required=True,
-        metavar="LABEL|MIN_PASSED|XML|RC",
-        help="one suite to validate; repeat the flag for each suite",
+        metavar="LABEL|XML|RC",
+        help=(
+            "one suite to validate (floor from the floors file); repeat the flag "
+            "for each suite. 'LABEL|MIN_PASSED|XML|RC' is also accepted for an "
+            "ad-hoc check with an explicit minimum"
+        ),
+    )
+    parser.add_argument(
+        "--floors",
+        default=str(_FLOORS_PATH),
+        metavar="PATH",
+        help="the version-controlled floor configuration (default: scripts/pytest_floors.json)",
     )
     args = parser.parse_args(argv)
 
     try:
-        suites = [Suite(spec) for spec in args.suite]
+        floors = load_floors(pathlib.Path(args.floors))
+    except GateError as exc:
+        print(f"::error::{exc}", file=sys.stderr)
+        return 2
+    try:
+        suites = [Suite(spec, floors) for spec in args.suite]
     except ValueError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 2

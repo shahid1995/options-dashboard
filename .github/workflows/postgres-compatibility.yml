@@ -31,14 +31,14 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# One definition of the disposable PostgreSQL superuser password. Both the
-# service container (``POSTGRES_PASSWORD``) and the step that builds the admin
-# URL read this single workflow-level value, so the two can never drift apart:
-# a ``jobs.<job_id>.env`` map cannot reference another entry in the same map,
-# and this is the only scope whose value the ``env`` context exposes to both
-# ``services.*.env`` and ``steps.*.env``.
-env:
-  PGCOMPAT_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-pgcompat
+# The disposable PostgreSQL superuser password is derived in place from the
+# ``github`` context, and there is deliberately no workflow-level ``env:``: that
+# scope injects the value into every step's environment, including
+# ``actions/checkout``. A ``jobs.<job_id>.env`` entry cannot be used instead,
+# because ``services.*.env`` receives the ``github`` context but not the ``env``
+# context. The service container's ``POSTGRES_PASSWORD`` and the step that
+# builds the admin URL use the same expressions, so they cannot drift apart.
+# The value guards only the ephemeral localhost container for one run attempt.
 
 jobs:
   postgres-compatibility:
@@ -53,7 +53,7 @@ jobs:
         image: postgres@sha256:3950ad7c3148ca2175ef1b6c36c9efbf78957ae8fbe8b3a5d7c35af50500382f
         env:
           POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: ${{ env.PGCOMPAT_PASSWORD }}
+          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-pgcompat
           POSTGRES_DB: strikenova_test
         ports:
           - 5432:5432
@@ -72,12 +72,14 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Configure disposable PostgreSQL credentials
+        # The first step that holds the value, and the only one besides the
+        # service container: the expressions are the same ones the container
+        # uses, so there is no second literal that could drift from them. An
+        # ``add-mask`` call only affects output produced after it, so this is
+        # the earliest accurate point — and no step prints the environment.
         env:
-          PGCOMPAT_PASSWORD: ${{ env.PGCOMPAT_PASSWORD }}
+          PGCOMPAT_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-pgcompat
         run: |
-          # The workflow-level value is the one the service container also
-          # uses, so there is no second literal that could drift from it. Mask
-          # it before any step can print it.
           echo "::add-mask::$PGCOMPAT_PASSWORD"
           # ISSUE145_PG_ADMIN_URL is the only connection variable the suites
           # below consume: each provisions and drops its own uniquely named
@@ -101,6 +103,14 @@ jobs:
           python -m pip install --upgrade --only-binary :all: "pip==26.3"
           python -m pip install --only-binary :all: --require-hashes \
             -r requirements-py313.lock
+
+      - name: Wait for the PostgreSQL service to accept connections
+        # The container's ``pg_isready`` health check does not guarantee the
+        # job's mapped port is reachable when this step starts. A bounded retry
+        # keeps that race from failing the job before pytest runs (and before
+        # ``postgres-compatibility.rc`` is written); non-retryable credential or
+        # configuration errors still fail immediately, and no DSN is printed.
+        run: python scripts/wait_for_postgres.py
 
       - name: Require PostgreSQL 16.16 exactly
         run: |
@@ -178,20 +188,13 @@ jobs:
       # than the declared minimum. The JUnit XML is the only count source; the
       # text log above is diagnostics and cannot override it.
       #
-      # 123 is the complete collected population of the nine files this job
-      # runs, including parametrized cases, measured with the same selection:
-      #   python -m pytest --collect-only \
-      #       tests/test_postgres_compatibility.py \
-      #       tests/test_sqlite_postgres_migration.py \
-      #       tests/test_migrate_sqlite_to_postgres.py \
-      #       tests/test_rehearsal_ci_database.py \
-      #       tests/test_migration_hardening.py \
-      #       tests/test_migration_failure_injection.py \
-      #       tests/test_migration_large_rehearsal.py \
-      #       tests/test_day5_alembic_authority.py \
-      #       tests/test_day6_performance_baseline.py
-      # Re-run that command and update the number together with the test
-      # that added or removed coverage; never lower it to make a run pass.
+      # The floor is not repeated here: it lives in exactly one
+      # version-controlled file, ``scripts/pytest_floors.json``, keyed by suite
+      # label and read by ``pytest_gate.py``. It is the complete collected
+      # population of the nine files this job runs, including parametrized
+      # cases (``pytest --collect-only <selection> | tail -1``), committed by
+      # hand. Update it together with the test that added or removed coverage;
+      # never lower it to make a run pass, and never derive it from the run.
       - name: Gate on the actual test results (no false green)
         if: always()
         run: |
@@ -203,7 +206,7 @@ jobs:
           # because of skips must be diagnosable from the log the artifact keeps.
           tail -n 200 postgres-compatibility.log 2>/dev/null || echo "no log produced"
           python scripts/pytest_gate.py \
-            --suite "compatibility|123|postgres-compatibility.xml|postgres-compatibility.rc"
+            --suite "compatibility|postgres-compatibility.xml|postgres-compatibility.rc"
 
       - name: Upload sanitized evidence
         if: always()
@@ -214,7 +217,11 @@ jobs:
             options-dashboard-project/backend/postgres-compatibility.log
             options-dashboard-project/backend/postgres-compatibility.xml
             options-dashboard-project/backend/postgres-compatibility.rc
-          if-no-files-found: warn
+          # ``error``, not ``warn``: if the suite fails before writing its log,
+          # XML or .rc, the missing evidence must be visible. The gate step runs
+          # first and prints the diagnostics, so the original failure is not
+          # concealed.
+          if-no-files-found: error
           retention-days: 14
 
       - name: Drop leftover test databases and roles

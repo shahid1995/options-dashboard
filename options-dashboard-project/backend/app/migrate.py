@@ -100,7 +100,13 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     from app.db import _run_alembic_migrations
 
     _run_alembic_migrations()
-    print("migration upgrade head: OK (lease acquired, entered, committed, released)")
+    # Deliberately path-neutral: ``_run_alembic_migrations`` skips the
+    # distributed lease on SQLite (the single-process path has nothing to
+    # arbitrate), so a message claiming the lease was acquired, entered,
+    # committed and released would be false on that path. The lease's real
+    # behaviour is asserted from database state in the PostgreSQL integration
+    # tests, never from this line.
+    print("migration upgrade head: OK")
     return 0
 
 

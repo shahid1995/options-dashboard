@@ -975,7 +975,12 @@ def test_construction_time_capture_mutation_is_detected(cluster, monkeypatch):
     captured_at_construction: list = []
     compared: list[tuple[str, int, str]] = []
 
-    def _install_capturing_guard(engine_, _runtime_role, _migrator_role):
+    def _install_capturing_guard(
+        engine_, _runtime_role, _migrator_role, *, target_proof_connection=False
+    ):
+        # The mutation is the construction-time capture, not the proof bypass:
+        # the flag is accepted to mirror the production hook and deliberately
+        # ignored, so this guard never gets the target-proof path either.
         captured = db_module._RUNTIME_TARGET_SIGNATURE[0]
         captured_at_construction.append(captured)
 

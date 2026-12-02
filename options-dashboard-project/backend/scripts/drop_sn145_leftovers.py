@@ -7,6 +7,14 @@ prefix filter, the backend termination or the error handling had to be applied
 in every copy and one stale copy could silently leave resources behind. This
 script is that one definition; the workflows invoke it and nothing else.
 
+Cleanup converges instead of trusting one snapshot: a run's fixtures can still
+be tearing down while this step starts, and a role cannot be dropped while a
+database it owns (or is granted on) still exists. Each pass therefore re-queries
+the catalog, attempts every matching database independently, re-queries matching
+roles after those attempts, and repeats a **bounded** number of times while
+objects remain. A failing object is retried on the next pass, but a pass that
+drops nothing ends the loop, so a permanently blocked object cannot spin.
+
 Safety boundaries are deliberately narrow and are asserted by
 ``tests/test_workflow_sn145_cleanup.py``:
 
@@ -17,8 +25,8 @@ Safety boundaries are deliberately narrow and are asserted by
   formatting, so a name containing a quote is still exactly one identifier;
 * each database's backends are terminated except this connection's own, and
   the remaining objects are attempted independently;
-* any failure is reported as a skipped cleanup and never fails the job, and it
-  never prints the connection string or a credential.
+* any failure is reported (including the objects still present) and never
+  fails the job, and it never prints the connection string or a credential.
 """
 
 from __future__ import annotations
@@ -40,6 +48,12 @@ TERMINATE_BACKENDS_SQL = (
     "WHERE datname = %s AND pid <> pg_backend_pid()"
 )
 
+#: How many re-query/drop rounds a cleanup may take. Three is enough for the
+#: only ordering that matters (a database created after the first query, then
+#: the roles that could not be dropped while it existed) and keeps a blocked
+#: object from being retried indefinitely.
+MAX_PASSES = 3
+
 
 def drop_database(conn, database: str) -> None:
     """Terminate this database's other backends, then drop it."""
@@ -52,36 +66,84 @@ def drop_role(conn, role: str) -> None:
     conn.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
 
 
-def drop_leftovers(conn) -> tuple[int, int, int]:
-    """Drop every matching database and role; return ``(dbs, roles, failures)``.
+class CleanupResult:
+    """What one cleanup run dropped and what it could not drop.
+
+    A plain class rather than a dataclass: the tests load this script by path
+    without registering it in ``sys.modules``, and ``dataclasses`` resolves the
+    annotated field types through that entry.
+    """
+
+    __slots__ = ("databases", "roles", "failures", "remaining")
+
+    def __init__(self) -> None:
+        self.databases = 0
+        self.roles = 0
+        self.failures = 0
+        self.remaining: list[str] = []
+
+
+def _names(conn, statement: str) -> list[str]:
+    return [row[0] for row in conn.execute(statement).fetchall()]
+
+
+def drop_leftovers(conn) -> CleanupResult:
+    """Drop every matching database and role; return a :class:`CleanupResult`.
 
     Every drop is attempted independently: one that cannot be performed (a
     role still referenced by a grant, a database the admin login may not drop)
     must not stop the remaining drops, so a later object is never left behind
-    only because an earlier one failed. Only the exception type is reported.
+    only because an earlier one failed. Only the exception type is reported,
+    once per object, and an object that failed is retried on the next pass so a
+    database dropped later in this pass still lets its roles go.
     """
-    databases = [row[0] for row in conn.execute(DATABASES_SQL).fetchall()]
-    dropped_databases = 0
-    failures = 0
-    for database in databases:
-        try:
-            drop_database(conn, database)
-        except Exception as exc:  # noqa: BLE001 - one failure must not stop the rest
-            failures += 1
-            print(f"cleanup: database drop failed ({type(exc).__name__})")
-        else:
-            dropped_databases += 1
-    roles = [row[0] for row in conn.execute(ROLES_SQL).fetchall()]
-    dropped_roles = 0
-    for role in roles:
-        try:
-            drop_role(conn, role)
-        except Exception as exc:  # noqa: BLE001 - one failure must not stop the rest
-            failures += 1
-            print(f"cleanup: role drop failed ({type(exc).__name__})")
-        else:
-            dropped_roles += 1
-    return dropped_databases, dropped_roles, failures
+    result = CleanupResult()
+    failed: set[str] = set()
+    for pass_index in range(MAX_PASSES):
+        progress = False
+        remaining_databases: list[str] = []
+        for database in _names(conn, DATABASES_SQL):
+            try:
+                drop_database(conn, database)
+            except Exception as exc:  # noqa: BLE001 - one failure must not stop the rest
+                remaining_databases.append(f"database {database}")
+                if database not in failed:
+                    failed.add(database)
+                    print(f"cleanup: database drop failed ({type(exc).__name__})")
+                continue
+            progress = True
+            result.databases += 1
+
+        remaining_roles: list[str] = []
+        for role in _names(conn, ROLES_SQL):
+            try:
+                drop_role(conn, role)
+            except Exception as exc:  # noqa: BLE001 - one failure must not stop the rest
+                remaining_roles.append(f"role {role}")
+                if role not in failed:
+                    failed.add(role)
+                    print(f"cleanup: role drop failed ({type(exc).__name__})")
+                continue
+            progress = True
+            result.roles += 1
+
+        result.remaining = remaining_databases + remaining_roles
+        # A pass that dropped nothing would repeat exactly the same failing
+        # statements, so it ends the loop. Otherwise a second, confirming pass
+        # re-queries the catalog even when nothing remains: a fixture that was
+        # still tearing down can create a database after the first query, and
+        # only a fresh query sees it.
+        if not progress:
+            break
+        if not result.remaining and pass_index >= 1:
+            break
+
+    # ``failures`` is what is still present at the end, not how many attempts
+    # failed: an object that failed once and was dropped on the next pass was
+    # cleaned up successfully and must not be reported as a failure. Objects
+    # still present are named in ``remaining``.
+    result.failures = len(result.remaining)
+    return result
 
 
 def main() -> int:
@@ -92,12 +154,20 @@ def main() -> int:
         return 0
     try:
         with psycopg.connect(url, autocommit=True) as conn:
-            databases, roles, failures = drop_leftovers(conn)
-        suffix = f", {failures} failed" if failures else ""
-        print(f"cleanup: dropped {databases} database(s), {roles} role(s){suffix}")
+            result = drop_leftovers(conn)
     except Exception as exc:  # noqa: BLE001 - cleanup must not mask results
         # Type only: a connection error can quote the URL it failed on.
         print(f"cleanup skipped: {type(exc).__name__}")
+        return 0
+    suffix = f", {result.failures} failed" if result.failures else ""
+    print(
+        f"cleanup: dropped {result.databases} database(s), "
+        f"{result.roles} role(s){suffix}"
+    )
+    if result.remaining:
+        # Names come from the catalog, never from the URL; reporting them is
+        # what makes a non-converging cleanup visible instead of silent.
+        print("cleanup: still present after cleanup: " + ", ".join(result.remaining))
     return 0
 
 
