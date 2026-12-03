@@ -111,15 +111,19 @@ jobs:
               issue_number: prNumber,
               per_page: 100,
             });
-            const markerPrefix = '<!-- opencode-review-commit:v1:';
             const completed = new Set();
             for (const comment of comments) {
               if (comment.user?.login !== 'github-actions[bot]' || typeof comment.body !== 'string') {
                 continue;
               }
               for (const commit of commits) {
-                const marker = `${markerPrefix}${commit.sha} -->`;
-                if (comment.body.includes(marker)) completed.add(commit.sha);
+                const markerPrefix = `<!-- opencode-review-commit:v1:${commit.sha}:`;
+                if (
+                  comment.body.includes(`${markerPrefix}complete -->`) ||
+                  comment.body.includes(`${markerPrefix}skipped -->`)
+                ) {
+                  completed.add(commit.sha);
+                }
               }
             }
 
@@ -233,7 +237,7 @@ jobs:
           node <<'NODE'
           const fs = require('node:fs');
           const path = require('node:path');
-          const { spawnSync } = require('node:child_process');
+          const { spawnSync, execFileSync } = require('node:child_process');
 
           const pending = JSON.parse(process.env.PENDING_COMMITS_JSON);
           if (!Array.isArray(pending)) throw new Error('Pending commit list is not an array.');
@@ -251,6 +255,15 @@ jobs:
 
             const resultPath = path.join(outputDir, `${sha}.json`);
             const stderrPath = path.join(outputDir, `${sha}.stderr.log`);
+            const actualSha = execFileSync(
+              'git',
+              ['rev-parse', '--verify', `${sha}^{commit}`],
+              { encoding: 'utf8' }
+            ).trim();
+            if (actualSha !== sha) {
+              failures.push({ sha, reason: 'git_sha_mismatch' });
+              continue;
+            }
             const args = [
               'review',
               '--commit', sha,
@@ -283,6 +296,18 @@ jobs:
               result = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
             } catch {
               failures.push({ sha, reason: 'invalid_json' });
+              continue;
+            }
+
+            const noSupportedFiles =
+              !result?.manifest &&
+              result?.status === 'skipped' &&
+              result?.message === 'No supported files changed.' &&
+              Array.isArray(result?.comments) &&
+              result.comments.length === 0;
+
+            if (noSupportedFiles) {
+              published.push({ sha, resultPath, stderrPath, complete: false, skipped: true });
               continue;
             }
 
@@ -399,12 +424,21 @@ jobs:
                 }
 
                 if (item.complete) {
-                  const marker = `<!-- opencode-review-commit:v1:${item.sha} -->`;
+                  const marker = `<!-- opencode-review-commit:v1:${item.sha}:complete -->`;
                   await github.rest.issues.createComment({
                     owner,
                     repo,
                     issue_number: prNumber,
                     body: `${marker}\n✅ OpenCodeReview completed the single-commit review for \`${item.sha}\`.`,
+                  });
+                  completionMarkers += 1;
+                } else if (item.skipped) {
+                  const marker = `<!-- opencode-review-commit:v1:${item.sha}:skipped -->`;
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: prNumber,
+                    body: `${marker}\nℹ️ OpenCodeReview ran for \`${item.sha}\` but skipped it because no supported files changed. No AI review was generated for this commit.`,
                   });
                   completionMarkers += 1;
                 } else {
