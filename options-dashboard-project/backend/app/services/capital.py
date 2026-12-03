@@ -41,6 +41,7 @@ from sqlalchemy.orm import Session
 
 from app.models import PaperAccount, PaperOrder, PaperTransaction, Position, StrategyExecution
 from app.services.paper_execution import DEFAULT_STARTING_CAPITAL
+from app.services.platform_session import is_platform_session_token
 
 # ---- Source classification (§3) ---------------------------------------------
 SOURCE_BROKER_REPORTED = "BROKER_REPORTED"
@@ -249,11 +250,15 @@ async def get_capital_summary(
     fabricated. Broker failures degrade to UNAVAILABLE broker figures with
     structured codes; they never fall back to estimated capital or paper cash.
 
+    A platform session identifier (email:/google:/account:) or a missing
+    token is NOT a broker credential: those callers get the unavailable
+    provider and the broker is never called with a platform session id.
+
     Only OPEN strategies engage capital: a strategy whose positions are all
     closed no longer contributes premium outlay or estimated capital.
     """
     if provider is None:
-        if access_token:
+        if access_token and not is_platform_session_token(access_token):
             from app.services.broker_margin import UpstoxMarginProvider
 
             provider = UpstoxMarginProvider(access_token=access_token)

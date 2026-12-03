@@ -894,3 +894,57 @@ class TestExecuteEndpointPaperExecutionError:
         assert after["executions"] == before["executions"]
         assert after["orders"] == before["orders"]
         assert after["positions"] == before["positions"]
+
+
+class TestExecuteOwnershipPrecedesBrokerAccess:
+    """A 404 for an unowned template must precede any credential/broker access.
+
+    A platform-only caller (no Analytics Token, no broker OAuth token) must not
+    receive a credential-related 403 for a template that does not exist or
+    belongs to another user, and no Upstox market-status or option-chain call
+    may be attempted for that request.
+    """
+
+    @staticmethod
+    def _platform_only_session(db_session, email):
+        """A session that proves identity but carries no market-data credential."""
+        from tests.test_helpers import create_test_identity
+
+        session_id, user_id = create_test_identity(db_session, f"email:{email}")
+        db_session.commit()
+        return session_id, user_id
+
+    @staticmethod
+    def _post_execute(client, session_id, template_id, order_id):
+        with patch(
+            "app.services.template_resolution.resolve_legs", new_callable=AsyncMock
+        ) as mock_resolve, patch(
+            "app.routers.paper.get_market_status", new_callable=AsyncMock
+        ) as mock_status:
+            resp = client.post(
+                f"/paper/templates/{template_id}/execute",
+                headers=headers(session_id),
+                json={"client_order_id": order_id, "starting_capital": 500000},
+            )
+        assert resp.status_code == 404, resp.text
+        # No credential resolution happened, so neither the market gate nor
+        # the option chain (resolution) was ever reached.
+        mock_status.assert_not_awaited()
+        mock_resolve.assert_not_awaited()
+
+    def test_nonexistent_template_without_credential(self, client, db_session):
+        session_id, _uid = self._platform_only_session(
+            db_session, "no-market-data-missing@example.com"
+        )
+        self._post_execute(client, session_id, 99999, "exec-own-missing-001")
+
+    def test_foreign_owned_template_without_credential(self, client, db_session):
+        owner_session, _owner_id = self._platform_only_session(
+            db_session, "foreign-owner@example.com"
+        )
+        tid = _create_template(client, owner_session, name="Foreign Owner")
+        caller_session, _caller_id = self._platform_only_session(
+            db_session, "foreign-caller@example.com"
+        )
+
+        self._post_execute(client, caller_session, tid, "exec-own-foreign-001")

@@ -282,10 +282,29 @@ def calendar_status(when: datetime | None = None, segment: str = INDEX_DERIVATIV
     )
 
 
+def _is_auth_rejection(exc: BaseException) -> bool:
+    """Whether *exc* is Upstox explicitly rejecting the credential (401/403).
+
+    Only the canonical broker authentication taxonomy counts. A timeout, a
+    transport failure, a malformed payload or a maintenance window must keep
+    the historical local-calendar fallback, so this deliberately does not
+    match every ``BrokerError``.
+    """
+    from app.brokers.domain.errors import BrokerError, BrokerErrorCode
+
+    if not isinstance(exc, BrokerError):
+        return False
+    if exc.status_code in (401, 403):
+        return True
+    return exc.code in BrokerErrorCode.SESSION_CODES
+
+
 async def get_market_status(
     access_token: str | None,
     now: datetime | None = None,
     segment: str = INDEX_DERIVATIVES,
+    *,
+    surface_auth_rejection: bool = False,
 ) -> MarketStatus:
     """Resolve the current market status for one segment (execution gate).
 
@@ -294,6 +313,14 @@ async def get_market_status(
     local calendar. ``unknown`` is returned only when no source can
     determine a status — callers must treat that as blocked. Only an OPEN
     session with ``trading_allowed`` marks the status open.
+
+    ``surface_auth_rejection`` opts a caller out of the local-calendar
+    fallback for one case only: Upstox explicitly rejecting the supplied
+    credential (401/403 / token-expired). An execution gate that pinned a
+    saved Analytics Token re-raises that rejection so the user learns the
+    token is revoked instead of being told the market is closed. Every
+    non-authentication failure still falls back to the calendar, and the
+    default (False) keeps the badge's platform-session compatibility as-is.
     """
     checked_at = (now or ist_now()).isoformat()
     default_trade_date = (now or ist_now()).astimezone(IST).date().isoformat()
@@ -334,6 +361,11 @@ async def get_market_status(
                 segment=segment, session_state=session_state,
             )
         except Exception as exc:  # canonical BrokerError, network timeouts, ...
+            if surface_auth_rejection and _is_auth_rejection(exc):
+                # A rejected credential is NOT an unavailable market-status
+                # source: let the caller report the real, actionable cause
+                # instead of a misleading "market closed" fallback.
+                raise
             logger.warning(
                 "Upstox market status unavailable (%s); falling back to local calendar", exc
             )
