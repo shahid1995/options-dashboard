@@ -880,6 +880,7 @@ JOIN pg_roles grantor ON grantor.oid = m.grantor
 WHERE target.rolname IN ('strikenova_prod_ddl_owner',
                          'strikenova_prod_migrator',
                          'strikenova_production_app')
+   OR grantee.rolname = 'strikenova_prod_owner'
 ORDER BY target.rolname, grantee.rolname, grantor.rolname;
 ```
 
@@ -889,9 +890,13 @@ three provisioning rows above with `INHERIT FALSE, SET FALSE, ADMIN TRUE`.
 A row on a role outside the active topology is a refusal, so a Topology A
 deployment (no `STRIKENOVA_OWNER_ROLE`) would be refused while Neon's
 provisioning row on the DDL owner still exists; production runs Topology B.
-Any additional row is a refusal: startup and the guarded `upgrade` verify the
-graph through `verify_application_privileges` and fail closed with `45004`,
-before the lease is acquired or any DDL or backfill runs.
+Any additional row is a refusal. In the guarded migration path,
+`verify_application_privileges` runs after Alembic DDL and the topology step,
+inside the lease-protected transaction and before its final lease refresh and
+commit. A mismatch fails closed with `45004`; the transaction rolls back and
+the lease is released. After the guarded migration succeeds, the startup
+backfill path verifies the graph again before enumerating users and before its
+first per-user backfill write. A refusal prevents those backfill writes.
 
 ## 9. Evidence
 
