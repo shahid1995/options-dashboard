@@ -8,23 +8,14 @@ on:
 
 jobs:
   open-code-review:
-    name: OpenCodeReview Analysis
+    name: OpenCodeReview Per-Commit Analysis
     runs-on: ubuntu-latest
     env:
-      # Disable the CLI's background updater so it cannot replace the pinned executable mid-job.
+      # Prevent the pinned CLI from replacing itself during a long per-commit run.
       OCR_NO_UPDATE: '1'
 
-    # SECURITY: Gate automatic PR reviews to prevent abuse of the OpenRouter credential.
-    #
-    # Automatic reviews run only when:
-    # 1. PR is internal (not from a fork), OR
-    # 2. PR is from a fork but the author is a trusted repository member
-    #    (OWNER, MEMBER, or COLLABORATOR)
-    # 3. issue_comment events pass the trusted-author and trigger-phrase checks
-    #    and are attached to a pull request
-    #
-    # Untrusted external fork PRs do NOT trigger automatic reviews, but a trusted
-    # user can manually trigger /open-code-review on any PR.
+    # Preserve the original trust boundary. No PR-controlled code is checked out
+    # or executed; only Git objects are fetched for read-only diff analysis.
     if: |
       (
         github.event_name == 'pull_request_target' &&
@@ -56,77 +47,385 @@ jobs:
       contents: read
       pull-requests: write
 
-    # Each PR head SHA gets an independent concurrency group. A later push must
-    # not cancel a review already running for an earlier commit. Manual requests
-    # use their unique comment ID so they also remain independent.
+    # Serialize by PR, not event SHA. Each run enumerates the current complete
+    # PR commit list and skips only commits with a bot-authored completion marker.
+    # A newer event therefore cannot cancel a review or leave a commit unreviewed.
     concurrency:
-      group: open-code-review-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event.pull_request.head.sha || github.event.comment.id }}
+      group: open-code-review-pr-${{ github.event.pull_request.number || github.event.issue.number }}
       cancel-in-progress: false
 
     steps:
-      # For issue_comment events, resolve the commented PR's metadata.
-      # This step uses the GitHub API (not PR code checkout) to obtain:
-      # - PR number
-      # - base branch ref
-      # - current head SHA
-      # These are passed to the OpenCodeReview action for the manual review path.
-      # This step does NOT checkout or execute PR-controlled code.
-      - name: Resolve PR refs for manual trigger
-        if: github.event_name == 'issue_comment'
-        id: resolve-pr
+      - name: Resolve PR and enumerate unreviewed commits
+        id: resolve
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           github-token: ${{ github.token }}
           script: |
-            const prNumber = context.issue.number;
+            const prNumber = Number(
+              context.payload.pull_request?.number ?? context.payload.issue?.number
+            );
+            if (!Number.isSafeInteger(prNumber) || prNumber < 1) {
+              throw new Error('The triggering event does not identify a valid pull request.');
+            }
+
             const { data: pr } = await github.rest.pulls.get({
               owner: context.repo.owner,
               repo: context.repo.repo,
               pull_number: prNumber,
             });
-            core.setOutput('pr_number', prNumber);
+            if (pr.state !== 'open') {
+              throw new Error(`Refusing to review closed PR #${prNumber}.`);
+            }
+
+            const commits = await github.paginate(github.rest.pulls.listCommits, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+              per_page: 100,
+            });
+
+            // GitHub's PR commits endpoint is capped at 250 items. Fail closed
+            // at the cap because a 250-item response cannot prove completeness.
+            if (commits.length >= 250) {
+              throw new Error(
+                `PR #${prNumber} has ${commits.length} listed commits; the endpoint limit prevents proving the list is complete. No commits were marked reviewed.`
+              );
+            }
+
+            if (commits.length > 0) {
+              const listedHead = commits[commits.length - 1].sha;
+              if (listedHead !== pr.head.sha) {
+                throw new Error(
+                  `PR commit list is stale or unordered: last listed SHA ${listedHead} does not match current head ${pr.head.sha}.`
+                );
+              }
+            } else if (pr.head.sha !== pr.base.sha) {
+              throw new Error(
+                `PR #${prNumber} returned no commits although head ${pr.head.sha} differs from base ${pr.base.sha}.`
+              );
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              per_page: 100,
+            });
+            const markerPrefix = '<!-- opencode-review-commit:v1:';
+            const completed = new Set();
+            for (const comment of comments) {
+              if (comment.user?.login !== 'github-actions[bot]' || typeof comment.body !== 'string') {
+                continue;
+              }
+              for (const commit of commits) {
+                const marker = `${markerPrefix}${commit.sha} -->`;
+                if (comment.body.includes(marker)) completed.add(commit.sha);
+              }
+            }
+
+            const pending = commits
+              .map((commit) => commit.sha)
+              .filter((sha) => !completed.has(sha));
+
+            for (const sha of pending) {
+              if (!/^[0-9a-f]{40}$/.test(sha)) {
+                throw new Error(`GitHub returned a malformed commit SHA: ${sha}`);
+              }
+            }
+
+            core.setOutput('pr_number', String(prNumber));
             core.setOutput('base_ref', pr.base.ref);
             core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('pending_commits', JSON.stringify(pending));
+            core.setOutput('pending_count', String(pending.length));
+            core.notice(
+              `PR #${prNumber}: ${commits.length} commit(s) listed, ${completed.size} already complete, ${pending.length} pending.`
+            );
 
-      - name: Run OpenCodeReview
-        uses: alibaba/open-code-review@a758d9cbfb689937c7857ad64b2dd66adb58c0c2 # v1.12.11
+      - name: Checkout trusted PR base branch
+        if: steps.resolve.outputs.pending_count != '0'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Pin OCR CLI version for reproducibility
-          ocr_version: '1.12.11'
+          ref: ${{ steps.resolve.outputs.base_ref }}
+          fetch-depth: 0
 
-          # OpenRouter LLM configuration (secrets/variables configured in repo settings)
-          llm_url: ${{ secrets.OCR_LLM_URL }}
-          llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
-          llm_model: ${{ vars.OCR_LLM_MODEL }}
-          llm_use_anthropic: ${{ vars.OCR_LLM_USE_ANTHROPIC }}
-          llm_protocol: openai
+      - name: Fetch pinned OpenCodeReview publisher source
+        if: steps.resolve.outputs.pending_count != '0'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alibaba/open-code-review
+          ref: a758d9cbfb689937c7857ad64b2dd66adb58c0c2
+          path: .ci-tools/open-code-review-action-source
+          fetch-depth: 1
+          persist-credentials: false
 
-          # For issue_comment events, use the resolved PR metadata from the previous step.
-          # For pull_request_target events, these are empty strings and the action uses
-          # its own defaults from the event payload.
-          pr_number: ${{ steps.resolve-pr.outputs.pr_number }}
-          base_ref: ${{ steps.resolve-pr.outputs.base_ref }}
-          head_sha: ${{ steps.resolve-pr.outputs.head_sha }}
+      - name: Fetch PR Git objects without checking out PR code
+        if: steps.resolve.outputs.pending_count != '0'
+        env:
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          PENDING_COMMITS_JSON: ${{ steps.resolve.outputs.pending_commits }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "pull/${PR_NUMBER}/head"
+          node <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const pending = JSON.parse(process.env.PENDING_COMMITS_JSON);
+          if (!Array.isArray(pending)) throw new Error('Pending commit list is not an array.');
+          for (const sha of pending) {
+            if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`Invalid commit SHA: ${sha}`);
+            execFileSync('git', ['cat-file', '-e', `${sha}^{commit}`], { stdio: 'ignore' });
+          }
+          process.stdout.write(`Fetched and verified ${pending.length} pending commit object(s).\n`);
+          NODE
 
-          # Review quality
-          effort: high
-          review_concurrency: 5
+      - name: Install pinned OpenCodeReview CLI
+        if: steps.resolve.outputs.pending_count != '0'
+        shell: bash
+        env:
+          OCR_VERSION: '1.12.11'
+        run: |
+          set -euo pipefail
+          npm install -g "@alibaba-group/open-code-review@${OCR_VERSION}"
+          OCR_VERSION_OUTPUT="$(ocr version 2>/dev/null)"
+          printf '%s\n' "${OCR_VERSION_OUTPUT}"
+          case "${OCR_VERSION_OUTPUT}" in
+            *'1.12.11'*) ;;
+            *)
+              echo "::error::Expected OpenCodeReview CLI 1.12.11."
+              exit 1
+              ;;
+          esac
 
-          # Non-destructive incremental review
-          sticky_summary: 'true'
-          incremental: 'true'
-          incremental_overlap_threshold: '0.6'
+      - name: Configure OpenCodeReview
+        if: steps.resolve.outputs.pending_count != '0'
+        shell: bash
+        env:
+          OCR_LLM_URL: ${{ secrets.OCR_LLM_URL }}
+          OCR_LLM_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
+          OCR_LLM_MODEL: ${{ vars.OCR_LLM_MODEL }}
+        run: |
+          set -euo pipefail
+          # Match the existing workflow's explicit OpenAI-compatible protocol.
+          ocr config unset provider
+          ocr config set llm.auth_token ""
+          ocr config set llm.extra_headers ""
+          ocr config set llm.retry_codes ""
+          ocr config set llm.url "$OCR_LLM_URL"
+          ocr config set llm.model "$OCR_LLM_MODEL"
+          ocr config set llm.use_anthropic "false"
+          ocr config set llm.protocol "openai"
+          ocr config set llm.auth_header ""
+          # Keep the token in the process environment; never persist it in config.
+          ocr config set llm.auth_token_cmd 'printf "%s" "$OCR_LLM_TOKEN"'
+          ocr config set llm.extra_body '{"thinking":{"type":"disabled"}}'
+          ocr config set language "English"
 
-          # Progress and artifacts
-          stream_progress: 'true'
-          upload_artifacts: 'true'
+      - name: Review each pending commit independently
+        id: review
+        if: steps.resolve.outputs.pending_count != '0'
+        env:
+          PENDING_COMMITS_JSON: ${{ steps.resolve.outputs.pending_commits }}
+          RUNNER_TEMP: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { spawnSync } = require('node:child_process');
 
-          # Custom rules for StrikeNova
-          rule: .github/open-code-review-rules.json
+          const pending = JSON.parse(process.env.PENDING_COMMITS_JSON);
+          if (!Array.isArray(pending)) throw new Error('Pending commit list is not an array.');
 
-          # GitHub token for posting comments
-          github_token: ${{ github.token }}
+          const outputDir = path.join(process.env.RUNNER_TEMP, 'ocr-commit-reviews');
+          fs.mkdirSync(outputDir, { recursive: true });
+          const published = [];
+          const failures = [];
 
-          # Timeouts
-          llm_timeout: '300'
-          review_task_timeout: '15'
+          for (const sha of pending) {
+            if (!/^[0-9a-f]{40}$/.test(sha)) {
+              failures.push({ sha: String(sha), reason: 'malformed_sha' });
+              continue;
+            }
+
+            const resultPath = path.join(outputDir, `${sha}.json`);
+            const stderrPath = path.join(outputDir, `${sha}.stderr.log`);
+            const args = [
+              'review',
+              '--commit', sha,
+              '--audience', 'agent',
+              '--format', 'json',
+              '--timeout', '15',
+              '--concurrency', '5',
+              '--effort', 'high',
+              '--rule', '.github/open-code-review-rules.json',
+            ];
+
+            process.stdout.write(`Starting single-commit review: ${sha}\n`);
+            const run = spawnSync('ocr', args, {
+              encoding: 'utf8',
+              maxBuffer: 64 * 1024 * 1024,
+              env: process.env,
+            });
+            fs.writeFileSync(resultPath, run.stdout || '', { mode: 0o600 });
+            fs.writeFileSync(stderrPath, run.stderr || '', { mode: 0o600 });
+
+            if (run.error || run.status !== 0) {
+              failures.push({
+                sha,
+                reason: run.error ? 'process_error' : `exit_${run.status}`,
+              });
+              continue;
+            }
+
+            let result;
+            try {
+              result = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+            } catch {
+              failures.push({ sha, reason: 'invalid_json' });
+              continue;
+            }
+
+            const resolvedHead = result?.manifest?.input?.resolved_head;
+            if (resolvedHead !== sha) {
+              failures.push({
+                sha,
+                reason: resolvedHead ? 'manifest_sha_mismatch' : 'missing_manifest_sha',
+              });
+              continue;
+            }
+
+            const terminalState = result?.manifest?.terminal_state;
+            if (!['complete', 'partial'].includes(terminalState)) {
+              failures.push({ sha, reason: `terminal_state_${terminalState || 'missing'}` });
+              continue;
+            }
+
+            published.push({
+              sha,
+              resultPath,
+              stderrPath,
+              complete: terminalState === 'complete',
+            });
+            if (terminalState !== 'complete') {
+              failures.push({ sha, reason: `terminal_state_${terminalState}` });
+            }
+          }
+
+          const outcomesPath = path.join(process.env.RUNNER_TEMP, 'ocr-commit-review-outcomes.json');
+          fs.writeFileSync(
+            outcomesPath,
+            JSON.stringify({ published, failures }, null, 2),
+            { mode: 0o600 }
+          );
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `outcomes_path=${outcomesPath}\n`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `failure_count=${failures.length}\n`);
+          process.stdout.write(
+            `Commit review pass finished: ${published.length} result(s) ready to publish; ${failures.length} failure(s) require retry.\n`
+          );
+          NODE
+
+      - name: Publish one PR review and summary per commit
+        id: publish
+        if: always() && steps.review.outcome == 'success'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          OUTCOMES_PATH: ${{ steps.review.outputs.outcomes_path }}
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const outcomes = JSON.parse(fs.readFileSync(process.env.OUTCOMES_PATH, 'utf8'));
+            const helperPath = path.join(
+              process.env.GITHUB_WORKSPACE,
+              '.ci-tools',
+              'open-code-review-action-source',
+              'scripts',
+              'github-actions',
+              'post-review-comments.js'
+            );
+            const { runPostReviewComments } = require(helperPath);
+            const prNumber = Number(process.env.PR_NUMBER);
+            if (!Number.isSafeInteger(prNumber) || prNumber < 1) {
+              throw new Error('Resolved PR number is invalid during publication.');
+            }
+
+            let publicationFailures = 0;
+            let completionMarkers = 0;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            for (let index = 0; index < outcomes.published.length; index += 1) {
+              const item = outcomes.published[index];
+              try {
+                // Each commit needs a distinct idempotency tag and its own summary.
+                // The bounded PR commit list (under 250) fits this runAttempt namespace.
+                const commitContext = {
+                  ...context,
+                  runAttempt: Number(context.runAttempt || 1) * 1000 + index + 1,
+                };
+
+                await runPostReviewComments({
+                  github,
+                  context: commitContext,
+                  core,
+                  fs,
+                  prNumber,
+                  resultPath: item.resultPath,
+                  stderrPath: item.stderrPath,
+                  stickySummary: false,
+                  incremental: true,
+                  incrementalOverlapThreshold: 0.6,
+                  reviewCommentBatchSize: 50,
+                  routeSeverityBelow: '',
+                  routeCategories: '',
+                  checkpointEnabled: false,
+                  resolveOutdated: 'false',
+                });
+
+                if (item.complete) {
+                  const marker = `<!-- opencode-review-commit:v1:${item.sha} -->`;
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: prNumber,
+                    body: `${marker}\n✅ OpenCodeReview completed the single-commit review for \`${item.sha}\`.`,
+                  });
+                  completionMarkers += 1;
+                } else {
+                  publicationFailures += 1;
+                  core.warning(
+                    `Commit ${item.sha} produced a partial review; findings were published but it remains eligible for retry.`
+                  );
+                }
+              } catch (error) {
+                publicationFailures += 1;
+                core.error(`Could not publish/mark commit ${item.sha}: ${error.message}`);
+              }
+            }
+
+            core.setOutput('failure_count', String(publicationFailures));
+            core.setOutput('completion_markers', String(completionMarkers));
+
+      - name: Upload per-commit review artifacts
+        if: always() && steps.resolve.outputs.pending_count != '0'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ocr-per-commit-reviews-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ocr-commit-reviews/
+          if-no-files-found: warn
+
+      - name: Fail if any commit remains incomplete
+        if: always() && (
+          steps.review.outputs.failure_count != '0' ||
+          steps.publish.outputs.failure_count != '0' ||
+          steps.review.outcome == 'failure' ||
+          steps.publish.outcome == 'failure'
+        )
+        shell: bash
+        run: |
+          echo "::error::One or more commit reviews did not complete and receive a completion marker. A later synchronize/manual run will retry unmarked commits."
+          exit 1
