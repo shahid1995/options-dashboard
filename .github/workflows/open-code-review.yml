@@ -226,6 +226,7 @@ jobs:
         if: steps.resolve.outputs.pending_count != '0'
         env:
           PENDING_COMMITS_JSON: ${{ steps.resolve.outputs.pending_commits }}
+          OCR_LLM_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
           RUNNER_TEMP: ${{ runner.temp }}
         shell: bash
         run: |
@@ -363,15 +364,24 @@ jobs:
               try {
                 // Each commit needs a distinct idempotency tag and its own summary.
                 // The bounded PR commit list (under 250) fits this runAttempt namespace.
-                const commitContext = {
-                  ...context,
-                  runAttempt: Number(context.runAttempt || 1) * 1000 + index + 1,
+                const commitContext = Object.create(Object.getPrototypeOf(context));
+                Object.assign(commitContext, context);
+                commitContext.runAttempt = Number(context.runAttempt || 1) * 1000 + index + 1;
+
+                const helperOutputs = {};
+                const helperCore = {
+                  info: core.info.bind(core),
+                  warning: core.warning.bind(core),
+                  error: core.error.bind(core),
+                  setOutput: (name, value) => {
+                    helperOutputs[name] = String(value);
+                  },
                 };
 
                 await runPostReviewComments({
                   github,
                   context: commitContext,
-                  core,
+                  core: helperCore,
                   fs,
                   prNumber,
                   resultPath: item.resultPath,
@@ -385,6 +395,10 @@ jobs:
                   checkpointEnabled: false,
                   resolveOutdated: 'false',
                 });
+
+                if (!helperOutputs.summary_comment_url) {
+                  throw new Error('OpenCodeReview summary was not confirmed as published.');
+                }
 
                 if (item.complete) {
                   const marker = `<!-- opencode-review-commit:v1:${item.sha} -->`;
