@@ -434,10 +434,17 @@ them in the same change.
 > query and refusal matrix are in
 > `docs/ADR-017-018-IMPLEMENTATION-RUNBOOK.md` §8.2.
 
-Context: Neon's project provisioning records its own provisioning identity as
-an `ADMIN` member of every role it creates. On the production project
-(`strikenova-production`, database `strikenova`, PostgreSQL 16.16) three rows
-exist with grantor `cloud_admin` (the project's only superuser):
+Context: the identities involved are distinct and must not be conflated.
+`cloud_admin` is the project superuser and the membership grantor;
+`strikenova_prod_owner` is the Neon provisioning identity (a `LOGIN` role with
+`CREATEROLE`, `CREATEDB`, `REPLICATION` and `BYPASSRLS`, and the database
+owner); `strikenova_prod_ddl_owner` is the separate `NOLOGIN` Topology B object
+owner; `strikenova_prod_migrator` is the `LOGIN` migration identity; and
+`strikenova_production_app` is the `LOGIN` runtime. Neon's project provisioning
+records its own provisioning identity as an `ADMIN` member of every role it
+creates. On the production project (`strikenova-production`, database
+`strikenova`, PostgreSQL 16.16) three rows exist with grantor `cloud_admin`
+(the project's only superuser):
 `strikenova_prod_owner` → `strikenova_prod_ddl_owner`,
 → `strikenova_prod_migrator` and → `strikenova_production_app`, each
 `ADMIN TRUE, SET FALSE, INHERIT FALSE`. Only `cloud_admin` may revoke them; a
@@ -464,16 +471,22 @@ ACL, column grant, sequence grant, ownership and default-ACL check is
 unchanged. A different grantor, grantee, target or option still fails closed
 with `45004`, naming the row's actual shape.
 
-Why `SET FALSE` and `INHERIT FALSE` are mandatory: together they mean the row
-conveys nothing. The grantee inherits no privilege from the role (so it cannot
-touch application tables, sequences or `migration_internal` through it) and
-cannot `SET ROLE` into it (so it cannot act as the owner or the migrator).
-`ADMIN TRUE` is accepted only because it is what Neon grants, only for the
-named provisioning identity, and only on the named roles: it lets that identity
-manage those memberships later, which is exactly what the exception is for. It
-does not let the application do anything, because the application never
-authenticates as the provisioning identity — that role is `NOLOGIN`, is not
-configured in any `STRIKENOVA_*` URL and must never be configured in Render.
+Why `SET FALSE` and `INHERIT FALSE` are mandatory: together they deny the
+grantee any inherited privilege from the role (so it cannot touch application
+tables, sequences or `migration_internal` through it) and any `SET ROLE` path
+into it (so it cannot act as the owner or the migrator). `ADMIN TRUE` is
+accepted only because it is what Neon grants, only for the named provisioning
+identity, and only on the named roles. It is **not** inert: it authorizes that
+identity to grant membership in those roles to other identities, including
+logins under its control. The verifier reads the membership graph at
+verification time; it does not prevent the provisioning identity from changing
+it afterwards, and a row added later is caught only at the next verification
+(`45004`). What bounds the risk is credential custody: the application never
+authenticates as `strikenova_prod_owner`, that role is a `LOGIN` role with
+elevated attributes and database ownership, it is not configured in any
+`STRIKENOVA_*` URL, it must never be configured in Render application
+credentials or a migration URL, and its credential must be held and protected
+as an operator provisioning credential.
 
 Why this does not weaken the verifier globally: the exception is not "a
 provisioning administrator may be a member". It is one exact grantor, one exact
