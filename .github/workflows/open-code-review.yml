@@ -202,7 +202,6 @@ jobs:
         shell: bash
         env:
           OCR_LLM_URL: ${{ secrets.OCR_LLM_URL }}
-          OCR_LLM_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
           OCR_LLM_MODEL: ${{ vars.OCR_LLM_MODEL }}
         run: |
           set -euo pipefail
