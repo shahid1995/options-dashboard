@@ -230,6 +230,7 @@ jobs:
         env:
           PENDING_COMMITS_JSON: ${{ steps.resolve.outputs.pending_commits }}
           OCR_LLM_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
+          OCR_LLM_TIMEOUT: '300'
           RUNNER_TEMP: ${{ runner.temp }}
         shell: bash
         run: |
