@@ -1495,10 +1495,15 @@ def _incoming_membership_problems(
     """
     problems: list[str] = []
     unexpected: list[str] = []
-    bootstrap_rows = 0
     for row in _incoming_memberships(conn, role):
         if _is_neon_bootstrap_membership(row):
-            bootstrap_rows += 1
+            # No duplicate counter is needed here: PostgreSQL enforces
+            # uniqueness of ``pg_auth_members (roleid, member, grantor)``, and
+            # the query already pins ``roleid`` while the shape check pins
+            # ``member`` and ``grantor``, so this exact row exists at most
+            # once. A second row for the same grantee from a different grantor
+            # or with different options fails the shape test below and is
+            # refused there.
             continue
         if row.member in allowed_members:
             continue
@@ -1511,11 +1516,6 @@ def _incoming_membership_problems(
             )
             continue
         unexpected.append(row.member)
-    if bootstrap_rows > 1:
-        problems.append(
-            f"the {label} role {role} carries {bootstrap_rows} Neon bootstrap "
-            f"memberships of {NEON_BOOTSTRAP_GRANTEE}; exactly one is accepted"
-        )
     return problems, unexpected
 
 

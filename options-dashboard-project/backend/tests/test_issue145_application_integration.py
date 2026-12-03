@@ -3443,33 +3443,58 @@ def test_verifier_refuses_unexpected_incoming_owner_membership(pg_ready):
 # rather than a stub, and no test depends on a role the cluster already has.
 
 def _ensure_loginless_role(prov: support.Provisioned, role: str) -> None:
-    """Create ``role`` (NOLOGIN) once in the disposable cluster."""
+    """Create ``role`` (NOLOGIN) once in the disposable cluster.
+
+    The role name is interpolated through psycopg's identifier composition,
+    never as a SQL literal, so a generated name can never change the statement.
+    """
     with _admin(prov) as conn:
         exists = conn.execute(
             "SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)
         ).fetchone()
         if not exists:
-            conn.execute(f"CREATE ROLE {role} NOLOGIN")
+            conn.execute(
+                psycopg.sql.SQL("CREATE ROLE {} NOLOGIN").format(
+                    psycopg.sql.Identifier(role)
+                )
+            )
 
 
 def _drop_loginless_role(prov: support.Provisioned, role: str) -> None:
-    _admin_exec(prov, f"DROP ROLE IF EXISTS {role}")
+    with _admin(prov) as conn:
+        conn.execute(
+            psycopg.sql.SQL("DROP ROLE IF EXISTS {}").format(
+                psycopg.sql.Identifier(role)
+            )
+        )
 
 
 @pytest.fixture
 def neon_bootstrap(monkeypatch):
-    """Point the exception at a real grantor and grantee in this cluster."""
+    """Point the exception at a real grantor and grantee in this cluster.
+
+    Every role the fixture creates is tracked and dropped again at teardown,
+    whether or not the test's own cleanup ran (``_bootstrap_rows`` already
+    drops the grantee, so the teardown drop is ``IF EXISTS`` and safe on the
+    already-removed path). No test role survives a failing assertion.
+    """
+
+    created: list[tuple[support.Provisioned, str]] = []
 
     def configure(prov: support.Provisioned) -> str:
         with _admin(prov) as conn:
             grantor = conn.execute("SELECT current_user").fetchone()[0]
         member = f"{prov.prefix}_neon_provisioner"
         _ensure_loginless_role(prov, member)
+        created.append((prov, member))
         monkeypatch.setattr(lease_mod, "NEON_BOOTSTRAP_GRANTOR", grantor)
         monkeypatch.setattr(lease_mod, "NEON_BOOTSTRAP_GRANTEE", member)
         return member
 
-    return configure
+    yield configure
+
+    for prov, role in created:
+        _drop_loginless_role(prov, role)
 
 
 @contextlib.contextmanager
@@ -3577,6 +3602,31 @@ def test_verifier_refuses_a_bootstrap_membership_of_an_unapproved_role(
             )
     finally:
         _drop_loginless_role(pg_ready, unrelated)
+
+
+def test_verifier_refuses_an_unapproved_provisioning_target_in_topology_a(
+    pg_ready_a, neon_bootstrap
+):
+    """Topology A: the provisioning identity may not hold any other role.
+
+    OCR suggested the exact Neon bootstrap shape could be accepted on an
+    arbitrary role because ``_is_neon_bootstrap_membership`` only pins grantor,
+    grantee and options. The outgoing-membership check must catch it: here the
+    provisioning identity is granted an unrelated role (outside the active
+    topology) with exactly ``ADMIN TRUE, SET FALSE, INHERIT FALSE``, and the
+    real verifier must fail closed with 45004 naming that target.
+    """
+    member = neon_bootstrap(pg_ready_a)
+    unrelated = f"{pg_ready_a.prefix}_neon_unrelated_a"
+    _ensure_loginless_role(pg_ready_a, unrelated)
+    try:
+        with _bootstrap_rows(pg_ready_a, member, [unrelated]):
+            _expect_application_refusal(
+                pg_ready_a,
+                f"provisioning identity {member} is a member of {unrelated}",
+            )
+    finally:
+        _drop_loginless_role(pg_ready_a, unrelated)
 
 
 @pytest.mark.parametrize(
