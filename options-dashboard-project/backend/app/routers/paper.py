@@ -204,7 +204,7 @@ def _market_data_error(
 
 
 async def require_market_open(
-    access_token: str, *, surface_auth_rejection: bool = False
+    access_token: str | None, *, surface_auth_rejection: bool = False
 ) -> None:
     """Centralized market-hours execution gate.
 
@@ -217,6 +217,13 @@ async def require_market_open(
     caller that pinned an explicit Analytics Token can report a rejected
     token instead of a calendar-derived "market closed". The gate stays
     fail-closed either way.
+
+    ``access_token=None`` means "no broker market-data credential exists":
+    :func:`get_market_status` then consults only the local exchange calendar
+    and never creates a broker adapter or sends any request. Only the two
+    LEGACY journal routes may use that form (see
+    :func:`require_journal_market_open`); every server-authoritative paper
+    route resolves a credential first and fails closed without one.
     """
     status = await get_market_status(
         access_token, surface_auth_rejection=surface_auth_rejection
@@ -298,9 +305,16 @@ async def submit_fill(
     server-authoritative execution layer). This endpoint is retained for
     backward compatibility with existing clients and tests; it writes only
     the journal tables, never the authoritative orders/positions/ledger.
+
+    The caller supplies the executed fill prices, so no broker quote is
+    required: a platform-only session (no Analytics Token / OAuth / legacy
+    broker credential) keeps access, gated by the local exchange calendar
+    only. A credential that IS configured keeps its existing behaviour and,
+    for a rejected Analytics Token, still fails closed with
+    ``MARKET_DATA_UNAUTHORIZED`` (see :func:`require_journal_market_open`).
     """
-    user_id, market_data = require_paper_market_data(db, user)
-    await require_paper_market_open(market_data)
+    user_id, market_data = user.user_id, optional_market_data_credential(db, user)
+    await require_journal_market_open(market_data)
     trade = handlePaperOrderFill(user_id, order, db)
     return trade
 
@@ -315,9 +329,14 @@ async def submit_leg_close(
 ):
     """LEGACY journal path: records a leg's exit; closes the trade once every
     leg has exited. Phase 5.0 positions exit via ``POST /paper/positions/{id}/exit``.
+
+    Same credential policy as ``POST /paper/fills``: the exit price is
+    user-supplied, so a platform-only session is gated by the local exchange
+    calendar alone, while a configured credential (in particular a rejected
+    Analytics Token) keeps its existing fail-closed behaviour.
     """
-    user_id, market_data = require_paper_market_data(db, user)
-    await require_paper_market_open(market_data)
+    user_id, market_data = user.user_id, optional_market_data_credential(db, user)
+    await require_journal_market_open(market_data)
     try:
         trade = close_leg(user_id, trade_id, leg_id, body.exit_price, db)
     except TradeNotFoundError:
@@ -533,6 +552,46 @@ async def require_paper_market_open(credential: MarketDataCredential) -> None:
         raise _paper_error(
             _market_data_error(
                 exc, "Could not verify market status", credential.source
+            )
+        ) from exc
+
+
+async def require_journal_market_open(
+    credential: MarketDataCredential | None,
+) -> None:
+    """Market-hours gate for the two LEGACY journal routes ONLY.
+
+    ``POST /paper/fills`` and ``POST /paper/trades/{trade_id}/legs/{leg_id}/
+    close`` record user-supplied fill/exit prices, so they never need a live
+    broker quote. Before the Analytics Token work these routes were gated by
+    the local calendar alone; requiring a broker market-data credential would
+    force platform-only users (email/Google/account sessions) to connect a
+    broker just to keep using their journal, which Option A rejects.
+
+    Therefore a missing credential (``None``) falls back to the SAME local
+    exchange calendar the platform-only ``/paper/market-status`` badge uses:
+    no broker adapter is created and no token of any kind is sent. A present
+    credential keeps the exact semantics of
+    :func:`require_paper_market_open` — an Analytics Token rejected by Upstox
+    still raises ``MARKET_DATA_UNAUTHORIZED`` with no calendar fallback and
+    no state mutation, and OAuth/legacy credentials keep the historical
+    calendar fallback. This helper must not be used by any other route:
+    server-authoritative execution/exit/valuation endpoints keep requiring a
+    credential via :func:`require_paper_market_data`.
+    """
+    try:
+        await require_market_open(
+            credential.token if credential is not None else None,
+            surface_auth_rejection=(
+                credential is not None and credential.source == ANALYTICS_SOURCE
+            ),
+        )
+    except BrokerError as exc:
+        raise _paper_error(
+            _market_data_error(
+                exc,
+                "Could not verify market status",
+                credential.source if credential is not None else None,
             )
         ) from exc
 
