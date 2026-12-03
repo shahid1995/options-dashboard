@@ -460,20 +460,26 @@ jobs:
               'github-actions',
               'post-review-comments.js'
             );
-            const { runPostReviewComments } = require(helperPath);
+            const helper = require(helperPath);
+            if (typeof helper.runPostReviewComments !== 'function') {
+              throw new Error('Pinned OpenCodeReview publisher does not export runPostReviewComments.');
+            }
+            const { runPostReviewComments } = helper;
             const prNumber = Number(process.env.PR_NUMBER);
             if (!Number.isSafeInteger(prNumber) || prNumber < 1) {
               throw new Error('Resolved PR number is invalid during publication.');
             }
 
             let publicationFailures = 0;
-            let completionMarkers = 0;
             const owner = context.repo.owner;
             const repo = context.repo.repo;
 
             for (let index = 0; index < outcomes.published.length; index += 1) {
               const item = outcomes.published[index];
               try {
+                if (!/^[0-9a-f]{40}$/.test(item.sha)) {
+                  throw new Error('Review result contains an invalid commit SHA.');
+                }
                 // Each commit needs a distinct idempotency tag and its own summary.
                 // The bounded PR commit list (under 250) fits this runAttempt namespace.
                 const commitContext = Object.create(Object.getPrototypeOf(context));
@@ -511,25 +517,52 @@ jobs:
                 if (!helperOutputs.summary_comment_url) {
                   throw new Error('OpenCodeReview summary was not confirmed as published.');
                 }
+                if (
+                  !Object.prototype.hasOwnProperty.call(helperOutputs, 'comments_failed') ||
+                  !/^\d+$/.test(helperOutputs.comments_failed) ||
+                  Number(helperOutputs.comments_failed) !== 0
+                ) {
+                  throw new Error(
+                    'OpenCodeReview did not confirm zero failed inline comments (reported: ' +
+                    (helperOutputs.comments_failed ?? 'missing') + ').'
+                  );
+                }
 
-                if (item.complete) {
-                  const marker = `<!-- opencode-review-commit:v1:${item.sha}:complete -->`;
+                const summaryUrl = new URL(helperOutputs.summary_comment_url);
+                if (
+                  summaryUrl.hostname !== 'github.com' ||
+                  summaryUrl.pathname !== '/' + owner + '/' + repo + '/pull/' + prNumber ||
+                  !/^#issuecomment-[0-9]+$/.test(summaryUrl.hash)
+                ) {
+                  throw new Error('OpenCodeReview summary URL does not point to this PR conversation.');
+                }
+
+                const markerState = item.complete ? 'complete' : item.skipped ? 'skipped' : null;
+                if (markerState) {
+                  const runId = Number(context.runId);
+                  const runAttempt = Number(context.runAttempt || 1);
+                  if (
+                    !Number.isSafeInteger(runId) ||
+                    runId < 1 ||
+                    !Number.isSafeInteger(runAttempt) ||
+                    runAttempt < 1
+                  ) {
+                    throw new Error('GitHub Actions run identity is invalid; refusing to publish a completion marker.');
+                  }
+                  const marker =
+                    '<!-- opencode-review-commit:v2:' + item.sha + ':' + markerState + ':' +
+                    runId + ':' + runAttempt + ':' + helperOutputs.summary_comment_url + ' -->';
+                  const markerBody = marker + '\n' +
+                    (item.complete
+                      ? '✅ OpenCodeReview completed the single-commit review for "' + item.sha + '".\n'
+                      : 'ℹ️ OpenCodeReview ran for "' + item.sha + '" but skipped it because no supported files changed. No AI review was generated for this commit.\n') +
+                    'Summary: ' + helperOutputs.summary_comment_url;
                   await github.rest.issues.createComment({
                     owner,
                     repo,
                     issue_number: prNumber,
-                    body: `${marker}\n✅ OpenCodeReview completed the single-commit review for \`${item.sha}\`.`,
+                    body: markerBody,
                   });
-                  completionMarkers += 1;
-                } else if (item.skipped) {
-                  const marker = `<!-- opencode-review-commit:v1:${item.sha}:skipped -->`;
-                  await github.rest.issues.createComment({
-                    owner,
-                    repo,
-                    issue_number: prNumber,
-                    body: `${marker}\nℹ️ OpenCodeReview ran for \`${item.sha}\` but skipped it because no supported files changed. No AI review was generated for this commit.`,
-                  });
-                  completionMarkers += 1;
                 } else {
                   publicationFailures += 1;
                   core.warning(
@@ -543,18 +576,17 @@ jobs:
             }
 
             core.setOutput('failure_count', String(publicationFailures));
-            core.setOutput('completion_markers', String(completionMarkers));
 
       - name: Upload per-commit review artifacts
-        if: always() && steps.resolve.outputs.pending_count != '0'
+        if: always() && steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ocr-per-commit-reviews-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ocr-commit-reviews/
+          path: ${{ runner.temp }}/ocr-commit-reviews/*.json
           if-no-files-found: warn
 
       - name: Fail if any commit remains incomplete
-        if: always() && ((steps.review.outputs.failure_count != '' && steps.review.outputs.failure_count != '0') || (steps.publish.outputs.failure_count != '' && steps.publish.outputs.failure_count != '0') || steps.review.outcome == 'failure' || steps.publish.outcome == 'failure')
+        if: always() && (steps.resolve.outcome == 'failure' || steps.fetch_objects.outcome == 'failure' || (steps.review.outputs.failure_count != '' && steps.review.outputs.failure_count != '0') || (steps.publish.outputs.failure_count != '' && steps.publish.outputs.failure_count != '0') || steps.review.outcome == 'failure' || steps.publish.outcome == 'failure')
         shell: bash
         run: |
           echo "::error::One or more commit reviews did not complete and receive a completion marker. A later synchronize/manual run will retry unmarked commits."
