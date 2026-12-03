@@ -255,7 +255,6 @@ jobs:
             const args = [
               'review',
               '--commit', sha,
-              '--audience', 'agent',
               '--format', 'json',
               '--timeout', '15',
               '--concurrency', '5',
