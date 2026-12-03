@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 _capture_task = None
+_amo_task = None
 _stop_event = asyncio.Event()
 
 
@@ -297,7 +298,7 @@ async def _interruptible_sleep(seconds: float):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _capture_task
+    global _capture_task, _amo_task
     init_db()
 
     # Phase 10.2B-3: Verify DB token health at startup.
@@ -322,6 +323,18 @@ async def lifespan(app: FastAPI):
     elif gex_capture_enabled and not gex_user_id:
         logger.warning("GEX_CAPTURE_ENABLED but GEX_USER_ID not set — capture disabled")
 
+    # Issue #160: durable paper-AMO scheduler. PAPER ONLY — it simulates fills
+    # against read-only market data and never places a broker/exchange order.
+    # Correctness does not depend on this loop running on exactly one instance:
+    # due rows are claimed by a conditional UPDATE, so extra/restarted workers
+    # cannot double-fill an order.
+    if getattr(settings, "PAPER_AMO_SCHEDULER_ENABLED", True):
+        from app.services.paper_amo import run_amo_scheduler
+
+        _stop_event.clear()
+        _amo_task = asyncio.create_task(run_amo_scheduler(_stop_event))
+        logger.info("Paper AMO scheduler task started")
+
     yield
 
     # Shutdown: stop the capture loop
@@ -332,6 +345,17 @@ async def lifespan(app: FastAPI):
         except (asyncio.TimeoutError, asyncio.CancelledError):
             _capture_task.cancel()
         logger.info("Background GEX capture task stopped")
+
+    # Shutdown: stop the paper-AMO scheduler (a claimed-but-unfinished order
+    # stays PROCESSING with a leased claim and is recovered by any live
+    # instance after the lease lapses).
+    if _amo_task is not None and not _amo_task.done():
+        _stop_event.set()
+        try:
+            await asyncio.wait_for(_amo_task, timeout=10)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            _amo_task.cancel()
+        logger.info("Paper AMO scheduler task stopped")
 
     # Cleanup rate limiter stale entries
     from app.services.rate_limiter import rate_limiter

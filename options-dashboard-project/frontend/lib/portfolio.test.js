@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
 import {
+  AMO_STATUS_LABELS,
+  amoStatusMessage,
+  buildAmoRequest,
   buildExecutionRequest,
   buildExitRequest,
   canTrade,
@@ -290,5 +293,57 @@ describe("Phase 5.2.1 strategy filter", () => {
     });
     expect(groups[0].positions).toHaveLength(2); // legs count
     expect(groups[0].unrealized).toBe(5); // 10 − 5
+  });
+});
+
+// ---- Issue #160: paper AMO request shaping and status copy ----
+
+describe("buildAmoRequest", () => {
+  const base = {
+    symbol: "NIFTY",
+    strategy: { name: "Bull Call Spread", id: "strat-9" },
+    legs: [
+      { id: "l1", type: "call", strike: 24350, expiry: "2026-08-27", action: "buy", qty: 1 },
+      { id: "l2", type: "call", strike: 24550, expiry: "2026-08-27", action: "sell", qty: 1 },
+    ],
+    lotSize: LOT,
+    multiplier: 1,
+    startingCapital: 500000,
+    limitPrices: { l1: "40.5", l2: "18" },
+  };
+
+  it("carries a unique amo- client order id and a per-leg limit price", () => {
+    const req = buildAmoRequest(base);
+    expect(req.client_order_id.startsWith("amo-")).toBe(true);
+    expect(req.order_type).toBe("LIMIT");
+    expect(req.time_in_force).toBe("DAY");
+    expect(req.legs.map((l) => l.limit_price)).toEqual([40.5, 18]);
+    expect(buildAmoRequest(base).client_order_id).not.toBe(req.client_order_id);
+  });
+
+  it("never invents a limit price for a leg the user left blank", () => {
+    const req = buildAmoRequest({ ...base, limitPrices: { l1: "", l2: "18" } });
+    expect(req.legs[0].limit_price).toBeUndefined();
+    expect(req.legs[1].limit_price).toBe(18);
+  });
+});
+
+describe("amoStatusMessage / AMO_STATUS_LABELS", () => {
+  it("labels every lifecycle state", () => {
+    for (const status of ["QUEUED", "PROCESSING", "FILLED", "REJECTED", "EXPIRED", "CANCELLED"]) {
+      expect(AMO_STATUS_LABELS[status]).toBeTruthy();
+      expect(amoStatusMessage({ status })).toBeTruthy();
+    }
+  });
+
+  it("states that a queued AMO is unexecuted and unfilled", () => {
+    const msg = amoStatusMessage({ status: "QUEUED" }).toLowerCase();
+    expect(msg).toContain("not executed");
+    expect(msg).not.toContain("filled at");
+  });
+
+  it("explains a non-fill caused by an unmet limit instead of claiming an order", () => {
+    const msg = amoStatusMessage({ status: "EXPIRED", failure_code: "AMO_LIMIT_NOT_MET" }).toLowerCase();
+    expect(msg).toContain("limit");
   });
 });

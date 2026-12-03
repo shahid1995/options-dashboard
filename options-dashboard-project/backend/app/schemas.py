@@ -99,6 +99,89 @@ class ExitRequestIn(BaseModel):
     exit_price: float | None = Field(default=None, ge=0)
 
 
+# ---- Issue #160: paper After Market Orders (AMO) ---------------------------
+#
+# AMO is a paper-only ORDER TIMING: the order is queued in StrikeNova and
+# simulated at the next verified session. It is never sent to Upstox or any
+# exchange. Order type is separate from order timing, and Stage 1 supports
+# LIMIT only: every leg carries its own limit price.
+
+
+class AmoLegIn(ExecutionLegIn):
+    """One AMO leg: an execution leg plus its per-leg LIMIT price.
+
+    A BUY leg fills only at or below ``limit_price``; a SELL leg fills only
+    at or above it. ``quantity`` is LOTS, exactly like a regular paper leg.
+    """
+
+    limit_price: float = Field(..., gt=0)
+
+
+class AmoOrderIn(ExecutionRequestIn):
+    """Paper AMO request (idempotent via ``client_order_id``).
+
+    ``order_type`` is fixed to LIMIT in Stage 1 and is independent of
+    ``order_timing`` on the UI. ``time_in_force`` is DAY only: the order is
+    valid for its scheduled session and EXPIRES at that session's close.
+    """
+
+    order_type: Literal["LIMIT"] = "LIMIT"
+    time_in_force: Literal["DAY"] = "DAY"
+    legs: list[AmoLegIn] = Field(..., min_length=1)
+
+
+class AmoLegOut(BaseModel):
+    symbol: str
+    expiration_date: str
+    strike_price: float
+    option_type: Literal["call", "put"]
+    action: Literal["buy", "sell"]
+    quantity: int
+    lot_size: int
+    limit_price: float
+
+
+class AmoOrderOut(BaseModel):
+    """A durable paper AMO queue record (never a broker/paper order)."""
+
+    amo_id: str
+    client_order_id: str
+    symbol: str
+    strategy_tag: str
+    status: str
+    order_type: str
+    time_in_force: str
+    segment: str
+    session_date: str
+    scheduled_for: UtcDatetime
+    expires_at: UtcDatetime
+    legs: list[AmoLegOut]
+    attempt_count: int
+    error_count: int
+    execution_id: str | None = None
+    failure_code: str | None = None
+    failure_reason: str | None = None
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
+
+
+class AmoOrdersOut(BaseModel):
+    orders: list[AmoOrderOut]
+    count: int
+
+
+class AmoNextSessionOut(BaseModel):
+    """The next session an AMO would be scheduled into (or fail closed)."""
+
+    session_date: str
+    segment: str
+    opens_at: UtcDatetime
+    closes_at: UtcDatetime
+    timezone: str = "Asia/Kolkata"
+    covered_years: list[int]
+    covers_until: str
+
+
 class OrderOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

@@ -183,6 +183,24 @@ export const exitAllPaperPositions = (payload) =>
 
 export const getPaperPositions = () => api.get("/paper/positions").then((r) => r.data);
 
+// ---- Issue #160: paper After Market Orders (AMO) ----
+// AMO is a PAPER-ONLY order timing. A queued AMO lives in StrikeNova's own
+// durable queue and is simulated at the next verified INDEX_DERIVATIVES
+// session; it is never sent to Upstox or any exchange, and no position, cash
+// or journal row exists until a simulated fill.
+
+export const getAmoNextSession = () =>
+  api.get("/paper/amo-orders/next-session").then((r) => r.data);
+
+export const queueAmoOrder = (payload) =>
+  api.post("/paper/amo-orders", payload).then((r) => r.data);
+
+export const getAmoOrders = (params = {}) =>
+  api.get("/paper/amo-orders", { params }).then((r) => r.data);
+
+export const cancelAmoOrder = (amoId) =>
+  api.post(`/paper/amo-orders/${amoId}/cancel`).then((r) => r.data);
+
 export const getPaperPositionsFiltered = (params = {}) =>
   api.get("/paper/positions", { params }).then((r) => r.data);
 

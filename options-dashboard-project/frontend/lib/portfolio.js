@@ -128,6 +128,84 @@ export function buildExecutionRequest({ symbol, strategy, legs, lotSize, multipl
   };
 }
 
+// ---- Issue #160: paper After Market Orders (AMO) ----
+// A paper AMO is queued in StrikeNova's own durable store and simulated at the
+// next verified session. `limitPrices` maps leg id -> the LIMIT price the user
+// confirmed. Stage 1 is LIMIT-only with DAY validity, so both are fixed here
+// rather than exposed as separate order attributes.
+export function buildAmoRequest({
+  symbol,
+  strategy,
+  legs,
+  lotSize,
+  multiplier,
+  startingCapital,
+  limitPrices,
+}) {
+  return {
+    client_order_id: makeClientOrderId("amo"),
+    symbol,
+    strategy_tag: strategy?.name ?? "Custom",
+    strategy_id: strategy?.id ?? null,
+    starting_capital: startingCapital,
+    order_type: "LIMIT",
+    time_in_force: "DAY",
+    // A blank limit is omitted rather than sent as a number: never invent a
+    // price on the user's behalf, and let the backend reject the request.
+    legs: legs.map((l) => {
+      const leg = {
+        symbol,
+        expiration_date: l.expiry,
+        strike_price: l.strike,
+        option_type: l.type,
+        action: l.action,
+        quantity: l.qty * multiplier,
+        lot_size: lotSize,
+      };
+      const limit = Number(limitPrices?.[l.id]);
+      if (Number.isFinite(limit) && limit > 0) leg.limit_price = Math.round(limit * 100) / 100;
+      return leg;
+    }),
+  };
+}
+
+// Lifecycle labels for a queued paper AMO. QUEUED/PROCESSING are pending —
+// nothing has filled. FILLED is the only state that produced a simulated
+// paper fill; REJECTED/EXPIRED/CANCELLED never mutated positions or cash.
+export const AMO_STATUS_LABELS = {
+  QUEUED: "Queued",
+  PROCESSING: "Processing",
+  FILLED: "Filled",
+  REJECTED: "Rejected",
+  EXPIRED: "Expired",
+  CANCELLED: "Cancelled",
+};
+
+// One-line explanation of what a given AMO state means for the user. Never
+// implies an exchange order or a guaranteed fill.
+export function amoStatusMessage(order) {
+  const status = order?.status;
+  const session = order?.session_date ?? "the scheduled session";
+  switch (status) {
+    case "QUEUED":
+      return `Queued in StrikeNova for ${session}. Not executed: it is simulated only at that session, and only if the limit conditions hold — it may stay unfilled and expires at that session's close.`;
+    case "PROCESSING":
+      return `Being simulated for ${session}. Cancellation is no longer accepted; it will not fill if the limits are not met.`;
+    case "FILLED":
+      return `Filled as a simulated paper trade at ${session}. Positions, cash and journal were updated at the fill.`;
+    case "REJECTED":
+      return "Not filled. No position, cash or journal change was made.";
+    case "EXPIRED":
+      return order?.failure_code === "AMO_LIMIT_NOT_MET"
+        ? `Expired at the close of ${session} because the limit conditions were never met. No position, cash or journal change was made.`
+        : `Expired at the close of ${session} without filling. No position, cash or journal change was made.`;
+    case "CANCELLED":
+      return "Cancelled before processing. It will never fill.";
+    default:
+      return "Paper AMO record.";
+  }
+}
+
 // Build the idempotent position-exit request (quantity in lots).
 export function buildExitRequest(qty) {
   return { client_order_id: makeClientOrderId("exit"), quantity: qty };

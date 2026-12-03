@@ -13,6 +13,10 @@ import {
   getPaperCapital,
   getBrokerProfile,
   submitPaperExecution,
+  getAmoNextSession,
+  queueAmoOrder,
+  getAmoOrders,
+  cancelAmoOrder,
   exitPaperPosition,
   exitPaperStrategy,
   exitAllPaperPositions,
@@ -57,6 +61,9 @@ import { validateLeg, validateStrategy, validateExecution } from "@/lib/strategy
 import { newStrategyId, deriveStrategy, strategySourceLabel } from "@/lib/strategy/strategyIdentity";
 import { historyToCsv, strategyStats, recordEquityPoint, isWithinMarketHours, sanitizeEquityHistory } from "@/lib/paperUtils";
 import {
+  AMO_STATUS_LABELS,
+  amoStatusMessage,
+  buildAmoRequest,
   buildBulkExitRequest,
   buildExecutionRequest,
   buildExitRequest,
@@ -215,6 +222,20 @@ export default function PaperTradingPage() {
   const [marketStatusError, setMarketStatusError] = useState(false);
   const [orderInFlight, setOrderInFlight] = useState(false);
   const orderInFlightRef = useRef(false);
+
+  // ---- Issue #160: paper After Market Orders (AMO) ----
+  // Order TIMING ("regular" | "amo") is a separate axis from order TYPE: Stage 1
+  // AMO is LIMIT-only. A queued AMO is a record in StrikeNova's own durable
+  // queue — never an exchange order and never sent to Upstox. No position,
+  // cash, journal or P&L row exists until the backend simulates a fill.
+  const [orderTiming, setOrderTiming] = useState("regular");
+  const [amoSession, setAmoSession] = useState(null); // next verified session
+  const [amoSessionError, setAmoSessionError] = useState(null);
+  const [amoLimitPrices, setAmoLimitPrices] = useState({}); // leg id -> LIMIT
+  const [amoOrders, setAmoOrders] = useState([]);
+  const [amoError, setAmoError] = useState(null);
+  const [amoNotice, setAmoNotice] = useState(null);
+  const [amoCancelInFlight, setAmoCancelInFlight] = useState(null);
 
   const refreshMarketStatus = useCallback(async () => {
     try {
@@ -453,12 +474,43 @@ export default function PaperTradingPage() {
     }
   }, []);
 
+  // Issue #160: the caller's own queued/scheduled AMO records (ownership is
+  // enforced server-side). Display mirror only — the backend owns the state.
+  const loadAmoOrders = useCallback(async () => {
+    try {
+      const data = await getAmoOrders();
+      setAmoOrders(data.orders ?? []);
+      setAmoError(null);
+    } catch (e) {
+      setAmoError(paperErrorMessage(e));
+    }
+  }, []);
+
+  // The session an AMO placed now would be scheduled into. Fails closed when
+  // the target date is outside the verified NSE calendar coverage.
+  const loadAmoNextSession = useCallback(async () => {
+    try {
+      const info = await getAmoNextSession();
+      setAmoSession(info);
+      setAmoSessionError(null);
+    } catch (e) {
+      setAmoSession(null);
+      setAmoSessionError(paperErrorMessage(e));
+    }
+  }, []);
+
   useEffect(() => {
     if (!loggedIn) return;
     loadPortfolio();
     loadJournal();
     loadBrokerProfile();
-  }, [loggedIn, loadPortfolio, loadJournal, loadBrokerProfile]);
+    loadAmoOrders();
+  }, [loggedIn, loadPortfolio, loadJournal, loadBrokerProfile, loadAmoOrders]);
+
+  useEffect(() => {
+    if (!loggedIn || orderTiming !== "amo") return;
+    loadAmoNextSession();
+  }, [loggedIn, orderTiming, loadAmoNextSession]);
 
   // Closed-trade history for the CSV export + per-strategy stats is derived
   // from the backend journal (trades the server actually closed).
@@ -791,6 +843,101 @@ export default function PaperTradingPage() {
     } finally {
       orderInFlightRef.current = false;
       setOrderInFlight(false);
+    }
+  };
+
+  // ---- Issue #160: paper AMO queue / cancel ----
+  // Switching to AMO freezes a LIMIT price per leg, prefilled from the leg's
+  // current chain price so the user edits rather than retypes. Stage 1 AMO is
+  // LIMIT-only, so there is no MARKET path here.
+  const selectTiming = (timing) => {
+    setOrderTiming(timing);
+    setAmoNotice(null);
+    if (timing === "amo") {
+      setAmoLimitPrices((prev) => {
+        const next = { ...prev };
+        legs.forEach((l) => {
+          if (!(Number(next[l.id]) > 0)) next[l.id] = l.price == null ? "" : String(l.price);
+        });
+        return next;
+      });
+    }
+  };
+
+  // Queue a paper AMO. NOTHING executes here: the backend records the queued
+  // order for the next verified session and returns the QUEUED row. Fills,
+  // risk revalidation and limit checks all happen later, at that session.
+  const queueAmo = async () => {
+    if (legs.length === 0 || orderInFlightRef.current) return;
+    const missingLimit = legs.find((l) => !(Number(amoLimitPrices[l.id]) > 0));
+    if (missingLimit) {
+      alert("Every leg needs a LIMIT price greater than 0 before an AMO can be queued.");
+      return;
+    }
+    orderInFlightRef.current = true;
+    setOrderInFlight(true);
+    try {
+      const order = buildAmoRequest({
+        symbol,
+        strategy,
+        legs,
+        lotSize,
+        multiplier,
+        startingCapital: paperStartingCapital,
+        limitPrices: amoLimitPrices,
+      });
+      let row;
+      try {
+        row = await queueAmoOrder(order);
+      } catch (e) {
+        if (isAuthError(e)) {
+          setSessionExpired(true);
+          return;
+        }
+        alert(paperErrorMessage(e));
+        return;
+      }
+      setAmoNotice(
+        `AMO queued in StrikeNova for ${row.session_date}. This is not an exchange order and is never sent to Upstox. It is simulated only at that session, only if the limit conditions hold, may stay unfilled, and expires at that session's close.`
+      );
+      setLegs([]);
+      setStrategyName(null);
+      setStrategyId(newStrategyId());
+      setStrategyCreatedAt(new Date().toISOString());
+      setStrategySource("custom");
+      setReviewOpen(false);
+      setShift(0);
+      setWidth(0);
+      setHedge(0);
+      setShowAddLeg(false);
+      setAmoLimitPrices({});
+      setBuilderTab("amo");
+      await loadAmoOrders();
+    } finally {
+      orderInFlightRef.current = false;
+      setOrderInFlight(false);
+    }
+  };
+
+  // Cancel is only offered for QUEUED. The backend is authoritative: a
+  // cancelled AMO can never fill, and PROCESSING rows reject cancellation.
+  const cancelAmo = async (amoId) => {
+    if (amoCancelInFlight) return;
+    if (typeof window !== "undefined" && !window.confirm("Cancel this queued paper AMO? A cancelled AMO never fills.")) return;
+    setAmoCancelInFlight(amoId);
+    try {
+      const row = await cancelAmoOrder(amoId);
+      setAmoNotice(`AMO for ${row.session_date} cancelled. It will never fill.`);
+      await loadAmoOrders();
+    } catch (e) {
+      if (isAuthError(e)) {
+        setSessionExpired(true);
+        return;
+      }
+      alert(paperErrorMessage(e));
+      await loadAmoOrders();
+    } finally {
+      setAmoCancelInFlight(null);
     }
   };
 
@@ -1451,6 +1598,16 @@ export default function PaperTradingPage() {
   // Loading / unknown is treated conservatively as closed for button visuals;
   // the execution gate re-validates live and is the real source of truth.
   const marketNotOpen = marketStatus ? marketStatus.status !== "open" : true;
+  // Issue #160: an AMO is explicitly for when the market is closed, so the
+  // market-hours gate must NOT block it. It is blocked instead when the next
+  // verified session cannot be resolved (calendar coverage fails closed).
+  const amoBlocked = orderTiming === "amo" && (!!amoSessionError || !amoSession);
+  const amoBlockedReason =
+    orderTiming === "amo"
+      ? amoSessionError || "Checking the next verified session…"
+      : null;
+  const orderGateClosed = orderTiming === "amo" ? amoBlocked : marketNotOpen;
+  const orderGateReason = orderTiming === "amo" ? amoBlockedReason : MARKET_CLOSED_MSG;
   // Price provenance: quotes are only ever labeled "live" while the market
   // is verified open; otherwise the UI shows last-available (closing) prices.
   const priceLive = marketStatus?.status === "open";
@@ -1897,6 +2054,54 @@ export default function PaperTradingPage() {
                 <StepperRow label="Hedge" value={hedge} onDec={() => applyHedge(-1)} onInc={() => applyHedge(1)} title="Add / remove a protective long OTM leg" />
               </div>
 
+              {/* Issue #160: order TIMING — Regular (execute now) vs AMO (queue
+                  for the next verified session). Timing is a separate axis from
+                  order type: Stage 1 AMO is LIMIT-only with DAY validity. */}
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 12 }}>
+                <span style={{ fontSize: 9.5, letterSpacing: 1, color: C.faint }}>ORDER TIMING</span>
+                {[
+                  ["regular", "Regular"],
+                  ["amo", "AMO · next session"],
+                ].map(([key, label]) => (
+                  <button
+                    key={key}
+                    onClick={() => selectTiming(key)}
+                    title={
+                      key === "amo"
+                        ? "Queue a LIMIT paper AMO for the next verified session — never sent to the exchange"
+                        : "Execute now while the market is open"
+                    }
+                    style={{
+                      padding: "4px 12px",
+                      borderRadius: 16,
+                      fontSize: 11,
+                      fontWeight: 700,
+                      border: `1px solid ${orderTiming === key ? C.gold : C.border}`,
+                      background: orderTiming === key ? "rgba(201,161,90,0.12)" : "transparent",
+                      color: orderTiming === key ? C.gold : C.muted,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+                {orderTiming === "amo" && (
+                  <span style={{ fontSize: 10, color: C.faint }}>LIMIT only · DAY validity</span>
+                )}
+              </div>
+
+              {orderTiming === "amo" && (
+                <div style={{ marginTop: 8, fontSize: 10.5, lineHeight: 1.55, color: C.muted, background: "rgba(201,161,90,0.06)", border: "1px solid rgba(201,161,90,0.3)", borderRadius: 8, padding: "8px 10px" }}>
+                  A StrikeNova paper AMO is <b>not an exchange order</b> and is <b>never sent to Upstox</b>. It is queued in StrikeNova and simulated at the next verified session only if the limit conditions hold — it may stay unfilled, and it expires at that session&apos;s close. Prices can gap away from your limit overnight.
+                </div>
+              )}
+
+              {amoNotice && (
+                <div style={{ marginTop: 8, fontSize: 10.5, lineHeight: 1.55, color: C.gold, border: "1px solid rgba(201,161,90,0.45)", borderRadius: 8, padding: "8px 10px" }}>
+                  {amoNotice}
+                </div>
+              )}
+
               {/* Action row */}
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1.35fr", gap: 8, marginTop: 12 }}>
                 <button
@@ -1941,15 +2146,19 @@ export default function PaperTradingPage() {
                 </button>
                 <button
                   onClick={openReview}
-                  disabled={orderInFlight || reviewOpen}
+                  disabled={orderInFlight || reviewOpen || orderGateClosed}
                   title={
                     orderInFlight
-                      ? "Processing order…"
+                      ? orderTiming === "amo"
+                        ? "Queuing the paper AMO…"
+                        : "Processing order…"
                       : reviewOpen
                         ? "Review is open — confirm or cancel in the review panel below"
-                        : marketNotOpen
-                          ? MARKET_CLOSED_MSG
-                          : "Review the strategy before executing all legs as a paper trade"
+                        : orderGateClosed
+                          ? orderGateReason
+                          : orderTiming === "amo"
+                            ? "Review the LIMIT prices before queuing this paper AMO for the next verified session"
+                            : "Review the strategy before executing all legs as a paper trade"
                   }
                   style={{
                     fontSize: 11.5,
@@ -1959,11 +2168,19 @@ export default function PaperTradingPage() {
                     border: "none",
                     borderRadius: 8,
                     padding: "8px 6px",
-                    cursor: orderInFlight || reviewOpen ? "default" : marketNotOpen ? "not-allowed" : "pointer",
-                    opacity: orderInFlight || reviewOpen || marketNotOpen ? 0.5 : 1,
+                    cursor: orderInFlight || reviewOpen ? "default" : orderGateClosed ? "not-allowed" : "pointer",
+                    opacity: orderInFlight || reviewOpen || orderGateClosed ? 0.5 : 1,
                   }}
                 >
-                  {orderInFlight ? "Placing…" : reviewOpen ? "In Review" : "Review & Trade"}
+                  {orderInFlight
+                    ? orderTiming === "amo"
+                      ? "Queuing…"
+                      : "Placing…"
+                    : reviewOpen
+                      ? "In Review"
+                      : orderTiming === "amo"
+                        ? "Review & Schedule"
+                        : "Review & Trade"}
                 </button>
               </div>
 
@@ -1978,7 +2195,14 @@ export default function PaperTradingPage() {
                   marketStatus={marketStatus}
                   orderInFlight={orderInFlight}
                   onCancel={cancelReview}
-                  onExecute={confirmExecute}
+                  onExecute={orderTiming === "amo" ? queueAmo : confirmExecute}
+                  timing={orderTiming}
+                  amoSession={amoSession}
+                  amoSessionError={amoSessionError}
+                  amoLimitPrices={amoLimitPrices}
+                  onAmoLimitChange={(legId, value) =>
+                    setAmoLimitPrices((prev) => ({ ...prev, [legId]: value }))
+                  }
                 />
               )}
 
@@ -1995,6 +2219,7 @@ export default function PaperTradingPage() {
                   ["positions", "Positions"],
                   ["saved", "My Strategies"],,
                   ["drafts", "Draft Portfolios"],
+                  ["amo", "Scheduled AMO"],
                 ].map(([key, label]) => (
                   <button key={key} onClick={() => setBuilderTab(key)} style={tabBtn(builderTab === key)}>
                     {label}
@@ -2248,6 +2473,44 @@ export default function PaperTradingPage() {
                     ))}
                   </div>
                 ))}
+
+              {/* Issue #160: Scheduled / AMO view. A queued paper AMO is a
+                  StrikeNova record, never an exchange order; only QUEUED rows
+                  may be cancelled, and a cancelled AMO never fills. */}
+              {builderTab === "amo" && (
+                <div>
+                  <div style={{ display: "flex", alignItems: "flex-start", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
+                    <div style={{ fontSize: 10.5, color: C.muted, lineHeight: 1.55, flex: 1, minWidth: 200 }}>
+                      Paper AMOs queued in StrikeNova for the next verified session. They are never sent to Upstox or any exchange. No position, cash or journal change exists until a simulated fill; unfilled AMOs expire at that session&apos;s close.
+                    </div>
+                    <button
+                      onClick={loadAmoOrders}
+                      style={{ fontSize: 10.5, color: C.text, background: "none", border: `1px solid ${C.border}`, borderRadius: 5, padding: "3px 9px", cursor: "pointer", flexShrink: 0 }}
+                    >
+                      Refresh
+                    </button>
+                  </div>
+                  {amoError && (
+                    <div style={{ fontSize: 11, color: C.red, marginBottom: 8, lineHeight: 1.5 }}>{amoError}</div>
+                  )}
+                  {!amoError && amoOrders.length === 0 && (
+                    <div style={{ fontSize: 11.5, color: C.faint, padding: "8px 0", lineHeight: 1.5 }}>
+                      No scheduled AMOs. Choose <b>AMO · next session</b> timing in the ticket above to queue one.
+                    </div>
+                  )}
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {amoOrders.map((o) => (
+                      <AmoOrderCard
+                        key={o.amo_id}
+                        order={o}
+                        cancelling={amoCancelInFlight === o.amo_id}
+                        cancelDisabled={Boolean(amoCancelInFlight)}
+                        onCancel={() => cancelAmo(o.amo_id)}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </aside>
 
@@ -2969,10 +3232,45 @@ export default function PaperTradingPage() {
 
 /* ---------- Review-before-execution panel (Phase 1) ---------- */
 
-function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssues, marketStatus, orderInFlight, onCancel, onExecute }) {
+function ReviewPanel({
+  strategy,
+  calc,
+  lotSize,
+  multiplier,
+  structural,
+  execIssues,
+  marketStatus,
+  orderInFlight,
+  onCancel,
+  onExecute,
+  // Issue #160: AMO timing. The panel is reused so the user reviews the same
+  // strategy, quantities and capital figures before queuing — but an AMO is
+  // LIMIT-only, is scheduled instead of executed, and can be queued while the
+  // market is closed (that is the whole point).
+  timing = "regular",
+  amoSession = null,
+  amoSessionError = null,
+  amoLimitPrices = {},
+  onAmoLimitChange = () => {},
+}) {
+  const isAmo = timing === "amo";
   const marketOpen = marketStatus?.status === "open";
   const marketClosed = marketStatus?.status === "closed";
-  const canExecute = structural.valid && !orderInFlight;
+  // An AMO is gated on calendar/session resolution, never on market hours.
+  const sessionReady = Boolean(amoSession) && !amoSessionError;
+  const gateOpen = isAmo ? sessionReady : marketOpen;
+  const limitsPresent = strategy.legs.every((l) => Number(amoLimitPrices[l.id]) > 0);
+  const canExecute = structural.valid && !orderInFlight && (!isAmo || limitsPresent);
+  const fmtIst = (iso) =>
+    iso
+      ? new Date(iso).toLocaleString("en-IN", {
+          timeZone: "Asia/Kolkata",
+          day: "2-digit",
+          month: "short",
+          hour: "2-digit",
+          minute: "2-digit",
+        })
+      : "—";
   // Phase 6.2: analytical capital recomputes on every strategy change (strike,
   // action, quantity, option type, expiry, leg add/remove) — a pure client
   // recompute, no market-data polling and no broker call per edit (§17).
@@ -3024,7 +3322,9 @@ function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssu
   return (
     <div style={{ marginTop: 12, border: `1px solid ${C.gold}`, borderRadius: 10, background: "rgba(201,161,90,0.06)", padding: 12 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
-        <div style={{ fontSize: fluid(12, 13.5), fontWeight: 800, letterSpacing: 0.8, color: C.gold }}>REVIEW PAPER TRADE</div>
+        <div style={{ fontSize: fluid(12, 13.5), fontWeight: 800, letterSpacing: 0.8, color: C.gold }}>
+          {isAmo ? "REVIEW & SCHEDULE PAPER AMO" : "REVIEW PAPER TRADE"}
+        </div>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           <span style={badge(strategySourceLabel(strategy.source), C.gold, "rgba(201,161,90,0.1)", "rgba(201,161,90,0.35)")}>
             {strategySourceLabel(strategy.source)}
@@ -3050,6 +3350,40 @@ function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssu
           </div>
         ))}
       </div>
+
+      {isAmo && (
+        <div style={{ marginBottom: 10, border: `1px solid rgba(201,161,90,0.35)`, borderRadius: 8, padding: "8px 10px", background: "rgba(201,161,90,0.05)" }}>
+          <div style={{ fontSize: 9.5, letterSpacing: 1, color: C.faint, marginBottom: 5 }}>LIMIT PRICE PER LEG · AMO IS LIMIT-ONLY · DAY</div>
+          {strategy.legs.map((l) => (
+            <div key={l.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 11.5, marginBottom: 4 }}>
+              <span>
+                <span style={{ fontWeight: 700, color: l.action === "buy" ? C.green : C.red }}>{l.action.toUpperCase()}</span>{" "}
+                {fmtIN(l.strike)} {l.type === "call" ? "CE" : "PE"} ×{l.qty * multiplier}
+                <span style={{ color: C.faint }}> · chain ₹{fmtIN(l.price, 2)}</span>
+              </span>
+              <label style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                <span style={{ color: C.faint }}>Limit ₹</span>
+                <input
+                  type="number"
+                  min={0.05}
+                  step="0.05"
+                  value={amoLimitPrices[l.id] ?? ""}
+                  onChange={(e) => onAmoLimitChange(l.id, e.target.value)}
+                  style={{ width: 88, background: C.surface2, color: C.text, border: `1px solid ${C.border}`, borderRadius: 4, padding: "2px 4px", fontSize: 11 }}
+                />
+              </label>
+            </div>
+          ))}
+          <div style={{ fontSize: 9, color: C.muted, lineHeight: 1.5, marginTop: 2 }}>
+            BUY fills only at or below its limit; SELL only at or above. A leg that does not qualify leaves the whole multi-leg AMO unfilled (all-or-none).
+          </div>
+          <div style={{ fontSize: 9.5, color: sessionReady ? C.gold : C.red, marginTop: 4, lineHeight: 1.5 }}>
+            {sessionReady
+              ? `Next verified session: ${amoSession.session_date} · ${amoSession.segment} · opens ${fmtIst(amoSession.opens_at)} IST · closes ${fmtIst(amoSession.closes_at)} IST`
+              : amoSessionError || "Resolving the next verified session…"}
+          </div>
+        </div>
+      )}
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "6px 12px", marginBottom: 10 }}>
         <ReviewMetric
@@ -3131,6 +3465,11 @@ function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssu
       </div>
 
       <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8, flexWrap: "wrap" }}>
+        {isAmo && (
+          <span style={badge("AMO · NOT AN EXCHANGE ORDER", C.gold, "rgba(201,161,90,0.12)", "rgba(201,161,90,0.4)")}>
+            Queued in StrikeNova · never sent to Upstox
+          </span>
+        )}
         <span
           style={
             marketOpen
@@ -3142,7 +3481,11 @@ function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssu
         >
           {marketStatus ? (sessionStateLabel(marketStatus.session_state) ?? MARKET_STATUS_LABELS[marketStatus.status]) : "⏳ Checking market…"}
         </span>
-        <span style={{ fontSize: 10.5, color: C.faint }}>final market check happens at execution time</span>
+        <span style={{ fontSize: 10.5, color: C.faint }}>
+          {isAmo
+            ? "market hours do not block an AMO — prices are re-read fresh at the scheduled session and the limits are checked then"
+            : "final market check happens at execution time"}
+        </span>
       </div>
 
       {!structural.valid && (
@@ -3164,6 +3507,18 @@ function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssu
         </div>
       )}
 
+      {isAmo && (
+        <div style={{ marginBottom: 10, fontSize: 10.5, lineHeight: 1.6, color: C.muted, border: `1px solid rgba(201,161,90,0.45)`, borderRadius: 8, padding: "8px 10px", background: "rgba(201,161,90,0.05)" }}>
+          <b style={{ color: C.gold }}>Queued in StrikeNova — not an exchange order.</b> This AMO is <b>never sent to Upstox</b> or any exchange, and it does not reserve a fill. It is simulated at the next verified session (if that session's fresh market data satisfies every limit); otherwise it stays queued and <b>expires at that session&apos;s close</b>. Prices can gap away from your limits overnight, so it may never fill. No position, cash, journal entry or P&amp;L exists unless it fills. You can cancel it while it is still queued.
+        </div>
+      )}
+
+      {isAmo && !limitsPresent && (
+        <div style={{ marginBottom: 8, fontSize: 11, color: C.red, lineHeight: 1.5 }}>
+          Enter a LIMIT price greater than 0 for every leg.
+        </div>
+      )}
+
       <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
         <button
           onClick={onCancel}
@@ -3174,21 +3529,113 @@ function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssu
         </button>
         <button
           onClick={onExecute}
-          disabled={!canExecute}
+          disabled={!canExecute || !gateOpen}
           title={
             !structural.valid
               ? "Fix the strategy issues above before executing"
-              : orderInFlight
-                ? "Processing order…"
-                : marketOpen
-                  ? "Execute as a paper trade (market re-checked at execution time)"
-                  : "Execution is blocked while the market is closed / unverified — the final check happens at execution time"
+              : isAmo && !limitsPresent
+                ? "Enter a LIMIT price for every leg"
+                : orderInFlight
+                  ? isAmo
+                    ? "Queuing the paper AMO…"
+                    : "Processing order…"
+                  : isAmo
+                    ? sessionReady
+                      ? "Queue this paper AMO for the next verified session (never sent to the exchange)"
+                      : amoSessionError || "The next verified session is still being resolved"
+                    : marketOpen
+                      ? "Execute as a paper trade (market re-checked at execution time)"
+                      : "Execution is blocked while the market is closed / unverified — the final check happens at execution time"
           }
-          style={{ fontSize: 11.5, fontWeight: 800, color: "#0B0E14", background: C.gold, border: "none", borderRadius: 8, padding: "8px 16px", cursor: canExecute ? "pointer" : "default", opacity: canExecute && marketOpen ? 1 : 0.6 }}
+          style={{ fontSize: 11.5, fontWeight: 800, color: "#0B0E14", background: C.gold, border: "none", borderRadius: 8, padding: "8px 16px", cursor: canExecute && gateOpen ? "pointer" : "default", opacity: canExecute && gateOpen ? 1 : 0.6 }}
         >
-          {orderInFlight ? "Placing…" : "Execute Paper Trade"}
+          {orderInFlight ? (isAmo ? "Queuing…" : "Placing…") : isAmo ? "Queue Paper AMO" : "Execute Paper Trade"}
         </button>
       </div>
+    </div>
+  );
+}
+
+/* ---------- Issue #160: one queued/settled paper AMO record ---------- */
+
+function AmoOrderCard({ order, cancelling, cancelDisabled, onCancel }) {
+  const statusColor =
+    order.status === "FILLED"
+      ? C.green
+      : order.status === "REJECTED"
+        ? C.red
+        : order.status === "EXPIRED" || order.status === "CANCELLED"
+          ? C.faint
+          : C.gold;
+  const fmtIst = (iso) =>
+    iso
+      ? new Date(iso).toLocaleString("en-IN", {
+          timeZone: "Asia/Kolkata",
+          day: "2-digit",
+          month: "short",
+          hour: "2-digit",
+          minute: "2-digit",
+        })
+      : "—";
+  return (
+    <div style={{ background: C.surface2, border: `1px solid ${C.border}`, borderRadius: 8, padding: "8px 10px" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 11.5, fontWeight: 700 }}>
+            {order.strategy_tag} · {order.symbol}
+          </div>
+          <div style={{ fontSize: 10, color: C.faint }}>
+            {order.legs.length} leg{order.legs.length === 1 ? "" : "s"} · {order.order_type} · {order.time_in_force} · session {order.session_date}
+          </div>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <span
+            style={{
+              fontSize: 9.5,
+              fontWeight: 700,
+              letterSpacing: 0.6,
+              color: statusColor,
+              border: `1px solid ${statusColor}`,
+              borderRadius: 999,
+              padding: "1px 8px",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {(AMO_STATUS_LABELS[order.status] ?? order.status).toUpperCase()}
+          </span>
+          {order.status === "QUEUED" && (
+            <button
+              onClick={onCancel}
+              disabled={cancelDisabled}
+              title="Cancel this queued paper AMO — a cancelled AMO never fills"
+              style={{ fontSize: 10.5, color: C.red, background: "none", border: `1px solid ${C.border}`, borderRadius: 5, padding: "2px 8px", cursor: cancelDisabled ? "default" : "pointer", opacity: cancelDisabled ? 0.5 : 1 }}
+            >
+              {cancelling ? "Cancelling…" : "Cancel"}
+            </button>
+          )}
+        </div>
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "2px 10px", marginTop: 4, fontSize: 10.5, color: C.muted, fontVariantNumeric: "tabular-nums" }}>
+        {order.legs.map((l, i) => (
+          <span key={i}>
+            <span style={{ fontWeight: 700, color: l.action === "buy" ? C.green : C.red }}>{l.action.toUpperCase()}</span>{" "}
+            {fmtIN(l.strike_price)} {l.option_type === "call" ? "CE" : "PE"} ×{l.quantity} @ limit ₹{fmtIN(l.limit_price, 2)}
+          </span>
+        ))}
+      </div>
+      <div style={{ fontSize: 10, color: C.faint, marginTop: 3, lineHeight: 1.5 }}>
+        Queued {fmtIst(order.scheduled_for)} IST · expires {fmtIst(order.expires_at)} IST
+        {order.attempt_count > 0 ? ` · ${order.attempt_count} attempt${order.attempt_count === 1 ? "" : "s"}` : ""}
+      </div>
+      <div style={{ fontSize: 10.5, color: order.status === "FILLED" ? C.green : C.muted, marginTop: 3, lineHeight: 1.5 }}>
+        {amoStatusMessage(order)}
+      </div>
+      {order.failure_code && (
+        <div style={{ fontSize: 10, color: C.red, marginTop: 2 }}>
+          {order.failure_code}
+          {order.failure_reason ? ` — ${order.failure_reason}` : ""}
+        </div>
+      )}
     </div>
   );
 }
