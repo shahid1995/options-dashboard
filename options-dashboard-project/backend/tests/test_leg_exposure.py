@@ -619,3 +619,27 @@ def test_exposures_tie_to_execution_grouping(client, logged_in, db_session):
     }
     executions = db_session.query(StrategyExecution).all()
     assert len(executions) == 1
+
+
+def test_backfill_leaves_the_transaction_boundary_to_the_caller(db_session):
+    """Rows are flushed and visible, the transaction stays open, rollback wins.
+
+    ``backfill_exposures`` deliberately does not commit (ADR §7.3): the
+    PostgreSQL startup path puts each user in one lease-protected transaction,
+    whose first statement is lease entry and whose last statement before COMMIT
+    refreshes the lease, so a commit inside the helper would end that boundary
+    early. The rollback leg is the load-bearing assertion: it can only discard
+    the created row if the helper never committed it.
+    """
+    _seed_legacy_position(db_session, "u1", 24350, 3, "legacy-a")
+
+    created = backfill_exposures(db_session, "u1")
+
+    assert created == 1
+    # Flushed: this session sees the row before any commit.
+    assert db_session.query(StrategyLegExposure).count() == 1
+    # Still inside a transaction; a flush is not a commit.
+    assert db_session.in_transaction() is True
+    # The caller owns the boundary.
+    db_session.rollback()
+    assert db_session.query(StrategyLegExposure).count() == 0
