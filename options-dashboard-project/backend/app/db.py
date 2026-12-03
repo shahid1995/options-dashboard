@@ -2338,11 +2338,38 @@ def apply_migrator_backfill_grants(conn) -> int:
             f"(current_user={current!r}, expected {owner_role!r})",
         )
     migrator = _quote_role(migrator_role)
+    # The exposure id sequence is resolved from the catalog instead of being
+    # assumed to carry its conventional serial name: a renamed sequence is
+    # still the object the §8.3 contract names, and a table whose ``id`` has no
+    # sequence is a schema that does not meet the contract, so it fails loudly
+    # here rather than silently granting USAGE on a relation that does not
+    # exist. ``pg_get_serial_sequence`` parses its first argument as a textual
+    # name, so it receives the canonical ``public.<table>`` form; the names it
+    # resolves are read back from ``pg_class``/``pg_namespace`` and quoted as
+    # identifiers below, so no catalog string is spliced in as SQL text.
+    sequence_rel = conn.execute(
+        text(
+            "SELECT n.nspname, c.relname "
+            "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE c.oid = to_regclass("
+            "  pg_get_serial_sequence('public.strategy_leg_exposures', 'id'))"
+        )
+    ).first()
+    if sequence_rel is None:
+        from app._migration_lease import LeaseError, SQLSTATE_CONFIG
+
+        raise LeaseError(
+            SQLSTATE_CONFIG,
+            "public.strategy_leg_exposures has no id sequence; the ADR §8.3 "
+            "Topology B grant cannot target a schema that does not match the "
+            "contract",
+        )
+    sequence = f"{_quote_role(sequence_rel[0])}.{_quote_role(sequence_rel[1])}"
     statements = (
         f"GRANT SELECT ON TABLE public.\"positions\" TO {migrator}",
         f"GRANT SELECT ON TABLE public.\"paper_orders\" TO {migrator}",
         f"GRANT SELECT, INSERT ON TABLE public.\"strategy_leg_exposures\" TO {migrator}",
-        f"GRANT USAGE ON SEQUENCE public.\"strategy_leg_exposures_id_seq\" TO {migrator}",
+        f"GRANT USAGE ON SEQUENCE {sequence} TO {migrator}",
     )
     for statement in statements:
         conn.exec_driver_sql(statement)

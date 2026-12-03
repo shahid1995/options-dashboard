@@ -559,3 +559,146 @@ def test_status_prints_only_the_documented_public_surface(monkeypatch, capsys):
     assert set(report["lease_row"]) == set(columns)
     assert "token" not in printed
     assert "hash" not in printed
+
+
+class _ExplodingEngine:
+    """An engine whose ``connect()`` raises the supplied error."""
+
+    def __init__(self, error: BaseException) -> None:
+        self._error = error
+
+    def connect(self):
+        raise self._error
+
+    def dispose(self) -> None:
+        return None
+
+
+def _credential_bearing_error(secret: str):
+    return _operational_error(
+        "relation migration_internal.migration_lease does not exist; the "
+        f"server was postgresql://postgres:{secret}@127.0.0.1:1/postgres",
+        "42P01",
+    )
+
+
+def test_cli_sanitizes_a_raw_sqlalchemy_error_from_the_status_query(
+    monkeypatch, capsys
+):
+    """``status``'s unguarded lease-row SELECT must not escape as a traceback.
+
+    ``read_protocol_info`` tolerates a missing function/table, but the raw
+    ``SELECT ... FROM migration_internal.migration_lease`` below it does not: a
+    dropped table raised a raw ``DBAPIError`` that ``main()`` did not catch, so
+    an unhandled traceback could quote the DSN. The command boundary now
+    reports the type and SQLSTATE only.
+    """
+    from types import SimpleNamespace
+
+    from app import _migration_lease, migrate
+
+    secret = "s3cret-lease-row-pw"
+    monkeypatch.setattr(
+        migrate,
+        "_bootstrap_engine",
+        lambda: _ExplodingEngine(_credential_bearing_error(secret)),
+    )
+    monkeypatch.setattr(
+        _migration_lease,
+        "read_protocol_info",
+        lambda engine: SimpleNamespace(
+            installed_version=1,
+            min_supported_version=1,
+            max_supported_version=1,
+            barrier_state="open",
+            bootstrap_state="ready",
+        ),
+    )
+
+    assert migrate.main(["status"]) == 1
+
+    captured = capsys.readouterr()
+    printed = captured.out + captured.err
+    assert secret not in printed
+    assert "postgresql://" not in printed
+    assert "status failed: OperationalError" in printed
+    assert "SQLSTATE 42P01" in printed
+
+
+def test_cli_sanitizes_a_raw_sqlalchemy_error_from_the_upgrade_path(
+    monkeypatch, capsys
+):
+    """``upgrade`` runs Alembic, so its driver errors need the boundary too."""
+    from app import db as db_module
+    from app import migrate
+
+    secret = "s3cret-upgrade-pw"
+
+    def failing_upgrade(**_kwargs):
+        raise _credential_bearing_error(secret)
+
+    monkeypatch.setattr(db_module, "_run_alembic_migrations", failing_upgrade)
+
+    assert migrate.main(["upgrade", "head"]) == 1
+
+    captured = capsys.readouterr()
+    printed = captured.out + captured.err
+    assert secret not in printed
+    assert "postgresql://" not in printed
+    assert "upgrade failed: OperationalError" in printed
+    assert "SQLSTATE 42P01" in printed
+
+
+class _SequenceLookupConnection:
+    """A connection double for the catalog-resolved Topology B grant."""
+
+    def __init__(self, sequence_row) -> None:
+        self._row = sequence_row
+        self.statements: list[str] = []
+
+    def exec_driver_sql(self, statement: str):
+        from types import SimpleNamespace
+
+        if statement == "SELECT current_user":
+            return SimpleNamespace(scalar=lambda: "sn145_owner")
+        self.statements.append(statement)
+        return SimpleNamespace(scalar=lambda: None)
+
+    def execute(self, statement, params=None):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(first=lambda: self._row)
+
+
+def test_topology_b_grant_targets_the_catalog_sequence(monkeypatch):
+    """The real Topology B grant must not assume the conventional name."""
+    from app import db as db_module
+
+    monkeypatch.setattr(db_module.settings, "STRIKENOVA_OWNER_ROLE", "sn145_owner")
+    monkeypatch.setattr(db_module.settings, "STRIKENOVA_MIGRATOR_ROLE", "sn145_migrator")
+    conn = _SequenceLookupConnection(("public", "renamed_exposure_seq"))
+
+    assert db_module.apply_migrator_backfill_grants(conn) == 4
+
+    assert conn.statements[-1] == (
+        'GRANT USAGE ON SEQUENCE "public"."renamed_exposure_seq" '
+        'TO "sn145_migrator"'
+    )
+    assert not any("strategy_leg_exposures_id_seq" in s for s in conn.statements)
+
+
+def test_topology_b_grant_fails_loudly_without_a_sequence(monkeypatch):
+    """A table without an ``id`` sequence is a contract failure, not a skip."""
+    from app import db as db_module
+    from app._migration_lease import LeaseError
+
+    monkeypatch.setattr(db_module.settings, "STRIKENOVA_OWNER_ROLE", "sn145_owner")
+    monkeypatch.setattr(db_module.settings, "STRIKENOVA_MIGRATOR_ROLE", "sn145_migrator")
+    conn = _SequenceLookupConnection(None)
+
+    with pytest.raises(LeaseError) as exc:
+        db_module.apply_migrator_backfill_grants(conn)
+
+    assert exc.value.sqlstate == "45004"
+    assert "no id sequence" in str(exc.value)
+    assert not [statement for statement in conn.statements if "SEQUENCE" in statement]

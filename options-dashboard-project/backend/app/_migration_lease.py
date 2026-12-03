@@ -1629,52 +1629,60 @@ def verify_application_privileges(
 
     for table in _APP_TABLES:
         matrix = _privilege_matrix(conn, migrator_role, table)
-        if not matrix:
-            continue
-        expected = _APP_MIGRATOR_MATRIX[table]
-        for privilege, effective in matrix.items():
-            wanted = privilege in expected
-            if effective is not wanted:
-                problems.append(
-                    f"migrator {privilege} on {_APP_SCHEMA}.{table} is {effective}, "
-                    f"expected {wanted} (ADR §8.3)"
-                )
-        if runtime_role:
-            runtime_matrix = _privilege_matrix(conn, runtime_role, table)
-            for privilege in _APP_RUNTIME_MATRIX:
-                if not runtime_matrix.get(privilege):
+        # An empty matrix means the table does not exist, and there is nothing
+        # to inspect for it: ``_application_ownership`` above has already
+        # appended "<table> is missing", so the verification still fails closed
+        # and the migration aborts. The runtime and column checks sit inside
+        # ``if matrix`` rather than being skipped by an early ``continue`` so a
+        # later reader cannot take their absence as "the runtime matrix was
+        # verified for every table".
+        if matrix:
+            expected = _APP_MIGRATOR_MATRIX[table]
+            for privilege, effective in matrix.items():
+                wanted = privilege in expected
+                if effective is not wanted:
                     problems.append(
-                        f"runtime role has no {privilege} on {_APP_SCHEMA}.{table}"
+                        f"migrator {privilege} on {_APP_SCHEMA}.{table} is "
+                        f"{effective}, expected {wanted} (ADR §8.3)"
                     )
-            for forbidden in ("TRUNCATE", "REFERENCES", "TRIGGER"):
-                if runtime_matrix.get(forbidden):
-                    problems.append(
-                        f"runtime role has {forbidden} on {_APP_SCHEMA}.{table}"
-                    )
-        # Column-level grants are a separate ACL from the table ACL: a
-        # ``GRANT UPDATE (col)`` leaves ``has_table_privilege`` false while it
-        # still authorises the write. Both ownership topologies are held to
-        # the same per-table forbidden set.
-        problems.extend(
-            _column_privilege_problems(
-                conn,
-                migrator_role,
-                table,
-                forbidden=frozenset(_APP_TABLE_PRIVILEGES)
-                - _APP_MIGRATOR_MATRIX[table],
-                label="migrator",
-            )
-        )
-        if runtime_role:
+            if runtime_role:
+                runtime_matrix = _privilege_matrix(conn, runtime_role, table)
+                for privilege in _APP_RUNTIME_MATRIX:
+                    if not runtime_matrix.get(privilege):
+                        problems.append(
+                            f"runtime role has no {privilege} on "
+                            f"{_APP_SCHEMA}.{table}"
+                        )
+                for forbidden in ("TRUNCATE", "REFERENCES", "TRIGGER"):
+                    if runtime_matrix.get(forbidden):
+                        problems.append(
+                            f"runtime role has {forbidden} on "
+                            f"{_APP_SCHEMA}.{table}"
+                        )
+            # Column-level grants are a separate ACL from the table ACL: a
+            # ``GRANT UPDATE (col)`` leaves ``has_table_privilege`` false while
+            # it still authorises the write. Both ownership topologies are
+            # held to the same per-table forbidden set.
             problems.extend(
                 _column_privilege_problems(
                     conn,
-                    runtime_role,
+                    migrator_role,
                     table,
-                    forbidden=frozenset({"REFERENCES", "TRIGGER"}),
-                    label="runtime",
+                    forbidden=frozenset(_APP_TABLE_PRIVILEGES)
+                    - _APP_MIGRATOR_MATRIX[table],
+                    label="migrator",
                 )
             )
+            if runtime_role:
+                problems.extend(
+                    _column_privilege_problems(
+                        conn,
+                        runtime_role,
+                        table,
+                        forbidden=frozenset({"REFERENCES", "TRIGGER"}),
+                        label="runtime",
+                    )
+                )
 
     problems.extend(_sequence_problems(conn, migrator_role, label="migrator"))
     if runtime_role:

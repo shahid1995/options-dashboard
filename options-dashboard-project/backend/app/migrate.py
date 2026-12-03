@@ -253,8 +253,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run one command, sanitizing every failure at the boundary.
+
+    ``LeaseError`` is already a typed, message-safe refusal. A raw
+    ``SQLAlchemyError`` is not: ``cmd_upgrade`` reaches Alembic, which raises
+    whatever the driver raised, and ``cmd_status`` reads the lease table with a
+    statement that ``read_protocol_info`` does not cover, so either can raise
+    where only ``LeaseError`` used to be expected. Letting it escape produced
+    an unhandled traceback whose message can quote the DSN, contradicting this
+    module's promise. The type and, when the driver provides one, the SQLSTATE
+    are still reported — that is the part an operator needs — and the message
+    is discarded rather than filtered because it cannot be proven
+    credential-free.
+    """
     _setup_logging()
-    from app._migration_lease import LeaseError
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app._migration_lease import LeaseError, sqlstate_of
 
     args = build_parser().parse_args(argv)
     try:
@@ -262,6 +277,16 @@ def main(argv: list[str] | None = None) -> int:
     except LeaseError as exc:
         state = f" (SQLSTATE {exc.sqlstate})" if exc.sqlstate else ""
         print(f"{args.command} refused{state}: {exc}", file=sys.stderr)
+        return 1
+    except SQLAlchemyError as exc:
+        state = sqlstate_of(exc)
+        detail = f" (SQLSTATE {state})" if state else ""
+        print(
+            f"{args.command} failed: {type(exc).__name__}{detail}; the "
+            "exception message is withheld because it can contain a "
+            "connection string",
+            file=sys.stderr,
+        )
         return 1
     except KeyboardInterrupt:
         print(

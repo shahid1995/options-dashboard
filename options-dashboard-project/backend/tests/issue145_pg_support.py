@@ -308,11 +308,25 @@ class Provisioned:
         return _role_url(self.app_role, self.app_password, self.admin_url, self.database)
 
     def env(self, **overrides: str) -> dict[str, str]:
-        """Environment for a subprocess that must use this database."""
-        env = dict(os.environ)
-        # No unleased-Alembic escape hatch exists: these subprocesses must
-        # prove the guarded path is the only PostgreSQL migration path.
-        env.pop("STRIKENOVA_ALEMBIC_SCHEMA_REHEARSAL", None)
+        """Environment for a subprocess that must use this database.
+
+        Hermetic with respect to this application's configuration: every
+        ambient ``STRIKENOVA_*`` variable is dropped before the fixture's own
+        values are applied. Starting from ``dict(os.environ)`` and overriding
+        six keys did not make the subprocess describe *this* database — an
+        exported ``STRIKENOVA_MIGRATION_TARGET_ALIASES``, a stale
+        ``STRIKENOVA_OWNER_ROLE`` in a job that forgets to override it, or any
+        other provider marker ``config.py`` reads would still reach the child
+        and could make it migrate, or refuse to migrate, a target this fixture
+        never provisioned. The operating system's own variables (``PATH``,
+        ``LD_LIBRARY_PATH``, the locale) are kept; the fixture's explicit
+        values come next; ``overrides`` win last.
+        """
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("STRIKENOVA_")
+        }
         env.update(
             {
                 "DATABASE_URL": self.app_url,
@@ -673,6 +687,16 @@ def grant_importer_write_privileges(prov: Provisioned) -> None:
     migration identity — so they explicitly re-grant exactly the privileges
     the importer needs.
 
+    The table grant is the two verbs the rehearsals' own SQL uses: ``INSERT``
+    for ``tools/migrate_sqlite_to_postgres.py``, which writes rows with
+    ``INSERT``/``executemany`` and never updates them, and ``DELETE`` for
+    ``tests/test_rehearsal_ci_database.py::_clear_postgres_target``, which
+    clears the target with ``DELETE FROM`` before each run. ``UPDATE`` and
+    ``TRUNCATE`` are not granted: neither statement exists in the code under
+    rehearsal, ``TRUNCATE`` is ``False`` in the §8.3 matrix the application
+    asserts, and both were part of the ``ALL``-style grant this helper used to
+    hand out.
+
     The sequence grant is the exact minimum the importer path needs, and no
     more: ``USAGE`` for the ``nextval`` inside every ``INSERT ... RETURNING id``
     and ``UPDATE`` because ``tools/migrate_sqlite_to_postgres.py`` repairs
@@ -702,7 +726,7 @@ def grant_importer_write_privileges(prov: Provisioned) -> None:
     with psycopg.connect(prov.migrator_url, autocommit=True) as conn:
         conn.execute(
             sql.SQL(
-                "GRANT INSERT, UPDATE, DELETE, TRUNCATE ON TABLE "
+                "GRANT INSERT, DELETE ON TABLE "
                 "public.{}, public.{}, public.{} TO {}"
             ).format(
                 sql.Identifier("positions"),

@@ -1890,12 +1890,31 @@ def test_topology_a_creator_objects_are_runtime_usable(pg_topology_a):
         create_on_public = conn.execute(
             "SELECT has_schema_privilege(%s, 'public', 'CREATE')", (pg.app_role,)
         ).fetchone()[0]
+        # The exposure id sequence is the one `_TOPOLOGY_A_RESTRICTED_SEQUENCES`
+        # narrows: the migrator keeps USAGE (so its INSERT can call nextval)
+        # and the runtime identity gets USAGE from the scoped default ACL, not
+        # SELECT/UPDATE. Both halves are asserted here because the restriction
+        # exists to bound the migrator, not to starve either identity.
+        exposure_sequence = conn.execute(
+            "SELECT pg_get_serial_sequence('public.strategy_leg_exposures','id')"
+        ).fetchone()[0]
+        runtime_sequence = conn.execute(
+            "SELECT has_sequence_privilege(%s, %s, 'USAGE'), "
+            "  has_sequence_privilege(%s, %s, 'SELECT'), "
+            "  has_sequence_privilege(%s, %s, 'UPDATE')",
+            (pg.app_role, exposure_sequence) * 3,
+        ).fetchone()
         conn.execute("DROP TABLE public._topology_a_probe")
         conn.commit()
     if not sequence_usage or truncate or create_on_public:
         raise AssertionError(
             f"Topology A runtime privileges: sequence_usage={sequence_usage} "
             f"truncate={truncate} create_on_public={create_on_public}"
+        )
+    if runtime_sequence != (True, False, False):
+        raise AssertionError(
+            "Topology A runtime exposure-sequence privileges are "
+            f"{runtime_sequence}, expected (USAGE=True, SELECT=False, UPDATE=False)"
         )
 
 
@@ -4177,3 +4196,113 @@ def test_topology_b_backfill_grants_follow_a_renamed_sequence(pg_ready):
             pg_ready,
             f"ALTER SEQUENCE public.{renamed} RENAME TO strategy_leg_exposures_id_seq",
         )
+
+
+def test_topology_b_guarded_grant_follows_a_renamed_sequence(pg_ready):
+    """The guarded upgrade grants on the sequence the catalog names.
+
+    ``apply_migrator_backfill_grants`` is the real migration path (the owner
+    window of ``_run_guarded_migrations``), and it used to name
+    ``public."strategy_leg_exposures_id_seq"`` literally. Revoking the grant and
+    renaming the sequence first makes the assertion behavioural: the privilege
+    comes back only if the statement resolved the renamed object.
+    """
+    renamed = "sn145_guarded_renamed_seq"
+    _admin_exec(
+        pg_ready,
+        "ALTER SEQUENCE public.strategy_leg_exposures_id_seq "
+        f"RENAME TO {renamed}",
+    )
+    try:
+        _admin_exec(
+            pg_ready,
+            f"REVOKE ALL ON SEQUENCE public.{renamed} FROM {pg_ready.migrator_role}",
+        )
+        with _admin(pg_ready) as admin:
+            before = admin.execute(
+                "SELECT has_sequence_privilege(%s, %s, 'USAGE')",
+                (pg_ready.migrator_role, f"public.{renamed}"),
+            ).fetchone()[0]
+        if before is not False:
+            raise AssertionError("the sequence grant could not be reset")
+
+        # The chain is at head, so this run is exactly the guarded DDL window:
+        # owner grants, then the §8.3 verification that requires the migrator's
+        # USAGE on the exposure sequence.
+        db_module._run_alembic_migrations()
+
+        with _admin(pg_ready) as admin:
+            after = admin.execute(
+                "SELECT has_sequence_privilege(%s, %s, 'USAGE')",
+                (pg_ready.migrator_role, f"public.{renamed}"),
+            ).fetchone()[0]
+        if after is not True:
+            raise AssertionError(
+                "the guarded grant did not target the renamed sequence"
+            )
+    finally:
+        _admin_exec(
+            pg_ready,
+            f"ALTER SEQUENCE public.{renamed} RENAME TO strategy_leg_exposures_id_seq",
+        )
+
+
+def test_verification_fails_closed_when_an_application_table_is_missing(
+    pg_ready,
+):
+    """A missing table still aborts the migration, even though its rows of the
+    matrix are skipped: ``_application_ownership`` records the missing relation
+    and the verifier raises."""
+    _admin_exec(pg_ready, "DROP TABLE public.paper_orders")
+
+    message = _expect_application_refusal(pg_ready, "paper_orders is missing")
+    if "ADR §8.3 application privilege verification failed" not in message:
+        raise AssertionError(f"unexpected refusal shape: {message}")
+
+
+def _load_cleanup_script():
+    import importlib.util
+
+    path = (
+        pathlib.Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "drop_sn145_leftovers.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "drop_sn145_leftovers_real", path
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_cleanup_forces_the_drop_of_a_connected_disposable_database():
+    """A live session must not keep an ``sn145_*`` database alive.
+
+    This is the real PostgreSQL 16.16 form of the reconnect race: the database
+    has an open client when the cleanup runs, so a plain ``DROP DATABASE``
+    would fail with "being accessed by other users".
+    """
+    from psycopg import sql
+
+    cleanup = _load_cleanup_script()
+    admin_url = support.admin_url()
+    if admin_url is None:  # pragma: no cover - guarded by pytestmark
+        raise AssertionError("the disposable admin URL is required")
+    name = f"sn145_force_{os.urandom(4).hex()}"
+    with psycopg.connect(admin_url, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+    intruder = psycopg.connect(support._replace_database(admin_url, name), autocommit=True)
+    try:
+        intruder.execute("SELECT 1")
+        with psycopg.connect(admin_url, autocommit=True) as admin:
+            result = cleanup.drop_leftovers(admin)
+            remaining = admin.execute(
+                "SELECT count(*) FROM pg_database WHERE datname = %s", (name,)
+            ).fetchone()[0]
+    finally:
+        intruder.close()
+    if remaining != 0:
+        raise AssertionError(f"{name} survived the forced cleanup")
+    if f"database {name}" in result.remaining:
+        raise AssertionError(f"cleanup reported {name} as still present")

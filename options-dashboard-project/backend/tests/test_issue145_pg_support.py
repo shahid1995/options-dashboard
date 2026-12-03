@@ -944,6 +944,66 @@ def test_env_pythonpath_points_at_the_backend_directory_from_any_cwd(
     assert prov.env()["PYTHONPATH"] == str(BACKEND_DIR)
 
 
+def test_env_is_hermetic_about_ambient_strikenova_configuration(monkeypatch):
+    """No ambient ``STRIKENOVA_*`` setting may configure the subprocess.
+
+    ``env()`` used to start from ``dict(os.environ)`` and override six keys, so
+    an exported ``STRIKENOVA_MIGRATION_TARGET_ALIASES``, a stale
+    ``STRIKENOVA_OWNER_ROLE``, a provider marker read by ``config.py`` or the
+    retired rehearsal switch still reached the child — a subprocess that did
+    not describe the database this fixture provisioned.
+    """
+    prov = Provisioned(
+        f"postgresql://admin:{ADMIN_SECRET}@db.example/postgres", "sn145_env"
+    )
+    monkeypatch.setenv(
+        "STRIKENOVA_MIGRATION_TARGET_ALIASES",
+        f"prod=postgresql://admin:{ADMIN_SECRET}@db.example/other",
+    )
+    monkeypatch.setenv("STRIKENOVA_OWNER_ROLE", "ambient_owner")
+    monkeypatch.setenv("STRIKENOVA_DATABASE_PROVIDER", "neon")
+    monkeypatch.setenv("STRIKENOVA_ALEMBIC_SCHEMA_REHEARSAL", "1")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+
+    env = prov.env()
+
+    # Every ambient value is gone, not merely overridden.
+    for name in (
+        "STRIKENOVA_MIGRATION_TARGET_ALIASES",
+        "STRIKENOVA_DATABASE_PROVIDER",
+        "STRIKENOVA_ALEMBIC_SCHEMA_REHEARSAL",
+    ):
+        assert name not in env
+    # The fixture's own values are present.
+    assert env["STRIKENOVA_OWNER_ROLE"] == prov.owner_role
+    assert env["STRIKENOVA_MIGRATOR_ROLE"] == prov.migrator_role
+    assert env["STRIKENOVA_RUNTIME_ROLE"] == prov.app_role
+    assert env["DATABASE_URL"] == prov.app_url
+    assert env["STRIKENOVA_MIGRATION_DATABASE_URL"] == prov.migrator_url
+    assert env["STRIKENOVA_ENV"] == ""
+    # The operating system's own environment still reaches the child.
+    assert env["PATH"] == "/usr/bin:/bin"
+    assert env["PYTHONPATH"] == str(BACKEND_DIR)
+    assert ADMIN_SECRET not in "".join(env.values())
+
+
+def test_env_applies_explicit_overrides_last(monkeypatch):
+    """A caller's explicit override still wins over the fixture defaults."""
+    prov = Provisioned(
+        f"postgresql://admin:{ADMIN_SECRET}@db.example/postgres", "sn145_env"
+    )
+    monkeypatch.setenv("STRIKENOVA_OWNER_ROLE", "ambient_owner")
+
+    env = prov.env(
+        STRIKENOVA_OWNER_ROLE="",
+        DATABASE_URL="postgresql://override@db.example/override",
+    )
+
+    assert env["STRIKENOVA_OWNER_ROLE"] == ""
+    assert env["DATABASE_URL"] == "postgresql://override@db.example/override"
+    assert env["STRIKENOVA_MIGRATOR_ROLE"] == prov.migrator_role
+
+
 def test_ipv6_host_with_a_zone_identifier_round_trips():
     """The derived URL must keep libpq's effective host unchanged.
 
@@ -987,6 +1047,27 @@ def test_plus_stays_literal_in_a_database_query_value():
     # No query value (and no credential) is echoed back.
     assert "a+b" not in message
     assert "a b" not in message
+
+
+def test_one_database_key_spelled_in_two_cases_is_rejected():
+    """``dbname`` and ``DBNAME`` are the same key, so naming both is repeated.
+
+    Both entry points normalise case: the repeated-key check counts lower-cased
+    pairs and this conflicting-database loop lower-cases the key it stores, so
+    neither an equal nor a different value can slip through as an
+    unrecognised spelling.
+    """
+    for url in (
+        "postgresql://admin@db.example/postgres?dbname=x&DBNAME=y",
+        "postgresql://admin@db.example/postgres?dbname=x&DBNAME=x",
+    ):
+        with pytest.raises(ValueError) as exc:
+            pg_support._reject_ambiguous_target_parameters(url)
+        assert "repeats" in str(exc.value)
+        assert "dbname" in str(exc.value)
+
+        with pytest.raises(ValueError):
+            _replace_database(url, "sn145_run")
 
 
 @pytest.mark.parametrize(
@@ -1057,6 +1138,19 @@ def test_importer_grant_resolves_the_sequence_and_grants_only_what_it_uses(
     pg_support.grant_importer_write_privileges(prov)
 
     assert any("pg_get_serial_sequence" in query for query in fake.queries)
+    # The table grant is the two verbs the rehearsals' SQL uses: INSERT for the
+    # importer's ``executemany`` copy and DELETE for the rehearsal's
+    # ``_clear_postgres_target``. No UPDATE and no TRUNCATE, which the code
+    # under rehearsal never issues.
+    table_grants = [
+        statement for statement in fake.statements if " ON TABLE " in statement
+    ]
+    assert table_grants == [
+        'GRANT INSERT, DELETE ON TABLE public."positions", '
+        'public."paper_orders", public."strategy_leg_exposures" '
+        'TO "sn145_seq_migrator"'
+    ]
+    assert not [s for s in table_grants if "UPDATE" in s or "TRUNCATE" in s]
     sequence_grants = [
         statement for statement in fake.statements if "SEQUENCE" in statement
     ]

@@ -167,8 +167,42 @@ def test_catalog_identifiers_are_quoted_as_one_identifier():
         for text, _params in conn.statements
         if text.startswith("DROP DATABASE") or text.startswith("DROP ROLE")
     ]
-    assert drops[0] == 'DROP DATABASE IF EXISTS "sn145_x""; DROP ROLE postgres; --"'
+    assert drops[0] == (
+        'DROP DATABASE IF EXISTS "sn145_x""; DROP ROLE postgres; --" WITH (FORCE)'
+    )
     assert drops[1] == 'DROP ROLE IF EXISTS "sn145_x""; DROP ROLE postgres; --"'
+
+
+def test_database_drops_force_the_drop_after_terminating_backends():
+    """The drop must close the reconnect window the termination opens.
+
+    A session that reconnects between ``pg_terminate_backend`` and ``DROP
+    DATABASE`` made the drop fail with "being accessed by other users", and
+    because a role cannot be dropped while its database exists, the roles were
+    left behind too. ``WITH (FORCE)`` (PostgreSQL 16) is what the fixture's own
+    ``drop()`` uses for the same reason.
+    """
+    conn = _RecordingConnection(databases=["sn145_run_a"])
+
+    result = cleanup.drop_leftovers(conn)
+
+    assert (result.databases, result.failures) == (1, 0)
+    drops = [text for text, _params in conn.statements if text.startswith("DROP DATABASE")]
+    assert drops == ['DROP DATABASE IF EXISTS "sn145_run_a" WITH (FORCE)']
+    # The termination stays a bound-parameter statement, and runs first.
+    ordered = [text for text, _params in conn.statements if "pg_terminate_backend" in text]
+    assert ordered == [cleanup.TERMINATE_BACKENDS_SQL]
+    first_drop = min(
+        index
+        for index, (text, _params) in enumerate(conn.statements)
+        if text.startswith("DROP DATABASE")
+    )
+    terminate_index = next(
+        index
+        for index, (text, _params) in enumerate(conn.statements)
+        if "pg_terminate_backend" in text
+    )
+    assert terminate_index < first_drop
 
 
 def test_one_refused_drop_does_not_skip_the_remaining_objects():

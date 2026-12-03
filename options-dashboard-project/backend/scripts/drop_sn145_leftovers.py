@@ -24,7 +24,10 @@ Safety boundaries are deliberately narrow and are asserted by
   are quoted by the driver with ``sql.Identifier`` instead of string
   formatting, so a name containing a quote is still exactly one identifier;
 * each database's backends are terminated except this connection's own, and
-  the remaining objects are attempted independently;
+  the drop then uses PostgreSQL 16's ``WITH (FORCE)`` so a client that
+  reconnects in the window between the termination and the drop cannot keep
+  the database (and the roles that depend on it) alive;
+* the remaining objects are attempted independently;
 * any failure is reported (including the objects still present) and never
   fails the job, and it never prints the connection string or a credential.
 """
@@ -56,9 +59,21 @@ MAX_PASSES = 3
 
 
 def drop_database(conn, database: str) -> None:
-    """Terminate this database's other backends, then drop it."""
+    """Terminate this database's other backends, then force-drop it.
+
+    ``WITH (FORCE)`` closes the window between the termination and the drop:
+    a session that reconnects in that window would otherwise make ``DROP
+    DATABASE`` fail with "being accessed by other users", leaving the
+    database — and therefore the roles that still depend on it — behind. It is
+    PostgreSQL 16 behaviour, and it can only reach the uniquely named
+    ``sn145_*`` database selected above.
+    """
     conn.execute(TERMINATE_BACKENDS_SQL, (database,))
-    conn.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(database)))
+    conn.execute(
+        sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
+            sql.Identifier(database)
+        )
+    )
 
 
 def drop_role(conn, role: str) -> None:

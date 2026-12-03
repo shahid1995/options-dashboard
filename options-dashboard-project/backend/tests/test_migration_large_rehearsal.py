@@ -17,6 +17,7 @@ sys.path.insert(0, str(TOOLS_DIR))
 
 from migrate_sqlite_to_postgres import (  # noqa: E402
     SKIP_TABLES,
+    get_table_order,
     migrate_database,
     verify_databases,
 )
@@ -64,17 +65,26 @@ def postgres_engine():
 
 
 def _clear_postgres_target(engine) -> None:
+    """Empty the target the same way the small rehearsal does.
+
+    ``TRUNCATE ... RESTART IDENTITY CASCADE`` needed a privilege the ADR §8.3
+    matrix denies the migrator, and the shared fixture grant is deliberately
+    narrow (``INSERT`` for the importer, ``DELETE`` for the rehearsal clear).
+    ``DELETE FROM`` in reverse dependency order, the same technique
+    ``test_rehearsal_ci_database.py`` uses, needs no TRUNCATE. Restarting the
+    identities was never required: the importer's ``setval`` repair sets every
+    sequence from the copied data after the copy.
+    """
     metadata = MetaData()
     metadata.reflect(bind=engine)
     tables = [
         table_name
-        for table_name in metadata.tables
+        for table_name in get_table_order(metadata)
         if table_name not in SKIP_TABLES
     ]
     with engine.begin() as conn:
-        if tables:
-            quoted = ", ".join(f'"{table_name}"' for table_name in tables)
-            conn.execute(text(f"TRUNCATE TABLE {quoted} RESTART IDENTITY CASCADE"))
+        for table_name in reversed(tables):
+            conn.execute(text(f'DELETE FROM "{table_name}"'))
 
 
 def _populate_large_dataset(engine) -> None:
