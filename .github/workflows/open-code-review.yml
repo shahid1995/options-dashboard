@@ -15,7 +15,7 @@ jobs:
       OCR_NO_UPDATE: '1'
 
     # SECURITY: Gate automatic PR reviews to prevent abuse of the OpenRouter credential.
-    # 
+    #
     # Automatic reviews run only when:
     # 1. PR is internal (not from a fork), OR
     # 2. PR is from a fork but the author is a trusted repository member
@@ -51,15 +51,18 @@ jobs:
           github.event.comment.author_association == 'COLLABORATOR'
         )
       )
-    
+
     permissions:
       contents: read
       pull-requests: write
-    
+
+    # Each PR head SHA gets an independent concurrency group. A later push must
+    # not cancel a review already running for an earlier commit. Manual requests
+    # use their unique comment ID so they also remain independent.
     concurrency:
-      group: open-code-review-${{ github.event.pull_request.number || github.event.issue.number }}
-      cancel-in-progress: true
-    
+      group: open-code-review-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event.pull_request.head.sha || github.event.comment.id }}
+      cancel-in-progress: false
+
     steps:
       # For issue_comment events, resolve the commented PR's metadata.
       # This step uses the GitHub API (not PR code checkout) to obtain:
@@ -84,46 +87,46 @@ jobs:
             core.setOutput('pr_number', prNumber);
             core.setOutput('base_ref', pr.base.ref);
             core.setOutput('head_sha', pr.head.sha);
-      
+
       - name: Run OpenCodeReview
         uses: alibaba/open-code-review@a758d9cbfb689937c7857ad64b2dd66adb58c0c2 # v1.12.11
         with:
           # Pin OCR CLI version for reproducibility
           ocr_version: '1.12.11'
-          
+
           # OpenRouter LLM configuration (secrets/variables configured in repo settings)
           llm_url: ${{ secrets.OCR_LLM_URL }}
           llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
           llm_model: ${{ vars.OCR_LLM_MODEL }}
           llm_use_anthropic: ${{ vars.OCR_LLM_USE_ANTHROPIC }}
           llm_protocol: openai
-          
+
           # For issue_comment events, use the resolved PR metadata from the previous step.
           # For pull_request_target events, these are empty strings and the action uses
           # its own defaults from the event payload.
           pr_number: ${{ steps.resolve-pr.outputs.pr_number }}
           base_ref: ${{ steps.resolve-pr.outputs.base_ref }}
           head_sha: ${{ steps.resolve-pr.outputs.head_sha }}
-          
+
           # Review quality
           effort: high
           review_concurrency: 5
-          
+
           # Non-destructive incremental review
           sticky_summary: 'true'
           incremental: 'true'
           incremental_overlap_threshold: '0.6'
-          
+
           # Progress and artifacts
           stream_progress: 'true'
           upload_artifacts: 'true'
-          
+
           # Custom rules for StrikeNova
           rule: .github/open-code-review-rules.json
-          
+
           # GitHub token for posting comments
           github_token: ${{ github.token }}
-          
+
           # Timeouts
           llm_timeout: '300'
           review_task_timeout: '15'
