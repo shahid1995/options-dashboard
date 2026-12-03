@@ -10,6 +10,7 @@ jobs:
   open-code-review:
     name: OpenCodeReview Per-Commit Analysis
     runs-on: ubuntu-latest
+    timeout-minutes: 350
     env:
       # Prevent the pinned CLI from replacing itself during a long per-commit run.
       OCR_NO_UPDATE: '1'
@@ -47,9 +48,9 @@ jobs:
       contents: read
       pull-requests: write
 
-    # Serialize by PR, not event SHA. Each run enumerates the current complete
-    # PR commit list and skips only commits with a bot-authored completion marker.
-    # A newer event therefore cannot cancel a review or leave a commit unreviewed.
+    # Serialize active runs by PR. GitHub may replace an older pending run in
+    # this group; every surviving run re-enumerates the current PR commit list,
+    # and commits without a confirmed marker remain retryable.
     concurrency:
       group: open-code-review-pr-${{ github.event.pull_request.number || github.event.issue.number }}
       cancel-in-progress: false
@@ -72,6 +73,10 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               pull_number: prNumber,
+            });
+            const { data: repository } = await github.rest.repos.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
             });
             if (pr.state !== 'open') {
               throw new Error(`Refusing to review closed PR #${prNumber}.`);
@@ -112,19 +117,47 @@ jobs:
               per_page: 100,
             });
             const completed = new Set();
+            const expectedSummaryPath =
+              '/' + context.repo.owner + '/' + context.repo.repo + '/pull/' + prNumber;
+            const markerPattern = new RegExp(
+              '<!-- opencode-review-commit:v2:([0-9a-f]{40}):(complete|skipped):([0-9]+):([0-9]+):(https://github[.]com/[^ ]+) -->',
+              'g'
+            );
             for (const comment of comments) {
-              if (comment.user?.login !== 'github-actions[bot]' || typeof comment.body !== 'string') {
+              if (
+                comment.user?.login !== 'github-actions[bot]' ||
+                comment.user?.type !== 'Bot' ||
+                typeof comment.body !== 'string'
+              ) {
                 continue;
               }
-              for (const commit of commits) {
-                const markerPrefix = `<!-- opencode-review-commit:v1:${commit.sha}:`;
+              let match;
+              while ((match = markerPattern.exec(comment.body)) !== null) {
+                const [, sha, markerState, runId, runAttempt, summaryUrl] = match;
+                if (!['complete', 'skipped'].includes(markerState)) continue;
                 if (
-                  comment.body.includes(`${markerPrefix}complete -->`) ||
-                  comment.body.includes(`${markerPrefix}skipped -->`)
+                  !Number.isSafeInteger(Number(runId)) ||
+                  Number(runId) < 1 ||
+                  !Number.isSafeInteger(Number(runAttempt)) ||
+                  Number(runAttempt) < 1
                 ) {
-                  completed.add(commit.sha);
+                  continue;
                 }
+                try {
+                  const summary = new URL(summaryUrl);
+                  if (
+                    summary.hostname !== 'github.com' ||
+                    summary.pathname !== expectedSummaryPath ||
+                    !/^#issuecomment-[0-9]+$/.test(summary.hash)
+                  ) {
+                    continue;
+                  }
+                } catch {
+                  continue;
+                }
+                completed.add(sha);
               }
+              markerPattern.lastIndex = 0;
             }
 
             const pending = commits
@@ -140,6 +173,7 @@ jobs:
             core.setOutput('pr_number', String(prNumber));
             core.setOutput('base_ref', pr.base.ref);
             core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('default_branch', repository.default_branch);
             core.setOutput('pending_commits', JSON.stringify(pending));
             core.setOutput('pending_count', String(pending.length));
             core.notice(
