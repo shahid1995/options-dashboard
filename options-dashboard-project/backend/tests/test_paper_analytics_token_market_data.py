@@ -33,6 +33,7 @@ from app.routers import paper as paper_router
 from app.routers.deps import AuthenticatedUser
 from app.services import market_status as market_status_service
 from app.services import token_store
+from app.services.upstox import UpstoxError
 from app.services.market_data_authorization import (
     ANALYTICS_SOURCE,
     LEGACY_SESSION_SOURCE,
@@ -1094,6 +1095,103 @@ def test_rejected_analytics_token_blocks_legacy_journal_mutations(
     _assert_unauthorized(resp)
     assert sent == [ANALYTICS_TOKEN]
     assert adapter.get_option_chain.call_count == 0
+    assert _paper_state_counts(db_session) == before
+
+
+# ---- Exit-intent pricing: rejection is 502, other pricing failures FAILED ---
+#
+# The exit-intent route resolves open positions and then prices them. A
+# rejected Analytics Token during that price resolution must reach the same
+# _paper_error mapping as the market-status gate (HTTP 502
+# MARKET_DATA_UNAUTHORIZED). A missing quote and an unrelated upstream failure
+# keep returning the documented 200 "FAILED" exit-intent result.
+
+
+def _exit_intent(client, session_id, client_order_id: str):
+    return client.post(
+        "/paper/exit-intent",
+        headers=headers(session_id),
+        json={
+            "client_order_id": client_order_id,
+            "scope": "PORTFOLIO",
+            "quantity_mode": "ALL",
+        },
+    )
+
+
+def test_exit_intent_pricing_rejection_returns_502(client, db_session):
+    """A 401 while pricing exits is 502 MARKET_DATA_UNAUTHORIZED, not FAILED."""
+    from app.models import Position
+
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    _open_position(client, session_id, "at-ei-price-reject-entry")
+    _position = db_session.query(Position).filter(Position.net_quantity > 0).one()
+    before = _paper_state_counts(db_session)
+    rejected = UpstoxError(401, "Upstox returned HTTP 401 with an unreadable body")
+
+    with patch(
+        "app.routers.paper.get_market_status",
+        new=AsyncMock(return_value=market_status_obj("open")),
+    ), patch(
+        "app.services.upstox.get_option_chain", new=AsyncMock(side_effect=rejected)
+    ):
+        resp = _exit_intent(client, session_id, "at-ei-price-reject-1")
+
+    assert resp.status_code == 502, resp.text
+    detail = resp.json()["detail"]
+    assert detail.startswith("MARKET_DATA_UNAUTHORIZED:"), detail
+    assert "Analytics Token" in detail
+    assert paper_router.MARKET_CLOSED_MSG not in detail
+    assert ANALYTICS_TOKEN not in resp.text
+    assert _paper_state_counts(db_session) == before
+
+
+async def _chain_without_quotes(token, instrument_key, expiry):
+    return {"data": []}
+
+
+def test_exit_intent_missing_quote_still_returns_failed(client, db_session):
+    """A missing quote stays the documented 200 FAILED result."""
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    _open_position(client, session_id, "at-ei-price-missing-entry")
+    before = _paper_state_counts(db_session)
+
+    with patch(
+        "app.routers.paper.get_market_status",
+        new=AsyncMock(return_value=market_status_obj("open")),
+    ), patch(
+        "app.services.upstox.get_option_chain",
+        new=AsyncMock(side_effect=_chain_without_quotes),
+    ):
+        resp = _exit_intent(client, session_id, "at-ei-price-missing-1")
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "FAILED", body
+    assert body["errors"][0].startswith("BULK_EXIT_CHAIN_DATA_MISSING:"), body["errors"]
+    assert _paper_state_counts(db_session) == before
+
+
+def test_exit_intent_unrelated_pricing_failure_still_returns_failed(client, db_session):
+    """A non-authentication pricing failure keeps the FAILED outcome (no 502)."""
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    _open_position(client, session_id, "at-ei-price-upstream-entry")
+    before = _paper_state_counts(db_session)
+    upstream = UpstoxError(500, "internal server error")
+
+    with patch(
+        "app.routers.paper.get_market_status",
+        new=AsyncMock(return_value=market_status_obj("open")),
+    ), patch(
+        "app.services.upstox.get_option_chain", new=AsyncMock(side_effect=upstream)
+    ):
+        resp = _exit_intent(client, session_id, "at-ei-price-upstream-1")
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "FAILED", body
+    assert body["errors"][0].startswith("EXECUTION_FAILED:"), body["errors"]
+    assert "MARKET_DATA_UNAUTHORIZED" not in resp.text
     assert _paper_state_counts(db_session) == before
 
 

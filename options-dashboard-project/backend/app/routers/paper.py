@@ -82,14 +82,20 @@ def require_session(user: AuthenticatedUser) -> tuple[str, str | None]:
     - ``user_id`` is the canonical ``users.id`` (UUID), the only identity
       used for data isolation and ownership checks. Session IDs are
       transport-only and never used for data isolation.
-    - ``session_token`` is the OPTIONAL legacy session-scoped broker token.
-      It is ``None`` for platform sessions (email/Google/account) that
-      prove WHO the user is but carry no broker credential, and it can also
-      be ``None`` for any other session without a stored legacy token.
+    - ``session_token`` is the RAW optional session value as stored on the
+      session: the check's session-scoped broker token, or ``None``. It is
+      ``None`` for platform sessions (email/Google/account) that prove WHO
+      the user is but carry no broker credential, and it can also be
+      ``None`` for any other session without a stored token.
 
-    Callers that only need identity ignore the token. Callers that need
-    broker or market data MUST NOT send this value to the broker: they must
-    use the canonical credential resolver
+    Callers that only need identity ignore the token. Two broker ACCOUNT
+    operations keep authenticating to Upstox with this raw session value,
+    exactly as before: profile diagnostics (``broker_profile``) and capital
+    reporting (``capital``). Those are account calls, not market-data calls,
+    and their credential handling is deliberately unchanged.
+
+    Callers that need READ-ONLY MARKET DATA MUST NOT send this value to the
+    broker: they must use the canonical market-data credential resolver
     (:func:`require_market_data_credential`, or
     :func:`optional_market_data_credential` for read-only best-effort
     endpoints), which applies the platform-session guard and the Analytics
@@ -1011,6 +1017,13 @@ async def submit_exit_intent(
             market_data.token, position_objects, source=market_data.source
         )
     except PaperExecutionError as exc:
+        if exc.code == "MARKET_DATA_UNAUTHORIZED":
+            # The same rejected Analytics Token the market-status gate reports
+            # as 502 must not be downgraded to a 200 "FAILED" exit-intent
+            # result by the pricing step: surface it through the established
+            # _paper_error mapping (HTTP 502). Missing quotes and unrelated
+            # pricing failures keep their existing FAILED outcome below.
+            raise _paper_error(exc, db=db, user_id=user_id) from exc
         return ExitIntentOut(
             status="FAILED",
             intent_id=intent.intent_id,

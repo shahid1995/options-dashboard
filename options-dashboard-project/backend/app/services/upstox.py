@@ -25,6 +25,11 @@ def _error_message(resp: httpx.Response) -> str:
         body = resp.json()
     except ValueError:
         return resp.text.strip()[:300] or f"HTTP {resp.status_code}"
+    if not isinstance(body, dict):
+        # A non-object JSON body (list, string, number) is not an Upstox error
+        # envelope. Keep it as a message instead of calling ``.get`` on it and
+        # losing the upstream status with an ``AttributeError``.
+        return str(body)[:300] or f"HTTP {resp.status_code}"
     errors = body.get("errors")
     if isinstance(errors, list) and errors and isinstance(errors[0], dict):
         message = errors[0].get("message")
@@ -36,8 +41,38 @@ def _error_message(resp: httpx.Response) -> str:
 async def _request(method: str, path: str, base_url: str = BASE_URL, **kwargs) -> dict:
     try:
         async with httpx.AsyncClient() as client:
-            resp = await client.request(method, f"{base_url}{path}", **kwargs)
+            # Send WITHOUT buffering the body: the upstream STATUS is what
+            # classifies the failure, and it is known before the body is read.
+            resp = await client.send(
+                client.build_request(method, f"{base_url}{path}", **kwargs),
+                stream=True,
+            )
+            try:
+                await resp.aread()
+            except httpx.RequestError as e:
+                # The response status arrived, so a body-read failure must not
+                # be reclassified as "could not reach Upstox" (502): a known
+                # 401/403 stays an authentication rejection.
+                if resp.status_code >= 400:
+                    logger.error(
+                        "Upstox %s %s failed with %s (body unreadable: %s)",
+                        method, path, resp.status_code, e,
+                    )
+                    raise UpstoxError(
+                        resp.status_code,
+                        f"Upstox returned HTTP {resp.status_code} with an unreadable body",
+                    ) from e
+                logger.error(
+                    "Upstox %s %s response body could not be read: %s", method, path, e
+                )
+                raise UpstoxError(
+                    502, f"Upstox response body could not be read: {e}"
+                ) from e
+            finally:
+                await resp.aclose()
     except httpx.RequestError as e:
+        # No response status was received at all: this is a transport failure,
+        # never an authentication rejection.
         logger.error("Could not reach Upstox at %s: %s", path, e)
         raise UpstoxError(502, f"Could not reach Upstox: {e}") from e
 
