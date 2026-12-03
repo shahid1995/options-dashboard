@@ -181,14 +181,15 @@ jobs:
             );
 
       - name: Checkout trusted PR base branch
-        if: steps.resolve.outputs.pending_count != '0'
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.resolve.outputs.base_ref }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Fetch pinned OpenCodeReview publisher source
-        if: steps.resolve.outputs.pending_count != '0'
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: alibaba/open-code-review
@@ -197,8 +198,20 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Checkout trusted review rules from the repository default branch
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.resolve.outputs.default_branch }}
+          path: .ci-tools/strikenova-review-rules
+          fetch-depth: 1
+          sparse-checkout: .github/open-code-review-rules.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Fetch PR Git objects without checking out PR code
-        if: steps.resolve.outputs.pending_count != '0'
+        id: fetch_objects
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
         env:
           PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
           PENDING_COMMITS_JSON: ${{ steps.resolve.outputs.pending_commits }}
@@ -207,36 +220,66 @@ jobs:
           set -euo pipefail
           git fetch --no-tags origin "pull/${PR_NUMBER}/head"
           node <<'NODE'
+          const fs = require('node:fs');
           const { execFileSync } = require('node:child_process');
           const pending = JSON.parse(process.env.PENDING_COMMITS_JSON);
           if (!Array.isArray(pending)) throw new Error('Pending commit list is not an array.');
+          const available = [];
+          const missing = [];
           for (const sha of pending) {
-            if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`Invalid commit SHA: ${sha}`);
-            execFileSync('git', ['cat-file', '-e', `${sha}^{commit}`], { stdio: 'ignore' });
+            if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error('Invalid commit SHA: ' + sha);
+            try {
+              execFileSync('git', ['cat-file', '-e', sha + '^{commit}'], { stdio: 'ignore' });
+              available.push(sha);
+            } catch {
+              missing.push(sha);
+            }
           }
-          process.stdout.write(`Fetched and verified ${pending.length} pending commit object(s).\n`);
+          fs.appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            'available_commits=' + JSON.stringify(available) + '\n' +
+            'missing_commits=' + JSON.stringify(missing) + '\n'
+          );
+          process.stdout.write(
+            'Fetched ' + available.length + ' pending commit object(s); ' +
+            missing.length + ' became unavailable during the fetch window.\n'
+          );
           NODE
 
       - name: Install pinned OpenCodeReview CLI
-        if: steps.resolve.outputs.pending_count != '0'
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
         shell: bash
         env:
           OCR_VERSION: '1.12.11'
         run: |
           set -euo pipefail
-          npm install -g "@alibaba-group/open-code-review@${OCR_VERSION}"
-          OCR_VERSION_OUTPUT="$(ocr version 2>/dev/null)"
-          printf '%s\n' "${OCR_VERSION_OUTPUT}"
-          case "${OCR_VERSION_OUTPUT}" in
-            *'1.12.11'*) ;;
-            *)
-              echo "::error::Expected OpenCodeReview CLI 1.12.11."
+          # The exact npm version is pinned; npm verifies the package tarball
+          # against the registry integrity metadata during installation.
+          npm install --global "@alibaba-group/open-code-review@$OCR_VERSION"
+          OCR_VERSION_OUTPUT="$(ocr version 2>&1)"
+          export OCR_VERSION_OUTPUT
+          printf '%s\n' "$OCR_VERSION_OUTPUT"
+          node <<'NODE'
+          const output = process.env.OCR_VERSION_OUTPUT || '';
+          const expected = process.env.OCR_VERSION;
+          const match = output.match(/(?:^|\s)v?(\d+\.\d+\.\d+)(?=\s|$)/);
+          if (!match || match[1] !== expected) {
+            process.stderr.write('Expected exact OpenCodeReview version ' + expected +
+              '; received: ' + output + '\n');
+            process.exit(1);
+          }
+          NODE
+
+          ocr review --help > "$RUNNER_TEMP/ocr-review-help.txt" 2>&1
+          for flag in --commit --format --timeout --concurrency --effort --rule --audience; do
+            if ! grep -Fq -- "$flag" "$RUNNER_TEMP/ocr-review-help.txt"; then
+              echo "::error::Installed OCR CLI is missing required review flag $flag."
               exit 1
-              ;;
-          esac
+            fi
+          done
 
       - name: Configure OpenCodeReview
-        if: steps.resolve.outputs.pending_count != '0'
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
         shell: bash
         env:
           OCR_LLM_URL: ${{ secrets.OCR_LLM_URL }}
@@ -244,7 +287,7 @@ jobs:
         run: |
           set -euo pipefail
           # Match the existing workflow's explicit OpenAI-compatible protocol.
-          ocr config unset provider
+          ocr config unset provider >/dev/null 2>&1 || true
           ocr config set llm.auth_token ""
           ocr config set llm.extra_headers ""
           ocr config set llm.retry_codes ""
@@ -260,9 +303,10 @@ jobs:
 
       - name: Review each pending commit independently
         id: review
-        if: steps.resolve.outputs.pending_count != '0'
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0' && steps.fetch_objects.outcome == 'success'
         env:
-          PENDING_COMMITS_JSON: ${{ steps.resolve.outputs.pending_commits }}
+          PENDING_COMMITS_JSON: ${{ steps.fetch_objects.outputs.available_commits }}
+          MISSING_COMMITS_JSON: ${{ steps.fetch_objects.outputs.missing_commits }}
           OCR_LLM_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
           OCR_LLM_TIMEOUT: '300'
           RUNNER_TEMP: ${{ runner.temp }}
@@ -275,12 +319,18 @@ jobs:
           const { spawnSync, execFileSync } = require('node:child_process');
 
           const pending = JSON.parse(process.env.PENDING_COMMITS_JSON);
-          if (!Array.isArray(pending)) throw new Error('Pending commit list is not an array.');
+          const missing = JSON.parse(process.env.MISSING_COMMITS_JSON || '[]');
+          if (!Array.isArray(pending) || !Array.isArray(missing)) {
+            throw new Error('Pending/missing commit lists must be arrays.');
+          }
 
           const outputDir = path.join(process.env.RUNNER_TEMP, 'ocr-commit-reviews');
           fs.mkdirSync(outputDir, { recursive: true });
           const published = [];
-          const failures = [];
+          const failures = missing.map((sha) => ({
+            sha,
+            reason: 'commit_object_unavailable_after_pr_head_update',
+          }));
 
           for (const sha of pending) {
             if (!/^[0-9a-f]{40}$/.test(sha)) {
@@ -303,10 +353,11 @@ jobs:
               'review',
               '--commit', sha,
               '--format', 'json',
+              '--audience', 'agent',
               '--timeout', '15',
               '--concurrency', '5',
               '--effort', 'high',
-              '--rule', '.github/open-code-review-rules.json',
+              '--rule', '.ci-tools/strikenova-review-rules/.github/open-code-review-rules.json',
             ];
 
             process.stdout.write(`Starting single-commit review: ${sha}\n`);
@@ -316,7 +367,10 @@ jobs:
               env: process.env,
             });
             fs.writeFileSync(resultPath, run.stdout || '', { mode: 0o600 });
-            fs.writeFileSync(stderrPath, run.stderr || '', { mode: 0o600 });
+            const rawStderr = String(run.stderr || '');
+            const token = String(process.env.OCR_LLM_TOKEN || '');
+            const safeStderr = token ? rawStderr.split(token).join('[REDACTED]') : rawStderr;
+            fs.writeFileSync(stderrPath, safeStderr, { mode: 0o600 });
 
             if (run.error || run.status !== 0) {
               failures.push({
