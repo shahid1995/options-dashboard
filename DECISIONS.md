@@ -425,6 +425,70 @@ critical operational state. Operators must not revoke them while the
 migrator-creator model is in force, and any role-model change must update
 them in the same change.
 
+## ADR-017/018 amendment · Neon bootstrap membership compatibility · Accepted (2026-12-03)
+
+> Founder-approved compatibility adjustment to the ADR-017/018 membership
+> verification. It changes no privilege, grant, role or topology: it makes the
+> existing verifier accept an unavoidable Neon provisioning artifact while
+> every other membership remains a failure. The operating detail, operator
+> query and refusal matrix are in
+> `docs/ADR-017-018-IMPLEMENTATION-RUNBOOK.md` §8.2.
+
+Context: Neon's project provisioning records its own provisioning identity as
+an `ADMIN` member of every role it creates. On the production project
+(`strikenova-production`, database `strikenova`, PostgreSQL 16.16) three rows
+exist with grantor `cloud_admin` (the project's only superuser):
+`strikenova_prod_owner` → `strikenova_prod_ddl_owner`,
+→ `strikenova_prod_migrator` and → `strikenova_production_app`, each
+`ADMIN TRUE, SET FALSE, INHERIT FALSE`. Only `cloud_admin` may revoke them; a
+non-superuser revoke fails with `42501`. The ADR-017/018 verifier treated any
+incoming member of the migrator or the owner as an elevation path, so on Neon
+every startup and guarded upgrade refused with `45004` before the lease was
+acquired, and `bootstrap-lease` could never reach a verified installation. The
+rows cannot be removed from inside the project, so the verifier had to account
+for them or the topology could not be deployed to Neon at all.
+
+Decision: `verify_application_privileges` accepts exactly this shape of
+incoming membership, and only for the topology's own roles (the configured
+owner, the migration identity, the runtime identity):
+
+* grantee `strikenova_prod_owner` — the provisioning identity, no other role;
+* grantor `cloud_admin` — the project superuser, no other grantor;
+* `ADMIN TRUE`, `SET FALSE`, `INHERIT FALSE` — all three mandatory;
+* at most one such row per role.
+
+The provisioning identity's own outgoing memberships are bounded to exactly
+those rows, so an `ADMIN` membership of any other role is still refused. Every
+other incoming or outgoing membership, every role attribute, schema ACL, table
+ACL, column grant, sequence grant, ownership and default-ACL check is
+unchanged. A different grantor, grantee, target or option still fails closed
+with `45004`, naming the row's actual shape.
+
+Why `SET FALSE` and `INHERIT FALSE` are mandatory: together they mean the row
+conveys nothing. The grantee inherits no privilege from the role (so it cannot
+touch application tables, sequences or `migration_internal` through it) and
+cannot `SET ROLE` into it (so it cannot act as the owner or the migrator).
+`ADMIN TRUE` is accepted only because it is what Neon grants, only for the
+named provisioning identity, and only on the named roles: it lets that identity
+manage those memberships later, which is exactly what the exception is for. It
+does not let the application do anything, because the application never
+authenticates as the provisioning identity — that role is `NOLOGIN`, is not
+configured in any `STRIKENOVA_*` URL and must never be configured in Render.
+
+Why this does not weaken the verifier globally: the exception is not "a
+provisioning administrator may be a member". It is one exact grantor, one exact
+grantee, the active topology's roles as targets, and one exact option triple,
+plus a bound on the grantee's own memberships. Anything else — another
+grantor, another grantee, a target outside the topology, `SET TRUE`,
+`INHERIT TRUE`, `ADMIN FALSE`, a duplicate or an absent required membership —
+remains a `45004` refusal, covered by named regression tests.
+
+Residual: the rows are production state the project cannot revoke. Operators
+must keep them exactly as recorded and verify the graph with the §8.2 query
+before a first deployment; a new row or a changed option is a refusal, not
+something to repair by widening this exception. If Neon ever stops creating
+the rows, the verifier still accepts an installation without them.
+
 ## ADR-020 · Historical acquisition rights gate for unresolved entitlement · Accepted
 
 The Day 48 dataset catalog seeds every Upstox market-data dataset with

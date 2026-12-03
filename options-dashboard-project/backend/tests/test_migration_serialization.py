@@ -1190,3 +1190,14 @@ class TestDisposableHarnessUrls:
             )
         assert len(dropped) == 1
         assert dropped[0].startswith("sn145_")
+
+
+def test_neon_bootstrap_exception_is_bound_to_the_named_production_roles():
+    """The accepted bootstrap exception must not widen with a refactor.
+
+    The integration suite points these two names at roles its disposable
+    cluster really has so it can create the rows; this DB-free test is what
+    keeps the production literals themselves from drifting.
+    """
+    assert lease.NEON_BOOTSTRAP_GRANTOR == "cloud_admin"
+    assert lease.NEON_BOOTSTRAP_GRANTEE == "strikenova_prod_owner"
