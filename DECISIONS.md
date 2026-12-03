@@ -449,11 +449,16 @@ creates. On the production project (`strikenova-production`, database
 → `strikenova_prod_migrator` and → `strikenova_production_app`, each
 `ADMIN TRUE, SET FALSE, INHERIT FALSE`. Only `cloud_admin` may revoke them; a
 non-superuser revoke fails with `42501`. The ADR-017/018 verifier treated any
-incoming member of the migrator or the owner as an elevation path, so on Neon
-every startup and guarded upgrade refused with `45004` before the lease was
-acquired, and `bootstrap-lease` could never reach a verified installation. The
-rows cannot be removed from inside the project, so the verifier had to account
-for them or the topology could not be deployed to Neon at all.
+incoming member of the migrator or the owner as an elevation path, so the
+Neon-created rows caused the guarded startup path to refuse with `45004`.
+In the guarded migration flow, the privilege verifier runs after Alembic DDL
+and the topology step, inside the lease-protected transaction and before
+commit; a refusal rolls back that transaction and the lease is then released.
+The startup backfill path verifies the membership graph again before its first
+write. Without the exception, the application could not complete this
+verified startup path on Neon. The rows cannot be removed from inside the
+project, so the verifier had to account for them or the topology could not be
+deployed to Neon at all.
 
 Decision: `verify_application_privileges` accepts exactly this shape of
 incoming membership, and only for the topology's own roles (the configured
