@@ -432,12 +432,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Fail if any commit remains incomplete
-        if: always() && (
-          steps.review.outputs.failure_count != '0' ||
-          steps.publish.outputs.failure_count != '0' ||
-          steps.review.outcome == 'failure' ||
-          steps.publish.outcome == 'failure'
-        )
+        if: always() && (steps.review.outputs.failure_count != '0' || steps.publish.outputs.failure_count != '0' || steps.review.outcome == 'failure' || steps.publish.outcome == 'failure')
         shell: bash
         run: |
           echo "::error::One or more commit reviews did not complete and receive a completion marker. A later synchronize/manual run will retry unmarked commits."
