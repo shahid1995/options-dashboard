@@ -131,6 +131,10 @@ class AmoOrderIn(ExecutionRequestIn):
 
 
 class AmoLegOut(BaseModel):
+    # Built from the stored request payload's dict legs as well as from ORM
+    # rows, so attribute access must be allowed on both shapes.
+    model_config = ConfigDict(from_attributes=True)
+
     symbol: str
     expiration_date: str
     strike_price: float
@@ -143,6 +147,8 @@ class AmoLegOut(BaseModel):
 
 class AmoOrderOut(BaseModel):
     """A durable paper AMO queue record (never a broker/paper order)."""
+
+    model_config = ConfigDict(from_attributes=True)
 
     amo_id: str
     client_order_id: str

@@ -140,6 +140,11 @@ export function buildExecutionRequest({ symbol, strategy, legs, lotSize, multipl
 // next verified session. `limitPrices` maps leg id -> the LIMIT price the user
 // confirmed. Stage 1 is LIMIT-only with DAY validity, so both are fixed here
 // rather than exposed as separate order attributes.
+//
+// Preconditions on the caller: an AMO needs at least one leg and a positive
+// LIMIT price for every leg (a blank one is omitted, never invented), and the
+// AMO timing must be unblocked — `queueAmo` checks both before building this
+// request, and the backend re-validates both again before writing a row.
 export function buildAmoRequest({
   symbol,
   strategy,

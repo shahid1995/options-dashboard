@@ -237,6 +237,10 @@ export default function PaperTradingPage() {
   const [amoQueueError, setAmoQueueError] = useState(null);
   const [amoNotice, setAmoNotice] = useState(null);
   const [amoCancelInFlight, setAmoCancelInFlight] = useState(null);
+  // A failed cancel is reported here rather than through `amoError`: the
+  // cancel path reloads the list, and a successful reload clears `amoError`,
+  // which would silently discard the error the user needs to see.
+  const [amoCancelError, setAmoCancelError] = useState(null);
 
   const refreshMarketStatus = useCallback(async () => {
     try {
@@ -885,6 +889,14 @@ export default function PaperTradingPage() {
   // risk revalidation and limit checks all happen later, at that session.
   const queueAmo = async () => {
     if (legs.length === 0 || orderInFlightRef.current) return;
+    // The confirm button lives in the review panel, outside the disabled
+    // action row, so the "next session unresolved" gate is re-checked here.
+    if (amoBlocked) {
+      setAmoQueueError(
+        amoBlockedReason || "The next verified session could not be resolved, so no AMO was queued."
+      );
+      return;
+    }
     const missingLimit = legs.find((l) => !(Number(amoLimitPrices[l.id]) > 0));
     if (missingLimit) {
       setAmoQueueError("Every leg needs a LIMIT price greater than 0 before an AMO can be queued.");
@@ -945,6 +957,7 @@ export default function PaperTradingPage() {
     if (amoCancelInFlight) return;
     if (typeof window !== "undefined" && !window.confirm("Cancel this queued paper AMO? A cancelled AMO never fills.")) return;
     setAmoCancelInFlight(amoId);
+    setAmoCancelError(null);
     try {
       const row = await cancelAmoOrder(amoId);
       setAmoNotice(`AMO for ${row.session_date} cancelled. It will never fill.`);
@@ -954,7 +967,9 @@ export default function PaperTradingPage() {
         setSessionExpired(true);
         return;
       }
-      setAmoError(paperErrorMessage(e));
+      setAmoCancelError(
+        `Could not cancel this AMO: ${paperErrorMessage(e)} The order was NOT cancelled and may still fill at its session.`
+      );
       await loadAmoOrders();
     } finally {
       setAmoCancelInFlight(null);
@@ -1631,6 +1646,19 @@ export default function PaperTradingPage() {
       : null;
   const orderGateClosed = orderTiming === "amo" ? amoBlocked : marketNotOpen;
   const orderGateReason = orderTiming === "amo" ? amoBlockedReason : MARKET_CLOSED_MSG;
+  // Button copy is derived in priority order instead of a 4-level nested
+  // ternary: in-flight wins, then an open review, then the gate, then timing.
+  let orderActionLabel = orderTiming === "amo" ? "Review & Schedule" : "Review & Trade";
+  if (reviewOpen) orderActionLabel = "In Review";
+  if (orderInFlight) orderActionLabel = orderTiming === "amo" ? "Queuing…" : "Placing…";
+
+  let orderActionTitle =
+    orderTiming === "amo"
+      ? "Review the LIMIT prices before queuing this paper AMO for the next verified session"
+      : "Review the strategy before executing all legs as a paper trade";
+  if (orderGateClosed) orderActionTitle = orderGateReason;
+  if (reviewOpen) orderActionTitle = "Review is open — confirm or cancel in the review panel below";
+  if (orderInFlight) orderActionTitle = orderTiming === "amo" ? "Queuing the paper AMO…" : "Processing order…";
   // Price provenance: quotes are only ever labeled "live" while the market
   // is verified open; otherwise the UI shows last-available (closing) prices.
   const priceLive = marketStatus?.status === "open";
@@ -2178,19 +2206,7 @@ export default function PaperTradingPage() {
                 <button
                   onClick={openReview}
                   disabled={orderInFlight || reviewOpen || orderGateClosed}
-                  title={
-                    orderInFlight
-                      ? orderTiming === "amo"
-                        ? "Queuing the paper AMO…"
-                        : "Processing order…"
-                      : reviewOpen
-                        ? "Review is open — confirm or cancel in the review panel below"
-                        : orderGateClosed
-                          ? orderGateReason
-                          : orderTiming === "amo"
-                            ? "Review the LIMIT prices before queuing this paper AMO for the next verified session"
-                            : "Review the strategy before executing all legs as a paper trade"
-                  }
+                  title={orderActionTitle}
                   style={{
                     fontSize: 11.5,
                     fontWeight: 800,
@@ -2203,15 +2219,7 @@ export default function PaperTradingPage() {
                     opacity: orderInFlight || reviewOpen || orderGateClosed ? 0.5 : 1,
                   }}
                 >
-                  {orderInFlight
-                    ? orderTiming === "amo"
-                      ? "Queuing…"
-                      : "Placing…"
-                    : reviewOpen
-                      ? "In Review"
-                      : orderTiming === "amo"
-                        ? "Review & Schedule"
-                        : "Review & Trade"}
+                  {orderActionLabel}
                 </button>
               </div>
 
@@ -2523,6 +2531,9 @@ export default function PaperTradingPage() {
                   </div>
                   {amoError && (
                     <div style={{ fontSize: 11, color: C.red, marginBottom: 8, lineHeight: 1.5 }}>{amoError}</div>
+                  )}
+                  {amoCancelError && (
+                    <div style={{ fontSize: 11, color: C.red, marginBottom: 8, lineHeight: 1.5 }}>{amoCancelError}</div>
                   )}
                   {!amoError && amoOrders.length === 0 && (
                     <div style={{ fontSize: 11.5, color: C.faint, padding: "8px 0", lineHeight: 1.5 }}>

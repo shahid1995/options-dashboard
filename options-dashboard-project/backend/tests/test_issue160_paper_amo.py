@@ -469,6 +469,36 @@ class TestQueue:
         assert "2026-09-25" in excinfo.value.message
         assert db_session.query(PaperAmoOrder).count() == 0
 
+    def test_unparseable_expiration_date_is_rejected_at_queue_time(self, db_session):
+        """A malformed expiry must fail now, not requeue as CHAIN_DATA_MISSING."""
+        legs = _legs()
+        legs[0] = legs[0].model_copy(update={"expiration_date": "not-a-date"})
+        with pytest.raises(PaperExecutionError) as excinfo:
+            _queue(db_session, "user-1", legs)
+        assert excinfo.value.code == "AMO_EXPIRATION_DATE_INVALID"
+        assert "not-a-date" in excinfo.value.message
+        assert db_session.query(PaperAmoOrder).count() == 0
+
+    def test_concurrent_duplicate_client_order_id_replays_the_winner(
+        self, db_session, monkeypatch
+    ):
+        """The unique constraint is the arbiter, not the pre-insert lookup."""
+        first, _ = _queue(db_session, "user-1", _legs())
+        real_scalar = db_session.scalar
+        lookups = {"left": 1}  # the racing request cannot see the winner yet
+
+        def racing_scalar(*args, **kwargs):
+            if lookups["left"]:
+                lookups["left"] -= 1
+                return None
+            return real_scalar(*args, **kwargs)
+
+        monkeypatch.setattr(db_session, "scalar", racing_scalar)
+        replay, duplicated = _queue(db_session, "user-1", _legs())
+        assert duplicated is True
+        assert replay.amo_id == first.amo_id
+        assert db_session.query(PaperAmoOrder).count() == 1
+
     def test_off_tick_limit_price_is_rejected_before_the_queue_row_exists(
         self, db_session
     ):

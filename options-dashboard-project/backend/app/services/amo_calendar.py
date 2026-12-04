@@ -133,17 +133,6 @@ def resolve_next_session(
     raise AmoCalendarUnavailable()
 
 
-def session_for_date(day: date, segment: str = INDEX_DERIVATIVES) -> AmoSession:
-    """Verified session bounds for *day* (fail closed outside coverage)."""
-    _require_coverage(day)
-    if not _is_trading_weekday(day):
-        raise AmoCalendarUnavailable(
-            f"{day.isoformat()} is not an NSE trading session (weekend or "
-            "exchange holiday)."
-        )
-    return _session_bounds(day, segment)
-
-
 def calendar_coverage() -> dict:
     """Machine-readable coverage description for the UI/API."""
     return {

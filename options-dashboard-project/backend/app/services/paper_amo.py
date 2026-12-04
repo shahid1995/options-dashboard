@@ -47,6 +47,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.brokers.domain.enums import BROKER_ID_UPSTOX
@@ -268,7 +269,17 @@ def queue_amo_order(
 
     for leg in request.legs:
         expires = _iso_or_none(leg.expiration_date)
-        if expires is not None and expires < session.session_date:
+        # A date that does not parse is NOT silently skipped: without this
+        # rejection an obviously invalid AMO would be queued, then requeued as
+        # CHAIN_DATA_MISSING on every tick until its session closed.
+        if expires is None:
+            raise PaperExecutionError(
+                "AMO_EXPIRATION_DATE_INVALID",
+                f"Leg {leg.option_type.upper()} {leg.strike_price:g} has an "
+                f"expiration date of {leg.expiration_date!r}, which is not a "
+                "valid ISO date (YYYY-MM-DD). The AMO was not queued.",
+            )
+        if expires < session.session_date:
             raise PaperExecutionError(
                 "AMO_INSTRUMENT_EXPIRES_BEFORE_SESSION",
                 f"Leg {leg.option_type.upper()} {leg.strike_price:g} expires "
@@ -302,7 +313,23 @@ def queue_amo_order(
         updated_at=now_utc,
     )
     db.add(row)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        # Two concurrent submissions with the same client_order_id can both
+        # pass the lookup above. The unique (user_id, client_order_id)
+        # constraint is the real arbiter, so replay the existing row instead
+        # of turning the documented idempotent endpoint into a 500.
+        db.rollback()
+        existing = db.scalar(
+            select(PaperAmoOrder).where(
+                PaperAmoOrder.user_id == user_id,
+                PaperAmoOrder.client_order_id == request.client_order_id,
+            )
+        )
+        if existing is not None:
+            return existing, True
+        raise
 
     _notify(
         db,
@@ -532,13 +559,17 @@ def check_limit_conditions(
     return True, None
 
 
-def validate_amo_limit_price(leg, *, symbol: str = "") -> float:
+def validate_amo_limit_price(leg, *, symbol: str = "") -> None:
     """Reject a LIMIT price that is not a valid option tick multiple.
 
     Enforced server-side at queue time using the repository's own option tick
     increment (``DEFAULT_OPTION_TICK_SIZE`` — the same tick the authoritative
     engine tick-rounds fills with). An off-tick limit is not a price the
     simulation could ever quote, so it is refused BEFORE the queue row exists.
+
+    A pure validator: an on-tick price is stored exactly as submitted, so
+    there is no normalised value to return and nothing for a caller to
+    discard.
     """
     price = float(leg.limit_price)
     aligned = round_option_price(price, DEFAULT_OPTION_TICK_SIZE)
@@ -553,7 +584,6 @@ def validate_amo_limit_price(leg, *, symbol: str = "") -> float:
             f"of the {DEFAULT_OPTION_TICK_SIZE:g} option tick. Use a valid tick "
             "price.",
         )
-    return aligned
 
 
 def _resolve_amo_market_data(
@@ -1063,6 +1093,11 @@ async def process_claimed_order(
             credential.token, order.symbol, legs, source=credential.source
         )
     except PaperExecutionError as exc:
+        # ``_credential_error_code`` yields AMO_MARKET_DATA_UNAUTHORIZED only
+        # for an Analytics-Token rejection (terminal, matching the
+        # get_market_status rule above) and AMO_MARKET_DATA_UNAVAILABLE for an
+        # OAuth/token failure (retryable), so this branch is the same rule
+        # expressed for the chain fetch, not a second policy.
         if exc.code in TRANSIENT_CODES or exc.code == "AMO_MARKET_DATA_UNAVAILABLE":
             _requeue(
                 db,
@@ -1107,6 +1142,9 @@ async def process_claimed_order(
     # Re-read the CLOCK and the ROW now: only the worker holding the
     # still-authoritative claim, inside DAY validity, may call the authoritative
     # engine. Every other outcome returns without writing any paper row.
+    # ``utc_naive(None)`` (the production scheduler path: ``now`` is not
+    # pinned) reads the wall clock HERE, after the market-status and chain
+    # awaits; tests pass a pinned ``now`` so this stays deterministic.
     fill_now_utc = utc_naive(now)
     authority = _revalidate_fill_authority(
         db, order, claim=claim, now_utc=fill_now_utc
@@ -1145,6 +1183,12 @@ async def process_claimed_order(
         # executing twice, and revalidates quantity/candidate/risk/instrument/
         # expiry here. It resolves the Day-32 candidate from the product's own
         # flow — a scheduler cannot supply or fabricate one.
+        #
+        # LIMIT semantics (explicit): the checks above decide ELIGIBILITY; the
+        # engine fills at the tick-rounded LTP it is given (``prices``), not at
+        # ``limit_price`` — the chain mapper exposes LTP only. A BUY therefore
+        # fills at or below its limit and a SELL at or above it, which is what
+        # the queue-time and fill-time limit checks guarantee.
         result = execute_strategy(order.user_id, request, db, prices)
     except PaperExecutionError as exc:
         if exc.code in TRANSIENT_CODES:

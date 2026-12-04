@@ -181,8 +181,9 @@ def _naive_utcnow() -> datetime:
 
     AMO queue/lease timestamps are compared in SQL by the scheduler across
     process restarts; naive UTC keeps those comparisons identical on SQLite
-    and PostgreSQL/CockroachDB (the same convention the notification store
-    uses).
+    and PostgreSQL/CockroachDB — the same convention as this module's own
+    Day-47 job table (``_utcnow_naive`` below), and deliberately not the
+    timezone-aware clock in ``app/identity.py``.
     """
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
