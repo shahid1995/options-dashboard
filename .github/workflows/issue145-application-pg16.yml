@@ -43,6 +43,12 @@ on:
     branches:
       - feat/strikenova-day35-portfolio-intelligence
       - main
+      # Issue #176: the release candidate targets the production release
+      # branch, so its pull request must get the same PostgreSQL 16.16
+      # evidence as integration. This only widens which pull request bases
+      # run the workflow; push triggers, jobs, permissions, seeds and test
+      # selections are unchanged.
+      - release/production-paper-exit-hotfix-2026-11-25
   workflow_dispatch:
 
 concurrency:
