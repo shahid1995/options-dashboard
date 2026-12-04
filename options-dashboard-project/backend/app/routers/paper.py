@@ -528,10 +528,14 @@ def _paper_error(
         "AMO_EXPIRATION_DATE_INVALID": 400,
         "AMO_LIMIT_PRICE_INVALID_TICK": 400,
         "AMO_CLIENT_ORDER_ID_ALREADY_USED": 409,
+        # Same client_order_id, materially different order: the key was reused.
+        "AMO_CLIENT_ORDER_ID_REUSED": 409,
         "AMO_CALENDAR_UNAVAILABLE": 409,
         "AMO_INSTRUMENT_EXPIRES_BEFORE_SESSION": 409,
         "AMO_NOT_FOUND": 404,
         "AMO_NOT_CANCELLABLE": 409,
+        # The claim/cancel CAS race: another worker claimed the row first.
+        "AMO_ALREADY_PROCESSING": 409,
     }.get(exc.code, 409)
     return HTTPException(status_code=status, detail=f"{exc.code}: {exc.message}")
 
@@ -684,7 +688,19 @@ def list_amo_orders(
     user: AuthenticatedUser = Depends(CurrentUser()),
     db: Session = Depends(get_db),
 ):
-    """The caller's OWN queued/scheduled AMO records (ownership-scoped)."""
+    """The caller's OWN queued/scheduled AMO records (ownership-scoped).
+
+    An unknown status filter is a caller error (400), not an empty list: a
+    silent empty page makes a typo indistinguishable from "nothing queued".
+    """
+    if status is not None and status.upper() not in paper_amo.AMO_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Unknown AMO status filter {status!r}; expected one of "
+                f"{sorted(paper_amo.AMO_STATUSES)}."
+            ),
+        )
     rows = paper_amo.list_amo_orders(db, user.user_id, status=status, limit=limit)
     return {
         "orders": [paper_amo.serialize_amo(row) for row in rows],

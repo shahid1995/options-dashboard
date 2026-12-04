@@ -499,6 +499,98 @@ class TestQueue:
         assert replay.amo_id == first.amo_id
         assert db_session.query(PaperAmoOrder).count() == 1
 
+    @pytest.mark.parametrize("terminal", ["CANCELLED", "EXPIRED", "REJECTED", "FILLED"])
+    def test_replay_of_a_terminal_record_returns_that_record(self, db_session, terminal):
+        """One key = one logical order: the replay reports the REAL state."""
+        first, duplicated = _queue(db_session, "user-1", _legs())
+        assert duplicated is False
+        first.status = terminal
+        db_session.commit()
+
+        replay, duplicated = _queue(db_session, "user-1", _legs())
+        assert duplicated is True
+        assert replay.amo_id == first.amo_id
+        assert replay.status == terminal  # not fabricated back to QUEUED
+        assert db_session.query(PaperAmoOrder).count() == 1
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"symbol": "BANKNIFTY"},
+            {"strategy_tag": "Iron Condor"},
+            {"strategy_id": "strat-material-change"},
+            {"starting_capital": 100000.0},
+        ],
+    )
+    def test_same_key_with_a_materially_different_request_is_rejected(
+        self, db_session, overrides
+    ):
+        first, _ = _queue(db_session, "user-1", _legs())
+        with pytest.raises(PaperExecutionError) as excinfo:
+            _queue(db_session, "user-1", _legs(), **overrides)
+        assert excinfo.value.code == "AMO_CLIENT_ORDER_ID_REUSED"
+        assert "new client order id" in excinfo.value.message
+        # The original order is untouched and nothing new was written.
+        assert db_session.query(PaperAmoOrder).count() == 1
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, first.id)
+        assert stored.status == "QUEUED"
+        assert stored.amo_id == first.amo_id
+
+    def test_same_key_with_a_changed_leg_is_rejected(self, db_session):
+        first, _ = _queue(db_session, "user-1", _legs())
+        changed_price = _legs(limit_price=210.0)
+        with pytest.raises(PaperExecutionError) as excinfo:
+            _queue(db_session, "user-1", changed_price)
+        assert excinfo.value.code == "AMO_CLIENT_ORDER_ID_REUSED"
+
+        changed_quantity = [
+            leg.model_copy(update={"quantity": leg.quantity + 1}) for leg in _legs()
+        ]
+        with pytest.raises(PaperExecutionError) as excinfo:
+            _queue(db_session, "user-1", changed_quantity)
+        assert excinfo.value.code == "AMO_CLIENT_ORDER_ID_REUSED"
+
+        # A reordered leg list is a different material request too.
+        spread = _legs()
+        spread.append(
+            spread[0].model_copy(
+                update={"strike_price": spread[0].strike_price + 100}
+            )
+        )
+        _queue(db_session, "user-1", spread, client_order_id="amo-cid-spread")
+        with pytest.raises(PaperExecutionError) as excinfo:
+            _queue(
+                db_session,
+                "user-1",
+                list(reversed(spread)),
+                client_order_id="amo-cid-spread",
+            )
+        assert excinfo.value.code == "AMO_CLIENT_ORDER_ID_REUSED"
+        assert db_session.query(PaperAmoOrder).count() == 2
+
+    def test_material_mismatch_is_rejected_on_the_unique_constraint_path(
+        self, db_session, monkeypatch
+    ):
+        """A concurrent duplicate with a different payload cannot replay either."""
+        first, _ = _queue(db_session, "user-1", _legs())
+        real_scalar = db_session.scalar
+        lookups = {"left": 1}  # the racing request cannot see the winner yet
+
+        def racing_scalar(*args, **kwargs):
+            if lookups["left"]:
+                lookups["left"] -= 1
+                return None
+            return real_scalar(*args, **kwargs)
+
+        monkeypatch.setattr(db_session, "scalar", racing_scalar)
+        with pytest.raises(PaperExecutionError) as excinfo:
+            _queue(db_session, "user-1", _legs(), starting_capital=250000.0)
+        assert excinfo.value.code == "AMO_CLIENT_ORDER_ID_REUSED"
+        assert db_session.query(PaperAmoOrder).count() == 1
+        db_session.expire_all()
+        assert db_session.get(PaperAmoOrder, first.id).status == "QUEUED"
+
     def test_off_tick_limit_price_is_rejected_before_the_queue_row_exists(
         self, db_session
     ):
@@ -1223,6 +1315,130 @@ class TestSchedulerSafety:
 
 
 # ---------------------------------------------------------------------------
+# 5c. One scheduler pass: an order is attempted at most ONCE per pass
+# ---------------------------------------------------------------------------
+#
+# ``process_due_orders`` opens its own sessions, so these tests point its
+# ``SessionLocal`` at the fixture's connection (StaticPool) to keep one schema
+# and one set of committed rows across those sessions.
+
+
+@contextmanager
+def _scheduler_sessions(db):
+    import app.db as app_db
+
+    factory = sessionmaker(bind=db.get_bind(), autocommit=False, autoflush=False)
+    with patch.object(app_db, "SessionLocal", factory):
+        yield
+
+
+def _transient_failure():
+    return PaperExecutionError("CHAIN_DATA_MISSING", "no fresh quotes")
+
+
+class TestSchedulerPass:
+    def test_limit_not_met_order_is_attempted_once_per_pass(self, db_session):
+        row, _ = _queue(db_session, "user-1", _legs(limit_price=100.0))
+        with _scheduler_sessions(db_session), _fill_seams(
+            prices=_prices(_legs(), ltp=125.28)
+        ):
+            summary = asyncio.run(
+                paper_amo.process_due_orders(limit=4, now=SESSION_NOW)
+            )
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, row.id)
+        assert summary == {
+            "recovered": 0,
+            "expired": 0,
+            "processed": 1,
+            "failed": 0,
+        }
+        # Requeued (unchanged scheduled_for) but NOT reclaimed in this pass.
+        assert stored.status == "QUEUED"
+        assert stored.attempt_count == 1
+        assert stored.failure_code == "AMO_LIMIT_NOT_MET"
+        assert stored.error_count == 0
+        assert all(v == 0 for v in _counts(db_session).values())
+
+    def test_transient_failure_consumes_one_attempt_per_pass(self, db_session):
+        row, _ = _queue(db_session, "user-1", _legs())
+        with _scheduler_sessions(db_session), _fill_seams(), patch.object(
+            paper_amo,
+            "resolve_amo_market_prices",
+            new=AsyncMock(side_effect=_transient_failure()),
+        ):
+            summary = asyncio.run(
+                paper_amo.process_due_orders(limit=4, now=SESSION_NOW)
+            )
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, row.id)
+        assert summary["processed"] == 1
+        assert stored.status == "QUEUED"
+        assert stored.attempt_count == 1
+        assert stored.error_count == 1
+
+    def test_a_second_due_order_is_still_processed_in_the_same_pass(
+        self, db_session
+    ):
+        first, _ = _queue(
+            db_session,
+            "user-1",
+            _legs(limit_price=100.0),
+            client_order_id="amo-cid-a",
+        )
+        second, _ = _queue(
+            db_session,
+            "user-1",
+            _legs(limit_price=100.0),
+            client_order_id="amo-cid-b",
+        )
+        with _scheduler_sessions(db_session), _fill_seams(
+            prices=_prices(_legs(), ltp=125.28)
+        ):
+            summary = asyncio.run(
+                paper_amo.process_due_orders(limit=4, now=SESSION_NOW)
+            )
+        assert summary["processed"] == 2
+        for row in (first, second):
+            db_session.expire_all()
+            stored = db_session.get(PaperAmoOrder, row.id)
+            assert stored.status == "QUEUED"
+            assert stored.attempt_count == 1  # attempted, never starved
+
+    def test_retry_budget_is_spent_across_passes_and_boundary_text_is_exact(
+        self, db_session
+    ):
+        row, _ = _queue(db_session, "user-1", _legs())
+        with _scheduler_sessions(db_session), _fill_seams(), patch.object(
+            paper_amo,
+            "resolve_amo_market_prices",
+            new=AsyncMock(side_effect=_transient_failure()),
+        ):
+            for _ in range(paper_amo.MAX_ERROR_RETRIES):
+                asyncio.run(paper_amo.process_due_orders(limit=4, now=SESSION_NOW))
+                db_session.expire_all()
+                stored = db_session.get(PaperAmoOrder, row.id)
+                assert stored.status == "QUEUED"
+            # Exactly MAX_ERROR_RETRIES failures spent, one per pass.
+            assert stored.error_count == paper_amo.MAX_ERROR_RETRIES
+            assert stored.attempt_count == paper_amo.MAX_ERROR_RETRIES
+
+            # The NEXT pass (the attempt after the budget) rejects, and the
+            # message reports that attempt too: MAX_ERROR_RETRIES + 1 failures.
+            asyncio.run(paper_amo.process_due_orders(limit=4, now=SESSION_NOW))
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, row.id)
+        assert stored.status == "REJECTED"
+        assert stored.failure_code == "AMO_RETRY_EXHAUSTED"
+        assert stored.error_count == paper_amo.MAX_ERROR_RETRIES
+        assert (
+            f"Gave up after {paper_amo.MAX_ERROR_RETRIES + 1} failed attempts"
+            in stored.failure_reason
+        )
+        assert all(v == 0 for v in _counts(db_session).values())
+
+
+# ---------------------------------------------------------------------------
 # 6. HTTP surface: queue / list / cancel / next session / fail-closed
 # ---------------------------------------------------------------------------
 #
@@ -1330,6 +1546,29 @@ class TestHttpApi:
         assert first.status_code == 200 and second.status_code == 200
         assert first.json()["amo_id"] == second.json()["amo_id"]
         assert db_session.query(PaperAmoOrder).count() == 1
+
+    def test_queue_rejects_a_reused_key_with_a_materially_different_payload(
+        self, client, user_id
+    ):
+        with _frozen_queue_clock():
+            queued = _post_amo(client, user_id, _request(_legs()))
+            reused = _post_amo(
+                client, user_id, _request(_legs(), starting_capital=100000.0)
+            )
+        assert queued.status_code == 200
+        assert reused.status_code == 409
+        assert "AMO_CLIENT_ORDER_ID_REUSED" in reused.json()["detail"]
+
+    def test_list_rejects_an_unknown_status_filter(self, client, user_id):
+        resp = client.get("/paper/amo-orders?status=done", headers=_headers(user_id))
+        assert resp.status_code == 400
+        assert "Unknown AMO status filter" in resp.json()["detail"]
+        assert (
+            client.get(
+                "/paper/amo-orders?status=queued", headers=_headers(user_id)
+            ).status_code
+            == 200
+        )
 
     def test_queue_rejects_non_limit_and_other_time_in_force(self, client, user_id):
         payload = _request(_legs()).model_dump(mode="json")

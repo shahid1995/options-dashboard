@@ -65,6 +65,7 @@ import {
   AMO_STATUS_LABELS,
   amoIdempotencyKey,
   amoLegIdentity,
+  amoQueueNotice,
   amoStatusMessage,
   buildAmoRequest,
   buildBulkExitRequest,
@@ -1047,6 +1048,20 @@ export default function PaperTradingPage() {
           return;
         }
         setAmoQueueError(paperErrorMessage(e));
+        return;
+      }
+      // A replayed client order id returns that AMO in its CURRENT state; only a
+      // genuinely QUEUED record may be announced as queued.
+      const replayNotice = amoQueueNotice(row);
+      if (replayNotice) {
+        setAmoQueueError(replayNotice);
+        setReviewOpen(false);
+        setReviewTiming(null);
+        // A new logical order needs a new id: drop the key so this ticket can be
+        // submitted again as a fresh AMO. The ticket (legs, strategy) is kept.
+        amoClientOrderIdRef.current = null;
+        setBuilderTab("amo");
+        await loadAmoOrders();
         return;
       }
       setAmoNotice(

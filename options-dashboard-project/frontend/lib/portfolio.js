@@ -338,6 +338,18 @@ export const AMO_STATUS_LABELS = {
   CANCELLED: "Cancelled",
 };
 
+// What a queue response means when the record is NOT freshly queued. A
+// replayed client_order_id returns the existing AMO in whatever lifecycle state
+// it has reached, so "AMO queued" would be a lie for PROCESSING/FILLED/
+// REJECTED/EXPIRED/CANCELLED. Returns null only for a record that really is
+// QUEUED now (the caller's own queued copy applies).
+export function amoQueueNotice(order) {
+  if (order?.status === "QUEUED") return null;
+  if (!order?.status) return null;
+  const label = AMO_STATUS_LABELS[order.status] ?? order.status;
+  return `This client order id already identifies an AMO that is now ${label}. Nothing was queued now. ${amoStatusMessage(order)} A new paper AMO needs a new client order id.`;
+}
+
 // One-line explanation of what a given AMO state means for the user. Never
 // implies an exchange order or a guaranteed fill.
 export function amoStatusMessage(order) {

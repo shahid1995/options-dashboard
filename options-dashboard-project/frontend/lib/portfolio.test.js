@@ -3,6 +3,7 @@ import {
   AMO_STATUS_LABELS,
   amoIdempotencyKey,
   amoLegIdentity,
+  amoQueueNotice,
   amoRequestSignature,
   amoStatusMessage,
   buildAmoRequest,
@@ -375,6 +376,32 @@ describe("amoStatusMessage / AMO_STATUS_LABELS", () => {
     expect(msg).toContain("expir");
     expect(msg).not.toContain("limit");
     expect(msg).not.toContain("amo_");
+  });
+});
+
+// Issue #160: a replayed client_order_id returns the record's REAL state, so a
+// queue response must never describe a terminal order as freshly queued.
+describe("amoQueueNotice", () => {
+  it("uses the caller's queued copy only for a genuinely QUEUED record", () => {
+    expect(amoQueueNotice({ status: "QUEUED", session_date: "2026-09-07" })).toBeNull();
+    expect(amoQueueNotice(null)).toBeNull();
+  });
+
+  it("reports the lifecycle state for every other status and asks for a new id", () => {
+    for (const status of ["PROCESSING", "FILLED", "REJECTED", "EXPIRED", "CANCELLED"]) {
+      const msg = amoQueueNotice({ status, session_date: "2026-09-07" });
+      expect(msg).toBeTruthy();
+      expect(msg.toLowerCase()).toContain(AMO_STATUS_LABELS[status].toLowerCase());
+      expect(msg.toLowerCase()).not.toContain("amo queued");
+      expect(msg.toLowerCase()).toContain("new client order id");
+    }
+  });
+
+  it("never calls a cancelled record queued, and never implies it can still fill", () => {
+    const msg = amoQueueNotice({ status: "CANCELLED", session_date: "2026-09-07" }).toLowerCase();
+    expect(msg).toContain("cancelled");
+    expect(msg).not.toContain("will fill");
+    expect(msg).toContain("nothing was queued now");
   });
 });
 

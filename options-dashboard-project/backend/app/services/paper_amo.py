@@ -152,6 +152,76 @@ def order_legs(order: PaperAmoOrder) -> list[dict]:
     return [_serialize_leg(leg) for leg in json.loads(order.request_payload)["legs"]]
 
 
+def _material_price(value) -> float | None:
+    return None if value is None else round(float(value), 6)
+
+
+def _material_leg(leg: dict) -> tuple:
+    """Every persisted leg field, normalized the way the queue row stores it."""
+    return (
+        str(leg["symbol"]).strip().upper(),
+        _iso_or_none(leg["expiration_date"]) or str(leg["expiration_date"]).strip(),
+        _material_price(leg["strike_price"]),
+        str(leg["option_type"]).strip().upper(),
+        str(leg["action"]).strip().lower(),
+        int(leg["quantity"]),
+        int(leg["lot_size"]),
+        _material_price(leg["limit_price"]),
+    )
+
+
+def request_material(request: AmoOrderIn) -> tuple:
+    """The material identity of an incoming AMO request.
+
+    A ``client_order_id`` names ONE logical order: a replay with any of these
+    fields changed (symbol, strategy, capital, order type, validity, any leg
+    field or the leg order) is a DIFFERENT order and must not be answered with
+    the previously persisted row.
+    """
+    return (
+        request.symbol.strip().upper(),
+        request.strategy_tag or "Custom",
+        request.strategy_id,
+        _material_price(request.starting_capital),
+        request.order_type,
+        request.time_in_force,
+        tuple(_material_leg(leg.model_dump()) for leg in request.legs),
+    )
+
+
+def stored_material(order: PaperAmoOrder) -> tuple:
+    """The material identity of an already-persisted AMO row (same shape)."""
+    return (
+        str(order.symbol).strip().upper(),
+        order.strategy_tag or "Custom",
+        order.strategy_id,
+        _material_price(order.starting_capital),
+        order.order_type,
+        order.time_in_force,
+        tuple(_material_leg(leg) for leg in order_legs(order)),
+    )
+
+
+def replay_existing_amo(
+    order: PaperAmoOrder, request: AmoOrderIn
+) -> tuple[PaperAmoOrder, bool]:
+    """Idempotent replay of the ONE logical order behind a client_order_id.
+
+    Same key + same material request -> the persisted record, in whatever
+    lifecycle state it now is (terminal states included: the caller learns the
+    real state instead of a fabricated re-queue). Same key + a materially
+    different request -> an explicit conflict, never the old record.
+    """
+    if stored_material(order) != request_material(request):
+        raise PaperExecutionError(
+            "AMO_CLIENT_ORDER_ID_REUSED",
+            "This client order id already identifies a different paper AMO "
+            "(its symbol, strategy, capital, order type, validity or legs "
+            "differ). Use a new client order id for the new order.",
+        )
+    return order, True
+
+
 def serialize_amo(order: PaperAmoOrder) -> dict:
     return {
         "amo_id": order.amo_id,
@@ -245,7 +315,7 @@ def queue_amo_order(
         )
     )
     if existing is not None:
-        return existing, True
+        return replay_existing_amo(existing, request)
 
     # A client_order_id already used by a regular paper execution is not a
     # valid AMO key: the fill would replay someone else's execution.
@@ -328,7 +398,7 @@ def queue_amo_order(
             )
         )
         if existing is not None:
-            return existing, True
+            return replay_existing_amo(existing, request)
         raise
 
     _notify(
@@ -795,23 +865,34 @@ def claim_next_due_order(
     now: datetime | None = None,
     lease_seconds: int = DEFAULT_CLAIM_LEASE_SECONDS,
     limit: int = 20,
+    exclude: set[int] | None = None,
 ) -> PaperAmoOrder | None:
     """Claim exactly ONE due order with an atomic conditional UPDATE.
 
     Two backend instances running this at the same instant produce one
     ``rowcount == 1`` winner and one ``rowcount == 0`` loser; the loser moves
     to the next candidate, so an order is never processed twice.
+
+    ``exclude`` drops those row ids from the candidate query. One scheduler
+    pass uses it to guarantee each order is attempted at most once per pass: a
+    requeued row becomes QUEUED again with its ``scheduled_for`` unchanged, so
+    without the exclusion the very next iteration could reclaim it.
     """
     now_utc = utc_naive(now)
+    excluded = tuple(exclude or ())
+    due = select(PaperAmoOrder.id).where(
+        PaperAmoOrder.status == QUEUED,
+        PaperAmoOrder.scheduled_for <= now_utc,
+        PaperAmoOrder.expires_at > now_utc,
+    )
+    if excluded:
+        due = due.where(PaperAmoOrder.id.notin_(excluded))
     candidates = db.scalars(
-        select(PaperAmoOrder.id)
-        .where(
-            PaperAmoOrder.status == QUEUED,
-            PaperAmoOrder.scheduled_for <= now_utc,
-            PaperAmoOrder.expires_at > now_utc,
+        # Widened by the exclusion size so a client that asks for N candidates
+        # still looks past the rows already attempted in this pass.
+        due.order_by(PaperAmoOrder.scheduled_for, PaperAmoOrder.id).limit(
+            limit + len(excluded)
         )
-        .order_by(PaperAmoOrder.scheduled_for, PaperAmoOrder.id)
-        .limit(limit)
     ).all()
     for order_id in candidates:
         token = uuid.uuid4().hex
@@ -887,7 +968,11 @@ def _requeue(
             claim=fresh.claim_token,
             status=REJECTED,
             code="AMO_RETRY_EXHAUSTED",
-            reason=(f"Gave up after {fresh.error_count} failed attempts: {reason}")[:255],
+            # ``fresh.error_count`` predates this failed attempt; report the
+            # count the budget was actually exhausted at (error_count + 1).
+            reason=(
+                f"Gave up after {fresh.error_count + 1} failed attempts: {reason}"
+            )[:255],
             now_utc=now_utc,
             event_type="paper.amo.rejected",
             severity="error",
@@ -1322,15 +1407,24 @@ async def process_due_orders(
     summary["recovered"] = sweep["recovered"]
     summary["expired"] = sweep["expired"]
 
+    claimed: set[int] = set()
     for _ in range(limit):
         # Yield between claimed orders so a burst of due AMOs cannot starve the
-        # rest of the loop's coroutines.
+        # rest of the loop's coroutines. (Yielding alone does NOT prevent a
+        # requeued row being picked again — ``claimed`` does.)
         await asyncio.sleep(0)
         db = SessionLocal()
         try:
-            order = claim_next_due_order(db, now=now, lease_seconds=lease_seconds)
+            order = claim_next_due_order(
+                db, now=now, lease_seconds=lease_seconds, exclude=claimed
+            )
             if order is None:
                 break
+            # One attempt per order per pass. A not-yet-eligible or transiently
+            # failing order is retried on a later pass, so a single order can
+            # neither starve the other due AMOs nor drain the retry budget
+            # several times within one tick.
+            claimed.add(order.id)
             try:
                 await process_claimed_order(db, order, now=now)
                 summary["processed"] += 1
