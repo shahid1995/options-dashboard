@@ -289,12 +289,12 @@ async def resolve_live_valuation(
                         chain_errors.append(
                             f"{p.symbol} {p.strike:g} {p.option_type.upper()} ({p.expiry})"
                         )
-            except Exception as exc:
+            except Exception as exc:  # pylint: disable=broad-exception-caught  # per-chain isolation: one unpriceable chain must not blank the whole portfolio
                 for p in pos_list:
                     key = (p.symbol.upper(), p.expiry, p.strike, p.option_type)
                     price_data[key] = (None, None)
                 chain_errors.append(f"Chain fetch failed for {symbol} {expiry}: {exc}")
-    except Exception:
+    except Exception:  # pylint: disable=broad-exception-caught  # broker boundary: fail closed with unpriced positions instead of failing the request
         for p in positions:
             key = (p.symbol.upper(), p.expiry, p.strike, p.option_type)
             price_data[key] = (None, None)

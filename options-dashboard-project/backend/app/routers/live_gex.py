@@ -68,8 +68,8 @@ def _validate_expiry_date(expiry_date: str) -> str:
     """Validate expiry date format."""
     try:
         date.fromisoformat(expiry_date)
-    except ValueError:
-        raise HTTPException(status_code=422, detail="expiry_date must be YYYY-MM-DD")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="expiry_date must be YYYY-MM-DD") from exc
     return expiry_date
 
 

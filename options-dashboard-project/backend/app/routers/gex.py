@@ -14,15 +14,13 @@ no trading logic, no BUY/SELL signals.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
-from typing import Optional
+from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.brokers.domain.errors import BrokerErrorCode
 from app.routers.deps import AuthenticatedUser, CurrentUser, get_session_id
 from app.services import token_store
 from app.services.gex_history import (
@@ -181,8 +179,8 @@ def list_snapshots(
     if since:
         try:
             since_dt = datetime.fromisoformat(since.replace("Z", "+00:00"))
-        except (ValueError, TypeError):
-            raise HTTPException(status_code=400, detail="Invalid 'since' timestamp")
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid 'since' timestamp") from exc
 
     # Phase 8F: scope snapshots to the authenticated session
     snapshots = get_gex_snapshots(db, symbol=symbol, expiry=expiry, limit=limit, since=since_dt, owner_id=user_id)
@@ -258,8 +256,8 @@ async def trigger_capture(
         raise HTTPException(status_code=404, detail=f"Unknown symbol '{symbol}'")
     try:
         date.fromisoformat(expiry_date)
-    except ValueError:
-        raise HTTPException(status_code=422, detail="expiry_date must be YYYY-MM-DD")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="expiry_date must be YYYY-MM-DD") from exc
 
     # Fetch chain from customer's broker — token comes from AuthenticatedUser
     adapter = gateway.create(BROKER_ID_UPSTOX, access_token=user.access_token)

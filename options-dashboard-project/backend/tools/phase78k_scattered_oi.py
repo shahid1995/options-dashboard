@@ -2,8 +2,6 @@
 """Phase 7.8K — Scattered Zero-OI Forensic Audit (read-only)."""
 
 import sqlite3
-import sys
-from collections import Counter
 
 DB = "paper_journal.db"
 

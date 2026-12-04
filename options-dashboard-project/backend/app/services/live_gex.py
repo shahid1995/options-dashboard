@@ -102,7 +102,7 @@ def _is_positive_finite(v) -> bool:
     return math.isfinite(n) and n > 0
 
 
-def _validate_option_inputs(gamma, oi, spot) -> Optional[str]:
+def _validate_option_inputs(gamma, oi, _spot) -> Optional[str]:
     """Validate a single option side's inputs for GEX.
 
     Returns None if valid, or an exclusion-reason string if invalid.

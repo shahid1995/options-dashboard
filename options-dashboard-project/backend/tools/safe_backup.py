@@ -8,7 +8,6 @@ Usage:
 """
 from __future__ import annotations
 
-import os
 import shutil
 import sqlite3
 import sys
@@ -84,7 +83,7 @@ def safe_backup(source_path: str, prefix: str = "backup") -> dict:
         try:
             count = c.execute(f"SELECT COUNT(*) FROM [{table}]").fetchone()[0]
             row_counts[table] = count
-        except Exception:
+        except Exception:  # pylint: disable=broad-exception-caught  # presence probe: a missing table is reported, not raised
             row_counts[table] = "table not found"
 
     conn.close()
@@ -127,7 +126,7 @@ def main():
     print(f"Source:    {result['source']} ({result['source_size']:,} bytes)")
     print(f"Backup:    {result['backup']} ({result['backup_size']:,} bytes)")
     print(f"Integrity: {result['integrity']}")
-    print(f"Row counts:")
+    print("Row counts:")
     for table, count in result["row_counts"].items():
         print(f"  {table}: {count}")
     if result.get("warnings"):

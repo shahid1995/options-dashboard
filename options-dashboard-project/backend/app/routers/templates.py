@@ -21,9 +21,7 @@ from app.schemas import (
     ExecutionOut,
     ResolutionLegOut,
     ResolutionOut,
-    ResolutionChangeOut,
     StrategyTemplateCreateIn,
-    StrategyTemplateLegOut,
     StrategyTemplateOut,
     StrategyTemplateUpdateIn,
     TemplateExecutePreviewOut,
@@ -357,7 +355,7 @@ async def resolve_template(
 
     # Convert template legs to dicts
     legs = []
-    for i, leg in enumerate(template.legs):
+    for leg in template.legs:
         legs.append({
             "position": leg.position,
             "action": leg.action,
@@ -472,7 +470,7 @@ def _resolution_to_leg_outs(result) -> list[ResolutionLegOut]:
 # ---- Phase 6.10: Execution audit trail -----------------------------------------
 
 
-def _build_execution_metadata(
+def _build_execution_metadata(  # pylint: disable=unused-argument  # audited call signature; exec_result is part of it and kept for keyword callers
     template,
     preview_result,
     comparison_changes,
@@ -690,7 +688,6 @@ async def execute_template(
     from app.services.template_resolution import (
         build_execution_legs_from_resolution,
         compare_resolutions,
-        resolution_changes_status,
         resolve_legs,
         validate_execution_resolution,
     )
@@ -794,7 +791,7 @@ async def execute_template(
                 _persist_execution_metadata(db, result.execution_id, metadata)
                 # Only include metadata in response if DB write succeeded
                 result = result.model_copy(update={"execution_metadata": metadata})
-        except Exception:
+        except Exception:  # pylint: disable=broad-exception-caught  # audit metadata is best-effort; the execution is already committed
             logger.warning(
                 "Failed to persist execution metadata for %s",
                 result.execution_id,
@@ -802,7 +799,7 @@ async def execute_template(
             )
             try:
                 db.rollback()
-            except Exception:
+            except Exception:  # pylint: disable=broad-exception-caught  # rollback is best-effort after a failed commit
                 pass
 
         return result
