@@ -490,7 +490,8 @@ jobs:
             'Commit review pass finished: ' + published.length +
             ' structured result(s) ready to publish; ' + failures.length +
             ' failure(s) require retry. Coverage report: ' + coveragePath + '\n'
-          );          NODE
+          );
+          NODE
 
       - name: Verify structured review evidence
         id: evidence
