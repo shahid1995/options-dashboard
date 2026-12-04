@@ -798,7 +798,17 @@ def execute_historical_ingestion(
     if start_raw:
         from datetime import date as _date
 
-        nifty_start_date = _date.fromisoformat(str(start_raw))
+        try:
+            nifty_start_date = _date.fromisoformat(str(start_raw))
+        except ValueError as exc:
+            # Same contract as every other payload field: a malformed value is
+            # a non-retryable validation failure that names the field, not a
+            # bare ValueError whose message reaches the dead-letter reason as
+            # "non-retryable failure: ValueError".
+            raise JobExecutionError(
+                f"payload 'nifty_start_date' must be an ISO date (YYYY-MM-DD): {exc}",
+                retryable=False,
+            ) from exc
     # Day 48 audit window: the authoritative effective NIFTY window is
     # resolved INSIDE run_all after contract discovery (Finding A) and is
     # returned via result.metadata["nifty_coverage_*"] (Finding B). Here we
@@ -1139,6 +1149,16 @@ def _execute_one(
             # repository's serialization retry — the execution session may
             # be in a broken transaction state, and a transient error during
             # the transition must not escape and terminate the loop.
+            #
+            # Read the attempt counter FIRST: the claim commit expired the
+            # instance, so this value is only loadable while the session can
+            # still emit the refresh. Reading it after ``rollback()``/``close()``
+            # raises ``DetachedInstanceError`` on a closed session, which the
+            # guard below would swallow into ``attempt=None`` and silently drop.
+            try:
+                attempt = job.attempt_count
+            except Exception:  # pragma: no cover - session too broken to read
+                attempt = None
             try:
                 db.rollback()
             except Exception as rollback_exc:  # pragma: no cover - defensive
@@ -1150,10 +1170,6 @@ def _execute_one(
                 )
             finally:
                 db.close()
-            try:
-                attempt = job.attempt_count  # read before the instance detaches
-            except Exception:  # pragma: no cover - session too broken to read
-                attempt = None
 
             def _transition(session: Session) -> str:
                 fresh = session.get(BackgroundJob, job_id)

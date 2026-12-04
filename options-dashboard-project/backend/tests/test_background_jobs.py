@@ -3831,3 +3831,98 @@ class TestGovernanceManifestTerminalization:
             )
         ) == 0
         check.close()
+
+
+# ---------------------------------------------------------------------------
+# Issue #176 review remediation
+# ---------------------------------------------------------------------------
+
+
+def test_the_attempt_counter_is_read_before_the_execution_session_closes(
+    session_factory, monkeypatch
+):
+    """The failure transition must receive the real attempt, not ``None``.
+
+    ``_execute_one`` used to read ``job.attempt_count`` AFTER the claim commit
+    had expired the instance and AFTER ``db.close()``. That read raises
+    ``DetachedInstanceError``, the surrounding guard swallowed it into
+    ``attempt=None``, and ``fail_job`` fell back to the row's current value —
+    silently discarding the value the caller meant to pass. Here the value is
+    captured at the ``fail_job`` boundary: it must be the claimed attempt.
+    """
+    db = session_factory()
+    job, created = bj.enqueue(
+        db,
+        job_type="HISTORICAL_INGESTION",
+        idempotency_key="attempt-read-before-close",
+        payload=json.dumps({"stages": ["contracts"]}),
+    )
+    assert created is True
+    job_id = job.id
+    db.close()
+
+    claim_session = session_factory()
+    try:
+        claimed = bj.claim_next(claim_session, worker_id="w-attempt")
+        assert claimed is not None and claimed.id == job_id
+        # Read while the session is still usable: the claim commit expired the
+        # instance, so this is exactly the read that must happen before a
+        # rollback/close makes it raise.
+        claimed_attempt = claimed.attempt_count
+    finally:
+        claim_session.close()
+
+    seen: dict[str, object] = {}
+    real_fail_job = bj.fail_job
+
+    def recording_fail_job(session, job_row, exc, *, worker_id, attempt_count=None):
+        seen["attempt_count"] = attempt_count
+        return real_fail_job(
+            session, job_row, exc, worker_id=worker_id, attempt_count=attempt_count
+        )
+
+    monkeypatch.setattr(bj, "fail_job", recording_fail_job)
+
+    def boom(*args, **kwargs):
+        # Retryable, so the transition is the backoff path (which consumes the
+        # attempt counter this test asserts on) rather than a dead letter.
+        raise bj.JobExecutionError("simulated execution failure", retryable=True)
+
+    monkeypatch.setattr(bj, "execute_job", boom)
+
+    outcome = bj._execute_one(
+        session_factory=session_factory, job_id=job_id, worker_id="w-attempt"
+    )
+
+    assert outcome == "retried"
+    assert seen["attempt_count"] is not None, (
+        "the attempt counter was read after the session closed and silently dropped"
+    )
+    assert seen["attempt_count"] == claimed_attempt
+
+    check = session_factory()
+    try:
+        row = check.get(BackgroundJob, job_id)
+        assert row.status == JobStatus.FAILED_RETRYABLE.value
+        assert row.attempt_count == claimed_attempt
+    finally:
+        check.close()
+
+
+def test_a_malformed_nifty_start_date_is_a_non_retryable_job_error():
+    """A bad date must fail fast as a named, non-retryable payload error.
+
+    It used to escape as a bare ``ValueError``, so the dead-letter reason read
+    only "non-retryable failure: ValueError" and the operator lost the field.
+    """
+    job = BackgroundJob(
+        job_type="HISTORICAL_INGESTION",
+        idempotency_key="bad-nifty-start-date",
+        payload=json.dumps({"stages": ["nifty"], "nifty_start_date": "not-a-date"}),
+    )
+
+    with pytest.raises(bj.JobExecutionError) as excinfo:
+        bj.execute_historical_ingestion(None, job)
+
+    assert excinfo.value.retryable is False
+    assert "nifty_start_date" in str(excinfo.value)

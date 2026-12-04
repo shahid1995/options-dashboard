@@ -162,27 +162,38 @@ def drop_leftovers(conn) -> CleanupResult:
 
 
 def main() -> int:
-    """Clean up and always exit 0: this step must not mask a test result."""
+    """Clean up and always exit 0: this step must not mask a test result.
+
+    One exit path, deliberately. Every branch prints its own outcome and the
+    function ends with the same status, so the step can never turn a green test
+    result red. Stating that once — instead of returning ``0`` from three
+    places — keeps the guarantee visible to a reader (and to static analysis)
+    without changing behaviour.
+    """
     url = (os.environ.get(ADMIN_ENV) or "").strip()
     if not url:
         print(f"cleanup skipped: {ADMIN_ENV} is not set")
-        return 0
-    try:
-        with psycopg.connect(url, autocommit=True) as conn:
-            result = drop_leftovers(conn)
-    except Exception as exc:  # noqa: BLE001 - cleanup must not mask results
-        # Type only: a connection error can quote the URL it failed on.
-        print(f"cleanup skipped: {type(exc).__name__}")
-        return 0
-    suffix = f", {result.failures} failed" if result.failures else ""
-    print(
-        f"cleanup: dropped {result.databases} database(s), "
-        f"{result.roles} role(s){suffix}"
-    )
-    if result.remaining:
-        # Names come from the catalog, never from the URL; reporting them is
-        # what makes a non-converging cleanup visible instead of silent.
-        print("cleanup: still present after cleanup: " + ", ".join(result.remaining))
+    else:
+        try:
+            with psycopg.connect(url, autocommit=True) as conn:
+                result = drop_leftovers(conn)
+        except Exception as exc:  # noqa: BLE001 - cleanup must not mask results
+            # Type only: a connection error can quote the URL it failed on.
+            print(f"cleanup skipped: {type(exc).__name__}")
+        else:
+            suffix = f", {result.failures} failed" if result.failures else ""
+            print(
+                f"cleanup: dropped {result.databases} database(s), "
+                f"{result.roles} role(s){suffix}"
+            )
+            if result.remaining:
+                # Names come from the catalog, never from the URL; reporting
+                # them is what makes a non-converging cleanup visible instead
+                # of silent.
+                print(
+                    "cleanup: still present after cleanup: "
+                    + ", ".join(result.remaining)
+                )
     return 0
 
 

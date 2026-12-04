@@ -103,6 +103,14 @@ class _RecordingEngine:
         self.connected = 0
         self.disposed = 0
 
+    @property
+    def dialect(self):
+        # env.py now validates the target dialect BEFORE ``connect()`` (an
+        # unleased/unsupported engine must be refused without checking a
+        # connection out), so the stand-in has to expose the engine's dialect
+        # like a real Engine does.
+        return self._engine.dialect
+
     def connect(self):
         self.connected += 1
         return self._engine.connect()

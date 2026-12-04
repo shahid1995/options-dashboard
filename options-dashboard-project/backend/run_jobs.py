@@ -123,7 +123,14 @@ def _print_status(SessionLocal, show_failed: bool) -> None:
                 select(BackgroundJob)
                 .where(
                     BackgroundJob.status.in_(LIVE_STATUSES),
-                    BackgroundJob.available_at <= func.now(),
+                    # The SAME clock ``claim_next`` binds: naive UTC from the
+                    # application, not the server's ``func.now()``. SQLite
+                    # stores ``available_at`` as a Python-serialized datetime
+                    # string, so a server-side ``CURRENT_TIMESTAMP`` compares
+                    # against a differently formatted value and can report a
+                    # job as "Next runnable" that the claim filter rejects (or
+                    # hide one it would take).
+                    BackgroundJob.available_at <= background_jobs._utcnow(),
                 )
                 .order_by(BackgroundJob.available_at.asc())
                 .limit(5)
@@ -157,6 +164,24 @@ def _print_status(SessionLocal, show_failed: bool) -> None:
                         print(f"    last error: {job.last_error[:160]}")
     finally:
         db.close()
+
+
+def _concurrency(value: str) -> int:
+    """Validate ``--concurrency`` at enqueue time.
+
+    The execute path clamps to ``[1, 100]``, so an out-of-range value used to
+    be accepted here and silently corrected later, hiding the typo (``--concurrency
+    0`` became 1) from the operator who asked for it.
+    """
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not an integer") from None
+    if not 1 <= number <= 100:
+        raise argparse.ArgumentTypeError(
+            f"concurrency must be between 1 and 100, got {number}"
+        )
+    return number
 
 
 def _cmd_enqueue_backfill(args) -> int:
@@ -217,7 +242,12 @@ def _cmd_work(args) -> int:
         f"Worker done: claimed={summary['claimed']} "
         f"succeeded={summary['succeeded']} "
         f"retry-scheduled={summary['failed']} "
-        f"dead-lettered={summary['dead_lettered']}"
+        f"dead-lettered={summary['dead_lettered']} "
+        # ``stale`` counts work that was executed but whose outcome was
+        # discarded because the lease was lost. Omitting it hid jobs that ran
+        # and recorded nothing, so an operator saw fewer transitions than the
+        # worker actually performed.
+        f"stale={summary['stale']}"
     )
     return 0
 
@@ -239,7 +269,12 @@ def main() -> int:
     p_enqueue.add_argument("--options", action="store_true", help="Option candles stage")
     p_enqueue.add_argument("--start-date", type=str, help="NIFTY backfill start (YYYY-MM-DD)")
     p_enqueue.add_argument("--force", action="store_true", help="Force re-download")
-    p_enqueue.add_argument("--concurrency", type=int, default=1, help="API concurrency")
+    p_enqueue.add_argument(
+        "--concurrency",
+        type=_concurrency,
+        default=1,
+        help="API concurrency (1-100; the execute path clamps to the same range)",
+    )
     p_enqueue.set_defaults(func=_cmd_enqueue_backfill)
 
     p_work = sub.add_parser("work", help="Run the job worker loop")

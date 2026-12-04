@@ -393,8 +393,12 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+          # The same dependency declarations as the sibling jobs, so the cache
+          # key stays identical across them (the 3.13 lock is listed, never
+          # installed here).
           cache-dependency-path: |
             options-dashboard-project/backend/requirements.lock
+            options-dashboard-project/backend/requirements-py313.lock
             options-dashboard-project/backend/requirements.txt
             options-dashboard-project/backend/requirements-dev.txt
 

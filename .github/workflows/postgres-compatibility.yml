@@ -183,19 +183,51 @@ jobs:
           exit 0
 
       # Required coverage carried over from the production release line
-      # (PR #152). No other workflow runs these credential-boundary suites, so
-      # dropping this step would silently remove the saved-Analytics-Token and
-      # OAuth-fallback regression coverage. Unlike the compatibility step above
-      # there is no exit-status capture here: a failure fails the job directly.
+      # (PR #152 Analytics Token, PR #150 exit-intent Position ownership). No
+      # other workflow runs these credential-boundary suites, so dropping this
+      # step would silently remove the saved-Analytics-Token, OAuth-fallback and
+      # no-side-effect regression coverage. It is one pytest invocation with a
+      # JUnit report and a recorded exit status (same contract as the
+      # compatibility step above) so the gate below decides the job outcome and
+      # the evidence artifact keeps machine-readable proof. An empty, skipped or
+      # errored suite therefore cannot be reported green.
       - name: Run paper Analytics Token and credential-boundary regressions
         run: |
-          python -m pytest -q tests/test_paper_analytics_token_market_data.py tests/test_template_analytics_token_market_data.py tests/test_inline_resolution_credential_priority.py tests/test_resolution.py tests/test_resolution_chain_selection.py tests/test_resolution_service.py
-          python -m pytest -q tests/test_platform_session_no_broker.py tests/test_session_token_separation.py tests/test_broker_authorization.py tests/test_auth_security_gaps.py tests/test_template_execution_integration.py
-          # Exit-intent Position ownership/no-side-effect regressions carried over
-          # from the production release line (PR #150): unknown-Position 404,
-          # foreign-user rejection and the no-write guarantees around them.
-          python -m pytest -q tests/test_paper_exit_intent_position_ref.py tests/test_paper_exit_intent_rejection_no_side_effects.py
-          python -m compileall -q app tests
+          set +e
+          python -m pytest -q -rs \
+              tests/test_paper_analytics_token_market_data.py \
+              tests/test_template_analytics_token_market_data.py \
+              tests/test_inline_resolution_credential_priority.py \
+              tests/test_resolution.py \
+              tests/test_resolution_chain_selection.py \
+              tests/test_resolution_service.py \
+              tests/test_platform_session_no_broker.py \
+              tests/test_session_token_separation.py \
+              tests/test_broker_authorization.py \
+              tests/test_auth_security_gaps.py \
+              tests/test_template_execution_integration.py \
+              tests/test_paper_exit_intent_position_ref.py \
+              tests/test_paper_exit_intent_rejection_no_side_effects.py \
+              --junitxml=paper-credentials.xml > paper-credentials.log 2>&1
+          rc=$?
+          echo "$rc" > paper-credentials.rc
+          exit 0
+
+      # Its own step, not appended to the functional suites: a syntax error in
+      # ``app`` or ``tests`` then fails one attributable step instead of an
+      # unrelated test run, and the error is visible in the job log.
+      - name: Compile application and test sources
+        run: python -m compileall -q app tests
+
+      - name: Gate on the credential-boundary results (no false green)
+        if: always()
+        run: |
+          set -uo pipefail
+          rc=$(cat paper-credentials.rc 2>/dev/null || echo missing)
+          echo "pytest exit status: $rc"
+          tail -n 200 paper-credentials.log 2>/dev/null || echo "no log produced"
+          python scripts/pytest_gate.py \
+            --suite "credentials|paper-credentials.xml|paper-credentials.rc"
 
       # A suite that skipped everything would also exit 0. This gate fails the
       # job on a non-zero pytest status, a missing/malformed/inconsistent JUnit
@@ -232,6 +264,9 @@ jobs:
             options-dashboard-project/backend/postgres-compatibility.log
             options-dashboard-project/backend/postgres-compatibility.xml
             options-dashboard-project/backend/postgres-compatibility.rc
+            options-dashboard-project/backend/paper-credentials.log
+            options-dashboard-project/backend/paper-credentials.xml
+            options-dashboard-project/backend/paper-credentials.rc
           # ``error``, not ``warn``: if the suite fails before writing its log,
           # XML or .rc, the missing evidence must be visible. The gate step runs
           # first and prints the diagnostics, so the original failure is not

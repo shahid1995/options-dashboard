@@ -575,6 +575,7 @@ migration. This is recorded as a known limitation in §10.
 | Barrier left closed | `--verify` reports `barrier_state=closed`; reopen only after quiescence |
 | Runtime role tries migration DDL/functions | `42501` (no `USAGE` on `migration_internal`, no EXECUTE) |
 | Bootstrap half-finished | `bootstrap_state <> 'ready'` → `45005`; re-run bootstrap in a known-empty state |
+| `alembic downgrade` below `d49aa0000001` | Refused by design (`NotImplementedError`): the UTC→IST correction is irreversible. Restore a pre-migration backup instead of downgrading (§10) |
 
 ## 6. SQLSTATE contract (as implemented)
 
@@ -971,6 +972,17 @@ workflows invoke them, with `--junitxml` plus the recorded pytest exit status
 passed to `scripts/pytest_gate.py`.
 
 ## 10. Known limitations
+
+* **`d49aa0000001` has no downgrade.** That revision normalizes
+  `iv_observations.observed_at` from legacy naive-UTC to canonical naive-IST.
+  The correction cannot be reversed safely: rows written after the migration
+  already carry canonical IST values and are indistinguishable from
+  pre-migration rows, so a blind reverse conversion would corrupt them. Its
+  `downgrade()` therefore raises instead of passing silently, which also means
+  `alembic downgrade` to *any* revision below it fails (Alembic aborts the
+  chain at the first revision that refuses). Recovery from a bad upgrade is a
+  pre-migration backup restore, not a downgrade. The refusal is covered by
+  `tests/test_alembic_migrations.py::test_day49_migration_downgrade_is_refused`.
 
 * **No in-place adoption of a pre-lease database.** `bootstrap-lease` refuses a
   database where `public.alembic_version` already exists, because that state is

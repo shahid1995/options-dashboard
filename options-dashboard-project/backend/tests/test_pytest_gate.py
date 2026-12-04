@@ -16,6 +16,8 @@ from __future__ import annotations
 import importlib.util
 import pathlib
 
+import pytest
+
 GATE_PATH = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "pytest_gate.py"
 
 
@@ -395,6 +397,7 @@ REQUIRED_SUITES = {
     "support",
     "restart",
     "compatibility",
+    "credentials",
 }
 
 
@@ -419,62 +422,83 @@ def test_the_committed_floors_cover_every_required_suite():
         assert value > 0, label
 
 
-def test_a_three_part_spec_uses_the_configured_floor(tmp_path):
-    report, rc = _spec_files(tmp_path, passed=5)
-    floors = _floors(tmp_path, {"support": 5})
-    assert (
-        gate.main(["--floors", str(floors), "--suite", f"support|{report}|{rc}"])
-        == 0
-    )
+def _use_floors(monkeypatch, path):
+    """Point the gate at a floors file without a CLI path argument.
+
+    The floors path is a module constant on purpose (a cli-supplied path let an
+    invocation choose any readable file on the runner, and let a caller replace
+    the committed floors with one of its own). The pathological-file behaviour
+    is still pinned by pointing the constant at a fixture.
+    """
+    monkeypatch.setattr(gate, "_FLOORS_PATH", path)
 
 
-def test_a_three_part_spec_below_the_configured_floor_fails(tmp_path, capsys):
+def test_a_three_part_spec_uses_the_configured_floor(tmp_path, monkeypatch):
     report, rc = _spec_files(tmp_path, passed=5)
-    floors = _floors(tmp_path, {"support": 6})
-    status = gate.main(["--floors", str(floors), "--suite", f"support|{report}|{rc}"])
+    _use_floors(monkeypatch, _floors(tmp_path, {"support": 5}))
+    assert gate.main(["--suite", f"support|{report}|{rc}"]) == 0
+
+
+def test_a_three_part_spec_below_the_configured_floor_fails(tmp_path, monkeypatch, capsys):
+    report, rc = _spec_files(tmp_path, passed=5)
+    _use_floors(monkeypatch, _floors(tmp_path, {"support": 6}))
+    status = gate.main(["--suite", f"support|{report}|{rc}"])
     assert status == 1
     output = capsys.readouterr().out
     assert "only 5 test(s) passed, expected at least 6" in output
 
 
-def test_a_three_part_spec_without_a_configured_floor_is_rejected(tmp_path, capsys):
+def test_a_three_part_spec_without_a_configured_floor_is_rejected(
+    tmp_path, monkeypatch, capsys
+):
     report, rc = _spec_files(tmp_path)
-    floors = _floors(tmp_path, {"support": 1})
-    status = gate.main(
-        ["--floors", str(floors), "--suite", f"integration|{report}|{rc}"]
-    )
+    _use_floors(monkeypatch, _floors(tmp_path, {"support": 1}))
+    status = gate.main(["--suite", f"integration|{report}|{rc}"])
     assert status == 2
     assert "has no floor in the floors file" in capsys.readouterr().err
 
 
-def test_a_malformed_floors_file_fails_closed(tmp_path, capsys):
+def test_a_malformed_floors_file_fails_closed(tmp_path, monkeypatch, capsys):
     path = tmp_path / "floors.json"
     path.write_text("{not json", encoding="utf-8")
+    _use_floors(monkeypatch, path)
     report, rc = _spec_files(tmp_path)
-    status = gate.main(["--floors", str(path), "--suite", f"support|{report}|{rc}"])
+    status = gate.main(["--suite", f"support|{report}|{rc}"])
     assert status == 2
     assert "not valid JSON" in capsys.readouterr().err
 
 
-def test_a_non_positive_floor_is_rejected(tmp_path, capsys):
-    floors = _floors(tmp_path, {"support": 0})
+def test_a_non_positive_floor_is_rejected(tmp_path, monkeypatch, capsys):
+    _use_floors(monkeypatch, _floors(tmp_path, {"support": 0}))
     report, rc = _spec_files(tmp_path)
-    status = gate.main(["--floors", str(floors), "--suite", f"support|{report}|{rc}"])
+    status = gate.main(["--suite", f"support|{report}|{rc}"])
     assert status == 2
     assert "non-positive floor" in capsys.readouterr().err
 
 
-def test_an_empty_floors_file_is_rejected(tmp_path, capsys):
-    floors = _floors(tmp_path, {})
+def test_an_empty_floors_file_is_rejected(tmp_path, monkeypatch, capsys):
+    _use_floors(monkeypatch, _floors(tmp_path, {}))
     report, rc = _spec_files(tmp_path)
-    status = gate.main(["--floors", str(floors), "--suite", f"support|{report}|{rc}"])
+    status = gate.main(["--suite", f"support|{report}|{rc}"])
     assert status == 2
     assert "declares no suites" in capsys.readouterr().err
 
 
-def test_a_missing_floors_file_is_rejected(tmp_path, capsys):
+def test_a_missing_floors_file_is_rejected(tmp_path, monkeypatch, capsys):
     report, rc = _spec_files(tmp_path)
-    missing = tmp_path / "absent.json"
-    status = gate.main(["--floors", str(missing), "--suite", f"support|{report}|{rc}"])
+    _use_floors(monkeypatch, tmp_path / "absent.json")
+    status = gate.main(["--suite", f"support|{report}|{rc}"])
     assert status == 2
     assert "cannot read the floors file" in capsys.readouterr().err
+
+
+def test_the_floors_path_cannot_be_supplied_on_the_command_line(tmp_path):
+    """The floor configuration is not caller-selectable (path traversal).
+
+    An invocation must not be able to name the file that supplies the floors:
+    otherwise an arbitrary readable path on the runner decides whether the CI
+    gate passes, and a caller can substitute a weaker floor file.
+    """
+    report, rc = _spec_files(tmp_path)
+    with pytest.raises(SystemExit):
+        gate.main(["--floors", str(tmp_path / "floors.json"), "--suite", f"support|{report}|{rc}"])

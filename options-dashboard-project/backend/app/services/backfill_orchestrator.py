@@ -1055,6 +1055,18 @@ class BackfillOrchestrator:
                             # nothing rather than a fabricated zero.
                             persisted = None
                             raise
+                        # Durability boundary: ``record_option_candles`` commits
+                        # the batch it stored before returning (see
+                        # app/services/option_candles.py), so these rows are
+                        # already durable here and the checkpoint commit below
+                        # cannot roll them back. That is precisely why the
+                        # stored count is declared before that commit: if the
+                        # COMPLETED checkpoint or its commit fails, the rows are
+                        # still on disk and the FAILED checkpoint reports the
+                        # number actually persisted — never rows that were
+                        # rolled back. (The persistence step's own failure is
+                        # handled below by declaring nothing: a partial batch is
+                        # not knowable.)
                         persisted = inserted
 
                         async with lock:

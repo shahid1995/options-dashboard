@@ -10,8 +10,11 @@ artifacts CI actually produced:
         --suite 'regression|issue145-regression.xml|issue145-regression.rc'
 
 A three-part ``--suite`` spec takes its minimum from the version-controlled
-floor file (``scripts/pytest_floors.json`` next to this script, or ``--floors
-PATH``). The workflows therefore name a suite and its artifacts only; the
+floor file (``scripts/pytest_floors.json`` next to this script). The floors path
+is a module constant, not an argument: the only file that may supply a floor is
+the committed one next to this script, so an invocation can neither point the
+gate at an arbitrary path on the runner nor override a floor with a file of its
+own. The workflows therefore name a suite and its artifacts only, and the
 integer floor exists in exactly one place. A four-part spec
 (``label|MIN|xml|rc``) is still accepted for an ad-hoc check and carries its own
 explicit minimum.
@@ -397,16 +400,10 @@ def main(argv: list[str] | None = None) -> int:
             "ad-hoc check with an explicit minimum"
         ),
     )
-    parser.add_argument(
-        "--floors",
-        default=str(_FLOORS_PATH),
-        metavar="PATH",
-        help="the version-controlled floor configuration (default: scripts/pytest_floors.json)",
-    )
     args = parser.parse_args(argv)
 
     try:
-        floors = load_floors(pathlib.Path(args.floors))
+        floors = load_floors(_FLOORS_PATH)
     except GateError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 2

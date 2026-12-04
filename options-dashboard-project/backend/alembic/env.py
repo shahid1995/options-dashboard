@@ -92,6 +92,42 @@ def _clear_run_diagnostics() -> None:
     config.attributes.pop("migration_connection_pid", None)
 
 
+#: Migration targets the guarded path supports. PostgreSQL carries the ADR-017
+#: lease; SQLite is the local/test path (single process, nothing to arbitrate).
+SUPPORTED_MIGRATION_DIALECTS = ("postgresql", "sqlite")
+
+
+def _require_supported_dialect(dialect_name: str, lease_guard) -> None:
+    """Refuse a target the guarded migration path cannot support.
+
+    PostgreSQL is the only networked migration target and always requires the
+    ADR-017 lease. SQLite keeps the historical single-process path. Every other
+    dialect is refused **by name** instead of being treated as PostgreSQL: a
+    bare ``dialect.name != "sqlite"`` predicate made any third dialect look
+    like PostgreSQL, so it could be blocked with a misleading "against
+    PostgreSQL" message while the PostgreSQL-only ``pg_backend_pid()``
+    diagnostic was still eligible to run against it. CockroachDB is retired as
+    a migration target (ADR-019), and no other dialect has a migration path.
+    """
+    if dialect_name == "postgresql":
+        if lease_guard is None:
+            # No test-only opt-in: every PostgreSQL schema is built through
+            # ``python -m app.migrate upgrade head`` (ADR-017 §13), and no test
+            # may re-enable an unleased DDL path.
+            raise RuntimeError(
+                "refusing to run Alembic against PostgreSQL without the ADR-017 "
+                "migration lease: use 'python -m app.migrate upgrade head'"
+            )
+        return
+    if dialect_name == "sqlite":
+        return
+    raise RuntimeError(
+        f"refusing to run Alembic against unsupported dialect {dialect_name!r}: "
+        f"supported migration targets are {SUPPORTED_MIGRATION_DIALECTS} "
+        "(postgresql under the ADR-017 lease; sqlite for local/test)"
+    )
+
+
 def _run_on_connection(connection, lease_guard) -> None:
     """Configure the migration context on an existing Connection and run.
 
@@ -100,15 +136,8 @@ def _run_on_connection(connection, lease_guard) -> None:
     exactly one COMMIT exists on that connection and it belongs to the caller
     (ADR §13.1–§13.2).
     """
-    is_postgres = connection.dialect.name != "sqlite"
-    if is_postgres and lease_guard is None:
-        # No test-only opt-in: every PostgreSQL schema is built through
-        # ``python -m app.migrate upgrade head`` (ADR-017 §13), and no test may
-        # re-enable an unleased DDL path.
-        raise RuntimeError(
-            "refusing to run Alembic against PostgreSQL without the ADR-017 "
-            "migration lease: use 'python -m app.migrate upgrade head'"
-        )
+    dialect = connection.dialect.name
+    _require_supported_dialect(dialect, lease_guard)
 
     context.configure(
         connection=connection,
@@ -120,7 +149,7 @@ def _run_on_connection(connection, lease_guard) -> None:
     # DDL share one physical connection (ADR §13.1). It is never identity or
     # authorization evidence, and ``_clear_run_diagnostics`` removes it at the
     # start of every run so a reused Config cannot report a stale pid.
-    if is_postgres:
+    if dialect == "postgresql":
         config.attributes["migration_connection_pid"] = connection.exec_driver_sql(
             "SELECT pg_backend_pid()"
         ).scalar()
@@ -132,13 +161,31 @@ def _run_on_connection(connection, lease_guard) -> None:
             context.run_migrations()
 
 
+def _clear_run_inputs() -> None:
+    """Consume the caller-supplied run inputs so a reused Config cannot reuse them.
+
+    ``config.attributes`` live as long as the ``Config`` does. A ``connection``
+    left behind after a successful run would route the next
+    ``command.upgrade`` on the same Config through a Connection the caller has
+    already closed. Popping both inputs once a run has consumed them makes
+    that accident fail loudly (the next run resolves a URL, and on PostgreSQL
+    refuses without a lease) instead of reviving a dead connection. Ownership
+    is unchanged: the caller still opens, commits and closes what it passed.
+    """
+    config.attributes.pop("connection", None)
+    config.attributes.pop("lease_guard", None)
+
+
 def run_migrations_online() -> None:
     """Run migrations online using the supplied connection or a new engine."""
     _clear_run_diagnostics()
     lease_guard = config.attributes.get("lease_guard")
     connection = config.attributes.get("connection")
     if connection is not None:
-        _run_on_connection(connection, lease_guard)
+        try:
+            _run_on_connection(connection, lease_guard)
+        finally:
+            _clear_run_inputs()
         return
 
     connectable = config.attributes.get("connectable")
@@ -168,9 +215,16 @@ def run_migrations_online() -> None:
         owned_engine = connectable
 
     try:
+        # Validate the dialect BEFORE a connection is checked out. The guard in
+        # ``_run_on_connection`` still runs, but it can only fire once
+        # ``connect()`` has already opened a physical connection — for a
+        # caller-supplied engine that means an unleased or unsupported target
+        # would still consume a pooled connection before being refused.
+        _require_supported_dialect(connectable.dialect.name, lease_guard)
         with connectable.connect() as opened:
             _run_on_connection(opened, lease_guard)
     finally:
+        _clear_run_inputs()
         if owned_engine is not None:
             owned_engine.dispose()
 
