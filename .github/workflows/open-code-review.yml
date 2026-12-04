@@ -246,6 +246,9 @@ jobs:
           );
           NODE
 
+      - name: Test OpenCodeReview coverage contract
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        run: node .github/scripts/test-opencode-review-coverage.cjs
       - name: Install pinned OpenCodeReview CLI
         if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
         shell: bash
@@ -317,6 +320,7 @@ jobs:
           const fs = require('node:fs');
           const path = require('node:path');
           const { spawnSync, execFileSync } = require('node:child_process');
+          const coverageContract = require(path.join(process.cwd(), '.github/scripts/opencode-review-coverage.cjs'));
 
           const pending = JSON.parse(process.env.PENDING_COMMITS_JSON);
           const missing = JSON.parse(process.env.MISSING_COMMITS_JSON || '[]');
@@ -331,113 +335,148 @@ jobs:
             sha,
             reason: 'commit_object_unavailable_after_pr_head_update',
           }));
+          const coverageRecords = missing.map((sha) => ({
+            sha,
+            status: 'failed',
+            reason: 'commit_object_unavailable_after_pr_head_update',
+          }));
 
           for (const sha of pending) {
             if (!/^[0-9a-f]{40}$/.test(sha)) {
               failures.push({ sha: String(sha), reason: 'malformed_sha' });
+              coverageRecords.push({ sha: String(sha), status: 'failed', reason: 'malformed_sha' });
               continue;
             }
 
-            const resultPath = path.join(outputDir, `${sha}.json`);
-            const stderrPath = path.join(outputDir, `${sha}.stderr.log`);
-            const actualSha = execFileSync(
-              'git',
-              ['rev-parse', '--verify', `${sha}^{commit}`],
-              { encoding: 'utf8' }
-            ).trim();
-            if (actualSha !== sha) {
-              failures.push({ sha, reason: 'git_sha_mismatch' });
+            const resultPath = path.join(outputDir, sha + '.json');
+            const stderrPath = path.join(outputDir, sha + '.stderr.log');
+            let actualSha;
+            try {
+              actualSha = execFileSync(
+                'git',
+                ['rev-parse', '--verify', sha + '^{commit}'],
+                { encoding: 'utf8' }
+              ).trim();
+            } catch {
+              failures.push({ sha, reason: 'commit_object_unavailable_before_review' });
+              coverageRecords.push({ sha, status: 'failed', reason: 'commit_object_unavailable_before_review' });
               continue;
             }
+            if (actualSha !== sha) {
+              failures.push({ sha, reason: 'git_sha_mismatch' });
+              coverageRecords.push({ sha, status: 'failed', reason: 'git_sha_mismatch' });
+              continue;
+            }
+
             const args = [
               'review',
               '--commit', sha,
               '--format', 'json',
               '--audience', 'agent',
               '--timeout', '15',
-              '--concurrency', '5',
+              '--concurrency', '1',
               '--effort', 'high',
               '--rule', '.ci-tools/strikenova-review-rules/.github/open-code-review-rules.json',
             ];
 
-            process.stdout.write(`Starting single-commit review: ${sha}\n`);
+            process.stdout.write('Starting single-commit review: ' + sha + '\n');
             const run = spawnSync('ocr', args, {
               encoding: 'utf8',
               maxBuffer: 64 * 1024 * 1024,
               env: process.env,
             });
-            fs.writeFileSync(resultPath, run.stdout || '', { mode: 0o600 });
             const rawStderr = String(run.stderr || '');
             const token = String(process.env.OCR_LLM_TOKEN || '');
             const safeStderr = token ? rawStderr.split(token).join('[REDACTED]') : rawStderr;
             fs.writeFileSync(stderrPath, safeStderr, { mode: 0o600 });
 
             if (run.error || run.status !== 0) {
-              failures.push({
-                sha,
-                reason: run.error ? 'process_error' : `exit_${run.status}`,
-              });
+              const reason = run.error ? 'process_error' : 'exit_' + run.status;
+              failures.push({ sha, reason });
+              coverageRecords.push({ sha, status: 'failed', reason });
               continue;
             }
 
             let result;
             try {
-              result = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+              result = JSON.parse(String(run.stdout || ''));
             } catch {
               failures.push({ sha, reason: 'invalid_json' });
+              coverageRecords.push({ sha, status: 'failed', reason: 'invalid_json' });
               continue;
             }
+            fs.writeFileSync(resultPath, JSON.stringify(result, null, 2) + '\n', { mode: 0o600 });
 
-            const noSupportedFiles =
-              !result?.manifest &&
-              result?.status === 'skipped' &&
-              result?.message === 'No supported files changed.' &&
-              Array.isArray(result?.comments) &&
-              result.comments.length === 0;
-
-            if (noSupportedFiles) {
-              published.push({ sha, resultPath, stderrPath, complete: false, skipped: true });
-              continue;
-            }
-
-            const resolvedHead = result?.manifest?.input?.resolved_head;
-            if (resolvedHead !== sha) {
-              failures.push({
+            const inspected = coverageContract.inspectReviewResult(result, sha, safeStderr);
+            if (inspected.kind === 'invalid') {
+              const reason = inspected.errors.join(',') || 'invalid_review_result';
+              failures.push({ sha, reason });
+              coverageRecords.push({
                 sha,
-                reason: resolvedHead ? 'manifest_sha_mismatch' : 'missing_manifest_sha',
+                status: 'invalid',
+                errors: inspected.errors,
               });
               continue;
             }
 
-            const terminalState = result?.manifest?.terminal_state;
-            if (!['complete', 'partial'].includes(terminalState)) {
-              failures.push({ sha, reason: `terminal_state_${terminalState || 'missing'}` });
-              continue;
-            }
-
-            published.push({
+            const item = {
               sha,
               resultPath,
               stderrPath,
-              complete: terminalState === 'complete',
+              complete: inspected.complete,
+              skipped: inspected.kind === 'skipped',
+              coverage: inspected,
+            };
+            published.push(item);
+            coverageRecords.push({
+              sha,
+              status: item.skipped ? 'skipped' : item.complete ? 'complete' : 'partial',
+              ...inspected,
             });
-            if (terminalState !== 'complete') {
-              failures.push({ sha, reason: `terminal_state_${terminalState}` });
+
+            if (!item.complete && !item.skipped) {
+              failures.push({
+                sha,
+                reason: inspected.errors.join(',') || 'coverage_incomplete',
+              });
             }
           }
+
+          const sum = (field) => coverageRecords
+            .map((record) => record[field])
+            .filter((value) => Number.isInteger(value))
+            .reduce((total, value) => total + value, 0);
+          const coveragePath = path.join(outputDir, 'coverage-summary.json');
+          const coverageReport = {
+            schema_version: 'strikenova.opencodereview-coverage/v1',
+            commits: coverageRecords,
+            failures,
+            totals: {
+              changedFiles: sum('changedFiles'),
+              selectedFiles: sum('selectedFiles'),
+              completedFiles: sum('completedFiles'),
+              reusedFiles: sum('reusedFiles'),
+              failedFiles: sum('failedFiles'),
+              waivedFiles: sum('waivedFiles'),
+              notSelectedFiles: sum('notSelectedFiles'),
+            },
+          };
+          fs.writeFileSync(coveragePath, JSON.stringify(coverageReport, null, 2) + '\n', { mode: 0o600 });
 
           const outcomesPath = path.join(process.env.RUNNER_TEMP, 'ocr-commit-review-outcomes.json');
           fs.writeFileSync(
             outcomesPath,
-            JSON.stringify({ published, failures }, null, 2),
+            JSON.stringify({ published, failures, coveragePath }, null, 2),
             { mode: 0o600 }
           );
-          fs.appendFileSync(process.env.GITHUB_OUTPUT, `outcomes_path=${outcomesPath}\n`);
-          fs.appendFileSync(process.env.GITHUB_OUTPUT, `failure_count=${failures.length}\n`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'outcomes_path=' + outcomesPath + '\n');
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'coverage_path=' + coveragePath + '\n');
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'failure_count=' + failures.length + '\n');
           process.stdout.write(
-            `Commit review pass finished: ${published.length} result(s) ready to publish; ${failures.length} failure(s) require retry.\n`
-          );
-          NODE
+            'Commit review pass finished: ' + published.length +
+            ' structured result(s) ready to publish; ' + failures.length +
+            ' failure(s) require retry. Coverage report: ' + coveragePath + '\n'
+          );          NODE
 
       - name: Publish one PR review and summary per commit
         id: publish
