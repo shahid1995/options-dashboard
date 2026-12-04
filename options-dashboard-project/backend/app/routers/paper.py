@@ -30,7 +30,6 @@ from app.schemas import (
     ReconcileOut,
     TradeOut,
 )
-from app.services import token_store
 from app.services.journal import (
     LegNotFoundError,
     TradeClosedError,
@@ -171,12 +170,12 @@ async def submit_leg_close(
     await require_market_open(access_token)
     try:
         trade = close_leg(user_id, trade_id, leg_id, body.exit_price, db)
-    except TradeNotFoundError:
-        raise HTTPException(status_code=404, detail="Trade not found")
-    except LegNotFoundError:
-        raise HTTPException(status_code=404, detail="Leg not found")
-    except TradeClosedError:
-        raise HTTPException(status_code=400, detail="Trade already closed")
+    except TradeNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Trade not found") from exc
+    except LegNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Leg not found") from exc
+    except TradeClosedError as exc:
+        raise HTTPException(status_code=400, detail="Trade already closed") from exc
     return trade
 
 
@@ -226,7 +225,7 @@ async def resolve_market_prices(access_token: str, symbol: str, legs) -> dict:
     return prices
 
 
-async def resolve_bulk_market_prices(access_token: str, positions) -> dict:
+async def resolve_bulk_market_prices(access_token: str, position_objects) -> dict:
     """Resolve the authoritative fill price for every open position (bulk).
 
     Fetches each required (symbol, expiry) chain ONCE and maps every position
@@ -240,7 +239,7 @@ async def resolve_bulk_market_prices(access_token: str, positions) -> dict:
     """
     adapter = gateway.create(BROKER_ID_UPSTOX, access_token=access_token)
     by_chain: dict[tuple[str, str], list] = {}
-    for p in positions:
+    for p in position_objects:
         by_chain.setdefault((p.symbol.upper(), p.expiry), []).append(p)
 
     prices: dict[tuple, float] = {}
@@ -384,7 +383,7 @@ async def submit_execution_exit_all(
     )
     if execution is None:
         raise HTTPException(status_code=404, detail="Strategy execution not found.")
-    positions = db.scalars(
+    position_rows = db.scalars(
         select(PositionModel)
         .where(
             PositionModel.user_id == user_id,
@@ -394,7 +393,7 @@ async def submit_execution_exit_all(
         .order_by(PositionModel.id.asc())
     ).all()
     try:
-        prices = await resolve_bulk_market_prices(access_token, positions)
+        prices = await resolve_bulk_market_prices(access_token, position_rows)
         return bulk_exit(user_id, "STRATEGY", strategy_execution_id, request, db, prices)
     except PaperExecutionError as exc:
         raise _paper_error(exc) from exc
@@ -418,13 +417,13 @@ async def submit_exit_all(
 
     user_id, access_token = require_session(user)
     await require_market_open(access_token)
-    positions = db.scalars(
+    position_rows = db.scalars(
         select(PositionModel)
         .where(PositionModel.user_id == user_id, PositionModel.status == "open")
         .order_by(PositionModel.id.asc())
     ).all()
     try:
-        prices = await resolve_bulk_market_prices(access_token, positions)
+        prices = await resolve_bulk_market_prices(access_token, position_rows)
         return bulk_exit(user_id, "ACCOUNT", None, request, db, prices)
     except PaperExecutionError as exc:
         raise _paper_error(exc) from exc
@@ -695,7 +694,6 @@ async def submit_exit_intent(
         ExecutionMode,
         ExecutionRouter,
         ExecutionSource,
-        ExecutionStatus,
     )
 
     user_id, access_token = require_session(user)
@@ -740,14 +738,14 @@ async def submit_exit_intent(
     # 3. Resolve market prices for all target positions
     try:
         # Build pseudo-legs for the existing market-price resolver
-        from app.routers.paper import resolve_bulk_market_prices
 
         # Collect unique positions
+        from app.models import Position as PositionModel
         seen_positions: set[int] = set()
         position_objects: list = []
         for t in targets:
             if t.position_id not in seen_positions:
-                pos = db.get(Position, t.position_id)
+                pos = db.get(PositionModel, t.position_id)
                 if pos is not None:
                     position_objects.append(pos)
                     seen_positions.add(t.position_id)
@@ -795,8 +793,8 @@ async def submit_exit_intent(
     intent.targets = priced_targets
 
     # 5. Execute through the ExecutionRouter
-    router = ExecutionRouter(db=db)
-    result = await router.execute_intent(intent, access_token=access_token)
+    execution_router = ExecutionRouter(db=db)
+    result = await execution_router.execute_intent(intent, access_token=access_token)
 
     # 6. Build response
     target_outs = []
@@ -852,11 +850,10 @@ async def positions_valuation(
     from app.services.valuation import resolve_live_valuation
 
     user_id, access_token = require_session(user)
-    positions, summary = await resolve_live_valuation(db, user_id, access_token)
+    position_valuations, summary = await resolve_live_valuation(db, user_id, access_token)
 
     from app.services.valuation import (
         LegValuation,
-        PositionValuation,
         StrategyValuation,
     )
 
@@ -885,7 +882,7 @@ async def positions_valuation(
         }
 
     position_outs = []
-    for pv in positions:
+    for pv in position_valuations:
         position_outs.append({
             "position_id": pv.position_id,
             "symbol": pv.symbol,

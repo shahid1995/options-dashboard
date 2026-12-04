@@ -43,7 +43,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
-from typing import Any, Protocol
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -54,7 +54,6 @@ from app.models import (
     IngestionLog,
     NiftyCandle,
     OptionCandle,
-    DataCompleteness,
 )
 from app.services.upstox_client import (
     UpstoxClient,
@@ -62,7 +61,7 @@ from app.services.upstox_client import (
     UpstoxClientError,
     UpstoxRateLimitError,
 )
-from app.services.rate_limiter import GlobalRateLimiter, RateLimiterConfig
+from app.services.rate_limiter import GlobalRateLimiter
 
 logger = logging.getLogger(__name__)
 
@@ -405,7 +404,7 @@ class BackfillOrchestrator:
                 error_message="Access token expired or invalid",
             )
             self.db.commit()
-        except Exception as e:
+        except Exception as e:  # pylint: disable=broad-exception-caught  # pipeline boundary: fail closed and persist the run log
             result.status = "FAILED"
             result.errors.append(f"Unexpected error: {e}")
             _log_ingestion(
@@ -479,7 +478,7 @@ class BackfillOrchestrator:
                 except UpstoxClientError as e:
                     result.errors.append(f"Expiry {exp_date}: {e.message}")
                     logger.warning("Contract fetch failed for %s: %s", exp_date, e.message)
-                except Exception as e:
+                except Exception as e:  # pylint: disable=broad-exception-caught  # per-expiry isolation: one bad expiry must not abort the refresh
                     result.errors.append(f"Expiry {exp_date}: {e}")
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
@@ -487,7 +486,7 @@ class BackfillOrchestrator:
         except UpstoxAuthenticationError as e:
             result.status = "FAILED"
             result.errors.append(f"Authentication failed: {e.message}")
-        except Exception as e:
+        except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the run
             result.status = "FAILED"
             result.errors.append(str(e))
 
@@ -604,7 +603,7 @@ class BackfillOrchestrator:
                     raise
                 except UpstoxClientError as e:
                     result.errors.append(f"Chunk {chunk_start}: {e.message}")
-                except Exception as e:
+                except Exception as e:  # pylint: disable=broad-exception-caught  # per-chunk isolation: one bad chunk must not abort the backfill
                     result.errors.append(f"Chunk {chunk_start}: {e}")
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
@@ -612,7 +611,7 @@ class BackfillOrchestrator:
         except UpstoxAuthenticationError as e:
             result.status = "FAILED"
             result.errors.append(f"Authentication failed: {e.message}")
-        except Exception as e:
+        except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the run
             result.status = "FAILED"
             result.errors.append(str(e))
 
@@ -660,9 +659,10 @@ class BackfillOrchestrator:
         result = BackfillResult(operation="option_candles")
         start_time = time.time()
         concurrency = max(1, min(concurrency, MAX_CONCURRENCY))
-        # Update the rate limiter's concurrency ceiling
-        self._rate_limiter._concurrency = concurrency
-        self._rate_limiter._semaphore = asyncio.Semaphore(concurrency)
+        # Update the rate limiter's concurrency ceiling (the limiter has no public
+        # setter; the ceiling and its semaphore must move together).
+        self._rate_limiter._concurrency = concurrency  # pylint: disable=protected-access
+        self._rate_limiter._semaphore = asyncio.Semaphore(concurrency)  # pylint: disable=protected-access
         self._current_concurrency = concurrency
 
         try:
@@ -735,7 +735,7 @@ class BackfillOrchestrator:
         except UpstoxAuthenticationError as e:
             result.status = "FAILED"
             result.errors.append(f"Authentication failed: {e.message}")
-        except Exception as e:
+        except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the run
             result.status = "FAILED"
             result.errors.append(str(e))
 
@@ -796,7 +796,10 @@ class BackfillOrchestrator:
                 continue
 
             # Find ATM index
-            atm_index = min(range(len(strikes)), key=lambda i: abs(strikes[i] - atm))
+            atm_index = min(
+                range(len(strikes)),
+                key=lambda i, _strikes=strikes, _atm=atm: abs(_strikes[i] - _atm),
+            )
 
             # Calculate range
             low_idx = max(0, atm_index - offset)
@@ -982,7 +985,7 @@ class BackfillOrchestrator:
                 self.db.commit()
                 logger.warning("Instrument %s rate-limited (will retry)", ik)
 
-            except Exception as e:
+            except Exception as e:  # pylint: disable=broad-exception-caught  # per-instrument isolation: one bad instrument must not abort the run
                 await limiter.on_error()
 
                 async with lock:
@@ -1025,14 +1028,13 @@ class BackfillOrchestrator:
         self,
         result: BackfillResult,
         remaining: list[ContractSpec],
-        concurrency: int,
+        concurrency: int,  # pylint: disable=unused-argument  # part of the legacy call signature; callers and tests pass it by keyword
     ) -> None:
         """Legacy concurrent path — delegates to rate-limited path."""
         await self._run_options_rate_limited(result, remaining)
 
     async def _maybe_reduce_concurrency(self) -> None:
         """Legacy adapter — delegates to the global rate limiter."""
-        pass
 
 
 # ---------------------------------------------------------------------------

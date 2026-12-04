@@ -24,9 +24,9 @@ Design constraints (Phase 7.24.4):
 
 from __future__ import annotations
 
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
 
-from app.utils.market_time import to_ist_naive, IST
+from app.utils.market_time import to_ist_naive
 
 # ---------------------------------------------------------------------------
 # Constants

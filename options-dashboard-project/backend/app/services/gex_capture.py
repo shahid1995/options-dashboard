@@ -35,8 +35,9 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from app.config import settings
-from app.models import GexSnapshot
 from app.services.gex_history import (
     get_gex_snapshots,
     record_gex_snapshot,
@@ -44,7 +45,6 @@ from app.services.gex_history import (
 )
 from app.services.live_gex import (
     GexCalculationResult,
-    GexStatus,
     LiveGexService,
 )
 
@@ -215,7 +215,6 @@ class GexCaptureService:
         now = datetime.now(timezone.utc)
 
         # Validate chain has usable data
-        spot = chain.get("underlying_spot_price") if chain else None
         effective_symbol = (symbol or (chain or {}).get("symbol") or "NIFTY").upper()
         effective_expiry = expiry or (chain or {}).get("expiry_date") or ""
 
@@ -237,7 +236,7 @@ class GexCaptureService:
         # Compute GEX using the canonical Phase 8A engine
         try:
             result = self._gex_service.calculate(chain)
-        except Exception as exc:
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # calculation isolation boundary: any engine failure must return an error snapshot, not kill the capture loop
             self._consecutive_failures += 1
             logger.error(
                 "GEX capture failed: calculation error",
@@ -349,7 +348,7 @@ class GexCaptureService:
                 "captured_at": captured_at_str,
             }
 
-        except Exception as exc:
+        except (SQLAlchemyError, TypeError, ValueError) as exc:
             self._consecutive_failures += 1
             logger.error(
                 "GEX capture failed: persistence error",

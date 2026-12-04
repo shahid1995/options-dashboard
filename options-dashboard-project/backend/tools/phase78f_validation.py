@@ -11,7 +11,6 @@ import os
 import sys
 import time
 from collections import defaultdict
-from datetime import datetime
 
 sys.stdout.reconfigure(encoding="utf-8")
 _backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -21,7 +20,7 @@ sys.path.insert(0, _backend_dir)
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from app.services.historical_gex_research import GexResearchEngine, TimestampResearch
+from app.services.historical_gex_research import GexResearchEngine
 
 
 # ==================================================================
@@ -151,8 +150,6 @@ def revalidate_divergence(db):
     print(f"Dataset: {len(dataset)} timestamps")
 
     # Compute GEX divergence: price_up AND gex_down, or price_down AND gex_up
-    bullish_div = []  # Price down but GEX up = bullish divergence
-    bearish_div = []  # Price up but GEX down = bearish divergence
     all_div = []
     price_up = []
     price_down = []
@@ -230,7 +227,7 @@ def revalidate_divergence(db):
     bearish_returns = [signal_return(d) for d in all_div_data if d["direction"] == "BEARISH"]
     bearish_returns = [r for r in bearish_returns if r is not None]
 
-    print(f"\n--- GEX Divergence Signal Returns (15m) ---")
+    print("\n--- GEX Divergence Signal Returns (15m) ---")
     print(f"Total divergence observations: {len(all_div_data)}")
     print(f"Bullish divergence: {sum(1 for d in all_div_data if d['direction'] == 'BULLISH')}")
     print(f"Bearish divergence: {sum(1 for d in all_div_data if d['direction'] == 'BEARISH')}")
@@ -280,8 +277,8 @@ def revalidate_divergence(db):
     print("--- Multi-Horizon Performance ---")
     for horizon_name, horizon_key in [("3m", "ret_3m"), ("6m", "ret_6m"), ("9m", "ret_9m"),
                                        ("15m", "ret_15m"), ("30m", "ret_30m"), ("60m", "ret_60m")]:
-        def div_return(d):
-            r = d.get(horizon_key)
+        def div_return(d, key=horizon_key):
+            r = d.get(key)
             if r is None:
                 return None
             return r if d["direction"] == "BULLISH" else -r
@@ -305,7 +302,7 @@ def revalidate_divergence(db):
 # Phase 4: Walk-Forward Validation
 # ==================================================================
 
-def walk_forward_validation(all_div_data, all_returns):
+def walk_forward_validation(all_div_data, _all_returns):
     """Chronological walk-forward validation."""
     print("=" * 70)
     print("PHASE 4: WALK-FORWARD VALIDATION")
@@ -550,7 +547,7 @@ def threshold_optimization(all_div_data):
     p50 = sorted_s[n // 2]
     p75 = sorted_s[3 * n // 4]
 
-    print(f"Divergence strength distribution:")
+    print("Divergence strength distribution:")
     print(f"  p25 = {p25:.4f}")
     print(f"  p50 = {p50:.4f}")
     print(f"  p75 = {p75:.4f}")
@@ -704,7 +701,7 @@ def retest_all_signals(db):
     }
 
     for signal_name in signal_defs:
-        returns = engine._extract_signal_returns(dataset, signal_name)
+        returns = engine._extract_signal_returns(dataset, signal_name)  # pylint: disable=protected-access  # research script reuses the engine's signal definition
         if not returns:
             results.append({
                 "signal": signal_name,
@@ -754,20 +751,19 @@ def retest_all_signals(db):
     for r in results[:5]:
         if r["n"] < 20:
             continue
-        returns = engine._extract_signal_returns(dataset, r["signal"])
+        returns = engine._extract_signal_returns(dataset, r["signal"])  # pylint: disable=protected-access  # research script reuses the engine's signal definition
         if not returns:
             continue
 
         # Recreate dataset with returns for splitting
         split_data = []
-        idx = 0
         for i in range(1, len(dataset)):
             p = dataset[i]
             prev = dataset[i - 1]
             if p.gex_change is None:
                 continue
             # Check if this observation matches the signal
-            signal_returns = engine._extract_signal_returns([prev, p], r["signal"])
+            signal_returns = engine._extract_signal_returns([prev, p], r["signal"])  # pylint: disable=protected-access  # research script reuses the engine's signal definition
             if signal_returns:
                 split_data.append(signal_returns[0])
 
@@ -870,7 +866,7 @@ def main():
 
     try:
         # Phase 1
-        result, elapsed = run_full_research(db)
+        run_full_research(db)
 
         # Build full dataset for phases 2-12
         print("Building full dataset for detailed analysis...")
@@ -902,7 +898,7 @@ def main():
         leakage_audit()
 
         # Phase 10
-        signal_results = retest_all_signals(db)
+        retest_all_signals(db)
 
         # Phase 12
         robustness_tests(db)

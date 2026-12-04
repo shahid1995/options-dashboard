@@ -51,7 +51,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, date, timedelta, timezone
+from datetime import datetime, date, timezone
 from typing import Any
 
 # ---------------------------------------------------------------------------
@@ -109,19 +109,15 @@ from app.services.upstox import (
 from app.services.candle_ingestion import (
     extract_candles_from_response,
     normalize_candles,
-    normalize_candle_timestamp,
 )
 from app.services.candle_validation import validate_candle_batch
 from app.utils.market_time import IST, to_ist_naive
 from app.services.contract_metadata import (
     upsert_contract_spec,
     get_contract_specification,
-    count_contract_specs,
-    SOURCE_UPSTOX_EXPIRED,
 )
-from app.models import NiftyCandle, ContractSpec
 from app.db import Base
-from sqlalchemy import create_engine, func
+from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 # ---------------------------------------------------------------------------
@@ -154,7 +150,6 @@ _SENSITIVE_PATTERNS = [
 
 def _sanitize(text: str) -> str:
     """Remove any accidental credential material from output."""
-    import re
     # Remove Bearer tokens
     result = re.sub(r'Bearer\s+eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+', 'Bearer [REDACTED]', text)
     # Remove bare JWTs (eyJ header)
@@ -181,9 +176,9 @@ async def verify_candle_api(token: str, candle_date: str, dry_run: bool = False)
     }
 
     print(f"\n{'='*70}")
-    print(f"SECTION 1: Historical Candle API Verification")
+    print("SECTION 1: Historical Candle API Verification")
     print(f"{'='*70}")
-    print(f"  Endpoint: V3 Historical Candle API")
+    print("  Endpoint: V3 Historical Candle API")
     print(f"  Instrument: {NIFTY_INDEX_KEY}")
     print(f"  Date: {candle_date} (3-minute candles)")
     print()
@@ -336,7 +331,7 @@ async def verify_candle_api(token: str, candle_date: str, dry_run: bool = False)
         result["error"] = str(e)
         result["http_status"] = f"UpstoxError({e.status_code})"
         print(f"  [FAIL] UpstoxError({e.status_code}): {e.message}")
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught  # verification report boundary: every check reports, never raises
         result["status"] = "error"
         result["error"] = str(e)
         print(f"  [FAIL] Unexpected error: {e}")
@@ -360,9 +355,9 @@ async def verify_contract_api(token: str, expiry_date: str, dry_run: bool = Fals
     }
 
     print(f"\n{'='*70}")
-    print(f"SECTION 2: Expired Contract API Verification")
+    print("SECTION 2: Expired Contract API Verification")
     print(f"{'='*70}")
-    print(f"  Endpoint: V2 Expired Option Contracts API")
+    print("  Endpoint: V2 Expired Option Contracts API")
     print(f"  Instrument: {NIFTY_INDEX_KEY}")
     print(f"  Expiry: {expiry_date}")
     print()
@@ -408,7 +403,7 @@ async def verify_contract_api(token: str, expiry_date: str, dry_run: bool = Fals
         result["http_status"] = f"UpstoxError({e.status_code})"
         print(f"  [FAIL] UpstoxError({e.status_code}): {e.message}")
         if e.status_code in (401, 403):
-            print(f"  [INFO] This may require Upstox Plus plan subscription.")
+            print("  [INFO] This may require Upstox Plus plan subscription.")
         return result
 
     # Fetch contracts for the target expiry
@@ -525,7 +520,7 @@ async def verify_contract_api(token: str, expiry_date: str, dry_run: bool = Fals
         result["error"] = f"Contract fetch failed: {e}"
         print(f"  [FAIL] UpstoxError({e.status_code}): {e.message}")
         if e.status_code in (401, 403):
-            print(f"  [INFO] This endpoint requires Upstox Plus plan subscription.")
+            print("  [INFO] This endpoint requires Upstox Plus plan subscription.")
 
     return result
 
@@ -542,7 +537,7 @@ async def verify_db_roundtrip(token: str, candle_date: str, dry_run: bool = Fals
     }
 
     print(f"\n{'='*70}")
-    print(f"SECTION 3: Database Round-Trip Verification")
+    print("SECTION 3: Database Round-Trip Verification")
     print(f"{'='*70}")
 
     if dry_run:
@@ -692,9 +687,9 @@ async def verify_db_roundtrip(token: str, candle_date: str, dry_run: bool = Fals
         result["immutability_verified"] = spec_after["lot_size"] == 75
         result["status"] = "success"
 
-        print(f"\n  [OK] Database round-trip: PASS")
+        print("\n  [OK] Database round-trip: PASS")
 
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught  # verification report boundary: every check reports, never raises
         result["status"] = "error"
         result["error"] = str(e)
         print(f"  [FAIL] Error: {e}")
@@ -939,7 +934,7 @@ async def _probe_option_endpoint(label: str, request_description: str, fetch: An
         result["status"] = "error"
         result["http_status"] = f"UpstoxError({e.status_code})"
         result["error"] = _sanitize(str(e))
-    except Exception as e:  # noqa: BLE001 - must never crash on a vendor response
+    except Exception as e:  # noqa: BLE001  # pylint: disable=broad-exception-caught  # vendor response boundary: never crash on an unknown payload
         result["status"] = "error"
         result["http_status"] = None
         result["error"] = _sanitize(f"{type(e).__name__}: {e}")
@@ -1542,13 +1537,13 @@ Examples:
             args.report_path,
         )
         os.makedirs(os.path.dirname(report_path), exist_ok=True)
-        with open(report_path, "w") as f:
+        with open(report_path, "w", encoding="utf-8") as f:
             f.write(report)
         print(f"\n[OK] Report saved to: {args.report_path}")
 
     # Final summary
     print(f"\n{'='*70}")
-    print(f"Verification Complete")
+    print("Verification Complete")
     print(f"{'='*70}")
     for r in results:
         icon = "[OK]" if r.get("status") in ("success", "dry_run") else "[FAIL]"

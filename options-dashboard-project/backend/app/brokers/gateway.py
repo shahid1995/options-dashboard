@@ -42,7 +42,10 @@ class BrokerGateway:
         """
         adapter = self._registry.create(connection.broker, **kwargs)
         if hasattr(adapter, "_connection_context") and getattr(adapter, "_connection_context") is None:
-            adapter._connection_context = connection
+            # The gateway is the ONE place allowed to attach user/account scope to an
+            # adapter; the adapter stores it as private state behind
+            # get_connection_context().
+            adapter._connection_context = connection  # pylint: disable=protected-access
         return adapter
 
     def default(self, **kwargs: Any):

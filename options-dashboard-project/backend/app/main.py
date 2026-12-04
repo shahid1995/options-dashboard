@@ -1,9 +1,11 @@
 import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.exc import SQLAlchemyError
+
 from app.config import settings
 from app.db import init_db, SessionLocal
 from app.routers import annotations, auth, candles, chains, gex, historical_gex, live_gex, paper, resolve, templates
@@ -48,17 +50,14 @@ async def _gex_capture_loop(user_id: str | None = None):
     - Backoff resets after a successful capture
     """
     import time as _time
-    from app.services.token_store import get_token, get_all_session_ids
     from app.services.gex_capture import GexCaptureService, run_retention_cleanup
     from app.services.gex_history import (
         DATA_SOURCE_ANALYTICS_TOKEN,
         DATA_SOURCE_BROKER_OAUTH,
     )
-    from app.services.live_gex import LiveGexService
 
     interval = getattr(settings, "GEX_HISTORY_SAMPLE_SECONDS", 60)
     capture_service = GexCaptureService()
-    gex_service = LiveGexService()
     consecutive_failures = 0
     max_backoff_multiplier = 5
 
@@ -81,6 +80,7 @@ async def _gex_capture_loop(user_id: str | None = None):
             # Fetch chain from the customer's authorized broker
             from app.brokers.adapters.upstox.mapper import UPSTOX_INSTRUMENT_KEYS as INSTRUMENT_KEYS
             from app.brokers.domain.enums import BROKER_ID_UPSTOX
+            from app.brokers.domain.errors import BrokerError
             from app.brokers.gateway import gateway
 
             # Token priority (user-scoped — never platform-wide):
@@ -117,7 +117,7 @@ async def _gex_capture_loop(user_id: str | None = None):
                     await _interruptible_sleep(interval)
                     continue
                 expiry_date = expiries[0]
-            except Exception as exc:
+            except BrokerError as exc:
                 consecutive_failures += 1
                 logger.warning(
                     "GEX capture skipped: failed to get expiries",
@@ -129,7 +129,7 @@ async def _gex_capture_loop(user_id: str | None = None):
             # Fetch chain
             try:
                 chain = await adapter.get_option_chain(symbol, expiry_date)
-            except Exception as exc:
+            except BrokerError as exc:
                 consecutive_failures += 1
                 logger.warning(
                     "GEX capture skipped: chain fetch failed",
@@ -175,14 +175,12 @@ async def _gex_capture_loop(user_id: str | None = None):
                 run_retention_cleanup(db)
 
             finally:
-                try:
+                with suppress(SQLAlchemyError):
                     db.close()
-                except Exception:
-                    pass
 
         except asyncio.CancelledError:
             break
-        except Exception as exc:
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # loop isolation boundary: a failed capture cycle must never kill the background task
             consecutive_failures += 1
             logger.error(
                 "GEX capture loop error",
@@ -209,8 +207,9 @@ def _find_default_connection_id(user_id: str) -> str | None:
     arbitrary connection selection — GEX requires explicit authorization.
     """
     try:
-        from app.db import SessionLocal
         from app.identity import BrokerConnection
+        # Local import so tests and callers can patch app.db.SessionLocal at call time.
+        from app.db import SessionLocal  # pylint: disable=redefined-outer-name,reimported  # resolved at call time to honour patched app.db.SessionLocal
 
         db = SessionLocal()
         try:
@@ -229,7 +228,7 @@ def _find_default_connection_id(user_id: str) -> str | None:
             return conn.id if conn else None
         finally:
             db.close()
-    except Exception:
+    except (ImportError, SQLAlchemyError):
         return None
 
 
@@ -240,15 +239,16 @@ def _get_analytics_token_for_gex(user_id: str, *, connection_id: str) -> str | N
     Resolves exactly the specified user-owned BrokerConnection.
     """
     try:
-        from app.db import SessionLocal
         from app.identity import get_analytics_token
+        # Local import so tests and callers can patch app.db.SessionLocal at call time.
+        from app.db import SessionLocal  # pylint: disable=redefined-outer-name,reimported  # resolved at call time to honour patched app.db.SessionLocal
 
         db = SessionLocal()
         try:
             return get_analytics_token(db, user_id, "UPSTOX", connection_id=connection_id)
         finally:
             db.close()
-    except Exception:
+    except (ImportError, SQLAlchemyError):
         logger.warning("Failed to get Analytics Token for GEX capture")
         return None
 
@@ -264,7 +264,8 @@ def _get_oauth_token_for_gex(user_id: str) -> tuple[str | None, str | None]:
     Uses resolve_broker_token_by_session_hash() to avoid the double-hashing
     bug of passing session_hash to get_token() which expects plaintext.
     """
-    from app.db import SessionLocal
+    # Local import so tests and callers can patch app.db.SessionLocal at call time.
+    from app.db import SessionLocal  # pylint: disable=redefined-outer-name,reimported  # resolved at call time to honour patched app.db.SessionLocal
     from app.identity import UserSession, resolve_broker_token_by_session_hash
     from datetime import datetime, timezone
 
@@ -301,8 +302,8 @@ async def _interruptible_sleep(seconds: float):
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    global _capture_task
+async def lifespan(_app: FastAPI):
+    global _capture_task  # pylint: disable=global-statement  # single background capture task handle owned by the app lifespan
     init_db()
 
     # Phase 10.2B-3: Verify DB token health at startup.
@@ -312,7 +313,7 @@ async def lifespan(app: FastAPI):
         from app.services.token_store import startup_db_check
         count = startup_db_check()
         logger.info("DB token health check: %d active tokens", count)
-    except Exception:
+    except Exception:  # pylint: disable=broad-exception-caught  # startup health check is non-critical and must never block boot
         logger.warning("DB token health check failed (non-critical)")
 
     # Start background GEX capture if explicitly enabled.
@@ -391,7 +392,6 @@ def health():
 @app.get("/readiness")
 def readiness():
     """Readiness check — can the app serve production traffic?"""
-    import time
     from app.db import engine
     from sqlalchemy import text
 
@@ -403,7 +403,7 @@ def readiness():
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
         checks["database"] = "ok"
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught  # readiness probe reports failures instead of raising
         checks["database"] = f"error: {type(e).__name__}"
         all_ok = False
 
@@ -412,7 +412,7 @@ def readiness():
         from app.services.token_store import get_session_count
         checks["token_store"] = "ok"
         checks["active_sessions"] = get_session_count()
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught  # readiness probe reports failures instead of raising
         checks["token_store"] = f"error: {type(e).__name__}"
         all_ok = False
 

@@ -150,7 +150,6 @@ class UpstoxTokenManager(TokenProvider):
             # the current time.  The previous logic (setting to today's
             # 03:30 UTC) could produce an already-expired token when the
             # process ran after 03:30 UTC.
-            from datetime import timedelta
             expires_at = now + timedelta(hours=24)
 
         payload = {

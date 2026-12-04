@@ -13,10 +13,10 @@ Design constraints (§11 / §12.5):
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime, date, timedelta, timezone
+from datetime import datetime, date, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import NiftyCandle
@@ -373,7 +373,6 @@ def _parse_interval_minutes(interval: str) -> int:
 def _research_readiness(summary: dict) -> dict:
     """Assess whether candle data meets Phase 7.7 research thresholds."""
     actual = summary.get("actual_total_candles", 0)
-    complete_days = summary.get("complete_days", 0)
     coverage_pct = summary.get("coverage_pct", 0.0)
 
     min_obs_met = actual >= MIN_OBSERVATIONS

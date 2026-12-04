@@ -1,6 +1,7 @@
 import os
 
 from sqlalchemy import create_engine, text, event
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from app.config import settings
@@ -147,10 +148,9 @@ def init_db():
     Called ONCE from the FastAPI lifespan handler. Never called during
     request processing.
     """
-    import logging
-    from app import models  # noqa: F401  (registers tables on Base.metadata)
-
-    logger = logging.getLogger(__name__)
+    # Side-effect import: registers every model on Base.metadata so Alembic and the
+    # backfills below see the full schema.
+    from app import models  # noqa: F401  # pylint: disable=unused-import
 
     # Step 1: Alembic migrations (sole schema management mechanism).
     # This MUST succeed — if it fails, the application should not start.
@@ -236,7 +236,7 @@ def check_database_health() -> dict:
         report["tables_missing"] = sorted(
             t for t in _HISTORICAL_TABLES if t not in existing_tables
         )
-    except Exception as e:
+    except SQLAlchemyError as e:
         report["schema_error"] = str(e)
         return report
 
@@ -267,7 +267,7 @@ def check_database_health() -> dict:
             report["newest_record"] = str(nifty_newest)
 
         report["accessible"] = True
-    except Exception as e:
+    except SQLAlchemyError as e:
         report["access_error"] = str(e)
     finally:
         db.close()

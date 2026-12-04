@@ -8,7 +8,6 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from fastapi.responses import JSONResponse, RedirectResponse
 
-from app.brokers.domain.enums import BROKER_ID_UPSTOX
 from app.brokers.domain.errors import BrokerError
 from app.brokers.gateway import gateway
 from app.config import settings
@@ -16,13 +15,11 @@ from app.db import SessionLocal, get_db
 from app.identity import (
     BrokerConnection,
     User,
-    UserSession,
     create_session_record,
     get_active_session,
     get_or_create_connection,
     get_or_create_user_from_google,
     get_or_create_user_from_upstox,
-    get_analytics_token,
     hash_password,
     remove_analytics_token,
     resolve_user_credentials,
@@ -202,7 +199,7 @@ async def callback(
         if session_id:
             token_store.clear_token(session_id)
         raise
-    except Exception:
+    except Exception:  # pylint: disable=broad-exception-caught  # OAuth callback boundary: roll back and redirect with a login error instead of a 500
         db.rollback()
         if session_id:
             token_store.clear_token(session_id)
@@ -219,7 +216,7 @@ async def callback(
 
         _mgr = UpstoxTokenManager()
         _mgr.save(access_token, expires_at=datetime.now(timezone.utc) + timedelta(hours=24))
-    except Exception:
+    except Exception:  # pylint: disable=broad-exception-caught  # optional CLI token cache; failure must not fail the login
         logger.debug("Could not persist token to cache (non-critical)")
 
     # Send the user back to the dashboard. The session ID is passed in the
@@ -486,10 +483,10 @@ def google_auth(
             email=google_user.get("email"),
             display_name=google_user.get("name"),
         )
-    except Exception:
+    except Exception as exc:
         db.rollback()
         logger.exception("Failed to create/link Google user")
-        raise HTTPException(status_code=500, detail="Account creation failed")
+        raise HTTPException(status_code=500, detail="Account creation failed") from exc
 
     if user.status != "active":
         raise HTTPException(status_code=403, detail="StrikeNova account is not active")
@@ -526,10 +523,9 @@ def _verify_google_token(credential: str, expected_nonce: str) -> dict | None:
 
     Returns None if verification fails.
     """
+    import binascii
     import json
-    import time
-    from urllib.request import urlopen, Request
-    from urllib.error import URLError
+    from urllib.request import Request, urlopen
     import base64 as _b64
 
     client_id = settings.GOOGLE_CLIENT_ID
@@ -546,7 +542,7 @@ def _verify_google_token(credential: str, expected_nonce: str) -> dict | None:
         if len(parts) != 3:
             return None
 
-        header_b64, payload_b64, signature_b64 = parts
+        header_b64, payload_b64, _signature_b64 = parts
 
         # Decode header to get kid
         header_json = _b64.urlsafe_b64decode(header_b64 + "==")
@@ -562,7 +558,7 @@ def _verify_google_token(credential: str, expected_nonce: str) -> dict | None:
         # invalid tokens.
         try:
             payload_pre = json.loads(_b64.urlsafe_b64decode(payload_b64 + "=="))
-        except Exception:
+        except (binascii.Error, ValueError):
             return None
 
         # Explicit issuer validation — prevents acceptance of JWTs from
@@ -625,7 +621,7 @@ def _verify_google_token(credential: str, expected_nonce: str) -> dict | None:
             "name": payload.get("name"),
             "picture": payload.get("picture"),
         }
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught  # fail-closed verification boundary: any malformed/invalid credential returns None
         # Phase A fix: remove debug print, use structured logging only.
         # Never log the credential/token itself.
         logger.warning(
@@ -655,8 +651,6 @@ def me(session_id: str | None = Depends(get_session_id), db: Session = Depends(g
     session = get_active_session(db, session_id)
     if session is None:
         raise HTTPException(status_code=401, detail="StrikeNova session is invalid or expired")
-
-    from app.identity import User
 
     user = db.query(User).filter(User.id == session.user_id).one_or_none()
     if user is None or user.status != "active":
@@ -721,7 +715,7 @@ def connect_analytics_token(
         store_analytics_token(db, user.user_id, broker, analytics_token)
         db.commit()
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404, detail=str(e)) from e
 
     return {"ok": True, "broker": broker.upper(), "message": "Analytics Token stored"}
 

@@ -18,10 +18,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import hashlib
-import json
 import os
 import shutil
+import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
@@ -57,12 +56,11 @@ def raw_conn():
     Phase 10B: Replaces raw sqlite3 connection with SQLAlchemy.
     Returns a SQLAlchemy connection for lightweight queries.
     """
-    from sqlalchemy import text
     engine = get_engine()
     return engine.connect()
 
 
-def _ensure_checkpoint_table(conn=None) -> None:
+def _ensure_checkpoint_table(_conn=None) -> None:
     """Create the reconstruction checkpoint table if it does not exist.
 
     Phase 10B: Uses SQLAlchemy DDL for SQLite/PostgreSQL compatibility.
@@ -88,7 +86,7 @@ def _ensure_checkpoint_table(conn=None) -> None:
         # Ensure calc_version column exists for older schemas
         try:
             connection.execute(text("SELECT calc_version FROM greeks_checkpoint LIMIT 1"))
-        except Exception:
+        except Exception:  # pylint: disable=broad-exception-caught  # schema probe: any failure means the column is missing
             if engine.dialect.name == "sqlite":
                 connection.execute(text("ALTER TABLE greeks_checkpoint ADD COLUMN calc_version TEXT DEFAULT '1.0.0'"))
 
@@ -125,7 +123,7 @@ def cmd_backup(_args):
     for t in ["nifty_candles", "contract_specs", "option_candles", "option_greeks"]:
         try:
             tables[t] = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-        except Exception:
+        except Exception:  # pylint: disable=broad-exception-caught  # diagnostic probe: report per-table count failures
             tables[t] = "ERROR"
     conn.close()
 
@@ -168,7 +166,7 @@ def _check_integrity() -> bool:
         try:
             cnt = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
             print(f"  {t}: {cnt:,}")
-        except Exception as e:
+        except Exception as e:  # pylint: disable=broad-exception-caught  # diagnostic probe: report per-table count failures
             print(f"  {t}: ERROR ({e})")
 
     opt = conn.execute("SELECT COUNT(DISTINCT instrument_key) FROM option_candles").fetchone()[0]
@@ -248,7 +246,7 @@ def cmd_status(_args):
     counts = _get_status_counts(conn)
     conn.close()
 
-    print(f"\n=== RECONSTRUCTION STATUS ===")
+    print("\n=== RECONSTRUCTION STATUS ===")
     print(f"Total instruments: {counts['total_instruments']}")
     print(f"Completed:         {counts['completed']}")
     print(f"Failed:            {counts['failed']}")
@@ -393,7 +391,7 @@ def cmd_verify(_args):
         WHERE og.status = 'SUCCESS'
         LIMIT 3
     """).fetchall()
-    for ik, ot, spot, status in spot_check:
+    for ik, ot, spot, _status in spot_check:
         print(f"  {ik} @ {ot}: spot={spot}")
 
     # Checkpoint status
@@ -434,7 +432,7 @@ def _process_one_instrument(
     stats: dict,
 ) -> None:
     """Calculate + persist Greeks for one instrument with checkpointing."""
-    from app.services.historical_greeks import HistoricalGreeksEngine, CalcStatus
+    from app.services.historical_greeks import HistoricalGreeksEngine
 
     conn = raw_conn()
     _ensure_checkpoint_table(conn)
@@ -549,7 +547,7 @@ def _process_one_instrument(
         stats["completed"] += 1
         stats["total_persisted"] += persisted
 
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught  # per-contract isolation: one failure must not abort the pilot run
         elapsed = time.time() - start
         print(f"  FAILED in {elapsed:.1f}s: {e}")
 
@@ -571,7 +569,7 @@ def _process_one_instrument(
 def _print_final_summary(stats: dict, elapsed: float, conn_path: str) -> None:
     """Print final reconstruction summary."""
     print(f"\n{'='*50}")
-    print(f"RECONSTRUCTION SUMMARY")
+    print("RECONSTRUCTION SUMMARY")
     print(f"{'='*50}")
     print(f"Completed:      {stats['completed']}")
     print(f"Failed:         {stats['failed']}")

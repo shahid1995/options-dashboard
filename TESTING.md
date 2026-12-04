@@ -43,6 +43,54 @@ The required layer depends on the risk and scope of the change.
 - SQLite/in-memory test setups for isolated tests
 - CockroachDB production integration expectations for persistence-sensitive work; PostgreSQL-compatible behavior may be used only where the specific test/database contract requires it
 
+### Lint gate (Pylint)
+
+The Pylint gate is a check on production Python, not on tests or migrations. Its contract is documented here and expressed in the checked-in configuration; the two must stay in sync.
+
+**Runtime and tooling**
+
+- Python 3.13
+- Pylint, pinned in `options-dashboard-project/backend/requirements-dev.txt` so local runs and CI resolve the same version
+- Configuration: `options-dashboard-project/backend/.pylintrc`
+
+**Checked scope**
+
+| Path (from `options-dashboard-project/backend`) | Included |
+|---|---|
+| `app/` (including `app/tools/`) | Yes — production code |
+| `tools/*.py` | Yes — repository tooling |
+| `run_daily.py`, `run_backfill.py`, `run_greeks_pilot.py` | Yes — operator entrypoints |
+| `tests/` | No — see below |
+| `alembic/` | No — see below |
+
+**Command**
+
+    cd options-dashboard-project/backend
+    python -m pylint app tools/*.py run_daily.py run_backfill.py run_greeks_pilot.py
+
+Two details of that command are deliberate:
+
+- It runs from `backend/`. `app/` is a PEP 420 namespace package, so `.pylintrc` carries an `init-hook` that puts the current directory on `sys.path`. Running from the repository root changes which package Pylint analyses.
+- It passes `tools/*.py` rather than `tools`. Because `tools/` has no `__init__.py`, passing the directory makes Pylint report `tools/__init__.py` as missing and then silently analyse nothing in it.
+
+**Enabled messages**
+
+`.pylintrc` sets `disable=all` and `enable=E,W`: errors and warnings only. Convention (`C`), refactoring (`R`) and import-order (`I`) messages are out of this gate's initial scope; they are tracked as follow-up work rather than suppressed.
+
+**Suppression policy**
+
+- No message category is disabled globally; `broad-exception-caught` (`W0718`) must never be disabled globally.
+- A finding is fixed by changing the code: narrowing an `except` to the exception the failing call actually raises, removing the dead import or variable, adding the missing encoding, and so on.
+- A `` `# pylint: disable=<message>` `` is acceptable only at a boundary that genuinely cannot enumerate its failures (a per-record or per-chunk loop, a websocket teardown, a readiness probe, a fail-closed verification path) and must carry a one-line reason on the same line describing why the boundary must catch broadly.
+- The gate must not be weakened: no `--errors-only`, no `continue-on-error`, no `|| true`, no exit-code masking.
+
+**Excluded paths**
+
+- `tests/`: the suite deliberately exercises internals — monkeypatching `app.crypto._fernet_instance`, asserting on protected members, reusing fixtures that shadow imported names. Rewriting tests to satisfy `E`/`W` would alter the evidence the suite produces, so it stays out of this first gate and gets its own follow-up.
+- `alembic/`: revisions are historical snapshots of already-applied schema migrations and must not be rewritten for style. They get their own follow-up if a check is ever wanted there.
+
+Both exclusions and their follow-up plan are recorded on issue #172; this document is the contract, not the backlog.
+
 ### Frontend
 
 - Node.js 20 in CI
@@ -265,6 +313,14 @@ GitHub Actions is the repository's automated verification layer.
 - application import verification;
 - selected GEX tests;
 - selected candle tests.
+
+### Pylint CI
+
+- Python 3.13 setup;
+- dependency installation from `options-dashboard-project/backend/requirements-dev.txt` (which pins Pylint);
+- the scoped command from §2 run with `working-directory: options-dashboard-project/backend`.
+
+Workflow: `.github/workflows/pylint.yml`. A non-zero Pylint exit fails the job; there is no `continue-on-error`.
 
 ### Frontend CI
 
