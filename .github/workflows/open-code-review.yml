@@ -408,6 +408,20 @@ jobs:
             fs.writeFileSync(resultPath, JSON.stringify(result, null, 2) + '\n', { mode: 0o600 });
 
             const inspected = coverageContract.inspectReviewResult(result, sha, safeStderr);
+            if (inspected.kind === 'review') {
+              const coverageSummary = [
+                '## OpenCodeReview coverage',
+                '- Selected: ' + inspected.selectedFiles,
+                '- Completed: ' + inspected.completedFiles,
+                '- Reused: ' + inspected.reusedFiles,
+                '- Failed: ' + inspected.failedFiles,
+                '- Waived: ' + inspected.waivedFiles,
+                '- Changed files reported by OCR: ' + (inspected.changedFiles ?? 'unknown'),
+                '- Not selected by OCR filters: ' + (inspected.notSelectedFiles ?? 'unknown'),
+              ].join('\n');
+              result.summary = [String(result.summary || ''), coverageSummary].filter(Boolean).join('\n\n');
+              fs.writeFileSync(resultPath, JSON.stringify(result, null, 2) + '\n', { mode: 0o600 });
+            }
             if (inspected.kind === 'invalid') {
               const reason = inspected.errors.join(',') || 'invalid_review_result';
               failures.push({ sha, reason });
@@ -477,6 +491,52 @@ jobs:
             ' structured result(s) ready to publish; ' + failures.length +
             ' failure(s) require retry. Coverage report: ' + coveragePath + '\n'
           );          NODE
+
+      - name: Verify structured review evidence
+        id: evidence
+        if: always() && steps.review.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        env:
+          OUTCOMES_PATH: ${{ steps.review.outputs.outcomes_path }}
+          COVERAGE_PATH: ${{ steps.review.outputs.coverage_path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const outcomesPath = process.env.OUTCOMES_PATH;
+          const coveragePath = process.env.COVERAGE_PATH;
+          if (!outcomesPath || !coveragePath || !fs.existsSync(outcomesPath) || !fs.existsSync(coveragePath)) {
+            throw new Error('OpenCodeReview outcomes or coverage artifact is missing.');
+          }
+          const outcomes = JSON.parse(fs.readFileSync(outcomesPath, 'utf8'));
+          const report = JSON.parse(fs.readFileSync(coveragePath, 'utf8'));
+          if (report.schema_version !== 'strikenova.opencodereview-coverage/v1' ||
+              !Array.isArray(report.commits) || !Array.isArray(outcomes.published) ||
+              !Array.isArray(outcomes.failures)) {
+            throw new Error('OpenCodeReview coverage report has an invalid schema.');
+          }
+          for (const item of outcomes.published) {
+            if (!/^[0-9a-f]{40}$/.test(item.sha) || !fs.existsSync(item.resultPath)) {
+              throw new Error('A published result is missing its valid SHA or JSON file.');
+            }
+            const result = JSON.parse(fs.readFileSync(item.resultPath, 'utf8'));
+            if (item.skipped) {
+              if (result.status !== 'skipped' || result.message !== 'No supported files changed.') {
+                throw new Error('An explicitly skipped commit does not have the expected result envelope.');
+              }
+            } else if (result?.manifest?.input?.resolved_head !== item.sha) {
+              throw new Error('A result artifact does not match its requested commit SHA.');
+            }
+          }
+          if (report.commits.length === 0 && outcomes.failures.length === 0) {
+            throw new Error('Coverage report has neither commit records nor explicit failures.');
+          }
+          process.stdout.write(
+            'Verified ' + outcomes.published.length + ' readable per-commit result(s), ' +
+            report.commits.length + ' coverage record(s), and ' +
+            outcomes.failures.length + ' explicit failure(s).\n'
+          );
+          NODE
 
       - name: Publish one PR review and summary per commit
         id: publish
@@ -577,35 +637,53 @@ jobs:
                 }
 
                 const markerState = item.complete ? 'complete' : item.skipped ? 'skipped' : null;
-                if (markerState) {
-                  const runId = Number(context.runId);
-                  const runAttempt = Number(context.runAttempt || 1);
-                  if (
-                    !Number.isSafeInteger(runId) ||
-                    runId < 1 ||
-                    !Number.isSafeInteger(runAttempt) ||
-                    runAttempt < 1
-                  ) {
-                    throw new Error('GitHub Actions run identity is invalid; refusing to publish a completion marker.');
-                  }
-                  const marker =
-                    '<!-- opencode-review-commit:v2:' + item.sha + ':' + markerState + ':' +
-                    runId + ':' + runAttempt + ':' + helperOutputs.summary_comment_url + ' -->';
-                  const markerBody = marker + '\n' +
-                    (item.complete
-                      ? '✅ OpenCodeReview completed the single-commit review for "' + item.sha + '".\n'
-                      : 'ℹ️ OpenCodeReview ran for "' + item.sha + '" but skipped it because no supported files changed. No AI review was generated for this commit.\n') +
-                    'Summary: ' + helperOutputs.summary_comment_url;
-                  await github.rest.issues.createComment({
-                    owner,
-                    repo,
-                    issue_number: prNumber,
-                    body: markerBody,
-                  });
-                } else {
+                const runId = Number(context.runId);
+                const runAttempt = Number(context.runAttempt || 1);
+                if (!Number.isSafeInteger(runId) || runId < 1 || !Number.isSafeInteger(runAttempt) || runAttempt < 1) {
+                  throw new Error('GitHub Actions run identity is invalid; refusing to publish a coverage report.');
+                }
+                const coverage = item.coverage || {};
+                const count = (value) => Number.isInteger(value) ? String(value) : 'unknown';
+                const coverageBody = item.skipped
+                  ? 'Coverage: no supported files changed; no AI review was generated for this commit.'
+                  : [
+                      'Coverage: ' + count(coverage.selectedFiles) + ' selected file(s); ' +
+                        count((coverage.completedFiles || 0) + (coverage.reusedFiles || 0)) + ' completed or reused.',
+                      'Changed files: ' + count(coverage.changedFiles) +
+                        '; not selected by OCR selection/filtering: ' + count(coverage.notSelectedFiles) + '.',
+                      'Outcomes: ' + count(coverage.completedFiles) + ' completed, ' +
+                        count(coverage.reusedFiles) + ' reused, ' +
+                        count(coverage.failedFiles) + ' failed, ' +
+                        count(coverage.waivedFiles) + ' waived.',
+                      (Array.isArray(coverage.filteredPaths) && coverage.filteredPaths.length > 0)
+                        ? 'Example not-selected paths: ' + coverage.filteredPaths.slice(0, 8).map((entry) => entry.path).join(', ')
+                        : '',
+                    ].filter(Boolean).join('\n');
+                const statusText = item.complete
+                  ? '✅ OpenCodeReview completed the single-commit review for "' + item.sha + '".'
+                  : item.skipped
+                    ? 'ℹ️ OpenCodeReview explicitly skipped "' + item.sha + '" because no supported files changed. No AI review was generated.'
+                    : '⚠️ OpenCodeReview review for "' + item.sha + '" is incomplete. Findings are published, but no completion marker was recorded and this commit remains eligible for retry.';
+                const marker = markerState
+                  ? '<!-- opencode-review-commit:v2:' + item.sha + ':' + markerState + ':' +
+                    runId + ':' + runAttempt + ':' + helperOutputs.summary_comment_url + ' -->'
+                  : '<!-- opencode-review-coverage:v1:' + item.sha + ':' + runId + ':' + runAttempt + ' -->';
+                const markerBody = [
+                  marker,
+                  statusText,
+                  coverageBody,
+                  'OpenCodeReview summary: ' + helperOutputs.summary_comment_url,
+                ].join('\n\n');
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: prNumber,
+                  body: markerBody,
+                });
+                if (!markerState) {
                   publicationFailures += 1;
                   core.warning(
-                    `Commit ${item.sha} produced a partial review; findings were published but it remains eligible for retry.`
+                    'Commit ' + item.sha + ' produced an incomplete review; its coverage report was posted without a completion marker.'
                   );
                 }
               } catch (error) {
