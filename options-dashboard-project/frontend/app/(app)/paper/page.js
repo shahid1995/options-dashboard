@@ -234,6 +234,7 @@ export default function PaperTradingPage() {
   const [amoLimitPrices, setAmoLimitPrices] = useState({}); // leg id -> LIMIT
   const [amoOrders, setAmoOrders] = useState([]);
   const [amoError, setAmoError] = useState(null);
+  const [amoQueueError, setAmoQueueError] = useState(null);
   const [amoNotice, setAmoNotice] = useState(null);
   const [amoCancelInFlight, setAmoCancelInFlight] = useState(null);
 
@@ -511,6 +512,17 @@ export default function PaperTradingPage() {
     if (!loggedIn || orderTiming !== "amo") return;
     loadAmoNextSession();
   }, [loggedIn, orderTiming, loadAmoNextSession]);
+
+  // AMO timing is only offered while the SERVER-resolved session says regular
+  // execution is unavailable. If the session is (re)verified as open, return
+  // to regular timing instead of keeping an AMO selection hidden from the UI.
+  useEffect(() => {
+    if (orderTiming === "amo" && marketStatus?.status === "open") {
+      setOrderTiming("regular");
+      setAmoNotice(null);
+      setAmoQueueError(null);
+    }
+  }, [orderTiming, marketStatus]);
 
   // Closed-trade history for the CSV export + per-strategy stats is derived
   // from the backend journal (trades the server actually closed).
@@ -853,7 +865,11 @@ export default function PaperTradingPage() {
   const selectTiming = (timing) => {
     setOrderTiming(timing);
     setAmoNotice(null);
+    setAmoQueueError(null);
     if (timing === "amo") {
+      // The timing button doubles as the retry affordance: the next session is
+      // resolved server-side, so a failed resolution is retried on reselect.
+      if (amoSessionError) loadAmoNextSession();
       setAmoLimitPrices((prev) => {
         const next = { ...prev };
         legs.forEach((l) => {
@@ -871,9 +887,11 @@ export default function PaperTradingPage() {
     if (legs.length === 0 || orderInFlightRef.current) return;
     const missingLimit = legs.find((l) => !(Number(amoLimitPrices[l.id]) > 0));
     if (missingLimit) {
-      alert("Every leg needs a LIMIT price greater than 0 before an AMO can be queued.");
+      setAmoQueueError("Every leg needs a LIMIT price greater than 0 before an AMO can be queued.");
       return;
     }
+    setAmoQueueError(null);
+    setAmoNotice(null);
     orderInFlightRef.current = true;
     setOrderInFlight(true);
     try {
@@ -894,7 +912,7 @@ export default function PaperTradingPage() {
           setSessionExpired(true);
           return;
         }
-        alert(paperErrorMessage(e));
+        setAmoQueueError(paperErrorMessage(e));
         return;
       }
       setAmoNotice(
@@ -910,6 +928,8 @@ export default function PaperTradingPage() {
       setWidth(0);
       setHedge(0);
       setShowAddLeg(false);
+      setOrderTiming("regular");
+      setAmoQueueError(null);
       setAmoLimitPrices({});
       setBuilderTab("amo");
       await loadAmoOrders();
@@ -934,7 +954,7 @@ export default function PaperTradingPage() {
         setSessionExpired(true);
         return;
       }
-      alert(paperErrorMessage(e));
+      setAmoError(paperErrorMessage(e));
       await loadAmoOrders();
     } finally {
       setAmoCancelInFlight(null);
@@ -1598,6 +1618,9 @@ export default function PaperTradingPage() {
   // Loading / unknown is treated conservatively as closed for button visuals;
   // the execution gate re-validates live and is the real source of truth.
   const marketNotOpen = marketStatus ? marketStatus.status !== "open" : true;
+  // AMO timing is offered only when the SERVER-resolved session says regular
+  // execution is unavailable. The browser clock is never the authority here.
+  const amoOffered = Boolean(marketStatus) && marketStatus.status !== "open";
   // Issue #160: an AMO is explicitly for when the market is closed, so the
   // market-hours gate must NOT block it. It is blocked instead when the next
   // verified session cannot be resolved (calendar coverage fails closed).
@@ -2057,6 +2080,7 @@ export default function PaperTradingPage() {
               {/* Issue #160: order TIMING — Regular (execute now) vs AMO (queue
                   for the next verified session). Timing is a separate axis from
                   order type: Stage 1 AMO is LIMIT-only with DAY validity. */}
+              {amoOffered && (
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 12 }}>
                 <span style={{ fontSize: 9.5, letterSpacing: 1, color: C.faint }}>ORDER TIMING</span>
                 {[
@@ -2089,6 +2113,7 @@ export default function PaperTradingPage() {
                   <span style={{ fontSize: 10, color: C.faint }}>LIMIT only · DAY validity</span>
                 )}
               </div>
+              )}
 
               {orderTiming === "amo" && (
                 <div style={{ marginTop: 8, fontSize: 10.5, lineHeight: 1.55, color: C.muted, background: "rgba(201,161,90,0.06)", border: "1px solid rgba(201,161,90,0.3)", borderRadius: 8, padding: "8px 10px" }}>
@@ -2099,6 +2124,12 @@ export default function PaperTradingPage() {
               {amoNotice && (
                 <div style={{ marginTop: 8, fontSize: 10.5, lineHeight: 1.55, color: C.gold, border: "1px solid rgba(201,161,90,0.45)", borderRadius: 8, padding: "8px 10px" }}>
                   {amoNotice}
+                </div>
+              )}
+
+              {amoQueueError && (
+                <div style={{ marginTop: 8, fontSize: 10.5, lineHeight: 1.55, color: C.red, border: "1px solid rgba(229,90,90,0.45)", borderRadius: 8, padding: "8px 10px" }}>
+                  {amoQueueError}
                 </div>
               )}
 
@@ -2217,7 +2248,7 @@ export default function PaperTradingPage() {
                 {[
                   ["ready", "Ready-made"],
                   ["positions", "Positions"],
-                  ["saved", "My Strategies"],,
+                  ["saved", "My Strategies"],
                   ["drafts", "Draft Portfolios"],
                   ["amo", "Scheduled AMO"],
                 ].map(([key, label]) => (
@@ -3230,6 +3261,20 @@ export default function PaperTradingPage() {
 
 /* ---------- Small presentational helpers ---------- */
 
+/* Shared IST timestamp formatting for the AMO review and scheduled views. */
+
+function fmtIst(iso) {
+  return iso
+    ? new Date(iso).toLocaleString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        day: "2-digit",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : "—";
+}
+
 /* ---------- Review-before-execution panel (Phase 1) ---------- */
 
 function ReviewPanel({
@@ -3261,16 +3306,24 @@ function ReviewPanel({
   const gateOpen = isAmo ? sessionReady : marketOpen;
   const limitsPresent = strategy.legs.every((l) => Number(amoLimitPrices[l.id]) > 0);
   const canExecute = structural.valid && !orderInFlight && (!isAmo || limitsPresent);
-  const fmtIst = (iso) =>
-    iso
-      ? new Date(iso).toLocaleString("en-IN", {
-          timeZone: "Asia/Kolkata",
-          day: "2-digit",
-          month: "short",
-          hour: "2-digit",
-          minute: "2-digit",
-        })
-      : "—";
+  // One readable chain instead of a deeply nested ternary for the execute
+  // button's explanation.
+  let executeTitle;
+  if (!structural.valid) {
+    executeTitle = "Fix the strategy issues above before executing";
+  } else if (isAmo && !limitsPresent) {
+    executeTitle = "Enter a LIMIT price for every leg";
+  } else if (orderInFlight) {
+    executeTitle = isAmo ? "Queuing the paper AMO…" : "Processing order…";
+  } else if (isAmo) {
+    executeTitle = sessionReady
+      ? "Queue this paper AMO for the next verified session (never sent to the exchange)"
+      : amoSessionError || "The next verified session is still being resolved";
+  } else {
+    executeTitle = marketOpen
+      ? "Execute as a paper trade (market re-checked at execution time)"
+      : "Execution is blocked while the market is closed / unverified — the final check happens at execution time";
+  }
   // Phase 6.2: analytical capital recomputes on every strategy change (strike,
   // action, quantity, option type, expiry, leg add/remove) — a pure client
   // recompute, no market-data polling and no broker call per edit (§17).
@@ -3530,23 +3583,7 @@ function ReviewPanel({
         <button
           onClick={onExecute}
           disabled={!canExecute || !gateOpen}
-          title={
-            !structural.valid
-              ? "Fix the strategy issues above before executing"
-              : isAmo && !limitsPresent
-                ? "Enter a LIMIT price for every leg"
-                : orderInFlight
-                  ? isAmo
-                    ? "Queuing the paper AMO…"
-                    : "Processing order…"
-                  : isAmo
-                    ? sessionReady
-                      ? "Queue this paper AMO for the next verified session (never sent to the exchange)"
-                      : amoSessionError || "The next verified session is still being resolved"
-                    : marketOpen
-                      ? "Execute as a paper trade (market re-checked at execution time)"
-                      : "Execution is blocked while the market is closed / unverified — the final check happens at execution time"
-          }
+          title={executeTitle}
           style={{ fontSize: 11.5, fontWeight: 800, color: "#0B0E14", background: C.gold, border: "none", borderRadius: 8, padding: "8px 16px", cursor: canExecute && gateOpen ? "pointer" : "default", opacity: canExecute && gateOpen ? 1 : 0.6 }}
         >
           {orderInFlight ? (isAmo ? "Queuing…" : "Placing…") : isAmo ? "Queue Paper AMO" : "Execute Paper Trade"}
@@ -3567,16 +3604,7 @@ function AmoOrderCard({ order, cancelling, cancelDisabled, onCancel }) {
         : order.status === "EXPIRED" || order.status === "CANCELLED"
           ? C.faint
           : C.gold;
-  const fmtIst = (iso) =>
-    iso
-      ? new Date(iso).toLocaleString("en-IN", {
-          timeZone: "Asia/Kolkata",
-          day: "2-digit",
-          month: "short",
-          hour: "2-digit",
-          minute: "2-digit",
-        })
-      : "—";
+  const legs = order.legs ?? [];
   return (
     <div style={{ background: C.surface2, border: `1px solid ${C.border}`, borderRadius: 8, padding: "8px 10px" }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
@@ -3585,7 +3613,7 @@ function AmoOrderCard({ order, cancelling, cancelDisabled, onCancel }) {
             {order.strategy_tag} · {order.symbol}
           </div>
           <div style={{ fontSize: 10, color: C.faint }}>
-            {order.legs.length} leg{order.legs.length === 1 ? "" : "s"} · {order.order_type} · {order.time_in_force} · session {order.session_date}
+            {legs.length} leg{legs.length === 1 ? "" : "s"} · {order.order_type} · {order.time_in_force} · session {order.session_date}
           </div>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
@@ -3616,7 +3644,7 @@ function AmoOrderCard({ order, cancelling, cancelDisabled, onCancel }) {
         </div>
       </div>
       <div style={{ display: "flex", flexWrap: "wrap", gap: "2px 10px", marginTop: 4, fontSize: 10.5, color: C.muted, fontVariantNumeric: "tabular-nums" }}>
-        {order.legs.map((l, i) => (
+        {legs.map((l, i) => (
           <span key={i}>
             <span style={{ fontWeight: 700, color: l.action === "buy" ? C.green : C.red }}>{l.action.toUpperCase()}</span>{" "}
             {fmtIN(l.strike_price)} {l.option_type === "call" ? "CE" : "PE"} ×{l.quantity} @ limit ₹{fmtIN(l.limit_price, 2)}

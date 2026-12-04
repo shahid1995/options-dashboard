@@ -108,6 +108,21 @@ export function canTrade(marketStatus) {
   return marketStatus?.status === "open";
 }
 
+// Map one builder leg to the backend's execution-leg payload. Shared by the
+// immediate execution and the AMO requests so the two can never drift apart;
+// AMO-only fields (limit_price) are added by the caller.
+function buildLegPayload(l, { symbol, lotSize, multiplier }) {
+  return {
+    symbol,
+    expiration_date: l.expiry,
+    strike_price: l.strike,
+    option_type: l.type,
+    action: l.action,
+    quantity: l.qty * multiplier,
+    lot_size: lotSize,
+  };
+}
+
 // Build the idempotent strategy-execution request from the builder state.
 export function buildExecutionRequest({ symbol, strategy, legs, lotSize, multiplier, startingCapital }) {
   return {
@@ -116,15 +131,7 @@ export function buildExecutionRequest({ symbol, strategy, legs, lotSize, multipl
     strategy_tag: strategy?.name ?? "Custom",
     strategy_id: strategy?.id ?? null,
     starting_capital: startingCapital,
-    legs: legs.map((l) => ({
-      symbol,
-      expiration_date: l.expiry,
-      strike_price: l.strike,
-      option_type: l.type,
-      action: l.action,
-      quantity: l.qty * multiplier,
-      lot_size: lotSize,
-    })),
+    legs: legs.map((l) => buildLegPayload(l, { symbol, lotSize, multiplier })),
   };
 }
 
@@ -153,15 +160,7 @@ export function buildAmoRequest({
     // A blank limit is omitted rather than sent as a number: never invent a
     // price on the user's behalf, and let the backend reject the request.
     legs: legs.map((l) => {
-      const leg = {
-        symbol,
-        expiration_date: l.expiry,
-        strike_price: l.strike,
-        option_type: l.type,
-        action: l.action,
-        quantity: l.qty * multiplier,
-        lot_size: lotSize,
-      };
+      const leg = buildLegPayload(l, { symbol, lotSize, multiplier });
       const limit = Number(limitPrices?.[l.id]);
       if (Number.isFinite(limit) && limit > 0) leg.limit_price = Math.round(limit * 100) / 100;
       return leg;

@@ -41,6 +41,10 @@ logger = logging.getLogger(__name__)
 _capture_task = None
 _amo_task = None
 _stop_event = asyncio.Event()
+# The paper-AMO scheduler has its OWN stop event: shutting down the GEX capture
+# loop must not signal the AMO loop (or vice versa), and a reused lifespan must
+# not leave the other loop's stop flag set.
+_amo_stop_event = asyncio.Event()
 
 
 async def _gex_capture_loop(user_id: str | None = None):
@@ -331,8 +335,8 @@ async def lifespan(app: FastAPI):
     if getattr(settings, "PAPER_AMO_SCHEDULER_ENABLED", True):
         from app.services.paper_amo import run_amo_scheduler
 
-        _stop_event.clear()
-        _amo_task = asyncio.create_task(run_amo_scheduler(_stop_event))
+        _amo_stop_event.clear()
+        _amo_task = asyncio.create_task(run_amo_scheduler(_amo_stop_event))
         logger.info("Paper AMO scheduler task started")
 
     yield
@@ -350,7 +354,7 @@ async def lifespan(app: FastAPI):
     # stays PROCESSING with a leased claim and is recovered by any live
     # instance after the lease lapses).
     if _amo_task is not None and not _amo_task.done():
-        _stop_event.set()
+        _amo_stop_event.set()
         try:
             await asyncio.wait_for(_amo_task, timeout=10)
         except (asyncio.TimeoutError, asyncio.CancelledError):

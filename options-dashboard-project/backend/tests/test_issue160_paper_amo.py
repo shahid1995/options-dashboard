@@ -73,13 +73,6 @@ SESSION_CLOSED = datetime(2026, 9, 7, 16, 0, tzinfo=IST)
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture(autouse=True)
-def _clear_candidate_resolver():
-    paper_amo.set_amo_candidate_resolver(None)
-    yield
-    paper_amo.set_amo_candidate_resolver(None)
-
-
 @pytest.fixture
 def db_session():
     engine = create_engine(
@@ -190,6 +183,69 @@ def _fill_seams(*, prices=None, market_open=True, credential=_credential()):
         new=AsyncMock(return_value=prices if prices is not None else {}),
     ):
         yield
+
+
+@pytest.fixture
+def candidate_supplied(monkeypatch):
+    """Supply the genuine Day-32 candidate the PRODUCT flow cannot yet produce.
+
+    ``paper_amo`` deliberately has NO candidate seam: production must not be
+    able to inject or fabricate a candidate, so the module calls
+    ``execute_strategy`` with no candidate exactly like the manual-entry
+    router does. These fill tests therefore replace the module's imported
+    engine with a delegate that adds the genuine candidate built by the real
+    Day-28 -> Day-32 chain and then calls the REAL ``execute_strategy`` — the
+    Day-33 central risk gate and every accounting write still run unchanged.
+    They are NOT evidence of production wiring; the fail-closed tests below
+    are.
+    """
+    real = paper_amo.execute_strategy
+    seen: list = []
+
+    def _delegate(user_id, request, db, prices, *, risk_candidate=None, **kw):
+        candidate = risk_candidate or _genuine_candidate_for(request)
+        seen.append(candidate)
+        return real(user_id, request, db, prices, risk_candidate=candidate, **kw)
+
+    monkeypatch.setattr(paper_amo, "execute_strategy", _delegate)
+    return seen
+
+
+def _seed_oauth_connection(
+    db, user_id: str, *, broker: str, token: str, is_default: bool = True
+):
+    """Seed a connected broker connection + active OAuth authorization."""
+    from uuid import uuid4
+
+    from app.crypto import encrypt
+    from app.identity import BrokerAuthorization, BrokerConnection
+
+    now = datetime.now(timezone.utc)
+    conn = BrokerConnection(
+        id=str(uuid4()),
+        user_id=user_id,
+        broker=broker,
+        broker_account_id=f"acct-{uuid4().hex[:8]}",
+        status="connected",
+        is_default=is_default,
+        connected_at=now,
+        data_status="inactive",
+    )
+    db.add(conn)
+    db.flush()
+    db.add(
+        BrokerAuthorization(
+            id=str(uuid4()),
+            connection_id=conn.id,
+            access_token_encrypted=encrypt(token),
+            access_token_expires_at=now + timedelta(days=1),
+            status="active",
+            method="oauth_callback",
+            issued_at=now,
+        )
+    )
+    db.commit()
+    return conn
 
 
 # ---------------------------------------------------------------------------
@@ -413,6 +469,43 @@ class TestQueue:
         assert "2026-09-25" in excinfo.value.message
         assert db_session.query(PaperAmoOrder).count() == 0
 
+    def test_off_tick_limit_price_is_rejected_before_the_queue_row_exists(
+        self, db_session
+    ):
+        """NSE index options tick in 0.05, so 200.03 is not orderable."""
+        with pytest.raises(PaperExecutionError) as excinfo:
+            _queue(db_session, "user-1", _legs(limit_price=200.03))
+        assert excinfo.value.code == "AMO_LIMIT_PRICE_INVALID_TICK"
+        assert "0.05" in excinfo.value.message
+        assert "200.03" in excinfo.value.message
+        assert db_session.query(PaperAmoOrder).count() == 0
+        assert all(v == 0 for v in _counts(db_session).values())
+
+    def test_off_tick_limit_price_on_a_second_leg_is_rejected(self, db_session):
+        legs = _legs(limit_price=200.05)
+        legs.append(
+            legs[0].model_copy(
+                update={"strike_price": legs[0].strike_price + 100, "limit_price": 150.07}
+            )
+        )
+        with pytest.raises(PaperExecutionError) as excinfo:
+            _queue(db_session, "user-1", legs)
+        assert excinfo.value.code == "AMO_LIMIT_PRICE_INVALID_TICK"
+        assert db_session.query(PaperAmoOrder).count() == 0
+
+    def test_limit_prices_on_the_tick_grid_are_accepted(self, db_session):
+        for price in (200.0, 199.95, 200.05, 200.1):
+            row, _ = _queue(
+                db_session,
+                "user-1",
+                _legs(limit_price=price),
+                client_order_id=f"tick-{price}",
+            )
+            assert row.status == "QUEUED"
+            stored = json.loads(row.request_payload)["legs"]
+            assert stored[0]["limit_price"] == price
+        assert db_session.query(PaperAmoOrder).count() == 4
+
     def test_ownership_scoped_listing_and_lookup(self, db_session):
         row, _ = _queue(db_session, "user-a", _legs())
         assert [r.amo_id for r in paper_amo.list_amo_orders(db_session, "user-a")] == [
@@ -490,7 +583,10 @@ class TestFillTimeGates:
         # All-or-none: the qualifying BUY leg produced NOTHING either.
         assert all(v == 0 for v in _counts(db_session).values())
 
-    def test_missing_credential_rejects_without_mutation(self, db_session):
+    def test_missing_credential_keeps_the_order_queued_without_spending_budget(
+        self, db_session
+    ):
+        """Not connected yet is retryable, not terminal, and costs no budget."""
         row, _ = _queue(db_session, "user-1", _legs())
         claimed = _claim(db_session)
         with _fill_seams(credential=None):
@@ -499,9 +595,91 @@ class TestFillTimeGates:
             )
         db_session.expire_all()
         stored = db_session.get(PaperAmoOrder, row.id)
-        assert stored.status == "REJECTED"
-        assert stored.failure_code == "AMO_MARKET_DATA_CREDENTIAL_REQUIRED"
+        assert stored.status == "QUEUED"
+        assert stored.failure_code == "AMO_MARKET_DATA_CREDENTIAL_PENDING"
+        assert stored.error_count == 0
+        assert stored.claim_token is None and stored.claim_expires_at is None
+        assert stored.attempt_count == 1
         assert all(v == 0 for v in _counts(db_session).values())
+
+        # It is still claimable inside the session: connecting later fills it.
+        again = _claim(db_session)
+        assert again is not None and again.amo_id == row.amo_id
+
+    def test_credential_connected_before_expiry_then_fills(
+        self, db_session, candidate_supplied
+    ):
+        legs = _legs(limit_price=200.0)
+        row, _ = _queue(db_session, "user-1", legs)
+        claimed = _claim(db_session)
+        with _fill_seams(credential=None):
+            asyncio.run(
+                paper_amo.process_claimed_order(db_session, claimed, now=SESSION_NOW)
+            )
+        db_session.expire_all()
+        assert db_session.get(PaperAmoOrder, row.id).status == "QUEUED"
+        assert all(v == 0 for v in _counts(db_session).values())
+
+        # The user connects a read-only Upstox credential before the close.
+        later = SESSION_NOW + timedelta(minutes=30)
+        claimed = _claim(db_session, now=later)
+        with _fill_seams(prices=_prices(legs)):
+            asyncio.run(
+                paper_amo.process_claimed_order(db_session, claimed, now=later)
+            )
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, row.id)
+        assert stored.status == "FILLED"
+        assert stored.error_count == 0
+        assert stored.attempt_count == 2
+        counts = _counts(db_session)
+        assert counts["executions"] == 1 and counts["orders"] == 1
+        assert counts["positions"] == 1 and counts["transactions"] == 1
+
+    def test_other_brokers_default_connection_never_reaches_the_upstox_adapter(
+        self, db_session
+    ):
+        """A non-Upstox default connection must not supply a market-data token.
+
+        The queue module has no broker-neutral fallback of its own: it asks the
+        canonical resolver for UPSTOX. Another provider's OAuth token is a real
+        credential for that provider, so the resolver can return it when asked
+        for that provider — proving the isolation this test asserts is worth
+        something.
+        """
+        from app.services.market_data_authorization import resolve_market_data_token
+
+        other_token = "ZERODHA-ONLY-TOKEN"
+        _seed_oauth_connection(
+            db_session, "user-1", broker="ZERODHA", token=other_token
+        )
+        # The other broker IS resolvable — for that broker only.
+        assert (
+            resolve_market_data_token(db_session, "user-1", "ZERODHA").token
+            == other_token
+        )
+        # ... and is NEVER returned for Upstox.
+        assert paper_amo._resolve_amo_market_data(db_session, "user-1") is None
+
+        row, _ = _queue(db_session, "user-1", _legs())
+        claimed = _claim(db_session)
+        with patch.object(
+            paper_amo.gateway,
+            "create",
+            side_effect=AssertionError("upstox adapter must not be constructed"),
+        ):
+            out = asyncio.run(
+                paper_amo.process_claimed_order(db_session, claimed, now=SESSION_NOW)
+            )
+        assert out.status == "QUEUED"
+        assert out.failure_code == "AMO_MARKET_DATA_CREDENTIAL_PENDING"
+        assert all(v == 0 for v in _counts(db_session).values())
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, row.id)
+        assert other_token not in json.dumps(
+            paper_amo.serialize_amo(stored), default=str
+        )
+        assert other_token not in (stored.failure_reason or "")
 
     def test_rejected_analytics_token_is_rejected_without_leaking_it(
         self, db_session
@@ -621,19 +799,73 @@ class TestNotifications:
 # ---------------------------------------------------------------------------
 
 
-def _install_genuine_candidate():
-    paper_amo.set_amo_candidate_resolver(
-        lambda db, uid, request: _genuine_candidate_for(request)
-    )
-
-
 class TestFill:
-    def test_qualifying_amo_fills_atomically_through_the_real_engine(
+    def test_production_wiring_supplies_no_candidate_and_fails_closed(
         self, db_session
+    ):
+        """The PRODUCTION wiring: no seam, no candidate, no writes.
+
+        Nothing in the product composes opportunity -> ranked strikes -> Day-31
+        evaluation for a queued AMO (or for a manual entry), so there is no
+        persisted Day-32 candidate to hand the engine. This test proves the AMO
+        path therefore fails closed through the real expensive gate instead of
+        fabricating one; see the PR evidence report for the missing
+        integration.
+        """
+        legs = _legs(limit_price=200.0)
+        row, _ = _queue(db_session, "user-1", legs)
+        claimed = _claim(db_session)
+        with _fill_seams(prices=_prices(legs)):
+            asyncio.run(
+                paper_amo.process_claimed_order(db_session, claimed, now=SESSION_NOW)
+            )
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, row.id)
+        assert stored.status == "REJECTED"
+        assert stored.failure_code == "STRATEGY_CANDIDATE_REQUIRED"
+        assert stored.execution_id is None
+        assert all(v == 0 for v in _counts(db_session).values())
+
+    def test_amo_fill_runs_the_existing_day33_risk_gate(
+        self, db_session, candidate_supplied
+    ):
+        """The Day-33 central risk gate still runs for an AMO fill."""
+        from app.central_risk import engine as risk_engine
+        from app.central_risk.contracts import CentralRiskStatus
+
+        real_assess = risk_engine.assess_candidate_risk
+        seen = []
+
+        def _spy(candidate, policy, **kw):
+            decision = real_assess(candidate, policy, **kw)
+            seen.append((candidate, policy, decision))
+            return decision
+
+        legs = _legs(limit_price=200.0)
+        row, _ = _queue(db_session, "user-1", legs)
+        claimed = _claim(db_session)
+        with patch.object(
+            risk_engine, "assess_candidate_risk", side_effect=_spy
+        ), _fill_seams(prices=_prices(legs)):
+            asyncio.run(
+                paper_amo.process_claimed_order(db_session, claimed, now=SESSION_NOW)
+            )
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, row.id)
+        assert stored.status == "FILLED"
+        assert len(seen) == 1
+        candidate, policy, decision = seen[0]
+        assert candidate is candidate_supplied[0]
+        assert decision.status is CentralRiskStatus.PASS
+        execution = db_session.query(StrategyExecution).one()
+        assert candidate.candidate_id in execution.execution_metadata
+        assert policy.policy_version in execution.execution_metadata
+
+    def test_qualifying_amo_fills_atomically_through_the_real_engine(
+        self, db_session, candidate_supplied
     ):
         from app.identity import NotificationEvent
 
-        _install_genuine_candidate()
         legs = _legs(limit_price=200.0)
         row, _ = _queue(db_session, "user-1", legs)
         assert all(v == 0 for v in _counts(db_session).values())
@@ -665,10 +897,9 @@ class TestFill:
         )
 
     def test_crash_between_fill_and_finalize_replays_instead_of_filling_twice(
-        self, db_session
+        self, db_session, candidate_supplied
     ):
         """Crash recovery: the SAME client_order_id replays its execution."""
-        _install_genuine_candidate()
         legs = _legs(limit_price=200.0)
         row, _ = _queue(db_session, "user-1", legs)
         claimed = _claim(db_session)
@@ -697,7 +928,9 @@ class TestFill:
         assert _counts(db_session)["executions"] == 1
         assert db_session.query(PaperOrder).count() == 1
 
-    def test_no_broker_order_placement_is_ever_touched(self, db_session):
+    def test_no_broker_order_placement_is_ever_touched(
+        self, db_session, candidate_supplied
+    ):
         """Only the read-only chain call is allowed on the broker adapter."""
 
         class _ChainOnlyAdapter:
@@ -716,7 +949,6 @@ class TestFill:
                     f"broker adapter attribute {name!r} must never be touched"
                 )
 
-        _install_genuine_candidate()
         adapter = _ChainOnlyAdapter()
         legs = _legs(limit_price=200.0)
         row, _ = _queue(db_session, "user-1", legs)
@@ -733,6 +965,102 @@ class TestFill:
         assert db_session.get(PaperAmoOrder, row.id).status == "FILLED"
         assert adapter.calls == [(NIFTY, EXPIRY)]
         assert db_session.query(PaperOrder).one().fill_price == 125.30
+
+
+# ---------------------------------------------------------------------------
+# 3e. Fill boundary: claim ownership + DAY validity re-read immediately
+#     before the authoritative execution
+# ---------------------------------------------------------------------------
+
+
+class TestFillBoundaryRevalidation:
+    def test_delayed_market_data_past_the_session_close_expires_without_mutation(
+        self, db_session, candidate_supplied
+    ):
+        """A slow chain fetch that crosses the close must not fill."""
+        legs = _legs(limit_price=200.0)
+        row, _ = _queue(db_session, "user-1", legs)
+        claimed = _claim(db_session)
+        real_utc = paper_amo.utc_naive
+        reads = {"n": 0}
+
+        def _crossing_clock(value=None):
+            # First read = claim time; every later read = after the close.
+            reads["n"] += 1
+            return real_utc(SESSION_NOW if reads["n"] == 1 else SESSION_CLOSED)
+
+        with patch.object(paper_amo, "utc_naive", _crossing_clock), _fill_seams(
+            prices=_prices(legs)
+        ):
+            asyncio.run(
+                paper_amo.process_claimed_order(db_session, claimed, now=SESSION_NOW)
+            )
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, row.id)
+        assert stored.status == "EXPIRED"
+        assert stored.failure_code == "AMO_DAY_VALIDITY_EXPIRED"
+        assert stored.claim_token is None
+        # The engine was never reached: the deferred market data changed the
+        # answer, so there is no consolation fill of any kind.
+        assert candidate_supplied == []
+        assert all(v == 0 for v in _counts(db_session).values())
+        assert db_session.query(PaperOrder).count() == 0
+        assert db_session.query(PaperTransaction).count() == 0
+
+    def test_old_worker_after_reclaim_cannot_fill(self, db_session, candidate_supplied):
+        """A resumed stale worker loses to the reclaimed claim, writing nothing."""
+        legs = _legs(limit_price=200.0)
+        row, _ = _queue(db_session, "user-1", legs)
+        stale = _claim(db_session)
+        stale_token = stale.claim_token
+        # The old worker keeps its own snapshot while its lease lapses and
+        # another scheduler pass recovers + re-claims the row.
+        db_session.expunge(stale)
+        later = SESSION_NOW + timedelta(minutes=10)
+        recovered = paper_amo.recover_stale_claims(db_session, now=later)
+        assert recovered["recovered"] == 1
+        new_claim = _claim(db_session, now=later)
+        assert new_claim is not None and new_claim.claim_token != stale_token
+
+        with _fill_seams(prices=_prices(legs)):
+            out = asyncio.run(
+                paper_amo.process_claimed_order(
+                    db_session, stale, now=SESSION_NOW + timedelta(minutes=5)
+                )
+            )
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, row.id)
+        assert out.status == "PROCESSING"  # the NEW claim, untouched
+        assert stored.status == "PROCESSING"
+        assert stored.claim_token == new_claim.claim_token
+        assert stored.execution_id is None
+        assert candidate_supplied == []
+        assert all(v == 0 for v in _counts(db_session).values())
+
+    def test_old_worker_after_the_order_was_expired_cannot_fill(
+        self, db_session, candidate_supplied
+    ):
+        """An old worker resuming after the row became EXPIRED writes nothing."""
+        legs = _legs(limit_price=200.0)
+        row, _ = _queue(db_session, "user-1", legs)
+        stale = _claim(db_session)
+        db_session.expunge(stale)
+        # The lease is considered dead after the session close, so recovery
+        # expires the row terminally.
+        paper_amo.recover_stale_claims(db_session, now=SESSION_CLOSED)
+        db_session.expire_all()
+        assert db_session.get(PaperAmoOrder, row.id).status == "EXPIRED"
+
+        # The old worker still believes it is inside the session.
+        with _fill_seams(prices=_prices(legs)):
+            out = asyncio.run(
+                paper_amo.process_claimed_order(
+                    db_session, stale, now=SESSION_NOW + timedelta(minutes=5)
+                )
+            )
+        assert out.status == "EXPIRED"
+        assert candidate_supplied == []
+        assert all(v == 0 for v in _counts(db_session).values())
 
 
 # ---------------------------------------------------------------------------
@@ -1050,7 +1378,6 @@ class TestHttpApi:
 
 class TestRegularOrderRegression:
     def test_regular_execution_still_fills_while_an_amo_is_queued(self, db_session):
-        _install_genuine_candidate()
         amo, _ = _queue(db_session, "user-1", _legs())
         assert all(v == 0 for v in _counts(db_session).values())
 

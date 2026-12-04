@@ -22,7 +22,11 @@ Guarantees this module is responsible for:
   update is recovered by the engine's own replay branch (same
   ``client_order_id`` → original execution, no new writes).
 - **Cancelled/expired never fill.** Claim and cancel/expiry both CAS from
-  QUEUED, so exactly one of them can win.
+  QUEUED, so exactly one of them can win. Immediately before the
+  authoritative engine call the row is re-read from the database: only the
+  worker whose claim token is still authoritative, inside the DAY validity
+  window, may fill. A worker whose lease lapsed, whose claim was recovered or
+  whose order was expired by another scheduler pass writes nothing.
 - **Fresh data only.** The chain is fetched at fill time from the broker with
   the credential resolver; no after-hours price is ever reused.
 
@@ -64,6 +68,7 @@ from app.services.market_data_authorization import (
 from app.services.market_status import INDEX_DERIVATIVES, get_market_status
 from app.services.notifications import publish
 from app.services.paper_execution import (
+    DEFAULT_OPTION_TICK_SIZE,
     PaperExecutionError,
     execute_strategy,
     round_option_price,
@@ -94,25 +99,13 @@ DEFAULT_SCHEDULER_INTERVAL_SECONDS = 60
 # Errors that mean "try again later" rather than "this order is invalid".
 TRANSIENT_CODES = frozenset({"CHAIN_DATA_MISSING", "EXECUTION_FAILED"})
 
-# Injectable candidate seam. Production has no candidate source for manual
-# entries today, so the default is None and the authoritative engine fails
-# closed with STRATEGY_CANDIDATE_REQUIRED (see module docstring / issue
-# report). Tests and any future wiring can inject a genuine Day-32 candidate.
-CandidateResolver = "callable(db, user_id, request) -> candidate | None"
-_amo_candidate_resolver = None
-
-
-def set_amo_candidate_resolver(resolver) -> None:
-    """Install (or clear) the risk-candidate resolver used at fill time."""
-    global _amo_candidate_resolver
-    _amo_candidate_resolver = resolver
-
-
-def _resolve_risk_candidate(db: Session, user_id: str, request: ExecutionRequestIn):
-    resolver = _amo_candidate_resolver
-    if resolver is None:
-        return None
-    return resolver(db, user_id, request)
+# No candidate seam: an AMO is filled through the ONE authoritative engine
+# exactly like a manual entry, so it must resolve its Day-32 candidate the same
+# way that path does. There is no process-global hook a scheduler (or a test)
+# could install to hand the engine a candidate, and no candidate is fabricated
+# here. See the module-level note in `process_claimed_order`: with no producer
+# of a persisted candidate wired into the product flow, the engine fails closed
+# with STRATEGY_CANDIDATE_REQUIRED before any write.
 
 
 # ---- Time helpers (naive UTC, the scheduler's comparison convention) --------
@@ -283,6 +276,9 @@ def queue_amo_order(
                 f"({session.session_date}). It could never fill at that "
                 "session, so the AMO was not queued.",
             )
+        # Server-side tick validation: reject an off-tick LIMIT before the
+        # queue row (and therefore before any scheduling/fill attempt) exists.
+        validate_amo_limit_price(leg, symbol=request.symbol)
 
     row = PaperAmoOrder(
         user_id=user_id,
@@ -536,38 +532,45 @@ def check_limit_conditions(
     return True, None
 
 
+def validate_amo_limit_price(leg, *, symbol: str = "") -> float:
+    """Reject a LIMIT price that is not a valid option tick multiple.
+
+    Enforced server-side at queue time using the repository's own option tick
+    increment (``DEFAULT_OPTION_TICK_SIZE`` — the same tick the authoritative
+    engine tick-rounds fills with). An off-tick limit is not a price the
+    simulation could ever quote, so it is refused BEFORE the queue row exists.
+    """
+    price = float(leg.limit_price)
+    aligned = round_option_price(price, DEFAULT_OPTION_TICK_SIZE)
+    if aligned is None or abs(aligned - price) > 1e-9:
+        label = (
+            f"{leg.action.upper()} {symbol} {float(leg.strike_price):g} "
+            f"{leg.option_type.upper()}"
+        )
+        raise PaperExecutionError(
+            "AMO_LIMIT_PRICE_INVALID_TICK",
+            f"{label} has a LIMIT price of {price:g}, which is not a multiple "
+            f"of the {DEFAULT_OPTION_TICK_SIZE:g} option tick. Use a valid tick "
+            "price.",
+        )
+    return aligned
+
+
 def _resolve_amo_market_data(
     db: Session, user_id: str
 ) -> MarketDataCredential | None:
-    """The user's existing READ-ONLY market-data credential (scheduler side).
+    """The user's existing READ-ONLY Upstox market-data credential.
 
-    Analytics Token first, then the user's default broker OAuth authorization
-    — the same ownership-only resolver the background GEX capture uses. No
-    platform/browser session is involved, so an AMO queued before logout can
-    still read market data at its session.
+    One canonical resolver only: ``resolve_market_data_token`` scoped to
+    Upstox (Analytics Token first, then that same broker's stored OAuth
+    authorization). Returning a token that was authorized for a DIFFERENT
+    broker would hand the Upstox adapter another provider's credential — the
+    resolver's own broker check is the single authority here, so this module
+    adds no default-connection fallback of its own. No platform/browser
+    session is involved, so an AMO queued before logout can still read market
+    data at its session.
     """
-    credential = resolve_market_data_token(db, user_id, BROKER_ID_UPSTOX.value)
-    if credential is not None:
-        return credential
-
-    try:
-        from app.services.broker_authorization import resolve_default_broker_authorization
-
-        connection, authorization = resolve_default_broker_authorization(db, user_id)
-        if connection is None or authorization is None:
-            return None
-        token = authorization.access_token_plain()
-        if not token:
-            return None
-        return MarketDataCredential(
-            token=token,
-            source="broker_oauth",
-            connection_id=connection.id,
-            broker=BROKER_ID_UPSTOX.value,
-        )
-    except Exception:  # pragma: no cover - defensive: never leak token material
-        logger.warning("AMO market-data credential fallback failed for user %s", user_id)
-        return None
+    return resolve_market_data_token(db, user_id, BROKER_ID_UPSTOX.value)
 
 
 # ---- Durable state transitions (portable compare-and-swap) -----------------
@@ -874,6 +877,38 @@ def _requeue(
         db.rollback()
 
 
+def _revalidate_fill_authority(
+    db: Session, order: PaperAmoOrder, *, claim: str, now_utc: datetime
+) -> str:
+    """Re-read the queue row at the authoritative-fill boundary.
+
+    Returns ``"ok"`` only when this worker still owns a live claim:
+
+    - ``"lost"`` — the row is gone, no longer PROCESSING, was reclaimed by
+      another scheduler pass (different ``claim_token``) or cancelled, or this
+      worker's own lease lapsed (recovery owns it now). Nothing may be written.
+    - ``"expired"`` — the claim is still ours but DAY validity ended; the
+      caller expires the row through the same claim-token CAS, so a reclaimed
+      row is never trampled.
+
+    ``expire_all`` forces the read to come from the database instead of the
+    identity map, so a pending state change made by another process (or by a
+    recovery pass) is actually observed before any paper accounting happens.
+    """
+    db.expire_all()
+    fresh = db.get(PaperAmoOrder, order.id)
+    if fresh is None:
+        return "lost"
+    if fresh.status != PROCESSING or fresh.claim_token != claim:
+        return "lost"
+    if fresh.expires_at <= now_utc:
+        return "expired"
+    lease = fresh.claim_expires_at
+    if lease is None or lease <= now_utc:
+        return "lost"
+    return "ok"
+
+
 def _finalize(
     db: Session,
     *,
@@ -953,24 +988,21 @@ async def process_claimed_order(
 
     credential = _resolve_amo_market_data(db, order.user_id)
     if credential is None:
-        _finalize(
+        # "Not connected yet" is NOT an upstream failure: the order stays
+        # QUEUED (retryable) until its DAY expiry and the transient-error
+        # budget is untouched, so a credential connected later in the session
+        # can still fill it. A credential that EXISTS but is rejected by
+        # Upstox stays terminal (AMO_MARKET_DATA_UNAUTHORIZED below).
+        _requeue(
             db,
-            order=order,
-            claim=claim,
-            status=REJECTED,
-            code="AMO_MARKET_DATA_CREDENTIAL_REQUIRED",
+            order,
+            code="AMO_MARKET_DATA_CREDENTIAL_PENDING",
             reason=(
-                "No read-only market-data credential is available for this "
-                "user. Reconnect Upstox (or save an Analytics Token) and "
-                "queue the AMO again."
+                "No read-only Upstox market-data credential is available yet; "
+                "the AMO stays queued until its DAY expiry."
             ),
             now_utc=now_utc,
-            event_type="paper.amo.rejected",
-            severity="error",
-            summary=(
-                f"Paper AMO rejected for {order.symbol}: no Upstox market-data "
-                "credential was available at the scheduled session."
-            ),
+            count_error=False,
         )
         return db.get(PaperAmoOrder, order.id)
 
@@ -1069,6 +1101,36 @@ async def process_claimed_order(
         )
         return db.get(PaperAmoOrder, order.id)
 
+    # Fill boundary revalidation (Issue #160 remediation): a delayed market-data
+    # request can cross the session close, and a lapsed lease can let another
+    # scheduler pass recover/expire this row while this worker is still running.
+    # Re-read the CLOCK and the ROW now: only the worker holding the
+    # still-authoritative claim, inside DAY validity, may call the authoritative
+    # engine. Every other outcome returns without writing any paper row.
+    fill_now_utc = utc_naive(now)
+    authority = _revalidate_fill_authority(
+        db, order, claim=claim, now_utc=fill_now_utc
+    )
+    if authority == "expired":
+        _finalize(
+            db,
+            order=order,
+            claim=claim,
+            status=EXPIRED,
+            code="AMO_DAY_VALIDITY_EXPIRED",
+            reason="DAY validity ended while the order was being processed.",
+            now_utc=fill_now_utc,
+            event_type="paper.amo.expired",
+            severity="warning",
+            summary=(
+                f"Paper AMO expired for {order.symbol}: DAY validity ended at "
+                f"the {order.session_date} session close."
+            ),
+        )
+        return db.get(PaperAmoOrder, order.id)
+    if authority != "ok":
+        return db.get(PaperAmoOrder, order.id)
+
     request = ExecutionRequestIn(
         client_order_id=order.client_order_id,
         symbol=order.symbol,
@@ -1077,14 +1139,13 @@ async def process_claimed_order(
         starting_capital=order.starting_capital,
         legs=legs,
     )
-    candidate = _resolve_risk_candidate(db, order.user_id, request)
     try:
-        # The ONE authoritative entry path: it replays an existing
-        # client_order_id (crash recovery) instead of executing twice, and
-        # revalidates quantity/candidate/risk/instrument/expiry here.
-        result = execute_strategy(
-            order.user_id, request, db, prices, risk_candidate=candidate
-        )
+        # The ONE authoritative entry path, with no candidate injection: it
+        # replays an existing client_order_id (crash recovery) instead of
+        # executing twice, and revalidates quantity/candidate/risk/instrument/
+        # expiry here. It resolves the Day-32 candidate from the product's own
+        # flow — a scheduler cannot supply or fabricate one.
+        result = execute_strategy(order.user_id, request, db, prices)
     except PaperExecutionError as exc:
         if exc.code in TRANSIENT_CODES:
             _requeue(
@@ -1162,16 +1223,30 @@ async def process_due_orders(
         )
     summary = {"recovered": 0, "expired": 0, "processed": 0, "failed": 0}
 
-    db = SessionLocal()
-    try:
-        summary["expired"] = len(expire_due_orders(db, now=now))
-        recovery = recover_stale_claims(db, now=now)
-        summary["recovered"] = recovery["recovered"]
-        summary["expired"] += recovery["expired"]
-    finally:
-        db.close()
+    def _sweep() -> dict:
+        """Sync expiry/recovery sweep; runs off the event loop."""
+        sweep_db = SessionLocal()
+        out = {"recovered": 0, "expired": 0}
+        try:
+            out["expired"] = len(expire_due_orders(sweep_db, now=now))
+            recovery = recover_stale_claims(sweep_db, now=now)
+            out["recovered"] = recovery["recovered"]
+            out["expired"] += recovery["expired"]
+        finally:
+            sweep_db.close()
+        return out
+
+    # This pass shares the FastAPI event loop with request handling, so the
+    # synchronous SQLAlchemy sweep runs in a worker thread rather than blocking
+    # it. (The network calls in process_claimed_order are already awaited.)
+    sweep = await asyncio.to_thread(_sweep)
+    summary["recovered"] = sweep["recovered"]
+    summary["expired"] = sweep["expired"]
 
     for _ in range(limit):
+        # Yield between claimed orders so a burst of due AMOs cannot starve the
+        # rest of the loop's coroutines.
+        await asyncio.sleep(0)
         db = SessionLocal()
         try:
             order = claim_next_due_order(db, now=now, lease_seconds=lease_seconds)
