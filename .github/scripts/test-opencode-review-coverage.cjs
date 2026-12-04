@@ -53,7 +53,7 @@ const result = {
 const inspected = inspectReviewResult(
   result,
   'a'.repeat(40),
-  '[ocr] 5 file(s) changed, reviewing 3 in /repo\\n[ocr] Skipping generated.py — filtered by path/extension rules'
+  '[ocr] 5 file(s) changed, reviewing 3 in /repo\n[ocr] Skipping generated.py — filtered by path/extension rules'
 );
 assert.equal(inspected.complete, true);
 assert.equal(inspected.changedFiles, 5);
@@ -82,4 +82,4 @@ const malformed = structuredClone(result);
 malformed.manifest.coverage.failed = null;
 assert.equal(inspectReviewResult(malformed, 'a'.repeat(40), '').complete, false);
 
-console.log('OpenCodeReview coverage contract: 12 assertions passed.');
+console.log('OpenCodeReview coverage contract: 16 assertions passed.');
