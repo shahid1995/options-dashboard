@@ -179,6 +179,93 @@ export function buildAmoRequest({
   };
 }
 
+// Identity of the ticket a per-leg LIMIT price was entered for. A limit may
+// only survive while every material field of that leg is unchanged: changing
+// the underlying, expiry, strike, side or quantity (or the lot size/multiplier
+// that scales it into an order quantity) makes it a different ticket, so the
+// old price must never be carried over.
+export function amoLegIdentity(leg, { symbol, lotSize, multiplier } = {}) {
+  return JSON.stringify([
+    symbol ?? null,
+    leg?.expiry ?? null,
+    leg?.type ?? null,
+    leg?.strike ?? null,
+    leg?.action ?? null,
+    (leg?.qty ?? 0) * (multiplier ?? 1),
+    lotSize ?? null,
+  ]);
+}
+
+// Reconcile the leg id -> LIMIT price map against the current legs.
+//
+// `identities` records the identity each entered price belongs to, so an
+// unchanged leg keeps exactly what the user typed (including a blank), while a
+// changed identity — or a newly added leg — is re-seeded from that leg's OWN
+// current chain price (blank when there is none). Removed legs are dropped, so
+// a stale price can never reappear on a recycled or unrelated instrument.
+export function reconcileAmoLimits({
+  prices,
+  identities,
+  legs,
+  legIdentity,
+  legPrice,
+}) {
+  const nextPrices = {};
+  const nextIdentities = {};
+  for (const leg of legs ?? []) {
+    const id = leg.id;
+    if (id == null) continue;
+    const identity = legIdentity(leg);
+    nextIdentities[id] = identity;
+    if (
+      identities?.[id] === identity &&
+      Object.prototype.hasOwnProperty.call(prices ?? {}, id)
+    ) {
+      nextPrices[id] = prices[id];
+    } else {
+      const price = legPrice(leg);
+      nextPrices[id] = price == null ? "" : String(price);
+    }
+  }
+  return { prices: nextPrices, identities: nextIdentities };
+}
+
+// Material-contents signature of a built AMO request (the idempotency key is
+// deliberately excluded). Two requests with the same signature are the same
+// ticket, so a network retry may reuse the key and let the backend replay the
+// first result. Any material edit — underlying, leg, strike, expiry, side,
+// quantity or limit — changes the signature, so retrying after an edit sends a
+// FRESH key and can never replay the previously reviewed order.
+export function amoRequestSignature(request) {
+  return JSON.stringify([
+    request?.symbol ?? null,
+    request?.order_type ?? null,
+    request?.time_in_force ?? null,
+    (request?.legs ?? []).map((l) => [
+      l.symbol ?? null,
+      l.expiration_date ?? null,
+      l.strike_price ?? null,
+      l.option_type ?? null,
+      l.action ?? null,
+      l.quantity ?? null,
+      l.lot_size ?? null,
+      l.limit_price ?? null,
+    ]),
+  ]);
+}
+
+// Resolve the idempotency key for an AMO request. The previous key is reused
+// only while the request's material contents are unchanged (a network retry of
+// the same ticket, so the backend replays it); every material edit mints a new
+// key, so an edited ticket can never replay the original AMO.
+export function amoIdempotencyKey(previous, request) {
+  const signature = amoRequestSignature(request);
+  if (previous?.id && previous.signature === signature) {
+    return { signature, id: previous.id };
+  }
+  return { signature, id: makeClientOrderId("amo") };
+}
+
 // Lifecycle labels for a queued paper AMO. QUEUED/PROCESSING are pending —
 // nothing has filled. FILLED is the only state that produced a simulated
 // paper fill; REJECTED/EXPIRED/CANCELLED never mutated positions or cash.
@@ -198,6 +285,12 @@ export function amoStatusMessage(order) {
   const session = order?.session_date ?? "the scheduled session";
   switch (status) {
     case "QUEUED":
+      // A session check that found the limits unmet requeues the row as QUEUED
+      // with this code (an EXPIRED row always carries the DAY-validity code),
+      // so the explanation belongs here. The raw code itself is never shown.
+      if (order?.failure_code === "AMO_LIMIT_NOT_MET") {
+        return `Still queued in StrikeNova for ${session}. Not executed: a session check found the limit conditions were not met, so it stays queued until that session's close and may stay unfilled.`;
+      }
       return `Queued in StrikeNova for ${session}. Not executed: it is simulated only at that session, and only if the limit conditions hold — it may stay unfilled and expires at that session's close.`;
     case "PROCESSING":
       return `Being simulated for ${session}. Cancellation is no longer accepted; it will not fill if the limits are not met.`;
@@ -206,9 +299,7 @@ export function amoStatusMessage(order) {
     case "REJECTED":
       return "Not filled. No position, cash or journal change was made.";
     case "EXPIRED":
-      return order?.failure_code === "AMO_LIMIT_NOT_MET"
-        ? `Expired at the close of ${session} because the limit conditions were never met. No position, cash or journal change was made.`
-        : `Expired at the close of ${session} without filling. No position, cash or journal change was made.`;
+      return `Expired at the close of ${session} without filling. No position, cash or journal change was made.`;
     case "CANCELLED":
       return "Cancelled before processing. It will never fill.";
     default:

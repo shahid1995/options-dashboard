@@ -62,6 +62,8 @@ import { newStrategyId, deriveStrategy, strategySourceLabel } from "@/lib/strate
 import { historyToCsv, strategyStats, recordEquityPoint, isWithinMarketHours, sanitizeEquityHistory } from "@/lib/paperUtils";
 import {
   AMO_STATUS_LABELS,
+  amoIdempotencyKey,
+  amoLegIdentity,
   amoStatusMessage,
   buildAmoRequest,
   buildBulkExitRequest,
@@ -69,10 +71,10 @@ import {
   buildExitRequest,
   bulkExitDisplay,
   filterPositionsByStrategy,
-  makeClientOrderId,
   openStrategyGroups,
   paperErrorMessage,
   portfolioDisplay,
+  reconcileAmoLimits,
   strategyFilterOptions,
   toFrontendPosition,
   unrealizedPnl as markUnrealizedPnl,
@@ -242,11 +244,17 @@ export default function PaperTradingPage() {
   // cancel path reloads the list, and a successful reload clears `amoError`,
   // which would silently discard the error the user needs to see.
   const [amoCancelError, setAmoCancelError] = useState(null);
-  // Issue #160: the idempotency key for the ticket currently in review. It is
-  // generated when a review opens and discarded once the queue succeeds, so a
-  // retry after a lost response reuses the SAME key — the backend replays the
-  // existing AMO instead of queueing a second one.
+  // Issue #160: the idempotency key for the ticket currently in review, stored
+  // with the material-contents signature it was issued for. A retry of the
+  // UNCHANGED request reuses the same key (so the backend replays the AMO
+  // instead of queueing a second one), while any material edit — underlying,
+  // leg, strike, expiry, side, quantity or limit — changes the signature and
+  // therefore mints a fresh key: an edited ticket can never replay the
+  // original AMO. Cleared once the queue succeeds.
   const amoClientOrderIdRef = useRef(null);
+  // The leg id -> identity map each frozen LIMIT price belongs to (see the
+  // reconciliation effect below).
+  const amoLimitIdentitiesRef = useRef({});
 
   const refreshMarketStatus = useCallback(async () => {
     try {
@@ -509,6 +517,10 @@ export default function PaperTradingPage() {
       setAmoSession(info);
       setAmoSessionError(null);
     } catch (e) {
+      if (isAuthError(e)) {
+        setSessionExpired(true);
+        return;
+      }
       setAmoSession(null);
       setAmoSessionError(paperErrorMessage(e));
     }
@@ -555,6 +567,34 @@ export default function PaperTradingPage() {
       setAmoLimitPrices({});
     }
   }, [orderTiming, marketStatus, reviewOpen]);
+
+  // Issue #160: keep the frozen LIMIT prices tied to the instrument they were
+  // entered for. A leg keeps its typed price only while its material identity
+  // (underlying, expiry, strike, side, quantity) is unchanged; a new or changed
+  // leg is re-seeded from that leg's OWN current chain price, and removed legs
+  // are dropped — a price is never carried across instruments or leg edits.
+  useEffect(() => {
+    if (orderTiming !== "amo") {
+      amoLimitIdentitiesRef.current = {};
+      return;
+    }
+    setAmoLimitPrices((prices) => {
+      const next = reconcileAmoLimits({
+        prices,
+        identities: amoLimitIdentitiesRef.current,
+        legs,
+        legIdentity: (l) => amoLegIdentity(l, { symbol, lotSize, multiplier }),
+        legPrice: (l) => l.price,
+      });
+      amoLimitIdentitiesRef.current = next.identities;
+      const before = prices ?? {};
+      const after = next.prices;
+      const same =
+        Object.keys(before).length === Object.keys(after).length &&
+        Object.keys(after).every((k) => before[k] === after[k]);
+      return same ? prices : after;
+    });
+  }, [legs, orderTiming, symbol, lotSize, multiplier]);
 
   // Closed-trade history for the CSV export + per-strategy stats is derived
   // from the backend journal (trades the server actually closed).
@@ -945,9 +985,14 @@ export default function PaperTradingPage() {
         multiplier,
         startingCapital: paperStartingCapital,
         limitPrices: amoLimitPrices,
-        // Reused across retries of the same review (see the ref above).
-        clientOrderId: amoClientOrderIdRef.current || undefined,
       });
+      // Bind the idempotency key to the request's MATERIAL contents. A network
+      // retry of this exact ticket reuses the key (the backend replays the
+      // first result), but any edit between a failed submit and the retry
+      // yields a new signature and therefore a NEW key — the edited ticket can
+      // never replay the original AMO.
+      amoClientOrderIdRef.current = amoIdempotencyKey(amoClientOrderIdRef.current, order);
+      order.client_order_id = amoClientOrderIdRef.current.id;
       let row;
       try {
         row = await queueAmoOrder(order);
@@ -1019,7 +1064,8 @@ export default function PaperTradingPage() {
     if (legs.length === 0 || orderInFlightRef.current) return;
     if (!validation.valid) return; // issues are already shown under the legs table
     setShowAddLeg(false);
-    if (orderTiming === "amo") amoClientOrderIdRef.current = makeClientOrderId("amo");
+    // The AMO idempotency key is minted (or reused) in `queueAmo` from the
+    // reviewed request's signature, so it can never belong to older contents.
     setReviewOpen(true);
   };
 
@@ -2143,7 +2189,11 @@ export default function PaperTradingPage() {
               {/* Issue #160: order TIMING — Regular (execute now) vs AMO (queue
                   for the next verified session). Timing is a separate axis from
                   order type: Stage 1 AMO is LIMIT-only with DAY validity. */}
-              {amoOffered && (
+              {/* Offered while the session says regular execution is
+                  unavailable; also rendered whenever AMO timing is already
+                  selected, so an unknown/null market status can never hide the
+                  selector and strand the user in AMO mode. */}
+              {(amoOffered || orderTiming === "amo") && (
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 12 }}>
                 <span style={{ fontSize: 9.5, letterSpacing: 1, color: C.faint }}>ORDER TIMING</span>
                 {[
@@ -2180,7 +2230,7 @@ export default function PaperTradingPage() {
 
               {orderTiming === "amo" && (
                 <div style={{ marginTop: 8, fontSize: 10.5, lineHeight: 1.55, color: C.muted, background: "rgba(201,161,90,0.06)", border: "1px solid rgba(201,161,90,0.3)", borderRadius: 8, padding: "8px 10px" }}>
-                  A StrikeNova paper AMO is <b>not an exchange order</b> and is <b>never sent to Upstox</b>. It is queued in StrikeNova and simulated at the next verified session only if the limit conditions hold — it may stay unfilled, and it expires at that session&apos;s close. Prices can gap away from your limit overnight.
+                  A StrikeNova paper AMO is <b>not an exchange order</b> and is <b>never sent to Upstox</b>. It is queued in StrikeNova and simulated at the next verified session only if the limit conditions hold — it may stay unfilled, and it expires at that session&apos;s close. Prices can gap away from your limit overnight. The simulation prices each leg from the option chain&apos;s <b>last-traded price (LTP)</b>, not from an executable bid/ask quote — the simulated fill price is not a guaranteed executable price.
                 </div>
               )}
 
@@ -2277,6 +2327,7 @@ export default function PaperTradingPage() {
                   onAmoLimitChange={(legId, value) =>
                     setAmoLimitPrices((prev) => ({ ...prev, [legId]: value }))
                   }
+                  queueError={amoQueueError}
                 />
               )}
 
@@ -2555,7 +2606,7 @@ export default function PaperTradingPage() {
                 <div>
                   <div style={{ display: "flex", alignItems: "flex-start", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
                     <div style={{ fontSize: 10.5, color: C.muted, lineHeight: 1.55, flex: 1, minWidth: 200 }}>
-                      Paper AMOs queued in StrikeNova for the next verified session. They are never sent to Upstox or any exchange. No position, cash or journal change exists until a simulated fill; unfilled AMOs expire at that session&apos;s close.
+                      Paper AMOs queued in StrikeNova for the next verified session. They are never sent to Upstox or any exchange. No position, cash or journal change exists until a simulated fill; unfilled AMOs expire at that session&apos;s close. Simulated fills are priced from the chain&apos;s last-traded price (LTP), not a bid/ask quote — never a guaranteed executable price.
                     </div>
                     <button
                       onClick={() => {
@@ -2575,6 +2626,11 @@ export default function PaperTradingPage() {
                   )}
                   {amoCancelError && (
                     <div style={{ fontSize: 11, color: C.red, marginBottom: 8, lineHeight: 1.5 }}>{amoCancelError}</div>
+                  )}
+                  {/* Queue/cancel confirmations land here too, where the user
+                      acts on the queue — not only in the ticket column. */}
+                  {amoNotice && (
+                    <div style={{ fontSize: 11, color: C.gold, border: "1px solid rgba(201,161,90,0.45)", borderRadius: 8, padding: "6px 10px", marginBottom: 8, lineHeight: 1.5 }}>{amoNotice}</div>
                   )}
                   {!amoError && amoOrders.length === 0 && (
                     <div style={{ fontSize: 11.5, color: C.faint, padding: "8px 0", lineHeight: 1.5 }}>
@@ -3350,6 +3406,10 @@ function ReviewPanel({
   amoSessionError = null,
   amoLimitPrices = {},
   onAmoLimitChange = () => {},
+  // Why the last queue attempt in this panel was refused (blocked session,
+  // missing limit, API error) — the confirm button lives here, so the reason
+  // must be reported here too.
+  queueError = null,
 }) {
   const isAmo = timing === "amo";
   const marketOpen = marketStatus?.status === "open";
@@ -3481,7 +3541,7 @@ function ReviewPanel({
             </div>
           ))}
           <div style={{ fontSize: 9, color: C.muted, lineHeight: 1.5, marginTop: 2 }}>
-            BUY fills only at or below its limit; SELL only at or above. A leg that does not qualify leaves the whole multi-leg AMO unfilled (all-or-none).
+            BUY fills only at or below its limit; SELL only at or above. A leg that does not qualify leaves the whole multi-leg AMO unfilled (all-or-none). The fill simulation uses the chain&apos;s last-traded price (LTP), not a bid/ask quote, so it is not a guaranteed executable price.
           </div>
           <div style={{ fontSize: 9.5, color: sessionReady ? C.gold : C.red, marginTop: 4, lineHeight: 1.5 }}>
             {sessionReady
@@ -3625,6 +3685,12 @@ function ReviewPanel({
         </div>
       )}
 
+      {queueError && (
+        <div style={{ marginBottom: 8, fontSize: 11, color: C.red, lineHeight: 1.5 }}>
+          {queueError}
+        </div>
+      )}
+
       <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
         <button
           onClick={onCancel}
@@ -3707,15 +3773,20 @@ function AmoOrderCard({ order, cancelling, cancelDisabled, onCancel }) {
       </div>
       <div style={{ fontSize: 10, color: C.faint, marginTop: 3, lineHeight: 1.5 }}>
         Queued {fmtIst(order.scheduled_for)} IST · expires {fmtIst(order.expires_at)} IST
+        {order.amo_id ? ` · ref ${order.amo_id}` : ""}
         {order.attempt_count > 0 ? ` · ${order.attempt_count} attempt${order.attempt_count === 1 ? "" : "s"}` : ""}
       </div>
       <div style={{ fontSize: 10.5, color: order.status === "FILLED" ? C.green : C.muted, marginTop: 3, lineHeight: 1.5 }}>
         {amoStatusMessage(order)}
       </div>
-      {order.failure_code && (
+      {/* Internal codes (AMO_LIMIT_NOT_MET, AMO_DAY_VALIDITY_EXPIRED, …) stay
+          in the server event log/support trail; normal QUEUED, EXPIRED and
+          CANCELLED states only show the plain-language message above. A
+          REJECTED AMO keeps its reason so the user can act on it. */}
+      {order.status === "REJECTED" && (order.failure_reason || order.failure_code) && (
         <div style={{ fontSize: 10, color: C.red, marginTop: 2 }}>
-          {order.failure_code}
-          {order.failure_reason ? ` — ${order.failure_reason}` : ""}
+          {order.failure_reason || "The paper AMO was rejected before it could fill."}
+          {order.failure_code ? ` · ${order.failure_code}` : ""}
         </div>
       )}
     </div>

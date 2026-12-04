@@ -1,6 +1,9 @@
 import { describe, it, expect } from "vitest";
 import {
   AMO_STATUS_LABELS,
+  amoIdempotencyKey,
+  amoLegIdentity,
+  amoRequestSignature,
   amoStatusMessage,
   buildAmoRequest,
   buildExecutionRequest,
@@ -11,6 +14,7 @@ import {
   openStrategyGroups,
   paperErrorMessage,
   portfolioDisplay,
+  reconcileAmoLimits,
   strategyFilterOptions,
   toFrontendPosition,
   unrealizedPnl,
@@ -347,8 +351,177 @@ describe("amoStatusMessage / AMO_STATUS_LABELS", () => {
     expect(msg).not.toContain("filled at");
   });
 
-  it("explains a non-fill caused by an unmet limit instead of claiming an order", () => {
-    const msg = amoStatusMessage({ status: "EXPIRED", failure_code: "AMO_LIMIT_NOT_MET" }).toLowerCase();
+  it("explains an unmet limit on the QUEUED state that actually persists it", () => {
+    const msg = amoStatusMessage({ status: "QUEUED", failure_code: "AMO_LIMIT_NOT_MET" }).toLowerCase();
     expect(msg).toContain("limit");
+    expect(msg).not.toContain("amo_limit_not_met");
+  });
+
+  it("describes an EXPIRED AMO as a closed validity window, not a limit miss", () => {
+    const msg = amoStatusMessage({ status: "EXPIRED", failure_code: "AMO_LIMIT_NOT_MET" }).toLowerCase();
+    expect(msg).toContain("expir");
+    expect(msg).not.toContain("limit");
+    expect(msg).not.toContain("amo_");
+  });
+});
+
+// Issue #160: a retried queue must not replay a superseded ticket.
+
+describe("amoRequestSignature / amoIdempotencyKey", () => {
+  const amoArgs = (over = {}) => ({
+    symbol: "NIFTY",
+    strategy: { name: "Bull Call Spread", id: "strat-9" },
+    legs: [
+      { id: "l1", type: "call", strike: 24350, expiry: "2026-08-27", action: "buy", qty: 1 },
+      { id: "l2", type: "call", strike: 24550, expiry: "2026-08-27", action: "sell", qty: 1 },
+    ],
+    lotSize: LOT,
+    multiplier: 1,
+    startingCapital: 500000,
+    limitPrices: { l1: "40.5", l2: "18" },
+    ...over,
+  });
+  const amo = (over = {}) => buildAmoRequest(amoArgs(over));
+
+  it("ignores the client order id, so a retry of the same ticket matches", () => {
+    expect(amoRequestSignature(amo())).toBe(amoRequestSignature(amo()));
+    const req = amo();
+    expect(amoRequestSignature({ ...req, client_order_id: "amo-other-1" })).toBe(amoRequestSignature(req));
+  });
+
+  it("changes when any material field of the ticket changes", () => {
+    const sign = (mutate) => {
+      const req = JSON.parse(JSON.stringify(amo()));
+      mutate(req);
+      return amoRequestSignature(req);
+    };
+    const base = amoRequestSignature(amo());
+    const mutations = [
+      (r) => { r.symbol = "BANKNIFTY"; },
+      (r) => { r.legs[0].strike_price = 24400; },
+      (r) => { r.legs[0].expiration_date = "2026-09-24"; },
+      (r) => { r.legs[0].option_type = "put"; },
+      (r) => { r.legs[0].action = "sell"; },
+      (r) => { r.legs[0].quantity = 2; },
+      (r) => { r.legs[0].limit_price = 41; },
+      (r) => { r.legs.pop(); },
+    ];
+    for (const mutate of mutations) expect(sign(mutate)).not.toBe(base);
+  });
+
+  it("reuses the key for a retry of the unchanged request", () => {
+    const first = amoIdempotencyKey(null, amo());
+    expect(first.id.startsWith("amo-")).toBe(true);
+    expect(amoIdempotencyKey(first, amo())).toEqual(first);
+  });
+
+  it("mints a fresh key after a failed submit and a leg edit, so the original AMO cannot replay", () => {
+    // 1. review + submit; the backend rejects/drops the response.
+    const reviewed = amo();
+    const failedRef = amoIdempotencyKey(null, reviewed);
+    reviewed.client_order_id = failedRef.id;
+
+    // 2. a plain network retry of the SAME ticket keeps the key (backend replays it).
+    const retryRef = amoIdempotencyKey(failedRef, amo());
+    expect(retryRef.id).toBe(failedRef.id);
+
+    // 3. the user edits a leg (strike + limit) before retrying.
+    const edited = amo({ legs: [
+      { id: "l1", type: "call", strike: 24400, expiry: "2026-08-27", action: "buy", qty: 1 },
+      { id: "l2", type: "call", strike: 24550, expiry: "2026-08-27", action: "sell", qty: 1 },
+    ], limitPrices: { l1: "55.5", l2: "18" } });
+    const editedRef = amoIdempotencyKey(failedRef, edited);
+    expect(editedRef.signature).not.toBe(failedRef.signature);
+    expect(editedRef.id).not.toBe(failedRef.id);
+
+    // 4. retrying the edited ticket reuses the edited ticket's own key.
+    expect(amoIdempotencyKey(editedRef, edited)).toEqual(editedRef);
+    // 5. and it can never fall back to the superseded key.
+    expect(amoIdempotencyKey(editedRef, edited).id).not.toBe(failedRef.id);
+  });
+});
+
+describe("reconcileAmoLimits / amoLegIdentity", () => {
+  const identityArgs = { symbol: "NIFTY", lotSize: LOT, multiplier: 1 };
+  const reconcile = ({ prices, identities, legs }) =>
+    reconcileAmoLimits({
+      prices,
+      identities,
+      legs,
+      legIdentity: (l) => amoLegIdentity(l, identityArgs),
+      legPrice: (l) => l.price,
+    });
+  const legs = () => [
+    { id: "l1", expiry: "2026-08-27", type: "call", strike: 24350, action: "buy", qty: 1, price: 40.5 },
+    { id: "l2", expiry: "2026-08-27", type: "call", strike: 24550, action: "sell", qty: 1, price: 18 },
+  ];
+  const seeded = () => reconcile({ prices: {}, identities: {}, legs: legs() });
+
+  it("seeds each leg from its OWN chain price", () => {
+    expect(seeded().prices).toEqual({ l1: "40.5", l2: "18" });
+  });
+
+  it("keeps what the user typed while the leg is unchanged (including a blank)", () => {
+    const seed = seeded();
+    const typed = { l1: "41.25", l2: "" };
+    const again = reconcile({ prices: typed, identities: seed.identities, legs: legs() });
+    expect(again.prices).toEqual(typed);
+    expect(again.identities).toEqual(seed.identities);
+  });
+
+  it("re-seeds from the new strike's own price when the strike changes", () => {
+    const seed = seeded();
+    const edited = legs();
+    edited[0] = { ...edited[0], strike: 24400, price: 55.5 };
+    const out = reconcile({ prices: { l1: "41.25", l2: "17.5" }, identities: seed.identities, legs: edited });
+    expect(out.prices.l1).toBe("55.5");
+    expect(out.prices.l2).toBe("17.5"); // untouched leg keeps the typed price
+  });
+
+  it("re-seeds on expiry, side, quantity and multiplier changes", () => {
+    const seed = seeded();
+    const cases = [
+      { ...legs()[0], expiry: "2026-09-24", price: 61 },
+      { ...legs()[0], action: "sell", price: 39 },
+      { ...legs()[0], qty: 2, price: 44 },
+    ];
+    for (const editedLeg of cases) {
+      const out = reconcile({ prices: { l1: "41.25" }, identities: seed.identities, legs: [editedLeg] });
+      expect(out.prices.l1).toBe(String(editedLeg.price));
+    }
+    // The same leg priced under a different multiplier is a different position size.
+    const scaled = reconcileAmoLimits({
+      prices: { l1: "41.25" },
+      identities: seed.identities,
+      legs: [legs()[0]],
+      legIdentity: (l) => amoLegIdentity(l, { ...identityArgs, multiplier: 2 }),
+      legPrice: (l) => l.price,
+    });
+    expect(scaled.prices.l1).toBe("40.5");
+  });
+
+  it("seeds an added leg and drops a removed one", () => {
+    const seed = seeded();
+    const withThird = [...legs(), { id: "l3", expiry: "2026-08-27", type: "call", strike: 24200, action: "buy", qty: 1, price: 62 }];
+    const added = reconcile({ prices: { ...seed.prices, l1: "45" }, identities: seed.identities, legs: withThird });
+    expect(added.prices).toEqual({ l1: "45", l2: "18", l3: "62" });
+
+    const removed = reconcile({ prices: added.prices, identities: added.identities, legs: [legs()[0]] });
+    expect(Object.keys(removed.prices)).toEqual(["l1"]);
+    expect(removed.prices.l1).toBe("45");
+    expect(removed.identities.l2).toBeUndefined();
+  });
+
+  it("never carries a price to an instrument without a chain price", () => {
+    const seed = seeded();
+    const moved = [{ ...legs()[0], strike: 25000, price: null }];
+    const out = reconcile({ prices: { l1: "41.25" }, identities: seed.identities, legs: moved });
+    expect(out.prices.l1).toBe("");
+  });
+
+  it("treats the underlying as part of a leg's identity", () => {
+    expect(amoLegIdentity(legs()[0], identityArgs)).not.toBe(
+      amoLegIdentity(legs()[0], { ...identityArgs, symbol: "BANKNIFTY" })
+    );
   });
 });
