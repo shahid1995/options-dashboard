@@ -131,7 +131,7 @@ Founder acceptance.
 6f. **Future application tables carry runtime DML by default.** Default
    privileges are bound to the role that actually creates application objects
    and are **schema-scoped** (`... IN SCHEMA public`), never global: in
-   Topology B that creator is `strikenova_prod_owner`, in Topology A it is the
+   Topology B that creator is `strikenova_prod_ddl_owner` (distinct from the Neon provisioning identity `strikenova_prod_owner`), in Topology A it is the
    migrator itself. They grant the runtime role
    `strikenova_production_app` SELECT / INSERT / UPDATE / DELETE on future
    tables and USAGE on future sequences, so a migration that creates

@@ -15,6 +15,7 @@ is touched. Without the environment variable the module is skipped.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import pathlib
@@ -3422,6 +3423,314 @@ def test_verifier_refuses_unexpected_incoming_owner_membership(pg_ready):
     finally:
         _admin_exec(pg_ready, f"REVOKE {pg_ready.owner_role} FROM {role}")
         _admin_exec(pg_ready, f"DROP ROLE IF EXISTS {role}")
+
+
+# ---------------------------------------------------------------------------
+# Neon bootstrap membership (ADR-017/018 amendment, 2026-12-03)
+# ---------------------------------------------------------------------------
+#
+# Neon's provisioning identity holds an ADMIN-only, non-inheriting,
+# non-settable membership in every role it creates, granted by the project
+# superuser. Those rows cannot be revoked from inside the project, so the
+# verifier accepts exactly that shape and nothing else -- exact grantor, exact
+# grantee, exact target role and exact options.
+#
+# The production literals (``cloud_admin`` / ``strikenova_prod_owner``) are
+# asserted by the DB-free contract test in ``test_migration_serialization``.
+# Here the exception's two names are pointed at roles this disposable cluster
+# really has -- the admin login as grantor, a uniquely named NOLOGIN role as
+# grantee -- so the accepted and refused paths run through ``pg_auth_members``
+# rather than a stub, and no test depends on a role the cluster already has.
+
+def _ensure_loginless_role(prov: support.Provisioned, role: str) -> None:
+    """Create ``role`` (NOLOGIN) once in the disposable cluster.
+
+    The role name is interpolated through psycopg's identifier composition,
+    never as a SQL literal, so a generated name can never change the statement.
+    """
+    with _admin(prov) as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)
+        ).fetchone()
+        if not exists:
+            conn.execute(
+                psycopg.sql.SQL("CREATE ROLE {} NOLOGIN").format(
+                    psycopg.sql.Identifier(role)
+                )
+            )
+
+
+def _drop_loginless_role(prov: support.Provisioned, role: str) -> None:
+    with _admin(prov) as conn:
+        conn.execute(
+            psycopg.sql.SQL("DROP ROLE IF EXISTS {}").format(
+                psycopg.sql.Identifier(role)
+            )
+        )
+
+
+@pytest.fixture
+def neon_bootstrap(monkeypatch):
+    """Point the exception at a real grantor and grantee in this cluster.
+
+    Every role the fixture creates is tracked and dropped again at teardown,
+    whether or not the test's own cleanup ran (``_bootstrap_rows`` already
+    drops the grantee, so the teardown drop is ``IF EXISTS`` and safe on the
+    already-removed path). No test role survives a failing assertion.
+    """
+
+    created: list[tuple[support.Provisioned, str]] = []
+
+    def configure(prov: support.Provisioned) -> str:
+        with _admin(prov) as conn:
+            grantor = conn.execute("SELECT current_user").fetchone()[0]
+        member = f"{prov.prefix}_neon_provisioner"
+        _ensure_loginless_role(prov, member)
+        created.append((prov, member))
+        monkeypatch.setattr(lease_mod, "NEON_BOOTSTRAP_GRANTOR", grantor)
+        monkeypatch.setattr(lease_mod, "NEON_BOOTSTRAP_GRANTEE", member)
+        return member
+
+    yield configure
+
+    for prov, role in created:
+        _drop_loginless_role(prov, role)
+
+
+@contextlib.contextmanager
+def _bootstrap_rows(
+    prov: support.Provisioned,
+    member: str,
+    targets,
+    *,
+    admin: bool = True,
+    inherit: bool = False,
+    set_role: bool = False,
+):
+    """Create real bootstrap rows, then remove every trace of them."""
+    try:
+        for target in targets:
+            _admin_exec(
+                prov,
+                f"GRANT {target} TO {member} "
+                f"WITH INHERIT {'TRUE' if inherit else 'FALSE'}, "
+                f"SET {'TRUE' if set_role else 'FALSE'}, "
+                f"ADMIN {'TRUE' if admin else 'FALSE'}",
+            )
+        yield
+    finally:
+        with _admin(prov) as conn:
+            rows = conn.execute(
+                "SELECT target.rolname, grantor.rolname FROM pg_auth_members m "
+                "JOIN pg_roles target ON target.oid = m.roleid "
+                "JOIN pg_roles grantor ON grantor.oid = m.grantor "
+                "WHERE m.member = (SELECT oid FROM pg_roles WHERE rolname = %s)",
+                (member,),
+            ).fetchall()
+        for target, row_grantor in rows:
+            _admin_exec(
+                prov, f"REVOKE {target} FROM {member} GRANTED BY {row_grantor}"
+            )
+        _drop_loginless_role(prov, member)
+
+
+def test_verifier_accepts_the_neon_bootstrap_memberships(pg_ready, neon_bootstrap):
+    """Topology B accepts the three exact provisioning rows, matrix unchanged."""
+    member = neon_bootstrap(pg_ready)
+    _verify_application_matrix(pg_ready)
+    with _bootstrap_rows(
+        pg_ready,
+        member,
+        [pg_ready.owner_role, pg_ready.migrator_role, pg_ready.app_role],
+    ):
+        _verify_application_matrix(pg_ready)
+
+
+def test_verifier_accepts_the_neon_bootstrap_memberships_in_topology_a(
+    pg_ready_a, neon_bootstrap
+):
+    """Topology A accepts the same rows on the roles it actually has."""
+    member = neon_bootstrap(pg_ready_a)
+    with _bootstrap_rows(
+        pg_ready_a, member, [pg_ready_a.migrator_role, pg_ready_a.app_role]
+    ):
+        _verify_application_matrix(pg_ready_a)
+
+
+def test_verifier_refuses_a_bootstrap_row_from_an_unknown_grantor(
+    pg_ready, neon_bootstrap, monkeypatch
+):
+    """Only ``cloud_admin`` -- the project superuser -- may be the grantor."""
+    member = neon_bootstrap(pg_ready)
+    monkeypatch.setattr(
+        lease_mod, "NEON_BOOTSTRAP_GRANTOR", f"{pg_ready.prefix}_elsewhere"
+    )
+    with _bootstrap_rows(pg_ready, member, [pg_ready.migrator_role]):
+        _expect_application_refusal(pg_ready, "is not the accepted shape")
+
+
+def test_verifier_refuses_a_bootstrap_row_for_an_unknown_grantee(
+    pg_ready, neon_bootstrap
+):
+    """A different non-login grantee is an ordinary unexpected member."""
+    neon_bootstrap(pg_ready)
+    other = f"{pg_ready.prefix}_neon_other"
+    _ensure_loginless_role(pg_ready, other)
+    try:
+        with _bootstrap_rows(pg_ready, other, [pg_ready.migrator_role]):
+            _expect_application_refusal(
+                pg_ready,
+                f"roles ['{other}'] are members of the migration identity "
+                f"{pg_ready.migrator_role}",
+            )
+    finally:
+        _drop_loginless_role(pg_ready, other)
+
+
+def test_verifier_refuses_a_bootstrap_membership_of_an_unapproved_role(
+    pg_ready, neon_bootstrap
+):
+    """A provisioning row on a role outside the topology still refuses."""
+    member = neon_bootstrap(pg_ready)
+    unrelated = f"{pg_ready.prefix}_neon_unrelated"
+    _ensure_loginless_role(pg_ready, unrelated)
+    try:
+        with _bootstrap_rows(pg_ready, member, [unrelated]):
+            _expect_application_refusal(
+                pg_ready,
+                f"provisioning identity {member} is a member of {unrelated}",
+            )
+    finally:
+        _drop_loginless_role(pg_ready, unrelated)
+
+
+def test_verifier_refuses_an_unapproved_provisioning_target_in_topology_a(
+    pg_ready_a, neon_bootstrap
+):
+    """Topology A: the provisioning identity may not hold any other role.
+
+    OCR suggested the exact Neon bootstrap shape could be accepted on an
+    arbitrary role because ``_is_neon_bootstrap_membership`` only pins grantor,
+    grantee and options. The outgoing-membership check must catch it: here the
+    provisioning identity is granted an unrelated role (outside the active
+    topology) with exactly ``ADMIN TRUE, SET FALSE, INHERIT FALSE``, and the
+    real verifier must fail closed with 45004 naming that target.
+    """
+    member = neon_bootstrap(pg_ready_a)
+    unrelated = f"{pg_ready_a.prefix}_neon_unrelated_a"
+    _ensure_loginless_role(pg_ready_a, unrelated)
+    try:
+        with _bootstrap_rows(pg_ready_a, member, [unrelated]):
+            _expect_application_refusal(
+                pg_ready_a,
+                f"provisioning identity {member} is a member of {unrelated}",
+            )
+    finally:
+        _drop_loginless_role(pg_ready_a, unrelated)
+
+
+@pytest.mark.parametrize(
+    "options, option_name",
+    [
+        ({"admin": False}, "ADMIN FALSE"),
+        ({"set_role": True}, "SET TRUE"),
+        ({"inherit": True}, "INHERIT TRUE"),
+    ],
+)
+def test_verifier_refuses_bootstrap_rows_with_unexpected_options(
+    pg_ready, neon_bootstrap, options, option_name
+):
+    """ADMIN TRUE, SET FALSE and INHERIT FALSE are all mandatory."""
+    member = neon_bootstrap(pg_ready)
+    with _bootstrap_rows(pg_ready, member, [pg_ready.migrator_role], **options):
+        message = _expect_application_refusal(
+            pg_ready, "is not the accepted shape"
+        )
+    if option_name not in message:
+        raise AssertionError(f"expected {option_name} in the refusal: {message}")
+
+
+def test_verifier_refuses_an_extra_incoming_member_beside_the_bootstrap_rows(
+    pg_ready, neon_bootstrap
+):
+    """The exception does not make the owner role open to other members."""
+    member = neon_bootstrap(pg_ready)
+    role, _ = _create_login(pg_ready, "neon_outsider")
+    try:
+        with _bootstrap_rows(
+            pg_ready,
+            member,
+            [pg_ready.owner_role, pg_ready.migrator_role, pg_ready.app_role],
+        ):
+            _admin_exec(pg_ready, f"GRANT {pg_ready.owner_role} TO {role}")
+            try:
+                _expect_application_refusal(
+                    pg_ready,
+                    f"roles ['{role}'] are members of the owner role "
+                    f"{pg_ready.owner_role}",
+                )
+            finally:
+                _admin_exec(
+                    pg_ready, f"REVOKE {pg_ready.owner_role} FROM {role}"
+                )
+    finally:
+        _drop_loginless_role(pg_ready, role)
+
+
+def test_verifier_refuses_a_login_granted_the_runtime_role(pg_ready):
+    """No role may inherit or assume the runtime identity either."""
+    role, _ = _create_login(pg_ready, "runtime_holder")
+    try:
+        _admin_exec(pg_ready, f"GRANT {pg_ready.app_role} TO {role}")
+        _expect_application_refusal(
+            pg_ready,
+            f"roles ['{role}'] are members of the runtime role {pg_ready.app_role}",
+        )
+    finally:
+        _admin_exec(pg_ready, f"REVOKE {pg_ready.app_role} FROM {role}")
+        _drop_loginless_role(pg_ready, role)
+
+
+def test_verifier_refuses_a_duplicated_migrator_owner_membership(pg_ready):
+    """A second row for the same pair, from another grantor, is refused."""
+    second = f"{pg_ready.prefix}_second_grantor"
+    _ensure_loginless_role(pg_ready, second)
+    _admin_exec(
+        pg_ready,
+        f"GRANT {pg_ready.owner_role} TO {second} "
+        "WITH INHERIT FALSE, SET FALSE, ADMIN TRUE",
+    )
+    try:
+        _admin_exec(
+            pg_ready,
+            f"GRANT {pg_ready.owner_role} TO {pg_ready.migrator_role} "
+            "WITH INHERIT FALSE, SET TRUE, ADMIN FALSE "
+            f"GRANTED BY {second}",
+        )
+        try:
+            _expect_application_refusal(
+                pg_ready, "Topology B requires exactly one membership"
+            )
+        finally:
+            _admin_exec(
+                pg_ready,
+                f"REVOKE {pg_ready.owner_role} FROM {pg_ready.migrator_role} "
+                f"GRANTED BY {second}",
+            )
+    finally:
+        _admin_exec(pg_ready, f"REVOKE {pg_ready.owner_role} FROM {second}")
+        _drop_loginless_role(pg_ready, second)
+
+
+def test_verifier_refuses_a_missing_migrator_owner_membership(pg_ready):
+    """The required SET-only membership must actually be present."""
+    _admin_exec(
+        pg_ready,
+        f"REVOKE {pg_ready.owner_role} FROM {pg_ready.migrator_role}",
+    )
+    _expect_application_refusal(
+        pg_ready, "Topology B requires exactly one membership"
+    )
 
 
 # ---------------------------------------------------------------------------

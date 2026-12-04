@@ -1388,6 +1388,19 @@ def _role_attribute_problems(row, label: str) -> list[str]:
     return problems
 
 
+# Neon creates an ADMIN-only, non-inheriting, non-settable membership of its
+# provisioning identity in every role it creates (ADR-017/018 amendment,
+# 2026-12-03). Those rows cannot be avoided from inside the project -- only the
+# project superuser ``cloud_admin`` may revoke what it granted, and neither the
+# migrator nor the runtime credential ever holds that role -- so the verifier
+# accepts exactly this shape: fixed grantor, fixed grantee, and only the
+# topology's own roles as targets. Nothing else about them is excused: they
+# must grant no inherited privileges and no SET ROLE access, and the
+# provisioning identity may hold no other membership at all.
+NEON_BOOTSTRAP_GRANTOR = "cloud_admin"
+NEON_BOOTSTRAP_GRANTEE = "strikenova_prod_owner"
+
+
 def _membership_grants(conn: Connection, role: str) -> list[str]:
     """Roles ``role`` is a member of, directly (transitivity included by PG)."""
     return [
@@ -1403,25 +1416,158 @@ def _membership_grants(conn: Connection, role: str) -> list[str]:
     ]
 
 
-def _incoming_members(conn: Connection, role: str) -> list[str]:
+@dataclass(frozen=True)
+class IncomingMembership:
+    """One ``pg_auth_members`` row that lets ``member`` become ``role``."""
+
+    member: str
+    grantor: str
+    inherit: bool
+    set: bool
+    admin: bool
+
+    def describe(self) -> str:
+        return (
+            f"grantor {self.grantor}, "
+            f"INHERIT {'TRUE' if self.inherit else 'FALSE'}, "
+            f"SET {'TRUE' if self.set else 'FALSE'}, "
+            f"ADMIN {'TRUE' if self.admin else 'FALSE'}"
+        )
+
+
+def _incoming_memberships(conn: Connection, role: str) -> list[IncomingMembership]:
     """Roles allowed to inherit from or ``SET ROLE`` to ``role``.
 
     The outgoing matrix alone is not the whole membership model: another login
     granted membership in the migration identity (Topology A) or in the owner
     role (Topology B) can assume those privileges without any change to the
     migrator, the runtime role or the grants this verifier inspects.
+
+    The grantor and every membership option are read explicitly. ``ADMIN TRUE``
+    with ``INHERIT``/``SET`` false still lets the member hand the role to a
+    login it controls, so the options -- not only the member's name -- are part
+    of what has to be verified.
     """
     return [
-        row.rolname
+        IncomingMembership(
+            member=row.member,
+            grantor=row.grantor,
+            inherit=row.inherit_option,
+            set=row.set_option,
+            admin=row.admin_option,
+        )
         for row in conn.execute(
             text(
-                "SELECT r.rolname FROM pg_auth_members m "
-                "JOIN pg_roles r ON r.oid = m.member "
-                "WHERE m.roleid = cast(:role AS regrole) ORDER BY r.rolname"
+                "SELECT grantee.rolname AS member, grantor.rolname AS grantor, "
+                "       m.inherit_option, m.set_option, m.admin_option "
+                "FROM pg_auth_members m "
+                "JOIN pg_roles grantee ON grantee.oid = m.member "
+                "JOIN pg_roles grantor ON grantor.oid = m.grantor "
+                "WHERE m.roleid = cast(:role AS regrole) "
+                "ORDER BY grantee.rolname, grantor.rolname"
             ),
             {"role": role},
         )
     ]
+
+
+def _is_neon_bootstrap_membership(row: IncomingMembership) -> bool:
+    """The exact Neon bootstrap shape, and nothing wider."""
+    return (
+        row.member == NEON_BOOTSTRAP_GRANTEE
+        and row.grantor == NEON_BOOTSTRAP_GRANTOR
+        and row.admin
+        and not row.inherit
+        and not row.set
+    )
+
+
+def _incoming_membership_problems(
+    conn: Connection, *, role: str, label: str, allowed_members: set[str]
+) -> tuple[list[str], list[str]]:
+    """Problems in the incoming membership graph of one role.
+
+    Returns the fail-closed problems specific to this role and the plain
+    unexpected members, so the caller keeps its topology-specific message.
+    ``allowed_members`` is the set of roles the topology permits to be a member
+    of ``role``; the Neon bootstrap row is accepted only in its exact shape, by
+    identity, grantor, target role and options.
+    """
+    problems: list[str] = []
+    unexpected: list[str] = []
+    for row in _incoming_memberships(conn, role):
+        if _is_neon_bootstrap_membership(row):
+            # No duplicate counter is needed here: PostgreSQL enforces
+            # uniqueness of ``pg_auth_members (roleid, member, grantor)``, and
+            # the query already pins ``roleid`` while the shape check pins
+            # ``member`` and ``grantor``, so this exact row exists at most
+            # once. A second row for the same grantee from a different grantor
+            # or with different options fails the shape test below and is
+            # refused there.
+            continue
+        if row.member in allowed_members:
+            continue
+        if row.member == NEON_BOOTSTRAP_GRANTEE:
+            problems.append(
+                f"Neon bootstrap membership of {row.member} in the {label} role "
+                f"{role} is not the accepted shape ({row.describe()}); the "
+                f"accepted shape is grantor {NEON_BOOTSTRAP_GRANTOR} with "
+                "INHERIT FALSE, SET FALSE and ADMIN TRUE"
+            )
+            continue
+        unexpected.append(row.member)
+    return problems, unexpected
+
+
+def _neon_bootstrap_provisioning_problems(
+    conn: Connection, *, approved_targets: set[str]
+) -> list[str]:
+    """Reject any membership of the provisioning identity outside the exception.
+
+    The exception covers the provisioning identity's memberships *in* the
+    topology's roles. Its own outgoing memberships are therefore bounded to
+    exactly those roles: a membership of anything else (a team role,
+    ``pg_read_all_data``, a second administrative role, a role outside the
+    active topology) is an unreviewed privilege path that the per-role incoming
+    checks cannot see.
+    """
+    exists = conn.execute(
+        text("SELECT 1 FROM pg_roles WHERE rolname = :name"),
+        {"name": NEON_BOOTSTRAP_GRANTEE},
+    ).scalar()
+    if not exists:
+        return []
+    problems: list[str] = []
+    for row in conn.execute(
+        text(
+            "SELECT target.rolname AS target, grantor.rolname AS grantor, "
+            "       m.inherit_option, m.set_option, m.admin_option "
+            "FROM pg_auth_members m "
+            "JOIN pg_roles target ON target.oid = m.roleid "
+            "JOIN pg_roles grantor ON grantor.oid = m.grantor "
+            "WHERE m.member = cast(:member AS regrole) "
+            "ORDER BY target.rolname, grantor.rolname"
+        ),
+        {"member": NEON_BOOTSTRAP_GRANTEE},
+    ):
+        membership = IncomingMembership(
+            member=NEON_BOOTSTRAP_GRANTEE,
+            grantor=row.grantor,
+            inherit=row.inherit_option,
+            set=row.set_option,
+            admin=row.admin_option,
+        )
+        if row.target in approved_targets and _is_neon_bootstrap_membership(
+            membership
+        ):
+            continue
+        problems.append(
+            f"provisioning identity {NEON_BOOTSTRAP_GRANTEE} is a member of "
+            f"{row.target} ({membership.describe()}); only the accepted Neon "
+            "bootstrap memberships of the migration, runtime and owner roles "
+            "are allowed"
+        )
+    return problems
 
 
 def verify_application_privileges(
@@ -1441,8 +1587,10 @@ def verify_application_privileges(
     Checks, in both topologies: role attributes (no SUPERUSER, CREATEROLE,
     CREATEDB, BYPASSRLS or REPLICATION on any identity; the migrator and the
     runtime are LOGIN roles and the owner is NOLOGIN), the incoming membership
-    model (no other role may inherit or assume the migrator; in Topology B the
-    migrator is the owner's only approved member), object ownership, the full
+    model (no other role may inherit or assume the migrator or the runtime; in
+    Topology B the migrator is the owner's only approved member; the only
+    exception is Neon's provisioning row, accepted by exact grantor, grantee,
+    target and options -- see ``NEON_BOOTSTRAP_GRANTOR``), object ownership, the full
     effective migrator and runtime table matrix (including REFERENCES and
     TRIGGER) and the sequence matrix, Topology B's single non-inherited
     set-only membership (or Topology A's absence of any membership), zero
@@ -1546,8 +1694,13 @@ def verify_application_privileges(
 
     # Incoming membership closes the other direction: a login granted the
     # migrator (any topology) or the owner (Topology B) can inherit or assume
-    # those identities without altering a single grant above.
-    incoming_migrator = _incoming_members(conn, migrator_role)
+    # those identities without altering a single grant above. The only accepted
+    # exception is Neon's provisioning row, in its exact shape (ADR-017/018
+    # amendment, 2026-12-03).
+    incoming_problems, incoming_migrator = _incoming_membership_problems(
+        conn, role=migrator_role, label="migration identity", allowed_members=set()
+    )
+    problems.extend(incoming_problems)
     if incoming_migrator:
         problems.append(
             f"roles {incoming_migrator} are members of the migration identity "
@@ -1555,9 +1708,10 @@ def verify_application_privileges(
             "assume it"
         )
     if owner_role:
-        unexpected_owner_members = [
-            member for member in _incoming_members(conn, owner_role) if member != migrator_role
-        ]
+        incoming_problems, unexpected_owner_members = _incoming_membership_problems(
+            conn, role=owner_role, label="owner", allowed_members={migrator_role}
+        )
+        problems.extend(incoming_problems)
         if unexpected_owner_members:
             problems.append(
                 f"roles {unexpected_owner_members} are members of the owner role "
@@ -1565,7 +1719,28 @@ def verify_application_privileges(
                 f"migration identity {migrator_role}"
             )
 
+    approved_bootstrap_targets = {migrator_role}
     if runtime_role:
+        approved_bootstrap_targets.add(runtime_role)
+    if owner_role:
+        approved_bootstrap_targets.add(owner_role)
+    problems.extend(
+        _neon_bootstrap_provisioning_problems(
+            conn, approved_targets=approved_bootstrap_targets
+        )
+    )
+
+    if runtime_role:
+        incoming_problems, unexpected_runtime_members = _incoming_membership_problems(
+            conn, role=runtime_role, label="runtime", allowed_members=set()
+        )
+        problems.extend(incoming_problems)
+        if unexpected_runtime_members:
+            problems.append(
+                f"roles {unexpected_runtime_members} are members of the runtime "
+                f"role {runtime_role}; ADR §8.3 allows no other role to inherit "
+                "or assume it"
+            )
         for elevated in [migrator_role] + ([owner_role] if owner_role else []):
             if conn.execute(
                 text("SELECT pg_has_role(:runtime, :elevated, 'MEMBER')"),
