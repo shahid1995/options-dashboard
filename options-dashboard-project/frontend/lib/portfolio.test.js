@@ -3,6 +3,8 @@ import {
   AMO_STATUS_LABELS,
   amoIdempotencyKey,
   amoLegIdentity,
+  amoLimitsPresent,
+  amoMarketVerifiedClosed,
   amoQueueNotice,
   amoRequestSignature,
   amoStatusMessage,
@@ -694,6 +696,83 @@ describe("resolveReviewedExecution / dispatchReviewedConfirm", () => {
     }
     expect(confirmExecute).toHaveBeenCalledTimes(3);
     expect(queueAmo).not.toHaveBeenCalled();
+  });
+});
+
+// The AMO selector and the review gate must share ONE verified-closed test: an
+// `unknown`, missing or errored market read is not closed, so it must never
+// offer an AMO that the review (or the confirm) would then refuse.
+describe("amoMarketVerifiedClosed", () => {
+  it("is true only for a server status verified as closed", () => {
+    expect(amoMarketVerifiedClosed({ marketStatus: { status: "closed" } })).toBe(true);
+  });
+
+  it("refuses open, unknown, missing and errored market reads", () => {
+    expect(amoMarketVerifiedClosed({ marketStatus: { status: "open" } })).toBe(false);
+    expect(amoMarketVerifiedClosed({ marketStatus: { status: "unknown" } })).toBe(false);
+    expect(amoMarketVerifiedClosed({ marketStatus: null })).toBe(false);
+    expect(amoMarketVerifiedClosed({})).toBe(false);
+    expect(amoMarketVerifiedClosed()).toBe(false);
+    // A read that WAS closed but can no longer be verified is not closed.
+    expect(
+      amoMarketVerifiedClosed({ marketStatus: { status: "closed" }, marketStatusError: true })
+    ).toBe(false);
+  });
+
+  it("agrees with the review-open gate and the confirm resolution in every state", () => {
+    const states = [
+      { marketStatus: { status: "closed" } },
+      { marketStatus: { status: "open" } },
+      { marketStatus: { status: "unknown" } },
+      { marketStatus: { status: "pre-open" } },
+      { marketStatus: null },
+      {},
+      { marketStatus: { status: "closed" }, marketStatusError: true },
+    ];
+    for (const state of states) {
+      const closed = amoMarketVerifiedClosed(state);
+      // `openReview` refuses exactly when this predicate is false…
+      expect(closed).toBe(!(state.marketStatusError || state.marketStatus?.status !== "closed"));
+      // …and a confirmed review resolves to an AMO only for the same states.
+      const resolution = resolveReviewedExecution({ reviewTiming: "amo", ...state });
+      expect(resolution.action).toBe(closed ? "amo" : "invalidated");
+    }
+  });
+});
+
+// The queue action and the review panel's execute eligibility both use this,
+// so the panel can never enable confirmation for limits the queue would reject.
+describe("amoLimitsPresent", () => {
+  const legs = [{ id: "l1" }, { id: "l2" }];
+
+  it("is true when every leg carries a positive LIMIT price", () => {
+    expect(amoLimitsPresent(legs, { l1: "40.5", l2: "18" })).toBe(true);
+    expect(amoLimitsPresent(legs, { l1: 40.5, l2: 18 })).toBe(true);
+    expect(amoLimitsPresent(legs, { l1: "0.05", l2: 1 })).toBe(true);
+  });
+
+  it("is false when any leg's price is missing, zero, negative or not a number", () => {
+    expect(amoLimitsPresent(legs, { l1: "40.5" })).toBe(false);
+    expect(amoLimitsPresent(legs, { l1: "40.5", l2: "0" })).toBe(false);
+    expect(amoLimitsPresent(legs, { l1: "-1", l2: "18" })).toBe(false);
+    expect(amoLimitsPresent(legs, { l1: "40.5", l2: "" })).toBe(false);
+    expect(amoLimitsPresent(legs, { l1: "40.5", l2: "abc" })).toBe(false);
+    expect(amoLimitsPresent(legs, null)).toBe(false);
+    expect(amoLimitsPresent(legs)).toBe(false);
+  });
+
+  it("covers every leg of a multi-leg ticket and only the legs in the ticket", () => {
+    const three = [...legs, { id: "l3" }];
+    expect(amoLimitsPresent(three, { l1: "1", l2: "2", l3: "3" })).toBe(true);
+    expect(amoLimitsPresent(three, { l1: "1", l2: "2" })).toBe(false);
+    // A price keyed to a leg that is not in the ticket cannot complete it.
+    expect(amoLimitsPresent([{ id: "l1" }], { l2: "5" })).toBe(false);
+  });
+
+  it("is vacuously true for an empty ticket, as `every` always was", () => {
+    // The queue action still refuses an empty ticket on `legs.length` first, and
+    // the panel's `structural.valid` already disables its button.
+    expect(amoLimitsPresent([], {})).toBe(true);
   });
 });
 

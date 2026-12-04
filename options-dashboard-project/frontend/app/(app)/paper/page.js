@@ -65,6 +65,8 @@ import {
   AMO_STATUS_LABELS,
   amoIdempotencyKey,
   amoLegIdentity,
+  amoLimitsPresent,
+  amoMarketVerifiedClosed,
   amoQueueNotice,
   amoStatusMessage,
   buildAmoRequest,
@@ -549,13 +551,15 @@ export default function PaperTradingPage() {
     }
   }, []);
 
+  // The queue is NOT fetched here: it is only rendered on the Scheduled AMO
+  // tab, so the fetch below (and every explicit refresh after a queue, cancel
+  // or replay) owns it. A user who never opens that tab sends no request.
   useEffect(() => {
     if (!loggedIn) return;
     loadPortfolio();
     loadJournal();
     loadBrokerProfile();
-    loadAmoOrders();
-  }, [loggedIn, loadPortfolio, loadJournal, loadBrokerProfile, loadAmoOrders]);
+  }, [loggedIn, loadPortfolio, loadJournal, loadBrokerProfile]);
 
   // Opening the Scheduled AMO tab re-reads the queue: a queued AMO can settle
   // (fill/reject/expire) on the backend while the user is on another tab, so
@@ -1009,8 +1013,9 @@ export default function PaperTradingPage() {
     // Read the frozen prices from the ref (their single source of truth), not
     // the render mirror, so the validated values are exactly the built ones.
     const limits = amoLimitPricesRef.current ?? {};
-    const missingLimit = legs.find((l) => !(Number(limits[l.id]) > 0));
-    if (missingLimit) {
+    // The same predicate the review panel uses to enable this button, so the
+    // panel can never offer a queue this check would refuse.
+    if (!amoLimitsPresent(legs, limits)) {
       setAmoQueueError("Every leg needs a LIMIT price greater than 0 before an AMO can be queued.");
       return;
     }
@@ -1071,18 +1076,13 @@ export default function PaperTradingPage() {
       setAmoNotice(
         `AMO queued in StrikeNova for ${row.session_date}. This is not an exchange order and is never sent to Upstox. It is simulated only at that session, only if the limit conditions hold, may stay unfilled, and expires at that session's close.`
       );
-      setLegs([]);
-      setStrategyName(null);
-      setStrategyId(newStrategyId());
-      setStrategyCreatedAt(new Date().toISOString());
-      setStrategySource("custom");
-      setReviewOpen(false);
-      setShift(0);
-      setWidth(0);
-      setHedge(0);
-      setShowAddLeg(false);
+      // The canonical reset, not a second copy of it: the duplicated block here
+      // used to leave the dynamic-template state behind, so a queued AMO could
+      // resolve a stale template on the next ticket. The AMO-specific cleanup
+      // (timing, limit identities/prices, idempotency key, tab, queue refresh)
+      // stays below, because none of it is builder state.
+      resetBuilderState();
       setOrderTiming("regular");
-      setReviewTiming(null);
       setAmoQueueError(null);
       setAmoCancelError(null);
       amoLimitIdentitiesRef.current = {};
@@ -1131,7 +1131,7 @@ export default function PaperTradingPage() {
     if (!validation.valid) return; // issues are already shown under the legs table
     // An AMO is only reviewable against a status VERIFIED as closed right now;
     // an unknown/stale status must not open a review that is already invalid.
-    if (orderTiming === "amo" && (marketStatusError || marketStatus?.status !== "closed")) {
+    if (orderTiming === "amo" && !amoMarketVerifiedClosed({ marketStatus, marketStatusError })) {
       setAmoQueueError(
         "The market state could not be verified as closed, so this AMO cannot be reviewed right now."
       );
@@ -1815,9 +1815,11 @@ export default function PaperTradingPage() {
   // Loading / unknown is treated conservatively as closed for button visuals;
   // the execution gate re-validates live and is the real source of truth.
   const marketNotOpen = marketStatus ? marketStatus.status !== "open" : true;
-  // AMO timing is offered only when the SERVER-resolved session says regular
-  // execution is unavailable. The browser clock is never the authority here.
-  const amoOffered = Boolean(marketStatus) && marketStatus.status !== "open";
+  // AMO timing is offered only on the SAME verified-closed status `openReview`
+  // demands: an `unknown`/missing/errored market read is not closed, so it must
+  // not offer an AMO the review gate would then refuse. The browser clock is
+  // never the authority here.
+  const amoOffered = amoMarketVerifiedClosed({ marketStatus, marketStatusError });
   // Issue #160: an AMO is explicitly for when the market is closed, so the
   // market-hours gate must NOT block it. It is blocked instead when the next
   // verified session cannot be resolved (calendar coverage fails closed).
@@ -3518,7 +3520,7 @@ function ReviewPanel({
   // An AMO is gated on calendar/session resolution, never on market hours.
   const sessionReady = Boolean(amoSession) && !amoSessionError;
   const gateOpen = isAmo ? sessionReady : marketOpen;
-  const limitsPresent = strategy.legs.every((l) => Number(amoLimitPrices[l.id]) > 0);
+  const limitsPresent = amoLimitsPresent(strategy.legs, amoLimitPrices);
   const canExecute = structural.valid && !orderInFlight && (!isAmo || limitsPresent);
   // One readable chain instead of a deeply nested ternary for the execute
   // button's explanation.

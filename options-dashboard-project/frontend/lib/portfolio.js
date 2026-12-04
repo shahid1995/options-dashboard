@@ -338,6 +338,25 @@ export function dispatchReviewedConfirm(resolution, { queueAmo, confirmExecute }
 export const AMO_REVIEW_INVALIDATED_MSG =
   "The market state changed while this review was open, so the reviewed AMO is no longer valid and the review was closed. Nothing was queued or traded — review the ticket again to choose an execution timing.";
 
+// The single verified-closed test shared by the AMO selector, the review gate
+// and the confirm resolution: only a SERVER status literally verified as
+// `closed` makes AMO timing available. An `unknown`, missing, stale or errored
+// read is NOT closed, so none of them can offer, review or confirm an AMO.
+export function amoMarketVerifiedClosed({ marketStatus, marketStatusError = false } = {}) {
+  return !marketStatusError && marketStatus?.status === "closed";
+}
+
+// The one AMO limit predicate: every leg must carry a LIMIT price above 0.
+// Both the queue action and the review panel's execute eligibility call this,
+// so the panel can never enable confirmation for limits the queue would refuse.
+// An empty list is vacuously complete here — the queue action rejects it on
+// `legs.length` before this check, and `structural.valid` already blocks the
+// panel's execute button, exactly as before this helper existed.
+export function amoLimitsPresent(legs, limitPrices) {
+  const prices = limitPrices ?? {};
+  return (legs ?? []).every((leg) => Number(prices[leg.id]) > 0);
+}
+
 // Resolve what a CONFIRMED review should actually do, from the timing frozen
 // when the review opened — never from the mutable current selection.
 //
@@ -350,11 +369,11 @@ export function resolveReviewedExecution({ reviewTiming, marketStatus, marketSta
   if (reviewTiming !== "amo") {
     return { action: "regular", reason: "reviewed-as-regular" };
   }
-  if (marketStatusError || !marketStatus) {
-    return { action: "invalidated", reason: "market-status-unverifiable" };
-  }
-  if (marketStatus.status !== "closed") {
-    return { action: "invalidated", reason: "market-not-closed" };
+  if (!amoMarketVerifiedClosed({ marketStatus, marketStatusError })) {
+    return {
+      action: "invalidated",
+      reason: marketStatusError || !marketStatus ? "market-status-unverifiable" : "market-not-closed",
+    };
   }
   return { action: "amo", reason: "market-closed" };
 }
