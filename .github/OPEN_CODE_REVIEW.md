@@ -10,7 +10,7 @@ OpenCodeReview is configured as an independent AI code reviewer for StrikeNova p
 
 **Path:** `.github/workflows/open-code-review.yml`
 
-**Action:** `alibaba/open-code-review@bccbc15f785269400735d5255540c231e6c02b6d` (pinned to v1.12.9)
+**Publisher source:** pinned commit `a758d9cbfb689937c7857ad64b2dd66adb58c0c2`, fetched from its immutable source archive. The `scripts/github-actions/post-review-comments.js` helper that is executed is verified against a pinned SHA-256 digest before use.
 
 **OCR CLI Version:** `1.12.9` (pinned for reproducibility)
 
@@ -49,7 +49,7 @@ permissions:
 - LLM credentials are stored as GitHub Actions secrets/variables
 - Secrets are only exposed to the OpenCodeReview step
 - No credentials are committed to the repository
-- `GITHUB_TOKEN` is automatically provided by GitHub Actions
+- `GITHUB_TOKEN` is automatically provided by GitHub Actions, and it is never persisted into `.git/config` because the workflow does not use `actions/checkout`
 
 ### Fork/PR Security
 
@@ -58,6 +58,8 @@ The workflow uses `pull_request_target` which:
 - Has access to secrets (required for LLM API calls)
 - Reviews PR code as untrusted input
 - Does not execute PR code
+- Uses no `actions/checkout` in the privileged job: the trusted base tree is materialized from the resolved base ref and PR code is fetched only as read-only git objects, so no repository credential is present in the workspace while third-party code runs
+- Installs the pinned CLI with `--ignore-scripts`, so package lifecycle scripts never execute in the privileged job
 
 ### Issue Comment Trigger Restriction
 
@@ -214,7 +216,7 @@ concurrency:
 To update OpenCodeReview:
 
 1. Check the [releases page](https://github.com/alibaba/open-code-review/releases)
-2. Update the Action commit SHA in the workflow
+2. Update the pinned publisher commit SHA and the `post-review-comments.js` SHA-256 digest in the workflow
 3. Update `ocr_version` to match the new CLI version
 4. Test on a PR before merging
 

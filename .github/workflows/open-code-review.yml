@@ -146,22 +146,61 @@ jobs:
               `PR #${prNumber}: ${commits.length} commit(s) listed, ${completed.size} already complete, ${pending.length} pending.`
             );
 
-      - name: Checkout trusted PR base branch
+      # SonarCloud S7631: this job runs in a privileged pull_request_target
+      # context, so the trusted base tree is materialized by git directly instead
+      # of actions/checkout. actions/checkout persists the job's GITHUB_TOKEN in
+      # .git/config, which would leave a pull-requests:write credential inside the
+      # workspace while PR-controlled git objects are fetched and while third-party
+      # code (the OCR CLI and the pinned publisher helper) executes. This repository
+      # is public, so the base fetch is anonymous and no repository credential
+      # exists in the workspace at all. Behaviour is unchanged: the same trusted
+      # base commit is checked out before any PR object is fetched. If this
+      # repository is ever made private, add an authenticated fetch scoped to
+      # contents:read rather than reintroducing a credential in the shared
+      # workspace.
+      - name: Materialize trusted PR base tree without repository credentials
         if: steps.resolve.outputs.pending_count != '0'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.resolve.outputs.base_ref }}
-          fetch-depth: 0
+        env:
+          BASE_REF: ${{ steps.resolve.outputs.base_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${BASE_REF}" in
+            ''|*[!A-Za-z0-9._/-]*)
+              echo "::error::Resolved PR base ref is empty or malformed."
+              exit 1
+              ;;
+          esac
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          git -c advice.detachedHead=false checkout --force --detach "refs/remotes/origin/${BASE_REF}"
+          git --no-pager log -1 --format='Checked out trusted base %H (%s)'
 
+      # SonarCloud S7631: no actions/checkout of a foreign repository inside the
+      # privileged job. The pinned OpenCodeReview commit is fetched from its
+      # immutable source archive instead, and the helper that is later executed is
+      # verified against a pinned SHA-256 digest, so the executed publisher code is
+      # content-addressed rather than only path-pinned.
       - name: Fetch pinned OpenCodeReview publisher source
         if: steps.resolve.outputs.pending_count != '0'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: alibaba/open-code-review
-          ref: a758d9cbfb689937c7857ad64b2dd66adb58c0c2
-          path: .ci-tools/open-code-review-action-source
-          fetch-depth: 1
-          persist-credentials: false
+        env:
+          OCR_SOURCE_SHA: a758d9cbfb689937c7857ad64b2dd66adb58c0c2
+          OCR_PUBLISHER_SCRIPT_SHA256: 1d5decf90627353f1e7a2cad291d4ee4ec0a661d9724b93b2d7d5246f33462e2
+          OCR_SOURCE_DIR: ${{ github.workspace }}/.ci-tools/open-code-review-action-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/open-code-review-${OCR_SOURCE_SHA}.tar.gz"
+          rm -rf "${OCR_SOURCE_DIR}"
+          mkdir -p "${OCR_SOURCE_DIR}"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -o "${archive}" \
+            "https://codeload.github.com/alibaba/open-code-review/tar.gz/${OCR_SOURCE_SHA}"
+          tar -xzf "${archive}" -C "${OCR_SOURCE_DIR}" --strip-components=1
+          printf '%s  %s\n' "${OCR_PUBLISHER_SCRIPT_SHA256}" \
+            "${OCR_SOURCE_DIR}/scripts/github-actions/post-review-comments.js" \
+            | sha256sum -c -
 
       - name: Fetch PR Git objects without checking out PR code
         if: steps.resolve.outputs.pending_count != '0'
@@ -190,7 +229,10 @@ jobs:
           OCR_VERSION: '1.12.11'
         run: |
           set -euo pipefail
-          npm install -g "@alibaba-group/open-code-review@${OCR_VERSION}"
+          # SonarCloud S6505: the published CLI has no required install lifecycle
+          # scripts, so skipping them keeps an unexpected or compromised install
+          # hook from executing in the privileged job.
+          npm install -g --ignore-scripts "@alibaba-group/open-code-review@${OCR_VERSION}"
           OCR_VERSION_OUTPUT="$(ocr version 2>/dev/null)"
           printf '%s\n' "${OCR_VERSION_OUTPUT}"
           case "${OCR_VERSION_OUTPUT}" in
