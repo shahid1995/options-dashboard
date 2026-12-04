@@ -22,8 +22,11 @@ name: Issue #145 - ADR-017/018 application integration (PostgreSQL 16.16)
 # never runs for this PR. ``main`` is listed as well because it is the intended
 # release branch: once this work is merged there, a pull request against it must
 # keep running the same proof instead of silently losing the gate. Pushes to the
-# implementation branches and to ``main`` run the same job, so the proof also
-# survives the merge itself.
+# implementation branches, the feature base and ``main`` run the same job, so the
+# proof also survives the merge itself: a push to
+# ``feat/strikenova-day35-portfolio-intelligence`` -- the base branch this work
+# merges into -- keeps the gate running there instead of waiting for the next
+# pull request (Issue #173).
 #
 # ``issue-145-fix`` and ``test/issue145-application-pg16`` are transient: they
 # only exist while Issue #145 is in review. Delete both entries (push branch
@@ -34,6 +37,7 @@ on:
     branches:
       - issue-145-fix
       - test/issue145-application-pg16
+      - feat/strikenova-day35-portfolio-intelligence
       - main
   pull_request:
     branches:
