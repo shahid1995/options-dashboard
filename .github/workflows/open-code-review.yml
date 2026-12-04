@@ -68,9 +68,11 @@ jobs:
               throw new Error('The triggering event does not identify a valid pull request.');
             }
 
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
             const { data: pr } = await github.rest.pulls.get({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
+              owner,
+              repo,
               pull_number: prNumber,
             });
             if (pr.state !== 'open') {
@@ -78,8 +80,8 @@ jobs:
             }
 
             const commits = await github.paginate(github.rest.pulls.listCommits, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
+              owner,
+              repo,
               pull_number: prNumber,
               per_page: 100,
             });
@@ -89,6 +91,12 @@ jobs:
             if (commits.length >= 250) {
               throw new Error(
                 `PR #${prNumber} has ${commits.length} listed commits; the endpoint limit prevents proving the list is complete. No commits were marked reviewed.`
+              );
+            }
+
+            if (Number.isSafeInteger(pr.commits) && commits.length < pr.commits) {
+              throw new Error(
+                `PR commit enumeration is incomplete: GitHub reports ${pr.commits} commit(s) but the paginated list returned ${commits.length}. No commits were marked reviewed.`
               );
             }
 
@@ -106,30 +114,59 @@ jobs:
             }
 
             const comments = await github.paginate(github.rest.issues.listComments, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
+              owner,
+              repo,
               issue_number: prNumber,
               per_page: 100,
             });
+            if (Number.isSafeInteger(pr.comments) && comments.length < pr.comments) {
+              throw new Error(
+                `PR comment scan is incomplete: GitHub reports ${pr.comments} comment(s) but the paginated list returned ${comments.length}. No commits were marked reviewed.`
+              );
+            }
+
+            // Completion marker contract (v3):
+            //   <!-- opencode-review-commit:v3:<sha>:<complete|skipped|pending>:<run-id>:<run-attempt> -->
+            // A terminal marker counts only when ALL of these hold:
+            //   * the author is the Actions bot (never a human or another app),
+            //   * the comment URL is this repository's PR, anchored at this PR,
+            //   * the body carries exactly ONE v3 marker, for a listed SHA,
+            //   * the body links to that exact commit in this repository,
+            //   * a `skipped` summary states the documented policy reason.
+            const prCommentUrl = `https://github.com/${owner}/${repo}/pull/${prNumber}#issuecomment-`;
+            const commitUrl = `https://github.com/${owner}/${repo}/commit/`;
+            const v3Marker =
+              /<!-- opencode-review-commit:v3:([0-9a-f]{40}):(complete|skipped|pending):([1-9][0-9]*):([1-9][0-9]*) -->/g;
+
             const completed = new Set();
+            const skipped = new Set();
             for (const comment of comments) {
-              if (comment.user?.login !== 'github-actions[bot]' || typeof comment.body !== 'string') {
-                continue;
-              }
-              for (const commit of commits) {
-                const markerPrefix = `<!-- opencode-review-commit:v1:${commit.sha}:`;
-                if (
-                  comment.body.includes(`${markerPrefix}complete -->`) ||
-                  comment.body.includes(`${markerPrefix}skipped -->`)
-                ) {
-                  completed.add(commit.sha);
-                }
+              if (!comment || typeof comment.body !== 'string') continue;
+              if (comment.user?.type !== 'Bot' || comment.user?.login !== 'github-actions[bot]') continue;
+              if (typeof comment.id !== 'number') continue;
+              if (comment.html_url !== `${prCommentUrl}${comment.id}`) continue;
+              const markers = [...comment.body.matchAll(v3Marker)];
+              if (markers.length !== 1) continue;
+              const markerSha = markers[0][1];
+              const state = markers[0][2];
+              if (!comment.body.includes(`${commitUrl}${markerSha}`)) continue;
+              if (state === 'complete') completed.add(markerSha);
+              if (state === 'skipped' && comment.body.includes('No supported files changed')) {
+                // `skipped` is policy-terminal only for the documented reason: the
+                // reviewed commit's own diff contained no files the reviewer
+                // supports, and a commit SHA's diff cannot change. A skipped
+                // summary that does not state that reason is not terminal.
+                skipped.add(markerSha);
               }
             }
 
+            const listed = new Set(commits.map((commit) => commit.sha));
+            for (const sha of completed) if (!listed.has(sha)) completed.delete(sha);
+            for (const sha of skipped) if (!listed.has(sha)) skipped.delete(sha);
+
             const pending = commits
               .map((commit) => commit.sha)
-              .filter((sha) => !completed.has(sha));
+              .filter((sha) => !completed.has(sha) && !skipped.has(sha));
 
             for (const sha of pending) {
               if (!/^[0-9a-f]{40}$/.test(sha)) {
@@ -142,8 +179,10 @@ jobs:
             core.setOutput('head_sha', pr.head.sha);
             core.setOutput('pending_commits', JSON.stringify(pending));
             core.setOutput('pending_count', String(pending.length));
+            core.setOutput('completed_count', String(completed.size));
+            core.setOutput('skipped_count', String(skipped.size));
             core.notice(
-              `PR #${prNumber}: ${commits.length} commit(s) listed, ${completed.size} already complete, ${pending.length} pending.`
+              `PR #${prNumber}: ${commits.length} commit(s) listed, ${completed.size} complete, ${skipped.size} skipped, ${pending.length} pending.`
             );
 
       # SonarCloud S7631: this job runs in a privileged pull_request_target
@@ -204,6 +243,151 @@ jobs:
           printf '%s  %s\n' "${OCR_PUBLISHER_SCRIPT_SHA256}" \
             "${OCR_SOURCE_DIR}/scripts/github-actions/post-review-comments.js" \
             | sha256sum -c -
+
+      # Supply chain: the upstream publisher verified above is NOT executed as-is.
+      # This repository applies a small, reviewed patch (inline below) and then
+      # verifies the patched bytes against OCR_PUBLISHER_PATCHED_SHA256 before any
+      # execution. The patched digest is a repository-owned artefact; it must never
+      # be described as, or substituted for, the upstream digest above.
+      #
+      # The patch adds exactly three things, each required by the per-commit model:
+      #   1. a deterministic per-commit run tag (replacing a synthetic run attempt
+      #      while the real run id/attempt stay untouched);
+      #   2. a completion marker written inside the summary comment's own create or
+      #      update request, so a marker can never exist without its summary, and a
+      #      `complete` marker is never written when a comment write failed;
+      #   3. fail-closed pagination in readAllPages (a truncated scan throws instead
+      #      of silently reporting "not found").
+      - name: Apply repository-owned publisher patch and verify patched digest
+        if: steps.resolve.outputs.pending_count != '0'
+        shell: bash
+        env:
+          OCR_PUBLISHER_PATCHED_SHA256: b74f687fea60b13f6e831f1731f4e65da38a42c45858f9cf6e7204700a7f2ab2
+          OCR_PUBLISHER_PATH: ${{ github.workspace }}/.ci-tools/open-code-review-action-source/scripts/github-actions/post-review-comments.js
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const file = process.env.OCR_PUBLISHER_PATH;
+          let source = fs.readFileSync(file, 'utf8');
+
+          // Every patch is anchored on exact upstream text and must match exactly
+          // once: a silent no-op or an ambiguous anchor fails the job instead of
+          // executing an unexpectedly unpatched publisher.
+          const apply = (name, from, to) => {
+            const first = source.indexOf(from);
+            if (first < 0) throw new Error(`publisher patch anchor not found: ${name}`);
+            if (source.indexOf(from, first + from.length) >= 0) {
+              throw new Error(`publisher patch anchor is not unique: ${name}`);
+            }
+            source = source.slice(0, first) + to + source.slice(first + from.length);
+          };
+          const join = (...lines) => lines.join('\n');
+
+          // 1. Repository-owned inputs. Defaults are empty, so the file stays
+          //    behaviourally identical when called exactly as upstream intends.
+          apply(
+            'options',
+            join('  resolveOutdated = "",', '}) {'),
+            join(
+              '  resolveOutdated = "",',
+              '  // Repository-owned patch inputs (per-commit publication).',
+              '  runTagOverride = "",',
+              '  summaryMarkerFinal = "",',
+              '  summaryMarkerPending = "",',
+              '  commitAttribution = "",',
+              '}) {'
+            )
+          );
+
+          // 2. Deterministic per-commit tag. The real run id/attempt are untouched;
+          //    only the idempotency tag becomes SHA-scoped, so a retry in a later
+          //    run reuses this commit's summary comment instead of creating one.
+          apply(
+            'tags',
+            '  const { RUN_TAG, REVIEW_TAG, SUMMARY_TAG } = buildRunTags(context.runId, context.runAttempt);',
+            join(
+              '  let { RUN_TAG, REVIEW_TAG, SUMMARY_TAG } = buildRunTags(context.runId, context.runAttempt);',
+              '  if (typeof runTagOverride === "string" && runTagOverride !== "") {',
+              '    RUN_TAG = runTagOverride;',
+              '    REVIEW_TAG = "<!-- ocr-review-run:" + RUN_TAG + " -->";',
+              '    SUMMARY_TAG = "<!-- ocr-summary-run:" + RUN_TAG + " -->";',
+              '  }'
+            )
+          );
+
+          // 3. The marker travels inside the summary body. `final` is honoured only
+          //    when no comment write failed, so a terminal marker can never attest
+          //    to a partial publication.
+          apply(
+            'wrapSummary',
+            '  const wrapSummary = (content) => `${SUMMARY_MARKER}\\n${SUMMARY_TAG}\\n${content}`;',
+            join(
+              '  const summaryMarker = (final) => (final && stats.failed === 0 ? summaryMarkerFinal : summaryMarkerPending);',
+              '  const wrapSummary = (content, final = false) => {',
+              '    const marker = summaryMarker(final);',
+              '    const head = marker ? marker + "\\n" : "";',
+              '    const attribution = commitAttribution ? commitAttribution + "\\n" : "";',
+              '    return `${SUMMARY_MARKER}\\n${SUMMARY_TAG}\\n${head}${attribution}${content}`;',
+              '  };'
+            )
+          );
+
+          // 4. The parse-error body carries the pending marker (never a terminal one):
+          //    a review that could not even be parsed stays eligible for retry.
+          apply(
+            'parse-error-body',
+            '        `${SUMMARY_MARKER}\\n⚠️ **OpenCodeReview** encountered an error:\\n${fencedBlock(stderr)}`,',
+            join(
+              '        `${SUMMARY_MARKER}\\n${summaryMarkerPending ? summaryMarkerPending + "\\n" : ""}⚠️ **OpenCodeReview** encountered an error:\\n${fencedBlock(stderr)}`,'
+            )
+          );
+
+          // 5. The zero-finding body carries the configured marker in the same body.
+          apply(
+            'zero-comment-body',
+            '    const body = appendCheckpoint(`${SUMMARY_MARKER}\\n✅ **OpenCodeReview**: ${message}${rangeNote}`, result.manifest);',
+            join(
+              '    const terminal = summaryMarkerFinal || summaryMarkerPending;',
+              '    const body = appendCheckpoint(',
+              '      `${SUMMARY_MARKER}\\n${terminal ? terminal + "\\n" : ""}${commitAttribution ? commitAttribution + "\\n" : ""}✅ **OpenCodeReview**: ${message}${rangeNote}`,',
+              '      result.manifest',
+              '    );'
+            )
+          );
+
+          // 6. The finalized summary requests the terminal marker explicitly.
+          apply(
+            'finalize-body',
+            '    body: wrapSummary(appendCheckpoint(summaryBody, result.manifest)),',
+            '    body: wrapSummary(appendCheckpoint(summaryBody, result.manifest), true),'
+          );
+
+          // 7. Fail-closed pagination: an incomplete scan must never be read as
+          //    "this SHA has no marker".
+          apply(
+            'pagination',
+            join(
+              '  if (page > maxPages) {',
+              '    log(`[${tag}] reached max page limit (${maxPages}); results may be incomplete.`);',
+              '  }',
+              '  return all;'
+            ),
+            join(
+              '  if (page > maxPages) {',
+              '    throw new Error(',
+              '      `[${tag}] pagination limit reached (${maxPages} page(s) of ${PER_PAGE}); refusing to interpret a truncated scan as complete.`',
+              '    );',
+              '  }',
+              '  return all;'
+            )
+          );
+
+          fs.writeFileSync(file, source);
+          process.stdout.write('Applied repository-owned publisher patch.\n');
+          NODE
+          printf '%s  %s\n' "${OCR_PUBLISHER_PATCHED_SHA256}" "${OCR_PUBLISHER_PATH}" | sha256sum -c -
+          node --check "${OCR_PUBLISHER_PATH}"
 
       - name: Fetch PR Git objects without checking out PR code
         if: steps.resolve.outputs.pending_count != '0'
@@ -428,14 +612,36 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
 
-            for (let index = 0; index < outcomes.published.length; index += 1) {
-              const item = outcomes.published[index];
+            // The real GitHub run identity is preserved verbatim; nothing here
+            // fabricates a run attempt. Per-commit identity is the deterministic
+            // SHA-scoped run tag below, so a later run that retries a commit
+            // updates the same summary comment instead of creating a new one.
+            const runId = Number(context.runId);
+            const runAttempt = Number(context.runAttempt);
+            if (!Number.isSafeInteger(runId) || runId < 1) {
+              throw new Error('GitHub run id is not available; refusing to publish unidentifiable reviews.');
+            }
+            if (!Number.isSafeInteger(runAttempt) || runAttempt < 1) {
+              throw new Error('GitHub run attempt is not available; refusing to publish unidentifiable reviews.');
+            }
+            const prCommentUrl = `https://github.com/${owner}/${repo}/pull/${prNumber}#issuecomment-`;
+            const commitUrl = `https://github.com/${owner}/${repo}/commit/`;
+            const markerFor = (sha, state) =>
+              `<!-- opencode-review-commit:v3:${sha}:${state}:${runId}:${runAttempt} -->`;
+            const v3Marker =
+              /<!-- opencode-review-commit:v3:([0-9a-f]{40}):(complete|skipped|pending):([1-9][0-9]*):([1-9][0-9]*) -->/g;
+
+            for (const item of outcomes.published) {
               try {
-                // Each commit needs a distinct idempotency tag and its own summary.
-                // The bounded PR commit list (under 250) fits this runAttempt namespace.
-                const commitContext = Object.create(Object.getPrototypeOf(context));
-                Object.assign(commitContext, context);
-                commitContext.runAttempt = Number(context.runAttempt || 1) * 1000 + index + 1;
+                if (!/^[0-9a-f]{40}$/.test(String(item.sha))) {
+                  throw new Error('Reviewed commit SHA is malformed.');
+                }
+                const terminalState = item.complete ? 'complete' : item.skipped ? 'skipped' : '';
+                // Only a commit whose review step reported a terminal result gets a
+                // terminal marker; a partial review keeps a `pending` marker so it
+                // stays eligible for a later retry.
+                const summaryMarkerFinal = terminalState ? markerFor(item.sha, terminalState) : '';
+                const summaryMarkerPending = markerFor(item.sha, 'pending');
 
                 const helperOutputs = {};
                 const helperCore = {
@@ -449,7 +655,7 @@ jobs:
 
                 await runPostReviewComments({
                   github,
-                  context: commitContext,
+                  context,
                   core: helperCore,
                   fs,
                   prNumber,
@@ -463,29 +669,80 @@ jobs:
                   routeCategories: '',
                   checkpointEnabled: false,
                   resolveOutdated: 'false',
+                  // Repository-owned patch inputs (see the patch step): a
+                  // deterministic per-SHA tag plus the markers written inside the
+                  // summary comment's own create/update request.
+                  runTagOverride: `pr${prNumber}-commit-${item.sha}`,
+                  summaryMarkerFinal,
+                  summaryMarkerPending,
+                  // Attribution: every summary names and links its own commit, so a
+                  // historical commit review can never be read as the current head.
+                  commitAttribution: `Reviewed commit: [\`${item.sha}\`](${commitUrl}${item.sha}) — run ${runId}, attempt ${runAttempt}`,
                 });
 
-                if (!helperOutputs.summary_comment_url) {
-                  throw new Error('OpenCodeReview summary was not confirmed as published.');
+                // The publisher's own failure counter must be zero: a summary
+                // written while required comment writes failed must never be
+                // attested as complete.
+                if (helperOutputs.comments_failed !== '0') {
+                  throw new Error(
+                    `OpenCodeReview reported ${helperOutputs.comments_failed ?? 'unknown'} failed comment write(s); refusing to claim completion.`
+                  );
                 }
 
-                if (item.complete) {
-                  const marker = `<!-- opencode-review-commit:v1:${item.sha}:complete -->`;
-                  await github.rest.issues.createComment({
-                    owner,
-                    repo,
-                    issue_number: prNumber,
-                    body: `${marker}\n✅ OpenCodeReview completed the single-commit review for \`${item.sha}\`.`,
-                  });
-                  completionMarkers += 1;
-                } else if (item.skipped) {
-                  const marker = `<!-- opencode-review-commit:v1:${item.sha}:skipped -->`;
-                  await github.rest.issues.createComment({
-                    owner,
-                    repo,
-                    issue_number: prNumber,
-                    body: `${marker}\nℹ️ OpenCodeReview ran for \`${item.sha}\` but skipped it because no supported files changed. No AI review was generated for this commit.`,
-                  });
+                const summaryUrl = helperOutputs.summary_comment_url || '';
+                if (!summaryUrl.startsWith(prCommentUrl)) {
+                  throw new Error(
+                    `OpenCodeReview summary URL was not confirmed on this PR (${summaryUrl || 'missing'}).`
+                  );
+                }
+                const commentId = Number(summaryUrl.slice(prCommentUrl.length));
+                if (!Number.isSafeInteger(commentId) || commentId < 1) {
+                  throw new Error('OpenCodeReview summary URL does not carry a comment id.');
+                }
+
+                // Re-read the comment that was just written and validate the
+                // marker that travelled inside it: same author, same anchor,
+                // exactly one marker, matching SHA and matching state.
+                const { data: published } = await github.rest.issues.getComment({
+                  owner,
+                  repo,
+                  comment_id: commentId,
+                });
+                if (published.html_url !== summaryUrl) {
+                  throw new Error('Published summary URL does not match the re-read comment.');
+                }
+                if (published.user?.type !== 'Bot' || published.user?.login !== 'github-actions[bot]') {
+                  throw new Error('Published summary was not authored by the Actions bot.');
+                }
+                const publishedBody = String(published.body || '');
+                const markers = [...publishedBody.matchAll(v3Marker)];
+                if (markers.length !== 1) {
+                  throw new Error(
+                    `Published summary carries ${markers.length} completion marker(s); expected exactly one.`
+                  );
+                }
+                if (markers[0][1] !== item.sha) {
+                  throw new Error('Published summary marker references a different commit.');
+                }
+                if (!publishedBody.includes(`${commitUrl}${item.sha}`)) {
+                  throw new Error('Published summary does not link to the reviewed commit.');
+                }
+                const expectedState = terminalState || 'pending';
+                if (markers[0][2] !== expectedState) {
+                  throw new Error(
+                    `Published summary marker state ${markers[0][2]} does not match the expected ${expectedState}.`
+                  );
+                }
+                if (Number(markers[0][3]) !== runId || Number(markers[0][4]) !== runAttempt) {
+                  throw new Error('Published summary marker does not carry this run identity.');
+                }
+
+                if (terminalState) {
+                  if (terminalState === 'skipped' && !publishedBody.includes('No supported files changed')) {
+                    throw new Error(
+                      'Skipped summary does not state the policy reason and would not count as terminal.'
+                    );
+                  }
                   completionMarkers += 1;
                 } else {
                   publicationFailures += 1;
