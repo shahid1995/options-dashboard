@@ -1054,7 +1054,11 @@ export default function PaperTradingPage() {
       // genuinely QUEUED record may be announced as queued.
       const replayNotice = amoQueueNotice(row);
       if (replayNotice) {
-        setAmoQueueError(replayNotice);
+        // Nothing failed: the key replayed an existing AMO, so the explanation
+        // is an informational notice. Use the same channel as a successful
+        // queue — the AMO tab this switches to renders `amoNotice`, not
+        // `amoQueueError`, so an error there would be dropped on the way over.
+        setAmoNotice(replayNotice);
         setReviewOpen(false);
         setReviewTiming(null);
         // A new logical order needs a new id: drop the key so this ticket can be
