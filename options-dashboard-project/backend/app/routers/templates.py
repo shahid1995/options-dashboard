@@ -13,10 +13,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session, joinedload
 
+from app.brokers.domain.errors import BrokerError
 from app.db import get_db
 from app.models import StrategyTemplate, StrategyTemplateLeg
 from app.routers.deps import AuthenticatedUser, CurrentUser
-from app.routers.paper import require_session
+from app.routers.paper import (
+    _market_data_error,
+    require_market_data_credential,
+    require_session,
+)
 from app.schemas import (
     ExecutionOut,
     ResolutionLegOut,
@@ -31,6 +36,19 @@ from app.schemas import (
 )
 
 router = APIRouter()
+
+
+def _market_data_rejection(
+    exc: BrokerError, symbol: str, source: str | None
+) -> str:
+    """Actionable, credential-free diagnostic for a rejected market-data token.
+
+    Reuses the paper router's canonical mapping so template operations report
+    a rejected Analytics Token exactly like ordinary paper orders do, and the
+    message never carries token material.
+    """
+    error = _market_data_error(exc, f"Could not load market data for {symbol}", source)
+    return f"{error.code}: {error.message}"
 
 
 def _get_user_template(
@@ -348,12 +366,20 @@ async def resolve_template(
     live broker option chain and returns fully resolved legs with current
     market prices. Template metadata is preserved in the response.
 
+    Market data uses the canonical read-only credential: the saved Upstox
+    Analytics Token first, OAuth as the fallback. The platform session only
+    proves who the user is and is never handed to Upstox.
+
     CRITICAL: This NEVER creates execution records. It is read-only.
     """
-    from app.services.template_resolution import resolve_legs
+    from app.services.template_resolution import (
+        MarketDataUnauthorizedError,
+        resolve_legs,
+    )
 
-    user_id, access_token = require_session(user)
+    user_id, _oauth_token = require_session(user)
     template = _get_user_template(db, user_id, template_id)
+    credential = require_market_data_credential(db, user)
 
     # Convert template legs to dicts
     legs = []
@@ -374,13 +400,27 @@ async def resolve_template(
             "expiry_dte_max": getattr(leg, "expiry_dte_max", None),
         })
 
-    result = await resolve_legs(
-        access_token=access_token,
-        symbol=template.symbol,
-        legs=legs,
-        template_id=template.id,
-        template_name=template.name,
-    )
+    try:
+        result = await resolve_legs(
+            access_token=credential.token,
+            symbol=template.symbol,
+            legs=legs,
+            template_id=template.id,
+            template_name=template.name,
+            credential_source=credential.source,
+        )
+    except MarketDataUnauthorizedError as exc:
+        # An explicitly configured Analytics Token was rejected: report the
+        # real cause instead of "no prices", never silently swap credentials.
+        return ResolutionOut(
+            status="FAILED",
+            symbol=template.symbol,
+            legs=[],
+            errors=[_market_data_rejection(exc, template.symbol, credential.source)],
+            warnings=[],
+            template_id=template.id,
+            template_name=template.name,
+        )
 
     # Convert to response schema
     leg_outs = []
@@ -611,24 +651,42 @@ async def execute_template_preview(
     Read-only: resolves all legs against the live chain and returns the
     fresh resolution. The frontend compares this against the displayed
     preview to detect changes before the user confirms execution.
+
+    Uses the same canonical read-only credential as execution (saved Analytics
+    Token first, OAuth fallback) so the preview matches what execution will
+    do. No execution record is created or mutated.
     """
     from app.services.template_resolution import (
+        MarketDataUnauthorizedError,
         compare_resolutions,
         resolution_changes_status,
         resolve_legs,
     )
 
-    user_id, access_token = require_session(user)
+    user_id, _oauth_token = require_session(user)
     template = _get_user_template(db, user_id, template_id)
+    credential = require_market_data_credential(db, user)
     legs = _template_to_legs(template)
 
-    fresh_result = await resolve_legs(
-        access_token=access_token,
-        symbol=template.symbol,
-        legs=legs,
-        template_id=template.id,
-        template_name=template.name,
-    )
+    try:
+        fresh_result = await resolve_legs(
+            access_token=credential.token,
+            symbol=template.symbol,
+            legs=legs,
+            template_id=template.id,
+            template_name=template.name,
+            credential_source=credential.source,
+        )
+    except MarketDataUnauthorizedError as exc:
+        return TemplateExecutePreviewOut(
+            status="FAILED",
+            symbol=template.symbol,
+            template_id=template.id,
+            legs=[],
+            changes=[],
+            errors=[_market_data_rejection(exc, template.symbol, credential.source)],
+            warnings=[],
+        )
 
     leg_outs = _resolution_to_leg_outs(fresh_result)
 
@@ -670,33 +728,64 @@ async def execute_template(
     resolution (prices available, not stale), and executes atomically via
     the existing paper execution engine.
 
+    Every read-only Upstox call (market-hours check, expiry/contracts list,
+    option chains, fill-price quotes) uses the canonical resolved
+    market-data credential — the saved Analytics Token first, OAuth as the
+    fallback. The Analytics Token is never handed to order placement: the
+    trade itself still runs through StrikeNova's simulated paper engine.
+
     CRITICAL: This NEVER resolves from client-supplied strike/expiry.
     Resolution is always fresh from the broker chain.
     """
-    from app.routers.paper import require_market_open
+    from app.routers.paper import (
+        _paper_error,
+        require_paper_market_open,
+        resolve_market_prices,
+    )
     from app.services.template_resolution import (
+        MarketDataUnauthorizedError,
         build_execution_legs_from_resolution,
         compare_resolutions,
         resolution_changes_status,
         resolve_legs,
         validate_execution_resolution,
     )
-    from app.services.paper_execution import execute_strategy
+    from app.services.paper_execution import PaperExecutionError, execute_strategy
 
-    user_id, access_token = require_session(user)
-    await require_market_open(access_token)
-
+    # Ownership first: a nonexistent or foreign-owned template is a 404 and
+    # must never reveal whether the caller has (or lacks) a market-data
+    # credential, nor trigger any broker traffic. Only after ownership is
+    # established do we resolve the read-only credential and apply the gate.
+    user_id, _session_token = require_session(user)
     template = _get_user_template(db, user_id, template_id)
+
+    credential = require_market_data_credential(db, user)
+    # Same credential-aware gate as every ordinary paper execution route: a
+    # saved Analytics Token that Upstox rejects becomes MARKET_DATA_UNAUTHORIZED
+    # (502) instead of a calendar-derived "market closed"; OAuth/legacy keep
+    # the historical fallback.
+    await require_paper_market_open(credential)
+
     legs = _template_to_legs(template)
 
     # Fresh resolution against live chain
-    fresh_result = await resolve_legs(
-        access_token=access_token,
-        symbol=template.symbol,
-        legs=legs,
-        template_id=template.id,
-        template_name=template.name,
-    )
+    try:
+        fresh_result = await resolve_legs(
+            access_token=credential.token,
+            symbol=template.symbol,
+            legs=legs,
+            template_id=template.id,
+            template_name=template.name,
+            credential_source=credential.source,
+        )
+    except MarketDataUnauthorizedError as exc:
+        raise _paper_error(
+            _market_data_error(
+                exc,
+                f"Could not load market data for {template.symbol}",
+                credential.source,
+            )
+        ) from exc
 
     # Detect changes from preview
     preview_legs = [
@@ -727,14 +816,18 @@ async def execute_template(
 
     price_legs = [_Leg(leg) for leg in exec_legs]
 
-    # Resolve authoritative fill prices from the resolved expiry chains.
+    # Resolve authoritative fill prices from the resolved expiry chains with
+    # the same credential, passing its provenance so a rejected Analytics
+    # Token yields the dedicated MARKET_DATA_UNAUTHORIZED diagnostic.
     # Wrapped in PaperExecutionError handling matching the V1 /paper/executions
     # pattern — produces structured 409/502 errors instead of raw 500.
-    from app.routers.paper import _paper_error, resolve_market_prices
-    from app.services.paper_execution import PaperExecutionError
-
     try:
-        prices = await resolve_market_prices(access_token, template.symbol, price_legs)
+        prices = await resolve_market_prices(
+            credential.token,
+            template.symbol,
+            price_legs,
+            source=credential.source,
+        )
 
         # Build the execution request
         from app.schemas import ExecutionLegIn, ExecutionRequestIn

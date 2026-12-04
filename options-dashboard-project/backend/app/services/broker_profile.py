@@ -42,6 +42,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 from app.brokers.domain.errors import BrokerError, BrokerErrorCode
+from app.services.platform_session import is_platform_session_token
 from app.services.upstox import UpstoxError
 
 BROKER = "UPSTOX"
@@ -260,7 +261,7 @@ def _unavailable_summary(code: str, message: str, cached: bool = False) -> dict:
 
 async def get_broker_profile_summary(
     user_id: str,
-    access_token: str,
+    access_token: str | None,
     profile_fetcher=None,
     cache: BrokerProfileCache | None = None,
     now=None,
@@ -285,12 +286,11 @@ async def get_broker_profile_summary(
             BROKER_AUTH_REQUIRED, "Broker login required — log in to Upstox first."
         )
 
-    # Platform session identifiers (email:..., google:...) are NOT broker tokens.
-    # If the session store returned a platform ID instead of a real broker token,
-    # report "not connected" rather than attempting a doomed broker API call.
-    if isinstance(access_token, str) and (
-        access_token.startswith("email:") or access_token.startswith("google:")
-    ):
+    # Platform session identifiers (email:..., google:..., account:...) are NOT
+    # broker tokens. Use the shared authoritative check so every currently
+    # issued platform prefix is covered; report "not connected" rather than
+    # attempting a doomed broker API call.
+    if is_platform_session_token(access_token):
         return _unavailable_summary(
             BROKER_AUTH_REQUIRED, "Broker login required — log in to Upstox first."
         )

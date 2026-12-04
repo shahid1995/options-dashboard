@@ -244,6 +244,44 @@ async def test_backend_gate_remains_authoritative_for_non_open_session():
     assert exc.value.status_code == 409
 
 
+# ---- A rejected Analytics Token is never disguised as "market closed" ----
+
+
+class _UnreadableBody(httpx.AsyncByteStream):
+    """A response body that fails while streaming (e.g. a reset connection)."""
+
+    async def __aiter__(self):
+        raise httpx.ReadError("connection reset while reading the response body")
+        yield b""  # pragma: no cover - unreachable; keeps this an async generator
+
+
+@respx.mock
+async def test_unreadable_401_body_still_surfaces_the_rejection_without_fallback():
+    """The status arrives before the body: a broken body must not hide a 401.
+
+    With the opt-in, the rejection is raised (never resolved from the local
+    calendar). Without it, the historical fallback is unchanged.
+    """
+    from app.brokers.domain.errors import BrokerError
+
+    respx.get(f"{upstox.BASE_URL}/market/status/NSE_FO").mock(
+        return_value=httpx.Response(401, stream=_UnreadableBody())
+    )
+
+    with pytest.raises(BrokerError) as exc_info:
+        await market_status.get_market_status(
+            "revoked-token", now=ist(2026, 8, 14, 10, 0), surface_auth_rejection=True
+        )
+
+    assert exc_info.value.status_code == 401
+    assert market_status._is_auth_rejection(exc_info.value)
+
+    # Same upstream rejection without the opt-in: calendar fallback as before.
+    st = await market_status.get_market_status("revoked-token", now=ist(2026, 8, 14, 10, 0))
+    assert st.source == "calendar"
+    assert st.status == "open"
+
+
 async def test_backend_gate_opens_only_for_open_session():
     from fastapi import HTTPException
     from unittest.mock import AsyncMock, patch
