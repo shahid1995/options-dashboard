@@ -26,7 +26,15 @@ new migrations require independent evidence of a schema-contract gap. Evidence:
 `docs/PHASE_10_1A_DATABASE_MIGRATIONS.md`, `backend/alembic/`,
 `backend/tests/test_day5_alembic_authority.py`.
 
-## ADR-003 · Database portability with CockroachDB production target · Accepted
+## ADR-003 · Database portability with CockroachDB production target · Superseded by ADR-019
+
+> **Superseded (ADR-019, accepted on `main` in PR #148, 2026-11-20).**
+> CockroachDB is **retired**; the accepted strategic production database is
+> **Neon PostgreSQL** (PostgreSQL 16). Neon provisioning and production cutover
+> are separate authorized work and are **not** complete. The historical
+> CockroachDB evidence cited below is retained as historical record and is not
+> active target configuration. ADR-017/018 (the row-lock migration lease) is
+> PostgreSQL-only; `app/db.py` refuses an unleased CockroachDB migration path.
 
 The backend stays portable: SQLite for local development, PostgreSQL-compatible
 CI (service container), CockroachDB validated as the production runtime
@@ -34,14 +42,23 @@ CI (service container), CockroachDB validated as the production runtime
 Evidence: `docs/architecture/COCKROACH_RUNTIME_VALIDATION.md`,
 `docs/architecture/COCKROACH_LIVE_COMPATIBILITY_VALIDATION.md`,
 `backend/tests/test_cockroachdb_compat.py`, CI `PostgreSQL compatibility`.
+(Historical.)
 
-## ADR-004 · Railway superseded; production topology is Vercel/Render/CockroachDB · Accepted
+## ADR-004 · Railway superseded; production topology is Vercel/Render/Neon PostgreSQL · Superseded database target (ADR-019)
+
+> **Database target superseded (ADR-019, accepted on `main` in PR #148).** The
+> topology is frontend on **Vercel**, backend on **Render**, strategic production
+> database **Neon PostgreSQL** — not CockroachDB Cloud. Neither the Neon
+> instance nor any live role/grant configuration exists as part of this work;
+> no Render or Neon change is authorized here. The CockroachDB wording below is
+> historical.
 
 Railway was an early staging experiment (see `docs/RAILWAY_INFRASTRUCTURE_AUDIT.md`,
 2026-08-31 — historical). Current topology: frontend on **Vercel**, backend on
 **Render**, production database on **CockroachDB Cloud**. Evidence:
 `docs/architecture/VERCEL_STAGING_DEPLOYMENT.md`,
 `docs/architecture/RENDER_STAGING_DEPLOYMENT.md`, `frontend/vercel.json`.
+(Historical database target.)
 
 ## ADR-005 · BYOB broker architecture · Accepted
 
@@ -301,6 +318,19 @@ Render, redeploy, verify, then downgrade the runtime credential's grants).
 
 ## ADR-017 · Migration serialization via transactional lease lock · Accepted
 
+> **Superseded in part (2026-11-21, Issue #145).** The founder approved the
+> ADR-017/018 lease protocol (`docs/ADR-017-018-POSTGRES-LEASE-DESIGN.md`,
+> commit `ae2226e`), which retires the renewal thread described below. The
+> implemented protocol is a PostgreSQL row-lock lease with a 256-bit owner
+> token (only its SHA-256 hash stored), a versioned `SECURITY DEFINER`
+> function set in `migration_internal`, an authoritative `lease_protocol`
+> control row, a transaction-scoped cross-version advisory guard, a deployment
+> barrier, and `python -m app.migrate` as the only supported migration path.
+> A bare `alembic upgrade head` against PostgreSQL now fails closed. The
+> operating contract, runbook and measured TTL are recorded in
+> `docs/ADR-017-018-IMPLEMENTATION-RUNBOOK.md`. The historical decision text
+> below is retained for provenance.
+
 Context: every application instance runs `init_db() -> alembic upgrade head`
 during startup (Render free plan has no release command, so migrations cannot
 be moved to a deploy step without changing the deployment model). Two
@@ -318,11 +348,19 @@ Decision:
   uses only transactional statements with bounded 40001 retries, so an EMPTY
   database is safe: no Alembic table or application table is required first.
 * The lease carries an expiry (`MIGRATION_LOCK_TTL_SECONDS`, default 120)
-  renewed by the holder (interval TTL/3). A crashed holder stops renewing;
+  renewed by the holder (interval `max(1.0, TTL/3)`, i.e. TTL/3 with a 1s
+  floor — strictly below the TTL so an alive holder never leaves an expiry
+  gap). Configuration enforces `MIGRATION_LOCK_TTL_SECONDS >= 2`: the
+  renewal interval is only strictly below the TTL when TTL >= 2, so TTL <= 1
+  could let a live, renewing holder's lease lapse between renewals and let
+  a waiter steal it. The no-expiry-gap guarantee holds only for valid
+  (TTL >= 2) configurations. A crashed holder stops renewing;
   waiters take over the expired lease and re-run the idempotent chain, so a
   wedged holder can never block recovery permanently.
-* Waiters poll up to `MIGRATION_LOCK_WAIT_SECONDS` (default 900) and then
-  FAIL CLOSED (LeaseLockUnavailable) rather than race concurrent DDL.
+* *(Retired 2026-11-21)* Waiters polled up to `MIGRATION_LOCK_WAIT_SECONDS`
+  (default 900) and then failed closed. The implemented lease replaces this
+  with a monotonic admission budget (`MIGRATION_LEASE_WAIT_SECONDS`, default
+  180 s) over retryable SQLSTATEs only (`45002`, `55P03`, `40001`, `40P01`).
 * Lock lifecycle emits structured credential-free logs: acquisition started,
   acquired (incl. takeover flag), already-current observation, released.
 
@@ -335,4 +373,190 @@ fail-closed; runtime identity remained DML-only and owns zero tables.
 
 Residual: the CLI path (`alembic upgrade head` run manually) bypasses the
 lease and remains operator-controlled; the startup race is eliminated for
-application instances, not for out-of-band operator execution.
+application instances, not for out-of-band operator execution. Standalone
+CLI runs resolve their database through
+`app.db.resolve_migration_database_url` (precedence: explicit
+`sqlalchemy.url`/CLI-configured URL, then `STRIKENOVA_MIGRATION_DATABASE_URL`,
+then `DATABASE_URL`), so a manual run uses the migration identity by default
+— the same identity as startup migrations — and only an explicit operator
+URL overrides it. Operators must ensure that identity is the intended one:
+running a manual migration under a DML-only runtime identity would create
+future tables that lack the runtime default privileges (ADR-018).
+
+## ADR-018 · Production future-table privilege defaults (migrator-creator scope) · Accepted
+
+Context: `GRANT ... ON ALL TABLES IN SCHEMA` binds only to tables existing at
+grant time. With ADR-016/ADR-017 in force, migration DDL runs as
+`strikenova_prod_migrator`, so a future Alembic revision that creates a table
+would produce an object the runtime credential (`strikenova_production_app`)
+could not read or write — breaking the DML-only runtime contract on the next
+schema change. Independent verification of PR #106 surfaced this (finding
+V-3) before it could occur in production.
+
+Decision:
+
+* In the production database `strikenova`, default privileges are bound to
+  the migration/creator role:
+  `ALTER DEFAULT PRIVILEGES FOR ROLE strikenova_prod_migrator IN SCHEMA
+  public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO
+  strikenova_production_app;` and the equivalent `GRANT USAGE ON SEQUENCES`.
+* The grant is exactly DML (+ sequence USAGE). The runtime identity never
+  receives CREATE, ALTER, DROP, TRUNCATE, ownership, admin, or
+  role-management privileges through defaults or otherwise.
+* Scope is precise: this applies only to objects created by
+  `strikenova_prod_migrator` in database `strikenova`, schema `public`. It
+  does not apply to objects created by arbitrary roles, other schemas, or
+  other databases.
+* Operational dependency: the contract is coupled to the creator role. If
+  future schema migrations are executed under a different creator/owner
+  role, the default-privilege configuration does NOT follow automatically;
+  re-applying `ALTER DEFAULT PRIVILEGES` for the new creator role is a
+  mandatory step of any migration-role change (Invariant 6e).
+* Verified 2026-09-26 (disposable CockroachDB, then production): future
+  migrator-created tables/sequences automatically carried runtime DML/USAGE;
+  CREATE/DROP/ALTER/TRUNCATE/GRANT all denied to the runtime role;
+  memberships remained zero; no cross-schema or cross-database leakage.
+  Live confirmation: the PR #106 production deploy created
+  `_migration_lock` under the migrator identity and runtime DML on it was
+  granted automatically via these defaults.
+
+Residual: the two `pg_default_acl` rows in production `strikenova` are now
+critical operational state. Operators must not revoke them while the
+migrator-creator model is in force, and any role-model change must update
+them in the same change.
+
+## ADR-017/018 amendment · Neon bootstrap membership compatibility · Accepted (2026-12-03)
+
+> Founder-approved compatibility adjustment to the ADR-017/018 membership
+> verification. It changes no privilege, grant, role or topology: it makes the
+> existing verifier accept an unavoidable Neon provisioning artifact while
+> every other membership remains a failure. The operating detail, operator
+> query and refusal matrix are in
+> `docs/ADR-017-018-IMPLEMENTATION-RUNBOOK.md` §8.2.
+
+Context: the identities involved are distinct and must not be conflated.
+`cloud_admin` is the project superuser and the membership grantor;
+`strikenova_prod_owner` is the Neon provisioning identity (a `LOGIN` role with
+`CREATEROLE`, `CREATEDB`, `REPLICATION` and `BYPASSRLS`, and the database
+owner); `strikenova_prod_ddl_owner` is the separate `NOLOGIN` Topology B object
+owner; `strikenova_prod_migrator` is the `LOGIN` migration identity; and
+`strikenova_production_app` is the `LOGIN` runtime. Neon's project provisioning
+records its own provisioning identity as an `ADMIN` member of every role it
+creates. On the production project (`strikenova-production`, database
+`strikenova`, PostgreSQL 16.16) three rows exist with grantor `cloud_admin`
+(the project's only superuser):
+`strikenova_prod_owner` → `strikenova_prod_ddl_owner`,
+→ `strikenova_prod_migrator` and → `strikenova_production_app`, each
+`ADMIN TRUE, SET FALSE, INHERIT FALSE`. Only `cloud_admin` may revoke them; a
+non-superuser revoke fails with `42501`. The ADR-017/018 verifier treated any
+incoming member of the migrator or the owner as an elevation path, so the
+Neon-created rows caused the guarded startup path to refuse with `45004`.
+In the guarded migration flow, the privilege verifier runs after Alembic DDL
+and the topology step, inside the lease-protected transaction and before
+commit; a refusal rolls back that transaction and the lease is then released.
+The startup backfill path verifies the membership graph again before its first
+write. Without the exception, the application could not complete this
+verified startup path on Neon. The rows cannot be removed from inside the
+project, so the verifier had to account for them or the topology could not be
+deployed to Neon at all.
+
+Decision: `verify_application_privileges` accepts exactly this shape of
+incoming membership, and only for the topology's own roles (the configured
+owner, the migration identity, the runtime identity):
+
+* grantee `strikenova_prod_owner` — the provisioning identity, no other role;
+* grantor `cloud_admin` — the project superuser, no other grantor;
+* `ADMIN TRUE`, `SET FALSE`, `INHERIT FALSE` — all three mandatory;
+* at most one such row per role.
+
+The provisioning identity's own outgoing memberships are bounded to exactly
+those rows, so an `ADMIN` membership of any other role is still refused. Every
+other incoming or outgoing membership, every role attribute, schema ACL, table
+ACL, column grant, sequence grant, ownership and default-ACL check is
+unchanged. A different grantor, grantee, target or option still fails closed
+with `45004`, naming the row's actual shape.
+
+Why `SET FALSE` and `INHERIT FALSE` are mandatory: together they deny the
+grantee any inherited privilege from the role (so it cannot touch application
+tables, sequences or `migration_internal` through it) and any `SET ROLE` path
+into it (so it cannot act as the owner or the migrator). `ADMIN TRUE` is
+accepted only because it is what Neon grants, only for the named provisioning
+identity, and only on the named roles. It is **not** inert: it authorizes that
+identity to grant membership in those roles to other identities, including
+logins under its control. The verifier reads the membership graph at
+verification time; it does not prevent the provisioning identity from changing
+it afterwards, and a row added later is caught only at the next verification
+(`45004`). What bounds the risk is credential custody: the application never
+authenticates as `strikenova_prod_owner`, that role is a `LOGIN` role with
+elevated attributes and database ownership, it is not configured in any
+`STRIKENOVA_*` URL, it must never be configured in Render application
+credentials or a migration URL, and its credential must be held and protected
+as an operator provisioning credential.
+
+Why this does not weaken the verifier globally: the exception is not "a
+provisioning administrator may be a member". It is one exact grantor, one exact
+grantee, the active topology's roles as targets, and one exact option triple,
+plus a bound on the grantee's own memberships. Anything else — another
+grantor, another grantee, a target outside the topology, `SET TRUE`,
+`INHERIT TRUE`, `ADMIN FALSE`, a duplicate or an absent required membership —
+remains a `45004` refusal, covered by named regression tests.
+
+Residual: the rows are production state the project cannot revoke. Operators
+must keep them exactly as recorded and verify the graph with the §8.2 query
+before a first deployment; a new row or a changed option is a refusal, not
+something to repair by widening this exception. If Neon ever stops creating
+the rows, the verifier still accepts an installation without them.
+
+## ADR-020 · Historical acquisition rights gate for unresolved entitlement · Accepted
+
+The Day 48 dataset catalog seeds every Upstox market-data dataset with
+`entitlement_status = REVIEW_REQUIRED` pending a documented licensing review.
+This record fixes what a durable `HISTORICAL_INGESTION` job is permitted to do
+while that state is unresolved. It is a rights decision, not a readiness one,
+and it does not assert that redistribution is permitted.
+
+* **Enforcement point.** `execute_historical_ingestion` calls
+  `assert_acquisition_allowed` before any acquisition and before the ingestion
+  manifest is created. A job refused here fails permanently and leaves no
+  manifest behind, so a refused acquisition is never half-recorded.
+* **Unresolved entitlement.** `REVIEW_REQUIRED` may be acquired only for the
+  `INTERNAL_RESEARCH` and `BACKTEST` purposes, and only through the existing
+  explicit `allow_review_required` mechanism on `assert_entitlement_ready`. It
+  is an exception, not an entitlement: the catalog value stays
+  `REVIEW_REQUIRED` and the run records which datasets it proceeded under.
+* **No widening.** `PRIVATE_USER` and `PUBLIC` never receive the exception and
+  are refused outright while entitlement is unresolved.
+* **License state is NOT covered by this exception, and is not adjudicated
+  here.** The catalog carries `license_status` as a field distinct from
+  `entitlement_status`, and the Upstox market-data datasets are seeded
+  `REVIEW_REQUIRED` on both. The approved exception was granted for the
+  entitlement state and is deliberately not read as resolving the license
+  state. This record also does not make license an acquisition gate, because
+  the approved policy enumerated exactly three gates (entitlement, usage,
+  redistribution) and a license gate would halt every historical acquisition
+  against the current catalog. `license_status` is therefore recorded in the
+  manifest's entitlement snapshot on every run and enforced nowhere.
+  **Open founder decision:** whether an unresolved `license_status` must
+  independently block acquisition is unresolved and is deliberately left to a
+  separate governance decision rather than settled by inference here. Until
+  that decision exists, no code treats license as either blocking or
+  cleared.
+* **Auditable, not silent.** Every exception applied is written to the
+  manifest's metadata alongside the catalog snapshot, so a run that relied on
+  one is distinguishable from a run whose entitlements were verified.
+* **Usage stays fail-closed.** `assert_usage_allowed` is enforced for every
+  acquisition regardless of the entitlement exception.
+* **Redistribution stays fail-closed.** Acquiring data for internal analysis
+  is not redistribution, so the redistribution gate blocks any acquisition
+  whose purpose can publish. Unresolved redistribution rights are recorded on
+  the manifest and remain refused at the point of redistribution.
+
+This record does not authorize deployment, a scheduler, or any production
+purge. It closes the Day 48 gap in which the entitlement assertions existed but
+had no production caller.
+
+Evidence: PR #115,
+`options-dashboard-project/backend/app/services/historical_data_governance.py`,
+`options-dashboard-project/backend/app/services/background_jobs.py`,
+`options-dashboard-project/backend/tests/test_historical_data_governance.py`,
+[`ARCHITECTURE.md`](ARCHITECTURE.md) §2.2, [`DATA.md`](DATA.md).

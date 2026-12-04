@@ -1,5 +1,15 @@
 name: PostgreSQL compatibility
 
+# Credentials here are disposable and scoped to a single CI run. The PostgreSQL
+# service is an ephemeral container on a GitHub-hosted runner with no persistent
+# volume; the password is derived from the run id and attempt and dies with the
+# runner. It cannot reach Neon, Render, staging or production.
+#
+# The runner's own container-init line echoes the service env before any step
+# runs, so the value is not treated as a persistent secret. Every value a step
+# could print is masked as soon as it is derived, and no static password is
+# committed.
+
 on:
   push:
     paths:
@@ -10,17 +20,40 @@ on:
       - "options-dashboard-project/backend/**"
       - ".github/workflows/postgres-compatibility.yml"
 
+permissions:
+  contents: read
+
+concurrency:
+  # One run per workflow + ref: on a ``pull_request`` event ``github.ref`` is
+  # ``refs/pull/<n>/merge``, which is stable for the life of the PR, so a newer
+  # push cancels the stale run instead of stacking another PostgreSQL service
+  # container.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# The disposable PostgreSQL superuser password is derived in place from the
+# ``github`` context, and there is deliberately no workflow-level ``env:``: that
+# scope injects the value into every step's environment, including
+# ``actions/checkout``. A ``jobs.<job_id>.env`` entry cannot be used instead,
+# because ``services.*.env`` receives the ``github`` context but not the ``env``
+# context. The service container's ``POSTGRES_PASSWORD`` and the step that
+# builds the admin URL use the same expressions, so they cannot drift apart.
+# The value guards only the ephemeral localhost container for one run attempt.
+
 jobs:
   postgres-compatibility:
     name: Backend PostgreSQL compatibility
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     services:
       postgres:
-        image: postgres:16
+        # Pinned digest of postgres:16.16 so the compatibility suites build
+        # their schemas on the acceptance version (server_version_num 160016).
+        image: postgres@sha256:3950ad7c3148ca2175ef1b6c36c9efbf78957ae8fbe8b3a5d7c35af50500382f
         env:
           POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
+          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-pgcompat
           POSTGRES_DB: strikenova_test
         ports:
           - 5432:5432
@@ -38,32 +71,175 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Configure disposable PostgreSQL credentials
+        # The first step that holds the value, and the only one besides the
+        # service container: the expressions are the same ones the container
+        # uses, so there is no second literal that could drift from them. An
+        # ``add-mask`` call only affects output produced after it, so this is
+        # the earliest accurate point — and no step prints the environment.
+        env:
+          PGCOMPAT_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-pgcompat
+        run: |
+          echo "::add-mask::$PGCOMPAT_PASSWORD"
+          # ISSUE145_PG_ADMIN_URL is the only connection variable the suites
+          # below consume: each provisions and drops its own uniquely named
+          # database/role through tests/issue145_pg_support.py. No
+          # TEST_DATABASE_URL is exported, so no test can silently connect to
+          # the shared service database instead of its own disposable one.
+          echo "ISSUE145_PG_ADMIN_URL=postgresql://postgres:${PGCOMPAT_PASSWORD}@127.0.0.1:5432/postgres" >> "$GITHUB_ENV"
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
 
       - name: Install backend dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -r requirements-dev.txt
+        run: |
+          # Binary-only installs (no sdist build scripts run) and an exact pip
+          # pin. requirements-py313.lock is the full hash-locked closure for
+          # CPython 3.13/Linux x86_64 — this job keeps 3.13 coverage, so it
+          # installs the 3.13 sibling of requirements.lock rather than the
+          # unpinned requirements files.
+          python -m pip install --upgrade --only-binary :all: "pip==26.3"
+          python -m pip install --only-binary :all: --require-hashes \
+            -r requirements-py313.lock
 
+      - name: Wait for the PostgreSQL service to accept connections
+        # The container's ``pg_isready`` health check does not guarantee the
+        # job's mapped port is reachable when this step starts. A bounded retry
+        # keeps that race from failing the job before pytest runs (and before
+        # ``postgres-compatibility.rc`` is written); non-retryable credential or
+        # configuration errors still fail immediately, and no DSN is printed.
+        run: python scripts/wait_for_postgres.py
+
+      - name: Require PostgreSQL 16.16 exactly
+        run: |
+          python - <<'PY'
+          import os
+          import psycopg
+
+          with psycopg.connect(os.environ["ISSUE145_PG_ADMIN_URL"]) as conn:
+              banner = conn.execute("SHOW server_version").fetchone()[0]
+              num = int(conn.execute("SHOW server_version_num").fetchone()[0])
+          print("server_version:", banner)
+          if num != 160016:
+              raise SystemExit(f"expected PostgreSQL 16.16 (160016), got {num}")
+          PY
+
+      # The suites below build their schemas through
+      # ``python -m app.migrate upgrade head`` against disposable, uniquely
+      # named databases/roles provisioned from ISSUE145_PG_ADMIN_URL. The
+      # admin URL is used only to CREATE/DROP those resources and to seed the
+      # import fixtures: no test engine connects as the cluster superuser.
+      #
+      # ``tests/test_migration_rehearsal_postgres.py`` is deliberately absent.
+      # It exercised the retired ADR-017 renewal-thread lease
+      # (``app._migration_lock``: ``try_acquire``/``LeaseRenewer``/
+      # ``release``/``wait_for_release``), and that module no longer exists;
+      # ``tests/test_migration_serialization.py::TestRetiredDesign`` asserts it
+      # is gone. Restoring the file would re-import a deleted module, not
+      # restore coverage. Its still-relevant invariants are covered here:
+      #   resolver prefers the migration identity over DATABASE_URL
+      #     -> test_migration_identity_separation.py,
+      #        app._migration_lease fail-closed identity rules
+      #   acquire -> persisted ownership -> renew -> block -> release
+      #     -> test_issue145_application_integration.py
+      #        (test_lease_and_ddl_share_one_physical_connection,
+      #        test_expired_lease_takeover_and_superseded_entry)
+      #   two real OS processes contend and the loser fails closed
+      #     -> test_issue145_application_integration.py
+      #        (test_two_process_startup_serializes_the_per_user_backfill)
+      #   a holder killed mid-flight is only taken over after expiry
+      #     -> test_issue145_application_integration.py
+      #        (test_killed_backfill_worker_recovers_after_expiry)
+      #   the full Alembic chain applies through the resolver's target
+      #     -> test_issue145_application_integration.py
+      #        (test_cli_upgrade_head_runs_guarded,
+      #        test_concurrent_first_installation_is_idempotent)
+      # The first and last of those run in the PostgreSQL 16.16 application
+      # job above, so no invariant of the removed file is left unexercised.
+      # The exit status is captured first and the step ends with `exit 0` only
+      # so the gate step below can always run; the gate is what decides the
+      # job outcome.
       - name: Run PostgreSQL compatibility and migration safety tests
-        env:
-          TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/strikenova_test
-        run: >-
-          python -m pytest -q
-          tests/test_postgres_compatibility.py
-          tests/test_migration_serialization.py
-          tests/test_sqlite_postgres_migration.py
-          tests/test_migrate_sqlite_to_postgres.py
-          tests/test_rehearsal_ci_database.py
-          tests/test_migration_hardening.py
-          tests/test_migration_failure_injection.py
-          tests/test_migration_large_rehearsal.py
-          tests/test_day5_alembic_authority.py
-          tests/test_day6_performance_baseline.py
+        run: |
+          set +e
+          python -m pytest -q -rs \
+              tests/test_postgres_compatibility.py \
+              tests/test_sqlite_postgres_migration.py \
+              tests/test_migrate_sqlite_to_postgres.py \
+              tests/test_rehearsal_ci_database.py \
+              tests/test_migration_hardening.py \
+              tests/test_migration_failure_injection.py \
+              tests/test_migration_large_rehearsal.py \
+              tests/test_day5_alembic_authority.py \
+              tests/test_day6_performance_baseline.py \
+              --junitxml=postgres-compatibility.xml > postgres-compatibility.log 2>&1
+          # Capture the status in a variable first, so the recorded value is
+          # pytest's exit status and never the status of a command run between
+          # the test command and this line.
+          rc=$?
+          echo "$rc" > postgres-compatibility.rc
+          exit 0
 
+      # Required coverage carried over from the production release line
+      # (PR #152). No other workflow runs these credential-boundary suites, so
+      # dropping this step would silently remove the saved-Analytics-Token and
+      # OAuth-fallback regression coverage. Unlike the compatibility step above
+      # there is no exit-status capture here: a failure fails the job directly.
       - name: Run paper Analytics Token and credential-boundary regressions
         run: |
           python -m pytest -q tests/test_paper_analytics_token_market_data.py tests/test_template_analytics_token_market_data.py tests/test_inline_resolution_credential_priority.py tests/test_resolution.py tests/test_resolution_chain_selection.py tests/test_resolution_service.py
           python -m pytest -q tests/test_platform_session_no_broker.py tests/test_session_token_separation.py tests/test_broker_authorization.py tests/test_auth_security_gaps.py tests/test_template_execution_integration.py
           python -m compileall -q app tests
+
+      # A suite that skipped everything would also exit 0. This gate fails the
+      # job on a non-zero pytest status, a missing/malformed/inconsistent JUnit
+      # report, on any failure/error/skip, or when the passing count is lower
+      # than the declared minimum. The JUnit XML is the only count source; the
+      # text log above is diagnostics and cannot override it.
+      #
+      # The floor is not repeated here: it lives in exactly one
+      # version-controlled file, ``scripts/pytest_floors.json``, keyed by suite
+      # label and read by ``pytest_gate.py``. It is the complete collected
+      # population of the nine files this job runs, including parametrized
+      # cases (``pytest --collect-only <selection> | tail -1``), committed by
+      # hand. Update it together with the test that added or removed coverage;
+      # never lower it to make a run pass, and never derive it from the run.
+      - name: Gate on the actual test results (no false green)
+        if: always()
+        run: |
+          set -uo pipefail
+          rc=$(cat postgres-compatibility.rc 2>/dev/null || echo missing)
+          echo "pytest exit status: $rc"
+          # The full tail, not 40 lines: with ``-rs`` the skip reasons live in
+          # the short summary at the end of the run, and a gate that fails only
+          # because of skips must be diagnosable from the log the artifact keeps.
+          tail -n 200 postgres-compatibility.log 2>/dev/null || echo "no log produced"
+          python scripts/pytest_gate.py \
+            --suite "compatibility|postgres-compatibility.xml|postgres-compatibility.rc"
+
+      - name: Upload sanitized evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: postgres-compatibility-evidence
+          path: |
+            options-dashboard-project/backend/postgres-compatibility.log
+            options-dashboard-project/backend/postgres-compatibility.xml
+            options-dashboard-project/backend/postgres-compatibility.rc
+          # ``error``, not ``warn``: if the suite fails before writing its log,
+          # XML or .rc, the missing evidence must be visible. The gate step runs
+          # first and prints the diagnostics, so the original failure is not
+          # concealed.
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Drop leftover test databases and roles
+        if: always()
+        # One shared definition (scripts/drop_sn145_leftovers.py) instead of a
+        # copy of the same heredoc per workflow: the sn145_ prefix filter,
+        # backend termination and best-effort error handling cannot drift
+        # between jobs. It only targets names matching sn145\_%, and it can
+        # never fail the job (cleanup must not mask a test result).
+        run: python scripts/drop_sn145_leftovers.py

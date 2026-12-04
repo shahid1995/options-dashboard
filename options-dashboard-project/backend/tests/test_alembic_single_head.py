@@ -108,14 +108,23 @@ def test_upgrade_head_succeeds_on_fresh_db():
 
 
 def test_upgrade_head_then_downgrade_round_trip():
+    """CodeRabbit #2 (Day 49): downgrading from head must be REFUSED.
+
+    Since d49aa0000001, the UTC→IST IV normalization is intentionally
+    irreversible: a downgrade crossing it would falsely imply the legacy
+    data representation was restored (or corrupt canonical IST rows written
+    post-migration).  The refusal is atomic — it raises before any revision
+    rewinds, so the database stays at head and a repeated upgrade is a
+    no-op."""
     cfg, path = _fresh_db()
     try:
         command.upgrade(cfg, "head")
-        # Downgrade exactly the merge node's DDL depth is impractical to
-        # compute here; instead prove the pipeline can step back one full
-        # merge branch and return: downgrade to the branchpoint and up again.
-        command.downgrade(cfg, "5e2a7b9c3f4d")
-        command.upgrade(cfg, "head")
+        with pytest.raises(NotImplementedError) as excinfo:
+            command.downgrade(cfg, "5e2a7b9c3f4d")
+        assert "irreversible" in str(excinfo.value).lower()
+
+        # Zero partial rewind: still exactly one version row, at head.
+        command.upgrade(cfg, "head")  # idempotent no-op
         engine = create_engine(f"sqlite:///{path}")
         with engine.connect() as conn:
             rows = conn.execute(text("SELECT version_num FROM alembic_version")).fetchall()
@@ -151,6 +160,44 @@ def test_every_revision_resolves_and_is_import_safe():
         assert rev.revision not in seen, f"duplicate revision id {rev.revision}"
         seen.add(rev.revision)
         assert Path(rev.path).exists(), f"revision file missing on disk: {rev.path}"
+
+
+def test_historical_ingestion_runs_has_dataset_mapping_snapshot_column():
+    """Finding 3 (PR #128): the application model and governance service
+    persist ``dataset_mapping_snapshot_json`` on every ingestion manifest, so
+    the migration chain must actually create that column — verified against
+    the real alembic upgrade, not the SQLAlchemy test-fixture schema.
+    """
+    cfg, path = _fresh_db()
+    try:
+        command.upgrade(cfg, "head")
+        engine = create_engine(f"sqlite:///{path}")
+        with engine.connect() as conn:
+            tables = {
+                r[0]
+                for r in conn.execute(
+                    text("SELECT name FROM sqlite_master WHERE type='table'")
+                ).fetchall()
+            }
+            columns = set()
+            if "historical_ingestion_runs" in tables:
+                columns = {
+                    r[1]
+                    for r in conn.execute(
+                        text("PRAGMA table_info(historical_ingestion_runs)")
+                    ).fetchall()
+                }
+        engine.dispose()
+        assert "historical_ingestion_runs" in tables, (
+            "historical_ingestion_runs table missing after upgrade"
+        )
+        assert "dataset_mapping_snapshot_json" in columns, (
+            "d48aa0000002 must add historical_ingestion_runs."
+            "dataset_mapping_snapshot_json so refresh_ingestion_run_metrics "
+            "can read the immutable snapshot written by start_ingestion_run"
+        )
+    finally:
+        os.remove(path)
 
 
 def test_broker_authorizations_table_created_by_upgrade():
