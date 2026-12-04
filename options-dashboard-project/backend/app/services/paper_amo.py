@@ -86,7 +86,6 @@ EXPIRED = "EXPIRED"
 CANCELLED = "CANCELLED"
 
 AMO_STATUSES = (QUEUED, PROCESSING, FILLED, REJECTED, EXPIRED, CANCELLED)
-TERMINAL_STATUSES = frozenset({FILLED, REJECTED, EXPIRED, CANCELLED})
 
 # Bounded transient retries: a temporary chain/quote outage is retried, an
 # exhausted budget rejects (DAY validity also bounds it by the session close).
@@ -315,6 +314,11 @@ def queue_amo_order(
         )
     )
     if existing is not None:
+        # Drop any cached copy first: another process (the scheduler, or a
+        # concurrent submit) may have moved the row on since this session last
+        # loaded it, and a replay must report the COMMITTED state — never a
+        # stale identity-map snapshot (e.g. still QUEUED when it was cancelled).
+        db.expire(existing)
         return replay_existing_amo(existing, request)
 
     # A client_order_id already used by a regular paper execution is not a
@@ -496,6 +500,7 @@ def cancel_amo_order(
         .values(
             status=CANCELLED,
             claim_token=None,
+            claimed_at=None,
             claim_expires_at=None,
             processed_at=now_utc,
             failure_code="AMO_CANCELLED_BY_USER",
@@ -842,10 +847,18 @@ def recover_stale_claims(
         ):
             db.refresh(row)
             summary["recovered"] += 1
+            # Identity of THIS recovery event. The CAS above consumed exactly
+            # one claim lease, so its token is unique per claim; a recovery
+            # never increments ``attempt_count``, so keying the notification on
+            # the attempt would collide for two genuinely different recoveries
+            # inside the notification dedup window. A timestamp would instead
+            # make a replayed recovery notify twice, so the claim token (stable
+            # for this recovery, unusable by any other) is the dedup identity.
+            recovery_key = token or f"attempt:{row.attempt_count}"
             _notify(
                 db,
                 row,
-                transition=f"REQUEUED:{row.attempt_count}",
+                transition=f"REQUEUED:{recovery_key}",
                 event_type="paper.amo.requeued",
                 severity="info",
                 summary=(

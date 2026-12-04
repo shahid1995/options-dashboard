@@ -246,6 +246,32 @@ export function sameAmoLimitPrices(a, b) {
   );
 }
 
+// Per-field normalization shared by the signature below: text is compared the
+// way the backend normalizes it (`strip()` first), so a stray space can never
+// make the same ticket look materially different.
+function amoSignatureText(value, transform) {
+  if (value === null || value === undefined) return null;
+  const text = String(value).trim();
+  return transform ? transform(text) : text;
+}
+
+// Prices are compared at the precision the backend persists: `request_material`
+// rounds every price to 6 dp (`round(float(x), 6)`), so two values that differ
+// only below that precision are the SAME ticket and must reuse their key.
+function amoSignaturePrice(value) {
+  if (value === null || value === undefined) return null;
+  const n = Number(value);
+  // Never sign a non-numeric value into an equality it does not have: keep it
+  // raw so distinct inputs stay distinct (the backend rejects the request).
+  return Number.isFinite(n) ? Number(n.toFixed(6)) : value;
+}
+
+// Quantities are integer column values on the backend (`int(...)`).
+function amoSignatureInt(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.trunc(n) : value;
+}
+
 // Material-contents signature of a built AMO request (the idempotency key is
 // deliberately excluded). Two requests with the same signature are the same
 // ticket, so a network retry may reuse the key and let the backend replay the
@@ -258,22 +284,29 @@ export function sameAmoLimitPrices(a, b) {
 // so two tickets differing only in strategy tag/id or starting capital must not
 // share a key — otherwise the backend would replay the earlier queued AMO.
 export function amoRequestSignature(request) {
+  // Field-by-field mirror of the backend's `request_material`: same field
+  // order and same normalization (symbol trimmed/uppercased, falsy strategy tag
+  // -> "Custom", prices rounded to 6 dp, option type uppercased, action
+  // lowercased, quantities integer). Symmetry matters both ways: anything the
+  // backend persists as material changes the signature (so an edited ticket can
+  // never replay an old AMO), and anything the backend normalizes away does not
+  // mint a fresh key for an equivalent ticket.
   return JSON.stringify([
-    request?.symbol ?? null,
-    request?.strategy_tag ?? null,
+    amoSignatureText(request?.symbol, (s) => s.toUpperCase()),
+    request?.strategy_tag || "Custom",
     request?.strategy_id ?? null,
-    request?.starting_capital ?? null,
+    amoSignaturePrice(request?.starting_capital),
     request?.order_type ?? null,
     request?.time_in_force ?? null,
     (request?.legs ?? []).map((l) => [
-      l.symbol ?? null,
-      l.expiration_date ?? null,
-      l.strike_price ?? null,
-      l.option_type ?? null,
-      l.action ?? null,
-      l.quantity ?? null,
-      l.lot_size ?? null,
-      l.limit_price ?? null,
+      amoSignatureText(l?.symbol, (s) => s.toUpperCase()),
+      amoSignatureText(l?.expiration_date),
+      amoSignaturePrice(l?.strike_price),
+      amoSignatureText(l?.option_type, (s) => s.toUpperCase()),
+      amoSignatureText(l?.action, (s) => s.toLowerCase()),
+      amoSignatureInt(l?.quantity),
+      amoSignatureInt(l?.lot_size),
+      amoSignaturePrice(l?.limit_price),
     ]),
   ]);
 }

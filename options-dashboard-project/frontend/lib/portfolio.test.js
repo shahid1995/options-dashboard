@@ -499,6 +499,49 @@ describe("amoRequestSignature / amoIdempotencyKey", () => {
     // 5. and it can never fall back to the superseded key.
     expect(amoIdempotencyKey(editedRef, edited).id).not.toBe(failedRef.id);
   });
+
+  it("mirrors the backend normalizations, so an equivalent ticket keeps its key", () => {
+    // The backend trims/uppercases the symbol, treats a falsy strategy tag as
+    // "Custom", rounds prices to 6 dp, uppercases the option type, lowercases
+    // the action and stores integer quantities. None of that is material, so
+    // the signature must not mint a new key for it.
+    const base = amo();
+    const same = JSON.parse(JSON.stringify(base));
+    same.symbol = " nifty ";
+    same.starting_capital = 500000.0000000004;
+    same.legs[0].symbol = "nifty ";
+    same.legs[0].option_type = "CALL";
+    same.legs[0].action = "BUY";
+    same.legs[0].strike_price = 24350.000000000004;
+    same.legs[0].limit_price = 40.500000000001;
+    same.legs[0].expiration_date = " 2026-08-27 ";
+    expect(amoRequestSignature(same)).toBe(amoRequestSignature(base));
+    const previous = { id: "amo-unchanged", signature: amoRequestSignature(base) };
+    expect(amoIdempotencyKey(previous, same).id).toBe("amo-unchanged");
+    // Both falsy tags are the backend's "Custom": equivalent, not material.
+    const blankTag = amo();
+    blankTag.strategy_tag = "";
+    const nullTag = amo();
+    nullTag.strategy_tag = null;
+    expect(amoRequestSignature(blankTag)).toBe(amoRequestSignature(nullTag));
+  });
+
+  it("treats every backend-material field as material, including leg order", () => {
+    const sign = (mutate) => {
+      const req = JSON.parse(JSON.stringify(amo()));
+      mutate(req);
+      return amoRequestSignature(req);
+    };
+    const base = amoRequestSignature(amo());
+    const mutations = [
+      (r) => { r.legs[0].lot_size = LOT + 1; }, // persisted per leg
+      (r) => { r.legs.reverse(); }, // leg order is material
+      (r) => { r.legs[0].limit_price = null; }, // a dropped limit is a different ticket
+      (r) => { r.legs[0].strike_price = 24350.000002; }, // differs above 6 dp
+      (r) => { r.starting_capital = 500000.000002; }, // differs above 6 dp
+    ];
+    for (const mutate of mutations) expect(sign(mutate)).not.toBe(base);
+  });
 });
 
 describe("reconcileAmoLimits / amoLegIdentity", () => {

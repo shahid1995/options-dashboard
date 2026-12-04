@@ -23,7 +23,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, update
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -513,6 +513,23 @@ class TestQueue:
         assert replay.status == terminal  # not fabricated back to QUEUED
         assert db_session.query(PaperAmoOrder).count() == 1
 
+    def test_replay_reports_the_committed_state_not_a_cached_row(self, db_session):
+        """A replay must never answer from a stale identity-map snapshot."""
+        first, _ = _queue(db_session, "user-1", _legs())
+        # Another writer (a cancel from a different worker/session) moves the
+        # row on; this session still caches it as QUEUED.
+        db_session.execute(
+            update(PaperAmoOrder)
+            .where(PaperAmoOrder.id == first.id)
+            .values(status="CANCELLED")
+            .execution_options(synchronize_session=False)
+        )
+        replay, duplicated = _queue(db_session, "user-1", _legs())
+        assert duplicated is True
+        assert replay.amo_id == first.amo_id
+        assert replay.status == "CANCELLED"
+        assert db_session.query(PaperAmoOrder).count() == 1
+
     @pytest.mark.parametrize(
         "overrides",
         [
@@ -649,6 +666,22 @@ class TestQueue:
         assert again.status == "CANCELLED"
         assert all(v == 0 for v in _counts(db_session).values())
 
+    def test_cancel_clears_the_claim_bookkeeping(self, db_session):
+        """A cancelled row keeps no trace of an earlier (recovered) lease."""
+        row, _ = _queue(db_session, "user-1", _legs())
+        _claim(db_session)
+        paper_amo.recover_stale_claims(
+            db_session, now=SESSION_NOW + timedelta(minutes=10)
+        )
+        db_session.expire_all()
+        recovered = db_session.get(PaperAmoOrder, row.id)
+        assert recovered.status == "QUEUED" and recovered.claimed_at is not None
+        cancelled = paper_amo.cancel_amo_order(db_session, "user-1", row.amo_id)
+        assert cancelled.status == "CANCELLED"
+        assert cancelled.claim_token is None
+        assert cancelled.claim_expires_at is None
+        assert cancelled.claimed_at is None
+
 
 # ---------------------------------------------------------------------------
 # 3b. Fill-time gates: requeue vs reject, no mutation on any failure
@@ -671,6 +704,41 @@ class TestFillTimeGates:
         assert stored.error_count == 0
         assert stored.failure_code == "AMO_MARKET_CLOSED"
         assert stored.claim_token is None
+        assert all(v == 0 for v in _counts(db_session).values())
+        assert out is not None
+
+    def test_unverifiable_market_status_cannot_dispatch_an_order(self, db_session):
+        """Fail closed: no order is priced or dispatched on an unknown state."""
+        from app.brokers.domain.errors import BrokerError, BrokerErrorCode
+
+        row, _ = _queue(db_session, "user-1", _legs())
+        claimed = _claim(db_session)
+        with patch.object(
+            paper_amo, "_resolve_amo_market_data", return_value=_credential()
+        ), patch.object(
+            paper_amo,
+            "get_market_status",
+            new=AsyncMock(
+                side_effect=BrokerError(
+                    BrokerErrorCode.NETWORK_ERROR, "market status timed out"
+                )
+            ),
+        ), patch.object(
+            paper_amo, "resolve_amo_market_prices", new=AsyncMock()
+        ) as prices, patch.object(paper_amo, "execute_strategy") as execute:
+            out = asyncio.run(
+                paper_amo.process_claimed_order(db_session, claimed, now=SESSION_NOW)
+            )
+        # An unverified market state never reaches execution: nothing is
+        # priced, dispatched or written, and the AMO returns to the queue.
+        assert prices.call_count == 0
+        assert execute.call_count == 0
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, row.id)
+        assert stored.status == "QUEUED"
+        assert stored.failure_code == "AMO_MARKET_STATUS_UNAVAILABLE"
+        assert stored.error_count == 1
+        assert stored.claim_token is None and stored.claim_expires_at is None
         assert all(v == 0 for v in _counts(db_session).values())
         assert out is not None
 
@@ -1235,6 +1303,62 @@ class TestSchedulerSafety:
             db_session, now=SESSION_NOW + timedelta(seconds=30)
         )
         assert result == {"recovered": 0, "expired": 0}
+
+    def test_each_genuine_recovery_notifies_within_the_dedup_window(self, db_session):
+        """Two real recoveries of one order inside the window both announce."""
+        from app.identity import NotificationEvent
+        from app.services.notifications import DEDUP_WINDOW_SECONDS
+
+        def requeued():
+            return (
+                db_session.query(NotificationEvent)
+                .filter(NotificationEvent.event_type == "paper.amo.requeued")
+                .all()
+            )
+
+        row, _ = _queue(db_session, "user-1", _legs())
+        first = _claim(db_session)
+        assert first is not None and first.claim_token is not None
+        first_token = first.claim_token
+        first_at = SESSION_NOW + timedelta(seconds=130)  # 120s lease lapsed
+        assert paper_amo.recover_stale_claims(db_session, now=first_at) == {
+            "recovered": 1,
+            "expired": 0,
+        }
+        second = _claim(db_session, now=first_at)
+        assert second is not None and second.attempt_count == 2
+        second_token = second.claim_token
+        assert second_token is not None and second_token != first_token
+        second_at = first_at + timedelta(seconds=130)
+        assert second_at - first_at < timedelta(seconds=DEDUP_WINDOW_SECONDS)
+        assert paper_amo.recover_stale_claims(db_session, now=second_at) == {
+            "recovered": 1,
+            "expired": 0,
+        }
+        events = requeued()
+        assert len(events) == 2
+        assert {event.dedup_key for event in events} == {
+            f"paper.amo:{row.amo_id}:REQUEUED:{first_token}",
+            f"paper.amo:{row.amo_id}:REQUEUED:{second_token}",
+        }
+        # Replaying the SAME recovery event stays idempotent: the claim lease is
+        # the identity, so the transition re-runs but nothing is republished.
+        db_session.execute(
+            update(PaperAmoOrder)
+            .where(PaperAmoOrder.id == row.id)
+            .values(
+                status="PROCESSING",
+                claim_token=second_token,
+                claim_expires_at=paper_amo.utc_naive(second_at),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        db_session.expire_all()  # the replay must see the re-armed lease itself
+        assert paper_amo.recover_stale_claims(db_session, now=second_at) == {
+            "recovered": 1,
+            "expired": 0,
+        }
+        assert len(requeued()) == 2
 
     def test_stale_claim_after_session_close_expires(self, db_session):
         row, _ = _queue(db_session, "user-1", _legs())
