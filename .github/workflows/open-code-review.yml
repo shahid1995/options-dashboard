@@ -695,15 +695,15 @@ jobs:
             core.setOutput('failure_count', String(publicationFailures));
 
       - name: Upload per-commit review artifacts
-        if: always() && steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        id: artifacts
+        if: always() && steps.evidence.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ocr-per-commit-reviews-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ocr-commit-reviews/*.json
-          if-no-files-found: warn
-
+          if-no-files-found: error
       - name: Fail if any commit remains incomplete
-        if: always() && (steps.resolve.outcome == 'failure' || steps.fetch_objects.outcome == 'failure' || (steps.review.outputs.failure_count != '' && steps.review.outputs.failure_count != '0') || (steps.publish.outputs.failure_count != '' && steps.publish.outputs.failure_count != '0') || steps.review.outcome == 'failure' || steps.publish.outcome == 'failure')
+        if: always() && (steps.resolve.outcome == 'failure' || steps.fetch_objects.outcome == 'failure' || (steps.review.outputs.failure_count != '' && steps.review.outputs.failure_count != '0') || (steps.publish.outputs.failure_count != '' && steps.publish.outputs.failure_count != '0') || steps.review.outcome == 'failure' || steps.publish.outcome == 'failure' || steps.evidence.outcome == 'failure' || steps.artifacts.outcome == 'failure')
         shell: bash
         run: |
           echo "::error::One or more commit reviews did not complete and receive a completion marker. A later synchronize/manual run will retry unmarked commits."
