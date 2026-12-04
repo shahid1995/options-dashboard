@@ -89,11 +89,11 @@ function isNoSupportedFilesResult(result) {
 
 function selectionStats(stderr, selectedFiles) {
   const log = String(stderr || '');
-  const header = log.match(/\\[ocr\\]\\s+(\\d+)\\s+file\\(s\\)\\s+changed,\\s+reviewing\\s+\\d+/i);
+  const header = log.match(/\[ocr\]\s+(\d+)\s+file\(s\)\s+changed,\s+reviewing\s+\d+/i);
   const changedFiles = header ? Number(header[1]) : null;
   const filteredPaths = [];
-  for (const line of log.split(/\\r?\\n/)) {
-    const match = line.match(/^\\[ocr\\] Skipping (.+?) — (.+)$/);
+  for (const line of log.split(/\r?\n/)) {
+    const match = line.match(/^\[ocr\] Skipping (.+?) — (.+)$/);
     if (match) filteredPaths.push({ path: match[1], reason: match[2] });
   }
   return {
