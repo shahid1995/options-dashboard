@@ -1017,7 +1017,7 @@ def _requeue(
         db.commit()
     else:  # lost the claim between the read and this CAS; nothing to requeue
         logger.warning(
-            "Paper AMO %s lost its claim while requeueing (status/claim CAS "
+            "Paper AMO %s lost its claim while requeuing (status/claim CAS "
             "matched no row); leaving it to the current owner",
             order.amo_id,
         )

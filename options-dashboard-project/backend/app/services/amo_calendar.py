@@ -32,9 +32,34 @@ from app.utils.market_time import IST
 # Years the static NSE holiday list actually covers (derived, never guessed).
 CALENDAR_COVERAGE_YEARS: tuple[int, ...] = tuple(sorted({d.year for d in NSE_TRADING_HOLIDAYS}))
 
-# Last fully covered calendar day. A target date after this can never be
-# promised: the list has no holidays for the following year.
-CALENDAR_COVERAGE_END: date = date(max(CALENDAR_COVERAGE_YEARS), 12, 31)
+
+def _coverage_end(years: tuple[int, ...]) -> date | None:
+    """Last fully covered calendar day, or ``None`` when nothing is covered.
+
+    An empty holiday list means the app owns NO verified exchange calendar. In
+    that case there is no honest end date: returning ``None`` keeps the module
+    importable and makes every caller fail closed instead of crashing on an
+    import-time ``max(())``.
+    """
+    if not years:
+        return None
+    return date(years[-1], 12, 31)
+
+
+# Last fully covered calendar day (``None`` when the holiday list is empty).
+# A target date after this can never be promised: the list has no holidays for
+# the following year.
+CALENDAR_COVERAGE_END: date | None = _coverage_end(CALENDAR_COVERAGE_YEARS)
+
+
+def _coverage_span(years: tuple[int, ...]) -> str:
+    """Human-readable covered-year span; safe for an empty tuple."""
+    if not years:
+        return "no verified years"
+    if len(years) == 1:
+        return str(years[0])
+    return f"{years[0]}–{years[-1]}"
+
 
 # How far ahead to scan for the next session. One year of weekends/holidays
 # is far beyond any realistic AMO horizon; exhausting this bound means the
@@ -45,8 +70,8 @@ CALENDAR_UNAVAILABLE_CODE = "AMO_CALENDAR_UNAVAILABLE"
 
 CALENDAR_UNAVAILABLE_MESSAGE = (
     "AMO scheduling needs an exchange calendar that covers the target session, "
-    "but the built-in NSE holiday list only covers "
-    f"{CALENDAR_COVERAGE_YEARS[0]}–{CALENDAR_COVERAGE_YEARS[-1]}. "
+    "but the built-in NSE holiday list covers "
+    f"{_coverage_span(CALENDAR_COVERAGE_YEARS)}. "
     "StrikeNova will not assume a weekday is a trading day. To extend AMO "
     "scheduling past that date, add the next year's official NSE trading "
     "holidays to `NSE_TRADING_HOLIDAYS` in app/services/market_status.py "
@@ -96,7 +121,9 @@ def _is_trading_weekday(day: date) -> bool:
 
 
 def _require_coverage(day: date) -> None:
-    if day.year not in CALENDAR_COVERAGE_YEARS:
+    # No covered years at all means NO date is verified: fail closed for every
+    # request rather than letting the weekday test vouch for anything.
+    if not CALENDAR_COVERAGE_YEARS or day.year not in CALENDAR_COVERAGE_YEARS:
         raise AmoCalendarUnavailable(
             CALENDAR_UNAVAILABLE_MESSAGE.replace(
                 "the target session",
@@ -137,7 +164,9 @@ def calendar_coverage() -> dict:
     """Machine-readable coverage description for the UI/API."""
     return {
         "covered_years": list(CALENDAR_COVERAGE_YEARS),
-        "covers_until": CALENDAR_COVERAGE_END.isoformat(),
+        "covers_until": (
+            CALENDAR_COVERAGE_END.isoformat() if CALENDAR_COVERAGE_END else None
+        ),
         "segment": INDEX_DERIVATIVES,
         "timezone": "Asia/Kolkata",
         "source": "static NSE trading-holiday calendar (app.services.market_status)",

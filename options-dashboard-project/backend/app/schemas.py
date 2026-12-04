@@ -185,7 +185,10 @@ class AmoNextSessionOut(BaseModel):
     closes_at: UtcDatetime
     timezone: str = "Asia/Kolkata"
     covered_years: list[int]
-    covers_until: str
+    # ``None`` only when the built-in calendar covers no year at all; the
+    # endpoint itself fails closed (AMO_CALENDAR_UNAVAILABLE) before that, so
+    # every reachable response still carries an ISO date.
+    covers_until: str | None = None
 
 
 class OrderOut(BaseModel):

@@ -15,7 +15,9 @@ module seams, and no network or broker order-placement call is possible.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
+import sys
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -39,7 +41,7 @@ from app.models import (
     Trade,
 )
 from app.schemas import AmoLegIn, AmoOrderIn, ExecutionRequestIn
-from app.services import paper_amo
+from app.services import amo_calendar, paper_amo
 from app.services.amo_calendar import (
     CALENDAR_COVERAGE_END,
     CALENDAR_COVERAGE_YEARS,
@@ -320,6 +322,58 @@ class TestNextSession:
         assert info["session_date"] == "2026-12-07"
         assert info["covered_years"] == [2025, 2026]
         assert info["covers_until"] == "2026-12-31"
+
+    def test_calendar_coverage_reports_the_static_calendar(self):
+        coverage = amo_calendar.calendar_coverage()
+        assert coverage["covered_years"] == [2025, 2026]
+        assert coverage["covers_until"] == "2026-12-31"
+        assert coverage["segment"] == INDEX_DERIVATIVES
+
+    def test_date_outside_supported_coverage_fails_closed(self):
+        # Friday 2027-01-01 would look like a trading weekday; only the
+        # coverage check may stop it becoming a scheduled session.
+        with pytest.raises(AmoCalendarUnavailable) as excinfo:
+            amo_calendar._require_coverage(date(2027, 1, 1))
+        assert "2027-01-01" in str(excinfo.value)
+
+    def test_import_derivation_survives_an_empty_holiday_list(self, monkeypatch):
+        """Import the module with NO holiday data and prove it still fails closed.
+
+        ``CALENDAR_COVERAGE_*`` are derived at import time. Executing the real
+        module file (not a mocked helper) with an empty holiday set exercises
+        that import path in isolation, so the live module used by the rest of
+        the suite keeps its normal 2025–2026 coverage.
+        """
+        from app.services import market_status
+
+        monkeypatch.setattr(market_status, "NSE_TRADING_HOLIDAYS", frozenset())
+        spec = importlib.util.spec_from_file_location(
+            "amo_calendar_without_holidays", amo_calendar.__file__
+        )
+        assert spec is not None and spec.loader is not None
+        calendar_without_data = importlib.util.module_from_spec(spec)
+        # ``@dataclass`` resolves string annotations through sys.modules, so the
+        # fresh module must be visible there while it executes. monkeypatch
+        # removes it again at teardown, leaving the live module untouched.
+        monkeypatch.setitem(sys.modules, spec.name, calendar_without_data)
+        spec.loader.exec_module(calendar_without_data)
+
+        assert calendar_without_data.CALENDAR_COVERAGE_YEARS == ()
+        assert calendar_without_data.CALENDAR_COVERAGE_END is None
+        coverage = calendar_without_data.calendar_coverage()
+        assert coverage["covered_years"] == []
+        assert coverage["covers_until"] is None
+        message = calendar_without_data.CALENDAR_UNAVAILABLE_MESSAGE
+        assert "no verified years" in message
+
+        # EVERY date is unverifiable, not merely dates outside a range.
+        with pytest.raises(calendar_without_data.AmoCalendarUnavailable):
+            calendar_without_data._require_coverage(date(2026, 6, 1))
+        with pytest.raises(calendar_without_data.AmoCalendarUnavailable) as excinfo:
+            calendar_without_data.resolve_next_session(QUEUE_NOW, INDEX_DERIVATIVES)
+        assert excinfo.value.code == CALENDAR_UNAVAILABLE_CODE
+        # QUEUE_NOW is Friday after the close, so the first target is Saturday.
+        assert "2026-09-05" in str(excinfo.value)
 
 
 # ---------------------------------------------------------------------------
