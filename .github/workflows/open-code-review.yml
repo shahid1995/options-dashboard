@@ -194,7 +194,10 @@ jobs:
           archive="${RUNNER_TEMP}/open-code-review-${OCR_SOURCE_SHA}.tar.gz"
           rm -rf "${OCR_SOURCE_DIR}"
           mkdir -p "${OCR_SOURCE_DIR}"
-          curl -fsSL --retry 3 --retry-delay 2 \
+          # SonarCloud S6506: pin both the request and any redirect it follows to
+          # HTTPS so the source archive cannot be fetched over an insecure hop.
+          curl -fsSL --proto '=https' --proto-redir '=https' \
+            --retry 3 --retry-delay 2 \
             -o "${archive}" \
             "https://codeload.github.com/alibaba/open-code-review/tar.gz/${OCR_SOURCE_SHA}"
           tar -xzf "${archive}" -C "${OCR_SOURCE_DIR}" --strip-components=1
