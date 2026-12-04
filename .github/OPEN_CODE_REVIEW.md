@@ -175,13 +175,23 @@ Download from the workflow run's **Artifacts** section.
 
 ```yaml
 concurrency:
-  group: open-code-review-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: true
+  group: open-code-review-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event.pull_request.head.sha || github.event.comment.id || github.run_id }}
+  cancel-in-progress: false
 ```
 
-- Only one review runs per PR at a time
-- New pushes cancel stale reviews
-- Prevents duplicate comments from concurrent runs
+- Every PR head SHA gets its own concurrency group, so a review for a newer commit
+  never cancels a review already running for an earlier commit
+- Manual `/open-code-review` requests use their comment ID as the suffix, so they
+  neither block nor cancel automatic reviews (and vice versa)
+- Runs for different PRs never share a group
+- Repeated triggers for the same PR and head SHA join one group; GitHub keeps at most
+  one *pending* run per group, so duplicate requests are replaced rather than queued
+- `cancel-in-progress: false` is deliberate: a cancelled run can stop between posting
+  inline comments and updating the sticky summary, and the review of an earlier commit
+  is still wanted
+- Trade-off: reviews of successive commits on one PR run concurrently, so a review of
+  an older commit can finish after a newer one and briefly overwrite the sticky
+  summary until the newer run completes
 
 ## Troubleshooting
 
