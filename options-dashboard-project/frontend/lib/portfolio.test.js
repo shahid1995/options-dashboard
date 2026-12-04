@@ -321,6 +321,11 @@ describe("buildAmoRequest", () => {
     expect(buildAmoRequest(base).client_order_id).not.toBe(req.client_order_id);
   });
 
+  it("reuses a caller-supplied client order id so a retried queue is not a second order", () => {
+    const req = buildAmoRequest({ ...base, clientOrderId: "amo-review-7" });
+    expect(req.client_order_id).toBe("amo-review-7");
+  });
+
   it("never invents a limit price for a leg the user left blank", () => {
     const req = buildAmoRequest({ ...base, limitPrices: { l1: "", l2: "18" } });
     expect(req.legs[0].limit_price).toBeUndefined();

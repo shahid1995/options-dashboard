@@ -145,6 +145,8 @@ export function buildExecutionRequest({ symbol, strategy, legs, lotSize, multipl
 // LIMIT price for every leg (a blank one is omitted, never invented), and the
 // AMO timing must be unblocked — `queueAmo` checks both before building this
 // request, and the backend re-validates both again before writing a row.
+// `clientOrderId` lets a retried queue reuse the same idempotency key; when it
+// is omitted a fresh key is generated.
 export function buildAmoRequest({
   symbol,
   strategy,
@@ -153,9 +155,10 @@ export function buildAmoRequest({
   multiplier,
   startingCapital,
   limitPrices,
+  clientOrderId,
 }) {
   return {
-    client_order_id: makeClientOrderId("amo"),
+    client_order_id: clientOrderId ?? makeClientOrderId("amo"),
     symbol,
     strategy_tag: strategy?.name ?? "Custom",
     strategy_id: strategy?.id ?? null,
@@ -164,10 +167,13 @@ export function buildAmoRequest({
     time_in_force: "DAY",
     // A blank limit is omitted rather than sent as a number: never invent a
     // price on the user's behalf, and let the backend reject the request.
+    // The typed value is sent as-is: the backend owns the instrument's tick
+    // size and rejects an off-tick limit, so rounding here could only make the
+    // queued price differ from the one the user confirmed.
     legs: legs.map((l) => {
       const leg = buildLegPayload(l, { symbol, lotSize, multiplier });
       const limit = Number(limitPrices?.[l.id]);
-      if (Number.isFinite(limit) && limit > 0) leg.limit_price = Math.round(limit * 100) / 100;
+      if (Number.isFinite(limit) && limit > 0) leg.limit_price = limit;
       return leg;
     }),
   };

@@ -528,7 +528,6 @@ def _paper_error(
         "AMO_INSTRUMENT_EXPIRES_BEFORE_SESSION": 409,
         "AMO_NOT_FOUND": 404,
         "AMO_NOT_CANCELLABLE": 409,
-        "AMO_MARKET_DATA_CREDENTIAL_REQUIRED": 502,
     }.get(exc.code, 409)
     return HTTPException(status_code=status, detail=f"{exc.code}: {exc.message}")
 

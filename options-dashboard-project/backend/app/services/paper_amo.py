@@ -1073,6 +1073,13 @@ async def process_claimed_order(
         )
         return db.get(PaperAmoOrder, order.id)
 
+    # The awaited market-status check above can take seconds, so it must not
+    # stamp the transitions below: re-read the clock after every await and
+    # elsewhere use the value read closest to the write. ``utc_naive(None)``
+    # reads the wall clock in production; tests pin ``now`` so this stays
+    # deterministic.
+    now_utc = utc_naive(now)
+
     if not market.open:
         _requeue(
             db,
@@ -1093,6 +1100,8 @@ async def process_claimed_order(
             credential.token, order.symbol, legs, source=credential.source
         )
     except PaperExecutionError as exc:
+        # Same post-await rule: the chain fetch just returned (or failed).
+        now_utc = utc_naive(now)
         # ``_credential_error_code`` yields AMO_MARKET_DATA_UNAUTHORIZED only
         # for an Analytics-Token rejection (terminal, matching the
         # get_market_status rule above) and AMO_MARKET_DATA_UNAVAILABLE for an
@@ -1124,6 +1133,7 @@ async def process_claimed_order(
             )
         return db.get(PaperAmoOrder, order.id)
 
+    now_utc = utc_naive(now)
     qualifies, why = check_limit_conditions(legs, prices, symbol=order.symbol)
     if not qualifies:
         _requeue(
@@ -1191,6 +1201,7 @@ async def process_claimed_order(
         # the queue-time and fill-time limit checks guarantee.
         result = execute_strategy(order.user_id, request, db, prices)
     except PaperExecutionError as exc:
+        now_utc = utc_naive(now)
         if exc.code in TRANSIENT_CODES:
             _requeue(
                 db,
@@ -1219,6 +1230,7 @@ async def process_claimed_order(
     except Exception as exc:  # pragma: no cover - unexpected engine failure
         logger.exception("Paper AMO execution failed for %s", order.amo_id)
         db.rollback()
+        now_utc = utc_naive(now)
         _requeue(
             db,
             order,
@@ -1229,6 +1241,10 @@ async def process_claimed_order(
         )
         return db.get(PaperAmoOrder, order.id)
 
+    # The fill is stamped at COMPLETION: the engine call above is synchronous
+    # but not instantaneous, so re-read the clock rather than reuse the entry
+    # value.
+    now_utc = utc_naive(now)
     _finalize(
         db,
         order=order,

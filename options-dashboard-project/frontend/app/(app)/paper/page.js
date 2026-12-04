@@ -69,6 +69,7 @@ import {
   buildExitRequest,
   bulkExitDisplay,
   filterPositionsByStrategy,
+  makeClientOrderId,
   openStrategyGroups,
   paperErrorMessage,
   portfolioDisplay,
@@ -241,6 +242,11 @@ export default function PaperTradingPage() {
   // cancel path reloads the list, and a successful reload clears `amoError`,
   // which would silently discard the error the user needs to see.
   const [amoCancelError, setAmoCancelError] = useState(null);
+  // Issue #160: the idempotency key for the ticket currently in review. It is
+  // generated when a review opens and discarded once the queue succeeds, so a
+  // retry after a lost response reuses the SAME key — the backend replays the
+  // existing AMO instead of queueing a second one.
+  const amoClientOrderIdRef = useRef(null);
 
   const refreshMarketStatus = useCallback(async () => {
     try {
@@ -487,6 +493,10 @@ export default function PaperTradingPage() {
       setAmoOrders(data.orders ?? []);
       setAmoError(null);
     } catch (e) {
+      if (isAuthError(e)) {
+        setSessionExpired(true);
+        return;
+      }
       setAmoError(paperErrorMessage(e));
     }
   }, []);
@@ -512,6 +522,13 @@ export default function PaperTradingPage() {
     loadAmoOrders();
   }, [loggedIn, loadPortfolio, loadJournal, loadBrokerProfile, loadAmoOrders]);
 
+  // Opening the Scheduled AMO tab re-reads the queue: a queued AMO can settle
+  // (fill/reject/expire) on the backend while the user is on another tab, so
+  // the list must not be whatever was last loaded.
+  useEffect(() => {
+    if (loggedIn && builderTab === "amo") loadAmoOrders();
+  }, [loggedIn, builderTab, loadAmoOrders]);
+
   useEffect(() => {
     if (!loggedIn || orderTiming !== "amo") return;
     loadAmoNextSession();
@@ -522,11 +539,22 @@ export default function PaperTradingPage() {
   // to regular timing instead of keeping an AMO selection hidden from the UI.
   useEffect(() => {
     if (orderTiming === "amo" && marketStatus?.status === "open") {
+      // The review panel's confirm action is chosen from `orderTiming`, so an
+      // open AMO review MUST be closed here: otherwise the ticket the user
+      // reviewed as an AMO would silently confirm as an immediate execution.
+      if (reviewOpen) {
+        setReviewOpen(false);
+        setAmoNotice(
+          "The market reopened, so AMO timing is no longer available and the open review was closed. Review the ticket again if you still want this trade."
+        );
+      } else {
+        setAmoNotice(null);
+      }
       setOrderTiming("regular");
-      setAmoNotice(null);
       setAmoQueueError(null);
+      setAmoLimitPrices({});
     }
-  }, [orderTiming, marketStatus]);
+  }, [orderTiming, marketStatus, reviewOpen]);
 
   // Closed-trade history for the CSV export + per-strategy stats is derived
   // from the backend journal (trades the server actually closed).
@@ -870,6 +898,7 @@ export default function PaperTradingPage() {
     setOrderTiming(timing);
     setAmoNotice(null);
     setAmoQueueError(null);
+    setAmoCancelError(null);
     if (timing === "amo") {
       // The timing button doubles as the retry affordance: the next session is
       // resolved server-side, so a failed resolution is retried on reselect.
@@ -904,6 +933,7 @@ export default function PaperTradingPage() {
     }
     setAmoQueueError(null);
     setAmoNotice(null);
+    setAmoCancelError(null);
     orderInFlightRef.current = true;
     setOrderInFlight(true);
     try {
@@ -915,6 +945,8 @@ export default function PaperTradingPage() {
         multiplier,
         startingCapital: paperStartingCapital,
         limitPrices: amoLimitPrices,
+        // Reused across retries of the same review (see the ref above).
+        clientOrderId: amoClientOrderIdRef.current || undefined,
       });
       let row;
       try {
@@ -942,7 +974,9 @@ export default function PaperTradingPage() {
       setShowAddLeg(false);
       setOrderTiming("regular");
       setAmoQueueError(null);
+      setAmoCancelError(null);
       setAmoLimitPrices({});
+      amoClientOrderIdRef.current = null;
       setBuilderTab("amo");
       await loadAmoOrders();
     } finally {
@@ -985,6 +1019,7 @@ export default function PaperTradingPage() {
     if (legs.length === 0 || orderInFlightRef.current) return;
     if (!validation.valid) return; // issues are already shown under the legs table
     setShowAddLeg(false);
+    if (orderTiming === "amo") amoClientOrderIdRef.current = makeClientOrderId("amo");
     setReviewOpen(true);
   };
 
@@ -2523,7 +2558,13 @@ export default function PaperTradingPage() {
                       Paper AMOs queued in StrikeNova for the next verified session. They are never sent to Upstox or any exchange. No position, cash or journal change exists until a simulated fill; unfilled AMOs expire at that session&apos;s close.
                     </div>
                     <button
-                      onClick={loadAmoOrders}
+                      onClick={() => {
+                        // An explicit refresh retires the previous cancel
+                        // failure banner; it describes a state the reload
+                        // below just superseded.
+                        setAmoCancelError(null);
+                        loadAmoOrders();
+                      }}
                       style={{ fontSize: 10.5, color: C.text, background: "none", border: `1px solid ${C.border}`, borderRadius: 5, padding: "3px 9px", cursor: "pointer", flexShrink: 0 }}
                     >
                       Refresh
@@ -3275,15 +3316,16 @@ export default function PaperTradingPage() {
 /* Shared IST timestamp formatting for the AMO review and scheduled views. */
 
 function fmtIst(iso) {
-  return iso
-    ? new Date(iso).toLocaleString("en-IN", {
-        timeZone: "Asia/Kolkata",
-        day: "2-digit",
-        month: "short",
-        hour: "2-digit",
-        minute: "2-digit",
-      })
-    : "—";
+  if (!iso) return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleString("en-IN", {
+    timeZone: "Asia/Kolkata",
+    day: "2-digit",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 /* ---------- Review-before-execution panel (Phase 1) ---------- */
@@ -3606,15 +3648,16 @@ function ReviewPanel({
 
 /* ---------- Issue #160: one queued/settled paper AMO record ---------- */
 
+const AMO_STATUS_COLORS = {
+  FILLED: C.green,
+  REJECTED: C.red,
+  EXPIRED: C.faint,
+  CANCELLED: C.faint,
+};
+
 function AmoOrderCard({ order, cancelling, cancelDisabled, onCancel }) {
-  const statusColor =
-    order.status === "FILLED"
-      ? C.green
-      : order.status === "REJECTED"
-        ? C.red
-        : order.status === "EXPIRED" || order.status === "CANCELLED"
-          ? C.faint
-          : C.gold;
+  // Unknown/pending statuses (QUEUED, PROCESSING) stay in the pending colour.
+  const statusColor = AMO_STATUS_COLORS[order.status] ?? C.gold;
   const legs = order.legs ?? [];
   return (
     <div style={{ background: C.surface2, border: `1px solid ${C.border}`, borderRadius: 8, padding: "8px 10px" }}>
