@@ -58,9 +58,11 @@ jobs:
 
     # Each PR head SHA gets an independent concurrency group. A later push must
     # not cancel a review already running for an earlier commit. Manual requests
-    # use their unique comment ID so they also remain independent.
+    # use their unique comment ID so they also remain independent. The run ID is a
+    # last-resort fallback so the group suffix can never be empty, even for an
+    # unsupported or edge-case event payload.
     concurrency:
-      group: open-code-review-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event.pull_request.head.sha || github.event.comment.id }}
+      group: open-code-review-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event.pull_request.head.sha || github.event.comment.id || github.run_id }}
       cancel-in-progress: false
 
     steps:
