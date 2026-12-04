@@ -176,14 +176,16 @@ class PaperOrder(Base):
     __table_args__ = (UniqueConstraint("user_id", "client_order_id", name="uq_order_client_order"),)
 
 
-def _naive_utcnow() -> datetime:
-    """Naive UTC clock for the AMO scheduler columns.
+def _utcnow_naive() -> datetime:
+    """The single naive UTC clock for scheduling and lease columns.
 
-    AMO queue/lease timestamps are compared in SQL by the scheduler across
-    process restarts; naive UTC keeps those comparisons identical on SQLite
-    and PostgreSQL/CockroachDB — the same convention as this module's own
-    Day-47 job table (``_utcnow_naive`` below), and deliberately not the
-    timezone-aware clock in ``app/identity.py``.
+    Used by the Issue #160 AMO queue/lease columns AND the Day 47/48 job and
+    governance models: the AMO scheduler and the background-job service compare
+    these timestamps in SQL across process restarts, so naive UTC keeps the
+    comparisons identical on SQLite and PostgreSQL/CockroachDB (TIMESTAMP
+    WITHOUT TIME ZONE). Deliberately not the timezone-aware ``_utcnow`` above
+    (the historical convention for the rest of this module) nor the clock in
+    ``app/identity.py``; the two conventions are never mixed inside one column.
     """
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
@@ -238,9 +240,9 @@ class PaperAmoOrder(Base):
     execution_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     failure_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     failure_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_naive_utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_naive)
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime, default=_naive_utcnow, onupdate=_naive_utcnow
+        DateTime, default=_utcnow_naive, onupdate=_utcnow_naive
     )
 
     __table_args__ = (
@@ -1214,21 +1216,6 @@ class GapBacktestResult(Base):
 # ---------------------------------------------------------------------------
 # Day 47 — Durable background jobs
 # ---------------------------------------------------------------------------
-
-
-def _utcnow_naive() -> datetime:
-    """Naive UTC timestamp for Day 47 job scheduling fields.
-
-    Scoped to the Day 47 job model and the Day 48 governance models: the
-    ``background_jobs``
-    service (``app/services/background_jobs.py``) stores and compares naive
-    UTC for cross-database comparability (SQLite string ordering,
-    PostgreSQL/CockroachDB TIMESTAMP WITHOUT TIME ZONE) and binds its own
-    clock as query parameters. The rest of this module keeps the historical
-    aware-``_utcnow`` convention; the two are never mixed inside the job
-    row's scheduling fields.
-    """
-    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 class JobStatus(str, enum.Enum):

@@ -1349,6 +1349,28 @@ class TestHttpApi:
             == 422
         )
 
+    def test_caller_validation_errors_are_400_not_409(
+        self, client, user_id, db_session
+    ):
+        """A bad request body is a client error, not a state conflict."""
+        bad_date = _request(_legs()).model_dump(mode="json")
+        bad_date["legs"][0]["expiration_date"] = "not-a-date"
+        with _frozen_queue_clock():
+            date_resp = client.post(
+                "/paper/amo-orders", headers=_headers(user_id), json=bad_date
+            )
+        assert date_resp.status_code == 400
+        assert date_resp.json()["detail"].startswith("AMO_EXPIRATION_DATE_INVALID")
+
+        off_tick = _request(_legs(limit_price=200.03)).model_dump(mode="json")
+        with _frozen_queue_clock():
+            tick_resp = client.post(
+                "/paper/amo-orders", headers=_headers(user_id), json=off_tick
+            )
+        assert tick_resp.status_code == 400
+        assert tick_resp.json()["detail"].startswith("AMO_LIMIT_PRICE_INVALID_TICK")
+        assert db_session.query(PaperAmoOrder).count() == 0
+
     def test_list_and_cancel_are_ownership_scoped(self, client, user_id, db_session):
         from tests.test_helpers import create_test_identity
 
@@ -1432,3 +1454,49 @@ class TestRegularOrderRegression:
         assert stored.status == "QUEUED"
         assert stored.execution_id is None
         assert stored.attempt_count == 0
+
+
+# ---------------------------------------------------------------------------
+# Fresh fill-time pricing: the chain's strike key must never decide whether a
+# valid leg gets priced.
+# ---------------------------------------------------------------------------
+
+
+class TestFreshPriceResolution:
+    @staticmethod
+    def _adapter(rows):
+        return SimpleNamespace(
+            get_option_chain=AsyncMock(return_value={"chain": rows})
+        )
+
+    async def test_matches_int_and_numeric_string_strikes_to_their_own_legs(self):
+        # The canonical mapper passes the broker strike through unchanged, so
+        # the same chain can mix "24350" and 24550. Both legs must resolve.
+        rows = [
+            {"strike": "24350", "call": {"ltp": 125.30}, "put": {"ltp": 60.10}},
+            {"strike": 24550, "call": {"ltp": 80.00}, "put": {"ltp": 33.30}},
+        ]
+        legs = [
+            {"expiration_date": EXPIRY, "strike_price": 24350.0, "option_type": "call"},
+            {"expiration_date": EXPIRY, "strike_price": "24550", "option_type": "put"},
+        ]
+        with patch.object(
+            paper_amo.gateway, "create", return_value=self._adapter(rows)
+        ):
+            prices = await paper_amo.resolve_amo_market_prices(
+                "readonly-token", NIFTY, legs
+            )
+        assert prices[(EXPIRY, 24350.0, "call")] == 125.3
+        assert prices[(EXPIRY, 24550.0, "put")] == 33.3
+
+    async def test_a_strike_absent_from_the_chain_blocks_instead_of_guessing(self):
+        rows = [{"strike": 24550, "call": {"ltp": 80.0}, "put": {"ltp": 33.3}}]
+        legs = [
+            {"expiration_date": EXPIRY, "strike_price": 24350, "option_type": "call"}
+        ]
+        with patch.object(
+            paper_amo.gateway, "create", return_value=self._adapter(rows)
+        ):
+            with pytest.raises(PaperExecutionError) as exc:
+                await paper_amo.resolve_amo_market_prices("readonly-token", NIFTY, legs)
+        assert exc.value.code == "CHAIN_DATA_MISSING"

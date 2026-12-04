@@ -523,6 +523,10 @@ def _paper_error(
         "RISK_UNAVAILABLE": 409,
         "RISK_INVALID": 409,
         # Issue #160: paper After Market Orders (queue only; never a broker order).
+        # Caller-supplied validation failures are 400, like INVALID_QUANTITY above;
+        # the 409 default must not report a bad request body as a state conflict.
+        "AMO_EXPIRATION_DATE_INVALID": 400,
+        "AMO_LIMIT_PRICE_INVALID_TICK": 400,
         "AMO_CLIENT_ORDER_ID_ALREADY_USED": 409,
         "AMO_CALENDAR_UNAVAILABLE": 409,
         "AMO_INSTRUMENT_EXPIRES_BEFORE_SESSION": 409,

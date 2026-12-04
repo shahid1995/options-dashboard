@@ -499,7 +499,16 @@ async def resolve_amo_market_prices(
     try:
         for expiry, views in by_expiry.items():
             chain = (await adapter.get_option_chain(symbol, expiry))["chain"]
-            by_strike = {row["strike"]: row for row in chain}
+            # The canonical mapper passes the broker's strike through unchanged,
+            # so it may arrive as int, float or a numeric string. Key the lookup
+            # numerically and compare numerically: a string key would silently
+            # miss a valid strike and block the AMO as CHAIN_DATA_MISSING.
+            by_strike: dict[float, dict] = {}
+            for row in chain:
+                try:
+                    by_strike[float(row["strike"])] = row
+                except (KeyError, TypeError, ValueError):
+                    continue  # unusable strike row; its legs stay priceless
             for view in views:
                 row = by_strike.get(view.strike_price)
                 side = row.get(view.option_type) if row else None
@@ -617,7 +626,6 @@ def _transition(
     failure_code: str | None = None,
     failure_reason: str | None = None,
     execution_id: str | None = None,
-    clear_claim: bool = True,
 ) -> bool:
     """Atomic CAS transition. Returns True only for the single winner.
 
@@ -635,7 +643,9 @@ def _transition(
     }
     if execution_id is not None:
         values["execution_id"] = execution_id
-    if clear_claim or from_status == PROCESSING:
+    # Every transition OUT of a lease releases it; other transitions have
+    # no claim to release. (There is no caller-supplied override.)
+    if from_status == PROCESSING:
         values["claim_token"] = None
         values["claim_expires_at"] = None
     where = [
@@ -862,6 +872,10 @@ def _requeue(
     upstream failure spends it and is capped at ``MAX_ERROR_RETRIES``, which
     rejects the order rather than retrying forever.
     """
+    # Drop cached state first: another worker may have requeued this row (and
+    # spent error budget) since this Session last read it, and a stale
+    # ``error_count`` would wrongly reset or skip the retry cap.
+    db.expire_all()
     fresh = db.get(PaperAmoOrder, order.id)
     if fresh is None or fresh.status != PROCESSING:
         db.rollback()
@@ -903,7 +917,12 @@ def _requeue(
     )
     if result.rowcount == 1:
         db.commit()
-    else:  # pragma: no cover - lost the row; nothing to requeue
+    else:  # lost the claim between the read and this CAS; nothing to requeue
+        logger.warning(
+            "Paper AMO %s lost its claim while requeueing (status/claim CAS "
+            "matched no row); leaving it to the current owner",
+            order.amo_id,
+        )
         db.rollback()
 
 

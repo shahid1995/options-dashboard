@@ -61,6 +61,7 @@ import { validateLeg, validateStrategy, validateExecution } from "@/lib/strategy
 import { newStrategyId, deriveStrategy, strategySourceLabel } from "@/lib/strategy/strategyIdentity";
 import { historyToCsv, strategyStats, recordEquityPoint, isWithinMarketHours, sanitizeEquityHistory } from "@/lib/paperUtils";
 import {
+  AMO_REVIEW_INVALIDATED_MSG,
   AMO_STATUS_LABELS,
   amoIdempotencyKey,
   amoLegIdentity,
@@ -70,11 +71,14 @@ import {
   buildExecutionRequest,
   buildExitRequest,
   bulkExitDisplay,
+  dispatchReviewedConfirm,
   filterPositionsByStrategy,
   openStrategyGroups,
   paperErrorMessage,
   portfolioDisplay,
   reconcileAmoLimits,
+  resolveReviewedExecution,
+  sameAmoLimitPrices,
   strategyFilterOptions,
   toFrontendPosition,
   unrealizedPnl as markUnrealizedPnl,
@@ -144,6 +148,12 @@ export default function PaperTradingPage() {
   const [strategyCreatedAt, setStrategyCreatedAt] = useState(() => new Date().toISOString());
   const [strategySource, setStrategySource] = useState("custom");
   const [reviewOpen, setReviewOpen] = useState(false);
+  // Issue #160 (review intent): the execution timing the OPEN review was
+  // opened for ("regular" | "amo" | null). Confirmation is dispatched from
+  // this frozen value, never from the mutable `orderTiming` selection, so a
+  // timing change or market reopen while the panel is open can never turn a
+  // reviewed AMO into an immediate execution or a regular order into an AMO.
+  const [reviewTiming, setReviewTiming] = useState(null);
   const [multiplier, setMultiplier] = useState(1);
   const [lotSize, setLotSize] = useState(LOT_SIZES.NIFTY);
   const [category, setCategory] = useState("Bullish");
@@ -255,6 +265,18 @@ export default function PaperTradingPage() {
   // The leg id -> identity map each frozen LIMIT price belongs to (see the
   // reconciliation effect below).
   const amoLimitIdentitiesRef = useRef({});
+  // The frozen leg id -> LIMIT price map is held in a ref as its single source
+  // of truth: the request builder and reconciliation read it synchronously,
+  // while the state below is only the render mirror. Every write goes through
+  // `commitAmoLimitPrices`, so no ref is ever mutated from inside a React state
+  // updater (which StrictMode may replay) and an identical write is a no-op.
+  const amoLimitPricesRef = useRef({});
+  const commitAmoLimitPrices = useCallback((next) => {
+    const value = next ?? {};
+    if (sameAmoLimitPrices(amoLimitPricesRef.current, value)) return;
+    amoLimitPricesRef.current = value;
+    setAmoLimitPrices(value);
+  }, []);
 
   const refreshMarketStatus = useCallback(async () => {
     try {
@@ -551,50 +573,57 @@ export default function PaperTradingPage() {
   // to regular timing instead of keeping an AMO selection hidden from the UI.
   useEffect(() => {
     if (orderTiming === "amo" && marketStatus?.status === "open") {
-      // The review panel's confirm action is chosen from `orderTiming`, so an
-      // open AMO review MUST be closed here: otherwise the ticket the user
-      // reviewed as an AMO would silently confirm as an immediate execution.
-      if (reviewOpen) {
-        setReviewOpen(false);
-        setAmoNotice(
-          "The market reopened, so AMO timing is no longer available and the open review was closed. Review the ticket again if you still want this trade."
-        );
-      } else {
-        setAmoNotice(null);
-      }
       setOrderTiming("regular");
       setAmoQueueError(null);
-      setAmoLimitPrices({});
+      amoLimitIdentitiesRef.current = {};
+      commitAmoLimitPrices({});
     }
-  }, [orderTiming, marketStatus, reviewOpen]);
+  }, [orderTiming, marketStatus, commitAmoLimitPrices]);
+
+  // Issue #160 (review intent): an open AMO review stays valid only while the
+  // SERVER still verifies the market as closed. The frozen reviewed intent is
+  // re-resolved whenever the status changes; a reopen (or a status that can no
+  // longer be verified) CLOSES the review, so the ticket the user reviewed as
+  // an AMO can never be confirmed as an immediate execution and is never
+  // silently converted into a regular order. Only a new review can proceed.
+  useEffect(() => {
+    if (!reviewOpen || reviewTiming !== "amo") return;
+    const { action } = resolveReviewedExecution({ reviewTiming, marketStatus, marketStatusError });
+    if (action === "amo") return;
+    setReviewOpen(false);
+    setReviewTiming(null);
+    setOrderTiming("regular");
+    setAmoQueueError(null);
+    amoLimitIdentitiesRef.current = {};
+    commitAmoLimitPrices({});
+    setAmoNotice(AMO_REVIEW_INVALIDATED_MSG);
+  }, [reviewOpen, reviewTiming, marketStatus, marketStatusError, commitAmoLimitPrices]);
 
   // Issue #160: keep the frozen LIMIT prices tied to the instrument they were
   // entered for. A leg keeps its typed price only while its material identity
   // (underlying, expiry, strike, side, quantity) is unchanged; a new or changed
   // leg is re-seeded from that leg's OWN current chain price, and removed legs
   // are dropped — a price is never carried across instruments or leg edits.
+  // The reconciliation is computed OUTSIDE any state updater and the result is
+  // committed through one writer: no ref is mutated while React is replaying
+  // an updater (StrictMode double-invokes them), and an unchanged result never
+  // re-renders. This effect is also the only seeding path — entering AMO timing
+  // runs it — so there is no second, differently-identity-checked seed.
   useEffect(() => {
     if (orderTiming !== "amo") {
       amoLimitIdentitiesRef.current = {};
       return;
     }
-    setAmoLimitPrices((prices) => {
-      const next = reconcileAmoLimits({
-        prices,
-        identities: amoLimitIdentitiesRef.current,
-        legs,
-        legIdentity: (l) => amoLegIdentity(l, { symbol, lotSize, multiplier }),
-        legPrice: (l) => l.price,
-      });
-      amoLimitIdentitiesRef.current = next.identities;
-      const before = prices ?? {};
-      const after = next.prices;
-      const same =
-        Object.keys(before).length === Object.keys(after).length &&
-        Object.keys(after).every((k) => before[k] === after[k]);
-      return same ? prices : after;
+    const next = reconcileAmoLimits({
+      prices: amoLimitPricesRef.current,
+      identities: amoLimitIdentitiesRef.current,
+      legs,
+      legIdentity: (l) => amoLegIdentity(l, { symbol, lotSize, multiplier }),
+      legPrice: (l) => l.price,
     });
-  }, [legs, orderTiming, symbol, lotSize, multiplier]);
+    amoLimitIdentitiesRef.current = next.identities;
+    commitAmoLimitPrices(next.prices);
+  }, [legs, orderTiming, symbol, lotSize, multiplier, commitAmoLimitPrices]);
 
   // Closed-trade history for the CSV export + per-strategy stats is derived
   // from the backend journal (trades the server actually closed).
@@ -935,21 +964,28 @@ export default function PaperTradingPage() {
   // current chain price so the user edits rather than retypes. Stage 1 AMO is
   // LIMIT-only, so there is no MARKET path here.
   const selectTiming = (timing) => {
+    // A different timing is a different ticket: close the open review first, so
+    // its confirmation can never run with a timing other than the reviewed one.
+    const timingChanged = Boolean(reviewOpen && reviewTiming && timing !== reviewTiming);
+    if (timingChanged) {
+      setReviewOpen(false);
+      setReviewTiming(null);
+    }
     setOrderTiming(timing);
-    setAmoNotice(null);
+    setAmoNotice(
+      timingChanged
+        ? "Execution timing changed, so the review was closed. Review the ticket again to confirm the new timing."
+        : null
+    );
     setAmoQueueError(null);
     setAmoCancelError(null);
     if (timing === "amo") {
       // The timing button doubles as the retry affordance: the next session is
       // resolved server-side, so a failed resolution is retried on reselect.
       if (amoSessionError) loadAmoNextSession();
-      setAmoLimitPrices((prev) => {
-        const next = { ...prev };
-        legs.forEach((l) => {
-          if (!(Number(next[l.id]) > 0)) next[l.id] = l.price == null ? "" : String(l.price);
-        });
-        return next;
-      });
+      // No price seeding here — the reconciliation effect is the single seeding
+      // path, keyed by leg identity, so a price is never seeded twice nor
+      // carried onto a leg it was not entered for.
     }
   };
 
@@ -958,6 +994,9 @@ export default function PaperTradingPage() {
   // risk revalidation and limit checks all happen later, at that session.
   const queueAmo = async () => {
     if (legs.length === 0 || orderInFlightRef.current) return;
+    // Only a review opened FOR AMO timing may queue one: the frozen intent is
+    // the sole authority, so a stale panel cannot queue after a timing change.
+    if (reviewTiming !== "amo") return;
     // The confirm button lives in the review panel, outside the disabled
     // action row, so the "next session unresolved" gate is re-checked here.
     if (amoBlocked) {
@@ -966,7 +1005,10 @@ export default function PaperTradingPage() {
       );
       return;
     }
-    const missingLimit = legs.find((l) => !(Number(amoLimitPrices[l.id]) > 0));
+    // Read the frozen prices from the ref (their single source of truth), not
+    // the render mirror, so the validated values are exactly the built ones.
+    const limits = amoLimitPricesRef.current ?? {};
+    const missingLimit = legs.find((l) => !(Number(limits[l.id]) > 0));
     if (missingLimit) {
       setAmoQueueError("Every leg needs a LIMIT price greater than 0 before an AMO can be queued.");
       return;
@@ -977,22 +1019,25 @@ export default function PaperTradingPage() {
     orderInFlightRef.current = true;
     setOrderInFlight(true);
     try {
-      const order = buildAmoRequest({
+      const amoArgs = {
         symbol,
         strategy,
         legs,
         lotSize,
         multiplier,
         startingCapital: paperStartingCapital,
-        limitPrices: amoLimitPrices,
-      });
-      // Bind the idempotency key to the request's MATERIAL contents. A network
-      // retry of this exact ticket reuses the key (the backend replays the
-      // first result), but any edit between a failed submit and the retry
+        limitPrices: limits,
+      };
+      // Bind the idempotency key to the request's MATERIAL contents, then build
+      // the wire request WITH the resolved key: one key-minting path, so no
+      // generated id is ever discarded or overwritten after the build. A
+      // network retry of this exact ticket reuses the key (the backend replays
+      // the first result), but any edit between a failed submit and the retry
       // yields a new signature and therefore a NEW key — the edited ticket can
       // never replay the original AMO.
-      amoClientOrderIdRef.current = amoIdempotencyKey(amoClientOrderIdRef.current, order);
-      order.client_order_id = amoClientOrderIdRef.current.id;
+      const amoKey = amoIdempotencyKey(amoClientOrderIdRef.current, buildAmoRequest(amoArgs));
+      amoClientOrderIdRef.current = amoKey;
+      const order = buildAmoRequest({ ...amoArgs, clientOrderId: amoKey.id });
       let row;
       try {
         row = await queueAmoOrder(order);
@@ -1018,9 +1063,11 @@ export default function PaperTradingPage() {
       setHedge(0);
       setShowAddLeg(false);
       setOrderTiming("regular");
+      setReviewTiming(null);
       setAmoQueueError(null);
       setAmoCancelError(null);
-      setAmoLimitPrices({});
+      amoLimitIdentitiesRef.current = {};
+      commitAmoLimitPrices({});
       amoClientOrderIdRef.current = null;
       setBuilderTab("amo");
       await loadAmoOrders();
@@ -1063,13 +1110,43 @@ export default function PaperTradingPage() {
   const openReview = () => {
     if (legs.length === 0 || orderInFlightRef.current) return;
     if (!validation.valid) return; // issues are already shown under the legs table
+    // An AMO is only reviewable against a status VERIFIED as closed right now;
+    // an unknown/stale status must not open a review that is already invalid.
+    if (orderTiming === "amo" && (marketStatusError || marketStatus?.status !== "closed")) {
+      setAmoQueueError(
+        "The market state could not be verified as closed, so this AMO cannot be reviewed right now."
+      );
+      return;
+    }
     setShowAddLeg(false);
-    // The AMO idempotency key is minted (or reused) in `queueAmo` from the
-    // reviewed request's signature, so it can never belong to older contents.
+    // Freeze the reviewed timing: confirmation is dispatched from THIS value,
+    // never from the still-mutable `orderTiming` selection. The AMO idempotency
+    // key is (re)derived in `queueAmo` from the reviewed request's signature, so
+    // it can never belong to older contents.
+    setReviewTiming(orderTiming === "amo" ? "amo" : "regular");
     setReviewOpen(true);
   };
 
-  const cancelReview = () => setReviewOpen(false);
+  const cancelReview = () => {
+    setReviewTiming(null);
+    setReviewOpen(false);
+  };
+
+  // The review panel has ONE confirm action, dispatched from the frozen intent.
+  // An AMO review that is no longer valid is refused HERE — it is never routed
+  // to `confirmExecute` and never converted into a regular order.
+  const executeReviewed = () => {
+    if (orderInFlightRef.current) return;
+    const { action } = resolveReviewedExecution({ reviewTiming, marketStatus, marketStatusError });
+    if (action === "invalidated") {
+      setReviewOpen(false);
+      setReviewTiming(null);
+      setAmoQueueError(null);
+      setAmoNotice(AMO_REVIEW_INVALIDATED_MSG);
+      return;
+    }
+    dispatchReviewedConfirm({ action }, { queueAmo, confirmExecute });
+  };
 
   // Phase 6.9: V2 execution path — preview → confirm → execute
   // Always sends the preview's resolved values as the confirmation baseline,
@@ -1158,6 +1235,10 @@ export default function PaperTradingPage() {
 
   const confirmExecute = async () => {
     if (orderInFlightRef.current) return;
+    // An AMO-reviewed ticket must never fall through to immediate execution:
+    // the panel dispatches by frozen intent, and this guard refuses it even if
+    // some other caller tries. A new review is required to trade immediately.
+    if (reviewTiming === "amo") return;
     // V2 dynamic templates go through the preview → confirm → execute path
     if (dynamicTemplateId) {
       // Phase 6.10: generate clientOrderId ONCE per logical execution attempt.
@@ -1187,6 +1268,7 @@ export default function PaperTradingPage() {
     setStrategyCreatedAt(new Date().toISOString());
     setStrategySource("custom");
     setReviewOpen(false);
+    setReviewTiming(null);
     setShift(0);
     setWidth(0);
     setHedge(0);
@@ -2319,13 +2401,13 @@ export default function PaperTradingPage() {
                   marketStatus={marketStatus}
                   orderInFlight={orderInFlight}
                   onCancel={cancelReview}
-                  onExecute={orderTiming === "amo" ? queueAmo : confirmExecute}
-                  timing={orderTiming}
+                  onExecute={executeReviewed}
+                  timing={reviewTiming ?? orderTiming}
                   amoSession={amoSession}
                   amoSessionError={amoSessionError}
                   amoLimitPrices={amoLimitPrices}
                   onAmoLimitChange={(legId, value) =>
-                    setAmoLimitPrices((prev) => ({ ...prev, [legId]: value }))
+                    commitAmoLimitPrices({ ...amoLimitPricesRef.current, [legId]: value })
                   }
                   queueError={amoQueueError}
                 />

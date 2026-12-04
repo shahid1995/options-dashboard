@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   AMO_STATUS_LABELS,
   amoIdempotencyKey,
@@ -9,12 +9,15 @@ import {
   buildExecutionRequest,
   buildExitRequest,
   canTrade,
+  dispatchReviewedConfirm,
   filterPositionsByStrategy,
   makeClientOrderId,
   openStrategyGroups,
   paperErrorMessage,
   portfolioDisplay,
   reconcileAmoLimits,
+  resolveReviewedExecution,
+  sameAmoLimitPrices,
   strategyFilterOptions,
   toFrontendPosition,
   unrealizedPnl,
@@ -316,13 +319,23 @@ describe("buildAmoRequest", () => {
     limitPrices: { l1: "40.5", l2: "18" },
   };
 
-  it("carries a unique amo- client order id and a per-leg limit price", () => {
-    const req = buildAmoRequest(base);
-    expect(req.client_order_id.startsWith("amo-")).toBe(true);
+  it("carries the resolved client order id and a per-leg limit price", () => {
+    const req = buildAmoRequest({ ...base, clientOrderId: "amo-review-1" });
+    expect(req.client_order_id).toBe("amo-review-1");
     expect(req.order_type).toBe("LIMIT");
     expect(req.time_in_force).toBe("DAY");
     expect(req.legs.map((l) => l.limit_price)).toEqual([40.5, 18]);
-    expect(buildAmoRequest(base).client_order_id).not.toBe(req.client_order_id);
+  });
+
+  it("never mints a key itself — the key is resolved once from the ticket's contents", () => {
+    // Without a supplied key the request is content-only, so `queueAmo` can
+    // derive the key first and build the wire request with it: no generated id
+    // is ever discarded or overwritten after the build.
+    expect(buildAmoRequest(base).client_order_id).toBeNull();
+    const keyed = buildAmoRequest({ ...base, clientOrderId: "amo-resolved-9" });
+    expect(keyed.client_order_id).toBe("amo-resolved-9");
+    // Two builds of the same keyed ticket carry the SAME id (no second mint).
+    expect(buildAmoRequest({ ...base, clientOrderId: "amo-resolved-9" })).toEqual(keyed);
   });
 
   it("reuses a caller-supplied client order id so a retried queue is not a second order", () => {
@@ -398,6 +411,9 @@ describe("amoRequestSignature / amoIdempotencyKey", () => {
     const base = amoRequestSignature(amo());
     const mutations = [
       (r) => { r.symbol = "BANKNIFTY"; },
+      (r) => { r.strategy_tag = "Custom"; },
+      (r) => { r.strategy_id = "strat-10"; },
+      (r) => { r.starting_capital = 250000; },
       (r) => { r.legs[0].strike_price = 24400; },
       (r) => { r.legs[0].expiration_date = "2026-09-24"; },
       (r) => { r.legs[0].option_type = "put"; },
@@ -407,6 +423,23 @@ describe("amoRequestSignature / amoIdempotencyKey", () => {
       (r) => { r.legs.pop(); },
     ];
     for (const mutate of mutations) expect(sign(mutate)).not.toBe(base);
+  });
+
+  it("treats strategy tag/id and starting capital as material, each on its own", () => {
+    // All three are persisted on the AMO row, so changing only one of them must
+    // mint a NEW key: reusing it would make the backend replay the earlier AMO.
+    const first = amoIdempotencyKey(null, amo());
+    const changed = [
+      amo({ strategy: { name: "Custom", id: "strat-9" } }), // tag only
+      amo({ strategy: { name: "Bull Call Spread", id: "strat-10" } }), // id only
+      amo({ strategy: null }), // no strategy at all
+      amo({ startingCapital: 250000 }), // capital only
+    ];
+    for (const request of changed) {
+      const ref = amoIdempotencyKey(first, request);
+      expect(ref.signature).not.toBe(first.signature);
+      expect(ref.id).not.toBe(first.id);
+    }
   });
 
   it("reuses the key for a retry of the unchanged request", () => {
@@ -523,5 +556,148 @@ describe("reconcileAmoLimits / amoLegIdentity", () => {
     expect(amoLegIdentity(legs()[0], identityArgs)).not.toBe(
       amoLegIdentity(legs()[0], { ...identityArgs, symbol: "BANKNIFTY" })
     );
+  });
+});
+
+// Issue #160 (review intent): a reviewed AMO must never degrade into an
+// immediate execution when the market state changes under an open review.
+describe("resolveReviewedExecution / dispatchReviewedConfirm", () => {
+  const CLOSED = { status: "closed" };
+  const OPEN = { status: "open" };
+  const dispatch = (resolution, spies) => dispatchReviewedConfirm(resolution, spies);
+
+  it("routes an AMO review opened on a verified-closed market to the queue", () => {
+    const queueAmo = vi.fn();
+    const confirmExecute = vi.fn();
+    dispatch(resolveReviewedExecution({ reviewTiming: "amo", marketStatus: CLOSED }), {
+      queueAmo,
+      confirmExecute,
+    });
+    expect(queueAmo).toHaveBeenCalledTimes(1);
+    expect(confirmExecute).not.toHaveBeenCalled();
+  });
+
+  it("closes an AMO review whose market reopens before confirmation, and NEVER calls confirmExecute", () => {
+    // 1. the user opens the review while the server verifies the market closed.
+    const opened = resolveReviewedExecution({ reviewTiming: "amo", marketStatus: CLOSED });
+    expect(opened.action).toBe("amo");
+
+    // 2. the market flips to OPEN while the panel is still on screen.
+    const queueAmo = vi.fn();
+    const confirmExecute = vi.fn();
+    dispatch(resolveReviewedExecution({ reviewTiming: "amo", marketStatus: OPEN }), {
+      queueAmo,
+      confirmExecute,
+    });
+
+    // 3. confirming that review must neither queue an AMO nor fall through to
+    //    an immediate execution, and must never be converted to a regular one.
+    expect(confirmExecute).not.toHaveBeenCalled();
+    expect(queueAmo).not.toHaveBeenCalled();
+  });
+
+  it("never falls back to a regular review when the status is unverifiable", () => {
+    const confirmExecute = vi.fn();
+    const queueAmo = vi.fn();
+    const states = [
+      { marketStatus: null },
+      { marketStatus: CLOSED, marketStatusError: true },
+      { marketStatus: { status: "unknown" } },
+    ];
+    for (const state of states) {
+      const resolution = resolveReviewedExecution({ reviewTiming: "amo", ...state });
+      expect(resolution.action).toBe("invalidated");
+      dispatch(resolution, { queueAmo, confirmExecute });
+    }
+    expect(confirmExecute).not.toHaveBeenCalled();
+    expect(queueAmo).not.toHaveBeenCalled();
+  });
+
+  it("lets a regular review continue on its own gated execution path", () => {
+    const confirmExecute = vi.fn();
+    const queueAmo = vi.fn();
+    for (const marketStatus of [CLOSED, OPEN, null]) {
+      dispatch(resolveReviewedExecution({ reviewTiming: "regular", marketStatus }), {
+        queueAmo,
+        confirmExecute,
+      });
+    }
+    expect(confirmExecute).toHaveBeenCalledTimes(3);
+    expect(queueAmo).not.toHaveBeenCalled();
+  });
+});
+
+describe("sameAmoLimitPrices", () => {
+  it("treats identical contents as unchanged regardless of key order", () => {
+    expect(sameAmoLimitPrices({ l1: "40.5", l2: "18" }, { l2: "18", l1: "40.5" })).toBe(true);
+    expect(sameAmoLimitPrices({}, {})).toBe(true);
+    expect(sameAmoLimitPrices(undefined, {})).toBe(true);
+  });
+
+  it("detects an edited price, an added leg and a removed leg", () => {
+    expect(sameAmoLimitPrices({ l1: "40.5" }, { l1: "41" })).toBe(false);
+    expect(sameAmoLimitPrices({ l1: "40.5" }, { l1: "40.5", l2: "18" })).toBe(false);
+    expect(sameAmoLimitPrices({ l1: "40.5", l2: "18" }, { l1: "40.5" })).toBe(false);
+    // A blank string is a real, distinct value (never equal to a missing leg).
+    expect(sameAmoLimitPrices({ l1: "" }, {})).toBe(false);
+  });
+});
+
+// A React state updater may be replayed (StrictMode, concurrent re-render), so
+// the reconciliation must be pure: same inputs in, identical result out, and
+// never a mutation of the maps it was handed.
+describe("reconcileAmoLimits purity", () => {
+  const identityArgs = { symbol: "NIFTY", lotSize: LOT, multiplier: 1 };
+  const legs = [
+    { id: "l1", expiry: "2026-08-27", type: "call", strike: 24350, action: "buy", qty: 1, price: 40.5 },
+    { id: "l2", expiry: "2026-08-27", type: "call", strike: 24550, action: "sell", qty: 1, price: 18 },
+  ];
+  const run = (prices, identities, currentLegs = legs) =>
+    reconcileAmoLimits({
+      prices,
+      identities,
+      legs: currentLegs,
+      legIdentity: (l) => amoLegIdentity(l, identityArgs),
+      legPrice: (l) => l.price,
+    });
+
+  it("returns the same result when the same reconciliation is replayed", () => {
+    const typed = { l1: "41.25", l2: "" };
+    const first = run(typed, {});
+    const replayed = run(typed, {});
+    expect(replayed).toEqual(first);
+  });
+
+  it("never mutates the price or identity maps it was given", () => {
+    const prices = { l1: "41.25", l2: "" };
+    const identities = { l1: "stale-identity", l2: "stale-identity" };
+    const pricesBefore = { ...prices };
+    const identitiesBefore = { ...identities };
+    run(prices, identities);
+    expect(prices).toEqual(pricesBefore);
+    expect(identities).toEqual(identitiesBefore);
+  });
+
+  it("is a no-op when replayed against its own committed output", () => {
+    const first = run({}, {});
+    const replay = run(first.prices, first.identities);
+    expect(replay).toEqual(first);
+    expect(sameAmoLimitPrices(replay.prices, first.prices)).toBe(true);
+  });
+
+  it("keeps a typed price on its own leg when the other leg is replaced", () => {
+    const seeded = run({}, {});
+    const replaced = [legs[0], { ...legs[1], strike: 24600, price: 22, id: "l2" }];
+    const out = run({ l1: "41.25", l2: "19.75" }, seeded.identities, replaced);
+    expect(out.prices.l1).toBe("41.25"); // untouched leg keeps the user's price
+    expect(out.prices.l2).toBe("22"); // replaced leg is re-seeded from ITS price
+  });
+
+  it("re-seeds a leg whose quantity changed instead of keeping its old price", () => {
+    const seeded = run({}, {});
+    const moreQty = [ { ...legs[0], qty: 3, price: 44 }, legs[1] ];
+    const out = run({ l1: "41.25", l2: "18" }, seeded.identities, moreQty);
+    expect(out.prices.l1).toBe("44");
+    expect(out.prices.l2).toBe("18");
   });
 });

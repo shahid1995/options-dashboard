@@ -145,8 +145,12 @@ export function buildExecutionRequest({ symbol, strategy, legs, lotSize, multipl
 // LIMIT price for every leg (a blank one is omitted, never invented), and the
 // AMO timing must be unblocked — `queueAmo` checks both before building this
 // request, and the backend re-validates both again before writing a row.
-// `clientOrderId` lets a retried queue reuse the same idempotency key; when it
-// is omitted a fresh key is generated.
+// `clientOrderId` is the already-resolved idempotency key (see
+// `amoIdempotencyKey`). This builder NEVER mints one: the key is derived from
+// the ticket's material contents by the caller, so there is exactly one
+// key-minting path and no generated id is ever discarded. A request built
+// without it carries `client_order_id: null` and is only usable to compute a
+// signature.
 export function buildAmoRequest({
   symbol,
   strategy,
@@ -158,7 +162,7 @@ export function buildAmoRequest({
   clientOrderId,
 }) {
   return {
-    client_order_id: clientOrderId ?? makeClientOrderId("amo"),
+    client_order_id: clientOrderId ?? null,
     symbol,
     strategy_tag: strategy?.name ?? "Custom",
     strategy_id: strategy?.id ?? null,
@@ -230,15 +234,35 @@ export function reconcileAmoLimits({
   return { prices: nextPrices, identities: nextIdentities };
 }
 
+// Structural equality of two leg id -> LIMIT price maps. Used so a
+// reconciliation that changes nothing never re-renders the builder.
+export function sameAmoLimitPrices(a, b) {
+  const left = a ?? {};
+  const right = b ?? {};
+  const keys = Object.keys(right);
+  return (
+    Object.keys(left).length === keys.length &&
+    keys.every((key) => left[key] === right[key])
+  );
+}
+
 // Material-contents signature of a built AMO request (the idempotency key is
 // deliberately excluded). Two requests with the same signature are the same
 // ticket, so a network retry may reuse the key and let the backend replay the
 // first result. Any material edit — underlying, leg, strike, expiry, side,
 // quantity or limit — changes the signature, so retrying after an edit sends a
 // FRESH key and can never replay the previously reviewed order.
+//
+// The strategy metadata and starting capital ARE material: the backend persists
+// them on the AMO row (and carries them into the execution it simulates later),
+// so two tickets differing only in strategy tag/id or starting capital must not
+// share a key — otherwise the backend would replay the earlier queued AMO.
 export function amoRequestSignature(request) {
   return JSON.stringify([
     request?.symbol ?? null,
+    request?.strategy_tag ?? null,
+    request?.strategy_id ?? null,
+    request?.starting_capital ?? null,
     request?.order_type ?? null,
     request?.time_in_force ?? null,
     (request?.legs ?? []).map((l) => [
@@ -264,6 +288,42 @@ export function amoIdempotencyKey(previous, request) {
     return { signature, id: previous.id };
   }
   return { signature, id: makeClientOrderId("amo") };
+}
+
+// Route a confirmed review to exactly one handler from its resolved intent.
+// `invalidated` routes NOWHERE: the review must be closed and re-opened, so an
+// AMO-reviewed ticket can never fall through to the immediate-execution handler
+// and is never converted into a regular order.
+export function dispatchReviewedConfirm(resolution, { queueAmo, confirmExecute } = {}) {
+  if (resolution?.action === "amo") return queueAmo?.();
+  if (resolution?.action === "regular") return confirmExecute?.();
+  return undefined;
+}
+
+// Shown whenever an open AMO review must be abandoned because the market state
+// changed underneath it. Never suggests the ticket was queued or traded.
+export const AMO_REVIEW_INVALIDATED_MSG =
+  "The market state changed while this review was open, so the reviewed AMO is no longer valid and the review was closed. Nothing was queued or traded — review the ticket again to choose an execution timing.";
+
+// Resolve what a CONFIRMED review should actually do, from the timing frozen
+// when the review opened — never from the mutable current selection.
+//
+// An AMO review is valid only while the server still verifies the market as
+// closed: if it reopened, or the status can no longer be verified, the intent
+// is `invalidated` (close the review, require a new one) rather than falling
+// back to an immediate execution or a silent conversion to a regular order.
+// A regular review resolves to `regular` and continues through its own gate.
+export function resolveReviewedExecution({ reviewTiming, marketStatus, marketStatusError = false }) {
+  if (reviewTiming !== "amo") {
+    return { action: "regular", reason: "reviewed-as-regular" };
+  }
+  if (marketStatusError || !marketStatus) {
+    return { action: "invalidated", reason: "market-status-unverifiable" };
+  }
+  if (marketStatus.status !== "closed") {
+    return { action: "invalidated", reason: "market-not-closed" };
+  }
+  return { action: "amo", reason: "market-closed" };
 }
 
 // Lifecycle labels for a queued paper AMO. QUEUED/PROCESSING are pending —
