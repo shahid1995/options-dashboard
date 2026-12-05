@@ -310,4 +310,16 @@ test('provider configuration fails closed and only a verified publisher source i
 
   const patchStep = blocksNamed(source, 'Apply repository-owned publisher patch')[0];
   assert.match(patchStep.text, /sha256sum -c -/);
+
+  const publish = blocksNamed(source, 'Publish one PR review and summary per commit')[0];
+  assert.ok(publish, 'publisher step must exist');
+  assert.match(publish.text, /process\.env\.OCR_PUBLISHER_PATH/);
+  assert.match(publish.text, /!path\.isAbsolute\(helperPath\)/);
+  assert.match(publish.text, /fs\.existsSync\(helperPath\)/);
+  assert.doesNotMatch(publish.text, /open-code-review-action-source/);
+  assert.match(
+    source,
+    /OCR_PUBLISHER_PATH:\s*\$\{\{\s*github\.workspace\s*\}\}\/\.ci-tools\/verified-open-code-review-publisher\/post-review-comments\.js/,
+    'the publishing step must receive the exact verified patched publisher path',
+  );
 });
