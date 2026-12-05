@@ -393,8 +393,16 @@ jobs:
 
             if (run.error || run.status !== 0) {
               const reason = run.error ? 'process_error' : 'exit_' + run.status;
+              const providerRateLimited = /(?:HTTP\\s*)?429\\s+Too Many Requests|rate.?limit/i.test(safeStderr);
+              const reason = providerRateLimited ? 'provider_rate_limited_http_429' :
+                (run.error ? 'process_error' : 'exit_' + run.status);
               failures.push({ sha, reason });
-              coverageRecords.push({ sha, status: 'failed', reason });
+              coverageRecords.push({
+                sha,
+                status: 'failed',
+                reason,
+                providerError: providerRateLimited,
+              });
               continue;
             }
 
@@ -643,6 +651,8 @@ jobs:
                         count(coverage.reusedFiles) + ' reused, ' +
                         count(coverage.failedFiles) + ' failed, ' +
                         count(coverage.waivedFiles) + ' waived.',
+                      'Provider-classified failures: ' + count(coverage.providerFailedFiles) +
+                        ' file(s); failed retry requests: ' + count(coverage.providerRetryFailedRequests) + '.',
                       (Array.isArray(coverage.filteredPaths) && coverage.filteredPaths.length > 0)
                         ? 'Example not-selected paths: ' + coverage.filteredPaths.slice(0, 8).map((entry) => entry.path).join(', ')
                         : '',
