@@ -8,6 +8,7 @@ const {
   validateCoverage,
   validateCoverageReport,
   selectionStats,
+  invalidJsonDiagnostics,
 } = require('./opencode-review-coverage.cjs');
 
 const item = (id, path) => ({ item_id: id, path, fingerprint: id + '-fingerprint' });
@@ -131,6 +132,26 @@ const recovered429RetryReport = {
 };
 assert.equal(isProviderRateLimited('', JSON.stringify(recovered429RetryReport)), false,
   'a recovered 429 must not misclassify a different terminal process failure');
+assert.deepEqual(invalidJsonDiagnostics('', new SyntaxError()), {
+  stdoutBytes: 0,
+  stdoutEmpty: true,
+  stdoutParseError: 'SyntaxError',
+}, 'empty invalid stdout should retain only bounded parse diagnostics');
+assert.deepEqual(invalidJsonDiagnostics('not json', new SyntaxError()), {
+  stdoutBytes: 8,
+  stdoutEmpty: false,
+  stdoutParseError: 'SyntaxError',
+});
+assert.deepEqual(invalidJsonDiagnostics('é', new SyntaxError()), {
+  stdoutBytes: 2,
+  stdoutEmpty: false,
+  stdoutParseError: 'SyntaxError',
+}, 'stdout byte counts must use UTF-8 bytes rather than JavaScript code units');
+assert.deepEqual(invalidJsonDiagnostics('not json', {}), {
+  stdoutBytes: 8,
+  stdoutEmpty: false,
+  stdoutParseError: 'SyntaxError',
+}, 'missing parse-error names must use a stable safe fallback');
 
 const shaA = 'a'.repeat(40);
 const shaB = 'b'.repeat(40);
