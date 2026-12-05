@@ -446,6 +446,7 @@ jobs:
       - name: Test OpenCodeReview coverage contract
         id: coverage_contract_test
         if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        shell: bash
         run: node .github/scripts/test-opencode-review-coverage.cjs
       - name: Fetch PR Git objects without checking out PR code
         id: fetch_objects
@@ -564,6 +565,10 @@ jobs:
           const fs = require('node:fs');
           const path = require('node:path');
           const { spawnSync, execFileSync } = require('node:child_process');
+          // This helper is intentionally loaded only from the trusted PR base checkout.
+          // pull_request_target must never execute the PR head's helper or test code. Once
+          // this change is accepted into the target branch, subsequent review runs use
+          // the helper committed alongside this workflow in that trusted base tree.
           const coverageContract = require(path.join(process.cwd(), '.github/scripts/opencode-review-coverage.cjs'));
 
           const pending = JSON.parse(process.env.PENDING_COMMITS_JSON);
@@ -584,9 +589,22 @@ jobs:
             status: 'failed',
             reason: 'commit_object_unavailable_after_pr_head_update',
           }));
-          const commitOrder = new Map(
-            JSON.parse(process.env.ALL_PENDING_COMMITS_JSON).map((sha, index) => [sha, index])
-          );
+          let allPending;
+          try {
+            allPending = JSON.parse(process.env.ALL_PENDING_COMMITS_JSON || '[]');
+          } catch {
+            throw new Error('All pending commit list is not valid JSON.');
+          }
+          if (
+            !Array.isArray(allPending) ||
+            allPending.some((sha) => typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) ||
+            new Set(allPending).size !== allPending.length ||
+            pending.some((sha) => !allPending.includes(sha)) ||
+            missing.some((sha) => !allPending.includes(sha))
+          ) {
+            throw new Error('All pending commit list must be a unique SHA array containing every available/missing commit.');
+          }
+          const commitOrder = new Map(allPending.map((sha, index) => [sha, index]));
 
           for (const sha of pending) {
             if (!/^[0-9a-f]{40}$/.test(sha)) {
@@ -639,7 +657,7 @@ jobs:
             fs.writeFileSync(stderrPath, safeStderr, { mode: 0o600 });
 
             if (run.error || run.status !== 0) {
-              const providerRateLimited = /(?:HTTP\s*)?429\s+Too Many Requests|rate.?limit/i.test(safeStderr);
+              const providerRateLimited = coverageContract.isProviderRateLimited(safeStderr);
               const reason = providerRateLimited ? 'provider_rate_limited_http_429' :
                 (run.error ? 'process_error' : 'exit_' + run.status);
               failures.push({ sha, reason });
@@ -708,22 +726,34 @@ jobs:
             .map((record) => record[field])
             .filter((value) => Number.isInteger(value))
             .reduce((total, value) => total + value, 0);
+          const aggregate = (field) => {
+            const unmeasuredCommits = coverageRecords
+              .filter((record) => !Number.isInteger(record[field]))
+              .map((record) => record.sha);
+            return {
+              value: unmeasuredCommits.length === 0 ? sum(field) : null,
+              knownSubtotal: sum(field),
+              measuredCommitCount: coverageRecords.length - unmeasuredCommits.length,
+              totalCommitCount: coverageRecords.length,
+              unmeasuredCommits,
+            };
+          };
           const coveragePath = path.join(outputDir, 'coverage-summary.json');
           const coverageReport = {
             schema_version: 'strikenova.opencodereview-coverage/v1',
             commits: coverageRecords,
             failures,
             totals: {
-              changedFiles: sum('changedFiles'),
-              selectedFiles: sum('selectedFiles'),
-              completedFiles: sum('completedFiles'),
-              reusedFiles: sum('reusedFiles'),
-              failedFiles: sum('failedFiles'),
-              waivedFiles: sum('waivedFiles'),
-              providerFailedFiles: sum('providerFailedFiles'),
-              providerRetryFailedRequests: sum('providerRetryFailedRequests'),
-              providerRateLimitedReviewInvocations: sum('providerRateLimitedReviewInvocations'),
-              notSelectedFiles: sum('notSelectedFiles'),
+              changedFiles: aggregate('changedFiles'),
+              selectedFiles: aggregate('selectedFiles'),
+              completedFiles: aggregate('completedFiles'),
+              reusedFiles: aggregate('reusedFiles'),
+              failedFiles: aggregate('failedFiles'),
+              waivedFiles: aggregate('waivedFiles'),
+              providerFailedFiles: aggregate('providerFailedFiles'),
+              providerRetryFailedRequests: aggregate('providerRetryFailedRequests'),
+              providerRateLimitedReviewInvocations: aggregate('providerRateLimitedReviewInvocations'),
+              notSelectedFiles: aggregate('notSelectedFiles'),
             },
           };
           fs.writeFileSync(coveragePath, JSON.stringify(coverageReport, null, 2) + '\n', { mode: 0o600 });
@@ -741,7 +771,8 @@ jobs:
             'Commit review pass finished: ' + published.length +
             ' structured result(s) ready to publish; ' + failures.length +
             ' failure(s) require retry. Coverage report: ' + coveragePath + '\n'
-          );          NODE
+          );
+          NODE
 
       - name: Verify structured review evidence
         id: evidence
@@ -894,7 +925,8 @@ jobs:
                       ? 'Examples filtered/not selected: ' + coverage.filteredPaths.slice(0, 8).map((entry) => entry.path).join(', ')
                       : '',
                   ].filter(Boolean).join(' ');
-                  const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+                  const warnings = (Array.isArray(result.warnings) ? result.warnings : [])
+                    .filter((warning) => !warning || warning.type !== 'coverage');
                   warnings.push({ type: 'coverage', message: coverageText });
                   result.warnings = warnings;
                   fs.writeFileSync(item.resultPath, JSON.stringify(result, null, 2) + '\n');
@@ -1012,12 +1044,12 @@ jobs:
 
       - name: Upload per-commit review artifacts
         id: artifacts
-        if: always() && steps.evidence.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        if: always() && steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ocr-per-commit-reviews-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ocr-commit-reviews/*.json
-          if-no-files-found: error
+          if-no-files-found: warn
 
       - name: Fail if any commit remains incomplete
         if: always() && (steps.resolve.outcome == 'failure' || steps.fetch_objects.outcome == 'failure' || (steps.review.outputs.failure_count != '' && steps.review.outputs.failure_count != '0') || (steps.publish.outputs.failure_count != '' && steps.publish.outputs.failure_count != '0') || steps.review.outcome == 'failure' || steps.publish.outcome == 'failure' || steps.evidence.outcome == 'failure' || steps.artifacts.outcome == 'failure' || steps.coverage_contract_test.outcome == 'failure')

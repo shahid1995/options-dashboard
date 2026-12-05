@@ -1,21 +1,31 @@
 'use strict';
 
 const COVERAGE_BUCKETS = ['selected', 'completed', 'reused', 'failed', 'waived'];
+const OUTCOME_BUCKETS = ['completed', 'reused', 'failed', 'waived'];
 
 function itemIds(items, bucket, errors) {
   const ids = [];
   const seen = new Set();
+  const uniqueItems = [];
+  let valid = true;
   for (const item of items) {
     if (!item || typeof item.item_id !== 'string' || item.item_id.length === 0 ||
-        typeof item.path !== 'string' || item.path.length === 0) {
+        typeof item.path !== 'string' || item.path.length === 0 ||
+        typeof item.fingerprint !== 'string' || item.fingerprint.length === 0) {
       errors.push(bucket + '_item_invalid');
+      valid = false;
       continue;
     }
-    if (seen.has(item.item_id)) errors.push(bucket + '_duplicate_item');
+    if (seen.has(item.item_id)) {
+      errors.push(bucket + '_duplicate_item');
+      valid = false;
+      continue;
+    }
     seen.add(item.item_id);
     ids.push(item.item_id);
+    uniqueItems.push(item);
   }
-  return { ids, seen };
+  return { ids, seen, uniqueItems, valid };
 }
 
 function validateCoverage(coverage) {
@@ -24,42 +34,62 @@ function validateCoverage(coverage) {
     return { shapeValid: false, complete: false, errors: ['coverage_missing'] };
   }
 
+  let shapeValid = true;
   for (const bucket of COVERAGE_BUCKETS) {
-    if (!Array.isArray(coverage[bucket])) errors.push(bucket + '_not_array');
+    if (!Array.isArray(coverage[bucket])) {
+      errors.push(bucket + '_not_array');
+      shapeValid = false;
+    }
   }
-  if (errors.length) {
+  if (!shapeValid) {
     return { shapeValid: false, complete: false, errors };
   }
 
-  const selected = itemIds(coverage.selected, 'selected', errors);
-  const selectedSet = selected.seen;
+  const parsedBuckets = new Map();
+  for (const bucket of COVERAGE_BUCKETS) {
+    const parsed = itemIds(coverage[bucket], bucket, errors);
+    parsedBuckets.set(bucket, parsed);
+    if (!parsed.valid) shapeValid = false;
+  }
+
+  const selected = parsedBuckets.get('selected');
+  const selectedById = new Map(
+    selected.uniqueItems.map((item) => [item.item_id, item])
+  );
   const outcomeIds = new Set();
 
-  const selectedById = new Map(
-    coverage.selected
-      .filter((item) => item && typeof item.item_id === 'string')
-      .map((item) => [item.item_id, item])
-  );
-  for (const bucket of ['completed', 'reused', 'failed', 'waived']) {
-    itemIds(coverage[bucket], bucket, errors);
-    for (const item of coverage[bucket]) {
-      if (!item || typeof item.item_id !== 'string') continue;
+  for (const bucket of OUTCOME_BUCKETS) {
+    const parsed = parsedBuckets.get(bucket);
+    for (const item of parsed.uniqueItems) {
       const selectedItem = selectedById.get(item.item_id);
-      if (!selectedSet.has(item.item_id)) {
+      if (!selected.seen.has(item.item_id)) {
         errors.push(bucket + '_item_not_selected');
+        shapeValid = false;
       } else if (
         selectedItem.path !== item.path ||
-        (selectedItem.fingerprint !== undefined && selectedItem.fingerprint !== item.fingerprint)
+        selectedItem.fingerprint !== item.fingerprint
       ) {
         errors.push(bucket + '_item_identity_mismatch');
+        shapeValid = false;
       }
-      if (outcomeIds.has(item.item_id)) errors.push('coverage_outcome_overlap');
-      outcomeIds.add(item.item_id);
+
+      if (outcomeIds.has(item.item_id)) {
+        errors.push('coverage_outcome_overlap');
+        shapeValid = false;
+      } else {
+        outcomeIds.add(item.item_id);
+      }
     }
   }
 
-  if (selected.ids.length === 0) errors.push('no_selected_items');
-  if (outcomeIds.size !== selected.ids.length) errors.push('selected_items_not_fully_accounted');
+  if (selected.ids.length === 0) {
+    errors.push('no_selected_items');
+    shapeValid = false;
+  }
+  if (outcomeIds.size !== selected.ids.length) {
+    errors.push('selected_items_not_fully_accounted');
+    shapeValid = false;
+  }
 
   const failedDetails = coverage.failed.map((item) => ({
     path: item?.path,
@@ -82,17 +112,6 @@ function validateCoverage(coverage) {
   if (counts.failedFiles > 0) errors.push('failed_items_present');
   if (counts.waivedFiles > 0) errors.push('waived_items_present');
 
-  const shapeValid = !errors.some((error) =>
-    error.endsWith('_not_array') ||
-    error.endsWith('_item_invalid') ||
-    error.endsWith('_duplicate_item') ||
-    error.endsWith('_item_not_selected') ||
-    error.endsWith('_item_identity_mismatch') ||
-    error === 'coverage_outcome_overlap' ||
-    error === 'selected_items_not_fully_accounted' ||
-    error === 'no_selected_items'
-  );
-
   const complete = shapeValid &&
     counts.failedFiles === 0 &&
     counts.waivedFiles === 0 &&
@@ -107,6 +126,10 @@ function isNoSupportedFilesResult(result) {
     result?.message === 'No supported files changed.' &&
     Array.isArray(result?.comments) &&
     result.comments.length === 0;
+}
+
+function isProviderRateLimited(stderr) {
+  return /(?:\b429\b|too many requests|rate.?limit)/i.test(String(stderr || ''));
 }
 
 function selectionStats(stderr, selectedFiles) {
@@ -194,6 +217,7 @@ function inspectReviewResult(result, expectedSha, stderr) {
 
 module.exports = {
   isNoSupportedFilesResult,
+  isProviderRateLimited,
   inspectReviewResult,
   selectionStats,
   validateCoverage,

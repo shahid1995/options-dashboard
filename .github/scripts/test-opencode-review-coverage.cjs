@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const {
   inspectReviewResult,
   isNoSupportedFilesResult,
+  isProviderRateLimited,
   validateCoverage,
 } = require('./opencode-review-coverage.cjs');
 
@@ -20,7 +21,11 @@ assert.equal(validateCoverage(completeCoverage).complete, true, 'completed + reu
 
 const partialCoverage = structuredClone(completeCoverage);
 partialCoverage.completed.pop();
-partialCoverage.failed.push(item('c', 'docs/a.md'));
+partialCoverage.failed.push({
+  ...item('b', 'tests/test_a.py'),
+  classification: 'provider',
+  reason: 'provider or subtask request failed',
+});
 partialCoverage.reused = [];
 assert.equal(validateCoverage(partialCoverage).complete, false, 'a failed item must block completion');
 
@@ -36,14 +41,34 @@ const overlappingCoverage = structuredClone(completeCoverage);
 overlappingCoverage.completed.push(overlappingCoverage.reused[0]);
 assert.ok(validateCoverage(overlappingCoverage).errors.includes('coverage_outcome_overlap'));
 
+const duplicateCoverage = structuredClone(completeCoverage);
+duplicateCoverage.completed.push(duplicateCoverage.completed[0]);
+const duplicateResult = validateCoverage(duplicateCoverage);
+assert.equal(duplicateResult.shapeValid, false);
+assert.ok(duplicateResult.errors.includes('completed_duplicate_item'));
+assert.equal(duplicateResult.errors.includes('coverage_outcome_overlap'), false,
+  'a duplicate in one bucket should not emit a second overlap diagnostic');
+
 const unknownCoverage = structuredClone(completeCoverage);
 unknownCoverage.completed[0] = item('not-selected', 'app/other.py');
 assert.ok(validateCoverage(unknownCoverage).errors.includes('completed_item_not_selected'));
 
 const identityMismatch = structuredClone(completeCoverage);
 identityMismatch.completed[0] = { ...identityMismatch.completed[0], path: 'app/renamed.py' };
-assert.ok(validateCoverage(identityMismatch).errors.includes('completed_item_identity_mismatch'),
+const pathMismatchResult = validateCoverage(identityMismatch);
+assert.equal(pathMismatchResult.shapeValid, false);
+assert.ok(pathMismatchResult.errors.includes('completed_item_identity_mismatch'),
   'an outcome must preserve the selected item path and fingerprint');
+
+const fingerprintMismatch = structuredClone(completeCoverage);
+fingerprintMismatch.completed[0] = { ...fingerprintMismatch.completed[0], fingerprint: 'different' };
+assert.ok(validateCoverage(fingerprintMismatch).errors.includes('completed_item_identity_mismatch'),
+  'an outcome must preserve the selected item fingerprint');
+
+const missingFingerprint = structuredClone(completeCoverage);
+delete missingFingerprint.selected[0].fingerprint;
+assert.equal(validateCoverage(missingFingerprint).shapeValid, false,
+  'every selected item must provide a fingerprint');
 
 const providerFailureCoverage = structuredClone(completeCoverage);
 providerFailureCoverage.failed.push({
@@ -63,6 +88,11 @@ const providerFailureResult = {
 const providerInspection = inspectReviewResult(providerFailureResult, 'd'.repeat(40), '');
 assert.equal(providerInspection.providerFailedFiles, 1);
 assert.equal(providerInspection.providerRetryFailedRequests, 2);
+
+assert.equal(isProviderRateLimited('HTTP 429'), true, 'a bare HTTP 429 must be classified as rate limited');
+assert.equal(isProviderRateLimited('429 Too Many Requests'), true);
+assert.equal(isProviderRateLimited('provider rate limit reached'), true);
+assert.equal(isProviderRateLimited('HTTP 503 unavailable'), false);
 
 assert.ok(validateCoverage({ selected: [], completed: [], reused: [], failed: [], waived: [] })
   .errors.includes('no_selected_items'), 'zero selected items must be represented as an explicit skip');
@@ -106,4 +136,4 @@ const malformed = structuredClone(result);
 malformed.manifest.coverage.failed = null;
 assert.equal(inspectReviewResult(malformed, 'a'.repeat(40), '').complete, false);
 
-console.log('OpenCodeReview coverage contract: 19 assertions passed.');
+console.log('OpenCodeReview coverage contract assertions passed.');
