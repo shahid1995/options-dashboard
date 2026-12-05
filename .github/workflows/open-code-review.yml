@@ -217,6 +217,7 @@ jobs:
       # contents:read rather than reintroducing a credential in the shared
       # workspace.
       - name: Materialize trusted PR base tree without repository credentials
+        id: materialize_base
         if: steps.resolve.outputs.pending_count != '0'
         env:
           BASE_REF: ${{ steps.resolve.outputs.base_ref }}
@@ -241,6 +242,7 @@ jobs:
       # verified against a pinned SHA-256 digest, so the executed publisher code is
       # content-addressed rather than only path-pinned.
       - name: Fetch pinned OpenCodeReview publisher source
+        id: fetch_publisher
         if: steps.resolve.outputs.pending_count != '0'
         env:
           OCR_SOURCE_SHA: a758d9cbfb689937c7857ad64b2dd66adb58c0c2
@@ -278,6 +280,7 @@ jobs:
       #   3. fail-closed pagination in readAllPages (a truncated scan throws instead
       #      of silently reporting "not found").
       - name: Apply repository-owned publisher patch and verify patched digest
+        id: patch_publisher
         if: steps.resolve.outputs.pending_count != '0'
         shell: bash
         env:
@@ -486,6 +489,7 @@ jobs:
           NODE
 
       - name: Install pinned OpenCodeReview CLI
+        id: install_ocr
         if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
         shell: bash
         env:
@@ -526,6 +530,7 @@ jobs:
           done
 
       - name: Configure OpenCodeReview
+        id: configure_ocr
         if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
         shell: bash
         env:
@@ -616,12 +621,6 @@ jobs:
           const commitOrder = new Map(allPending.map((sha, index) => [sha, index]));
 
           for (const sha of pending) {
-            if (!/^[0-9a-f]{40}$/.test(sha)) {
-              failures.push({ sha: String(sha), reason: 'malformed_sha' });
-              coverageRecords.push({ sha: String(sha), status: 'failed', reason: 'malformed_sha' });
-              continue;
-            }
-
             const resultPath = path.join(outputDir, sha + '.json');
             const stderrPath = path.join(outputDir, sha + '.stderr.log');
             let actualSha;
@@ -1118,7 +1117,7 @@ jobs:
       # is skipped, steps.review.outcome is the authoritative failure signal below;
       # this separate evidence check catches only a failure after review ran.
       - name: Fail if any commit remains incomplete
-        if: always() && (steps.resolve.outcome == 'failure' || steps.fetch_objects.outcome == 'failure' || (steps.review.outputs.failure_count != '' && steps.review.outputs.failure_count != '0') || (steps.publish.outputs.failure_count != '' && steps.publish.outputs.failure_count != '0') || steps.review.outcome == 'failure' || steps.publish.outcome == 'failure' || steps.evidence.outcome == 'failure' || steps.artifacts.outcome == 'failure' || steps.coverage_artifact.outcome == 'failure' || steps.coverage_contract_test.outcome == 'failure')
+        if: always() && (steps.resolve.outcome == 'failure' || steps.materialize_base.outcome == 'failure' || steps.fetch_publisher.outcome == 'failure' || steps.patch_publisher.outcome == 'failure' || steps.review_rules.outcome == 'failure' || steps.fetch_objects.outcome == 'failure' || steps.install_ocr.outcome == 'failure' || steps.configure_ocr.outcome == 'failure' || (steps.review.outputs.failure_count != '' && steps.review.outputs.failure_count != '0') || (steps.publish.outputs.failure_count != '' && steps.publish.outputs.failure_count != '0') || steps.review.outcome == 'failure' || steps.publish.outcome == 'failure' || steps.evidence.outcome == 'failure' || steps.artifacts.outcome == 'failure' || steps.coverage_artifact.outcome == 'failure' || steps.coverage_contract_test.outcome == 'failure')
         shell: bash
         run: |
           echo "::error::One or more commit reviews did not complete and receive a completion marker. A later synchronize/manual run will retry unmarked commits."

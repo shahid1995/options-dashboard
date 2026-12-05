@@ -226,7 +226,10 @@ function inspectReviewResult(result, expectedSha, stderr) {
       reusedFiles: 0,
       failedFiles: 0,
       waivedFiles: 0,
+      providerFailedFiles: 0,
+      providerRetryFailedRequests: 0,
       providerRateLimitedReviewInvocations: 0,
+      failedDetails: [],
       selectedPaths: [],
       failedPaths: [],
       waivedPaths: [],
@@ -257,7 +260,7 @@ function inspectReviewResult(result, expectedSha, stderr) {
   const selection = selectionStats(stderr, coverage.selectedFiles);
   // The OCR CLI omits retry_report when it made no retry requests. A present
   // but malformed report remains unknown rather than being fabricated as zero.
-  const providerRetryFailedRequests = result?.retry_report == null
+  const providerRetryFailedRequests = result?.retry_report === null || result?.retry_report === undefined
     ? 0
     : Number.isInteger(result.retry_report.failed_requests)
       ? result.retry_report.failed_requests

@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const {
   inspectReviewResult,
   isNoSupportedFilesResult,
@@ -278,12 +279,53 @@ const skipped = {
   comments: [],
 };
 assert.equal(isNoSupportedFilesResult(skipped), true);
-assert.equal(inspectReviewResult(skipped, 'c'.repeat(40), '').kind, 'skipped');
+const skippedInspection = inspectReviewResult(skipped, 'c'.repeat(40), '');
+assert.equal(skippedInspection.kind, 'skipped');
+assert.equal(skippedInspection.providerFailedFiles, 0,
+  'a policy-skipped commit must contribute a known zero provider-failed-file count');
+assert.equal(skippedInspection.providerRetryFailedRequests, 0,
+  'a policy-skipped commit must contribute a known zero retry-failure count');
+assert.deepEqual(skippedInspection.failedDetails, []);
+const skippedProviderAggregate = aggregateCoverage([
+  { sha: 'd'.repeat(40), status: 'complete', providerFailedFiles: 2 },
+  { sha: 'e'.repeat(40), status: 'skipped', ...skippedInspection },
+], 'providerFailedFiles');
+assert.equal(skippedProviderAggregate.value, 2,
+  'a skipped commit must not turn measured provider-failure totals into unknown');
 
 const malformed = structuredClone(result);
 malformed.manifest.coverage.failed = null;
 assert.equal(inspectReviewResult(malformed, 'a'.repeat(40), '').complete, false);
 assert.equal(inspectReviewResult(malformed, 'a'.repeat(40), '').selectedFiles, null,
   'malformed coverage arrays must not be presented as zero selected files');
+
+
+const workflowSource = fs.readFileSync('.github/workflows/open-code-review.yml', 'utf8');
+const failureGateStart = workflowSource.indexOf('- name: Fail if any commit remains incomplete');
+assert.notEqual(failureGateStart, -1, 'the fail-closed workflow gate must exist');
+const failureGateEnd = workflowSource.indexOf('\n        shell: bash', failureGateStart);
+assert.notEqual(failureGateEnd, -1, 'the fail-closed workflow gate must have a shell step');
+const failureGate = workflowSource.slice(failureGateStart, failureGateEnd);
+for (const stepId of [
+  'resolve',
+  'materialize_base',
+  'fetch_publisher',
+  'patch_publisher',
+  'review_rules',
+  'coverage_contract_test',
+  'fetch_objects',
+  'install_ocr',
+  'configure_ocr',
+  'review',
+  'publish',
+  'evidence',
+  'artifacts',
+  'coverage_artifact',
+]) {
+  assert.ok(
+    failureGate.includes(`steps.${stepId}.outcome == 'failure'`),
+    `fail-closed gate must catch failure of ${stepId}`
+  );
+}
 
 console.log('OpenCodeReview coverage contract assertions passed.');
