@@ -94,6 +94,27 @@ assert.equal(isProviderRateLimited('429 Too Many Requests'), true);
 assert.equal(isProviderRateLimited('provider rate limit reached'), true);
 assert.equal(isProviderRateLimited('HTTP 503 unavailable'), false);
 
+const shaA = 'a'.repeat(40);
+const shaB = 'b'.repeat(40);
+const shaC = 'c'.repeat(40);
+const validCoverageReport = {
+  schema_version: 'strikenova.opencodereview-coverage/v1',
+  commits: [{ sha: shaA, status: 'complete' }, { sha: shaB, status: 'failed' }],
+  failures: [{ sha: shaB, reason: 'provider failure' }],
+};
+assert.equal(validateCoverageReport(validCoverageReport, [shaA, shaB]).complete, true,
+  'each pending commit must have exactly one coverage record');
+const missingCoverageReport = structuredClone(validCoverageReport);
+missingCoverageReport.commits.pop();
+assert.ok(validateCoverageReport(missingCoverageReport, [shaA, shaB]).errors.includes('coverage_record_sha_missing'));
+const duplicateCoverageReport = structuredClone(validCoverageReport);
+duplicateCoverageReport.commits.push({ sha: shaA, status: 'complete' });
+assert.ok(validateCoverageReport(duplicateCoverageReport, [shaA, shaB]).errors.includes('coverage_record_sha_duplicate'));
+const unexpectedCoverageReport = structuredClone(validCoverageReport);
+unexpectedCoverageReport.commits.push({ sha: shaC, status: 'complete' });
+assert.ok(validateCoverageReport(unexpectedCoverageReport, [shaA, shaB]).errors.includes('coverage_record_sha_unexpected'));
+assert.ok(validateCoverageReport(validCoverageReport, [shaA, shaA]).errors.includes('expected_sha_duplicate'));
+
 assert.ok(validateCoverage({ selected: [], completed: [], reused: [], failed: [], waived: [] })
   .errors.includes('no_selected_items'), 'zero selected items must be represented as an explicit skip');
 

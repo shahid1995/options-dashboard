@@ -215,9 +215,64 @@ function inspectReviewResult(result, expectedSha, stderr) {
   };
 }
 
+function validateCoverageReport(report, expectedShas) {
+  const errors = [];
+  if (!Array.isArray(expectedShas)) {
+    return { complete: false, errors: ['expected_shas_not_array'] };
+  }
+  const expected = new Set();
+  for (const sha of expectedShas) {
+    if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) {
+      errors.push('expected_sha_invalid');
+      continue;
+    }
+    if (expected.has(sha)) errors.push('expected_sha_duplicate');
+    expected.add(sha);
+  }
+
+  if (!report || typeof report !== 'object' || Array.isArray(report)) {
+    errors.push('report_invalid');
+    return { complete: false, errors };
+  }
+  if (report.schema_version !== 'strikenova.opencodereview-coverage/v1') {
+    errors.push('report_schema_invalid');
+  }
+  if (!Array.isArray(report.commits)) errors.push('report_commits_not_array');
+  if (!Array.isArray(report.failures)) errors.push('report_failures_not_array');
+
+  if (!Array.isArray(report.commits)) {
+    return { complete: false, errors };
+  }
+
+  const recorded = new Set();
+  for (const record of report.commits) {
+    const sha = record?.sha;
+    if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) {
+      errors.push('coverage_record_sha_invalid');
+      continue;
+    }
+    if (!expected.has(sha)) errors.push('coverage_record_sha_unexpected');
+    if (recorded.has(sha)) errors.push('coverage_record_sha_duplicate');
+    recorded.add(sha);
+  }
+  for (const sha of expected) {
+    if (!recorded.has(sha)) errors.push('coverage_record_sha_missing');
+  }
+
+  if (Array.isArray(report.failures)) {
+    for (const failure of report.failures) {
+      if (!failure || typeof failure.sha !== 'string' || !expected.has(failure.sha)) {
+        errors.push('coverage_failure_sha_unexpected');
+      }
+    }
+  }
+  return { complete: errors.length === 0, errors };
+}
+
 module.exports = {
   isNoSupportedFilesResult,
   isProviderRateLimited,
+  validateCoverageReport,
   inspectReviewResult,
   selectionStats,
   validateCoverage,

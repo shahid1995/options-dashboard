@@ -690,6 +690,8 @@ jobs:
               coverageRecords.push({
                 sha,
                 status: 'invalid',
+                kind: inspected.kind,
+                complete: false,
                 errors: inspected.errors,
               });
               continue;
@@ -706,8 +708,23 @@ jobs:
             published.push(item);
             coverageRecords.push({
               sha,
+              kind: inspected.kind,
+              complete: inspected.complete,
+              terminalState: inspected.terminalState ?? null,
               status: item.skipped ? 'skipped' : item.complete ? 'complete' : 'partial',
-              ...inspected,
+              changedFiles: inspected.changedFiles,
+              selectedFiles: inspected.selectedFiles,
+              completedFiles: inspected.completedFiles,
+              reusedFiles: inspected.reusedFiles,
+              failedFiles: inspected.failedFiles,
+              waivedFiles: inspected.waivedFiles,
+              providerFailedFiles: inspected.providerFailedFiles,
+              providerRetryFailedRequests: inspected.providerRetryFailedRequests,
+              providerRateLimitedReviewInvocations: 0,
+              notSelectedFiles: inspected.notSelectedFiles,
+              filteredPaths: inspected.filteredPaths,
+              failedDetails: inspected.failedDetails,
+              errors: inspected.errors,
             });
 
             if (!item.complete && !item.skipped) {
@@ -780,6 +797,7 @@ jobs:
         env:
           OUTCOMES_PATH: ${{ steps.review.outputs.outcomes_path }}
           COVERAGE_PATH: ${{ steps.review.outputs.coverage_path }}
+          ALL_PENDING_COMMITS_JSON: ${{ steps.resolve.outputs.pending_commits }}
         shell: bash
         run: |
           set -euo pipefail
@@ -794,10 +812,21 @@ jobs:
           }
           const outcomes = JSON.parse(fs.readFileSync(outcomesPath, 'utf8'));
           const report = JSON.parse(fs.readFileSync(coveragePath, 'utf8'));
-          if (report.schema_version !== 'strikenova.opencodereview-coverage/v1' ||
-              !Array.isArray(report.commits) || !Array.isArray(outcomes.published) ||
-              !Array.isArray(outcomes.failures)) {
-            throw new Error('OpenCodeReview coverage report has an invalid schema.');
+          let allPending;
+          try {
+            allPending = JSON.parse(process.env.ALL_PENDING_COMMITS_JSON || '[]');
+          } catch {
+            throw new Error('Expected pending commit list is not valid JSON.');
+          }
+          if (!Array.isArray(outcomes.published) || !Array.isArray(outcomes.failures)) {
+            throw new Error('OpenCodeReview outcomes have an invalid schema.');
+          }
+          const reportValidation = coverageContract.validateCoverageReport(report, allPending);
+          if (!reportValidation.complete) {
+            throw new Error(
+              'Coverage report does not account for every pending commit exactly once: ' +
+              reportValidation.errors.join(', ')
+            );
           }
           for (const item of outcomes.published) {
             if (!/^[0-9a-f]{40}$/.test(item.sha) || !fs.existsSync(item.resultPath)) {
@@ -907,7 +936,17 @@ jobs:
 
                 const result = JSON.parse(fs.readFileSync(item.resultPath, 'utf8'));
                 if (!item.skipped) {
-                  const coverage = item.coverage || {};
+                  const stderr = item.stderrPath && fs.existsSync(item.stderrPath)
+                    ? fs.readFileSync(item.stderrPath, 'utf8')
+                    : '';
+                  const coverage = coverageContract.inspectReviewResult(result, item.sha, stderr);
+                  if (
+                    coverage.kind !== 'review' ||
+                    coverage.complete !== item.complete ||
+                    item.coverage?.complete !== coverage.complete
+                  ) {
+                    throw new Error('Publication coverage differs from a fresh inspection of the on-disk result manifest.');
+                  }
                   const count = (value) => Number.isInteger(value) ? String(value) : 'unknown';
                   const coverageText = [
                     'Coverage: ' + count(coverage.selectedFiles) + ' selected, ' +
@@ -929,7 +968,7 @@ jobs:
                     .filter((warning) => !warning || warning.type !== 'coverage');
                   warnings.push({ type: 'coverage', message: coverageText });
                   result.warnings = warnings;
-                  fs.writeFileSync(item.resultPath, JSON.stringify(result, null, 2) + '\n');
+                  fs.writeFileSync(item.resultPath, JSON.stringify(result, null, 2) + '\n', { mode: 0o600 });
                 }
                 await runPostReviewComments({
                   github,
