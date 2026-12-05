@@ -87,9 +87,14 @@ CANCELLED = "CANCELLED"
 
 AMO_STATUSES = (QUEUED, PROCESSING, FILLED, REJECTED, EXPIRED, CANCELLED)
 
-# Bounded transient retries: a temporary chain/quote outage is retried, an
-# exhausted budget rejects (DAY validity also bounds it by the session close).
-MAX_ERROR_RETRIES = 5
+# DAY validity is the ONLY terminal bound on a transient failure. A temporary
+# chain/quote outage requeues the order and it stays retryable until
+# ``expires_at`` (the scheduled session close), which then expires it. There is
+# deliberately no attempt cap: Issue #160 promises a transient credential or
+# market-data failure is "safely queued/retryable until a clearly defined
+# session deadline", and a five-error cap rejected the order hours before that
+# deadline. Scheduler load stays bounded because a pass attempts each due order
+# at most once (``process_due_orders``'s ``claimed`` set).
 
 # A claim lease longer than a chain fetch, short enough to recover a crashed
 # worker well inside one session.
@@ -723,6 +728,7 @@ def _transition(
     if from_status == PROCESSING:
         values["claim_token"] = None
         values["claim_expires_at"] = None
+        values["claimed_at"] = None
     where = [
         PaperAmoOrder.id == order_id,
         PaperAmoOrder.status == from_status,
@@ -962,9 +968,10 @@ def _requeue(
     """Return a leased claim to QUEUED without losing the queue slot.
 
     A condition that may still become true inside the session (market not open
-    yet, LIMIT not met) is retried WITHOUT spending the error budget; a real
-    upstream failure spends it and is capped at ``MAX_ERROR_RETRIES``, which
-    rejects the order rather than retrying forever.
+    yet, LIMIT not met) is retried WITHOUT spending the error count; a real
+    upstream failure spends it purely as a diagnostic. Neither kind of requeue
+    is terminal: DAY validity is the only bound, so a transient outage stays
+    retryable until the scheduled session close, which expires the order.
     """
     # Drop cached state first: another worker may have requeued this row (and
     # spent error budget) since this Session last read it, and a stale
@@ -973,27 +980,6 @@ def _requeue(
     fresh = db.get(PaperAmoOrder, order.id)
     if fresh is None or fresh.status != PROCESSING:
         db.rollback()
-        return
-    if count_error and fresh.error_count + 1 > MAX_ERROR_RETRIES:
-        _finalize(
-            db,
-            order=fresh,
-            claim=fresh.claim_token,
-            status=REJECTED,
-            code="AMO_RETRY_EXHAUSTED",
-            # ``fresh.error_count`` predates this failed attempt; report the
-            # count the budget was actually exhausted at (error_count + 1).
-            reason=(
-                f"Gave up after {fresh.error_count + 1} failed attempts: {reason}"
-            )[:255],
-            now_utc=now_utc,
-            event_type="paper.amo.rejected",
-            severity="error",
-            summary=(
-                f"Paper AMO rejected for {fresh.symbol}: it could not be "
-                f"processed within its session (last error: {code})."
-            ),
-        )
         return
     result = db.execute(
         update(PaperAmoOrder)
@@ -1434,9 +1420,9 @@ async def process_due_orders(
             if order is None:
                 break
             # One attempt per order per pass. A not-yet-eligible or transiently
-            # failing order is retried on a later pass, so a single order can
-            # neither starve the other due AMOs nor drain the retry budget
-            # several times within one tick.
+            # failing order is retried on a later pass until its session close,
+            # so a single order can neither starve the other due AMOs nor be
+            # attempted several times within one tick.
             claimed.add(order.id)
             try:
                 await process_claimed_order(db, order, now=now)

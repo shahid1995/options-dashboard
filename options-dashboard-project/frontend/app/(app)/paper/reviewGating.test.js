@@ -64,8 +64,17 @@ describe("confirm button is disabled while the next session is unresolved", () =
   it("gates an AMO panel on a resolved, non-errored session (never on market hours)", () => {
     expect(panel).toContain("const sessionReady = Boolean(amoSession) && !amoSessionError;");
     expect(panel).toContain("const gateOpen = isAmo ? sessionReady : marketOpen;");
-    expect(button).toContain("disabled={!canExecute || !gateOpen}");
+    expect(button).toContain("disabled={executeDim}");
     expect(button).toContain('"Queue Paper AMO"');
+  });
+
+  // The session gate is the AMO's own; a regular execution re-checks market
+  // hours live (`assertMarketOpen`) and the backend enforces its own gate, so a
+  // closed/unverified market read must not lock the confirm button for it.
+  it("keeps regular execution open and applies the gate to AMO only", () => {
+    expect(panel).toContain("const executeGateClosed = isAmo && !gateOpen;");
+    expect(panel).toContain("const executeDim = !canExecute || executeGateClosed;");
+    expect(button).not.toContain("disabled={!canExecute || !gateOpen}");
   });
 
   it("explains the disabled state with the session error or the pending resolution", () => {
@@ -77,6 +86,61 @@ describe("confirm button is disabled while the next session is unresolved", () =
       '"The next verified session could not be resolved, so no AMO was queued."'
     );
     expect(amoBlockedGuard).toContain("return;");
+  });
+});
+
+// Low-severity finding: `executeReviewed` dropped the promise returned by
+// `dispatchReviewedConfirm`, so a rejection escaping either async handler became
+// an unhandled rejection with no visible outcome.
+describe("a confirm handler that rejects is surfaced, never left unhandled", () => {
+  const executeReviewed = region("const executeReviewed = () => {", "// Phase 6.9: V2 execution path");
+
+  it("handles the rejection of the dispatched promise", () => {
+    expect(executeReviewed).toContain("Promise.resolve(");
+    expect(executeReviewed).toContain(
+      "dispatchReviewedConfirm({ action }, { queueAmo, confirmExecute })"
+    );
+    expect(executeReviewed).toContain(").catch((e) => {");
+  });
+
+  it("routes auth to the existing expiry path and everything else somewhere visible", () => {
+    expect(executeReviewed).toContain("if (isAuthError(e)) {");
+    expect(executeReviewed).toContain("setSessionExpired(true);");
+    expect(executeReviewed).toContain('if (action === "amo") {');
+    expect(executeReviewed).toContain("setAmoQueueError(amoQueueErrorMessage(e));");
+    expect(executeReviewed).toContain("alert(paperErrorMessage(e));");
+    // Never swallowed into the console instead of the UI.
+    expect(executeReviewed).not.toContain("console.");
+  });
+});
+
+// Low-severity finding: the queue/cancel confirmation rendered in BOTH the
+// ticket column and the AMO view once the page switched tabs.
+describe("the AMO notice renders in exactly one place", () => {
+  it("keeps the ticket-column copy but hides it while the AMO tab is open", () => {
+    expect(source).toContain('{amoNotice && builderTab !== "amo" && (');
+    expect(source.split("{amoNotice &&").length - 1).toBe(2);
+  });
+
+  it("keeps the same message visible from the AMO tab after a queue", () => {
+    expect(source).toContain('setBuilderTab("amo");');
+    const amoView = region('{builderTab === "amo" && (', "No scheduled AMOs");
+    expect(amoView).toContain("{amoNotice && (");
+  });
+});
+
+// Low-severity finding: the review button spelled the same busy/locked state as
+// three nested ternaries.
+describe("the review button's state is named, not a nested ternary", () => {
+  it("derives busy/locked flags once and uses them for every visual", () => {
+    expect(source).toContain("const actionBusy = orderInFlight || reviewOpen;");
+    expect(source).toContain("const actionLocked = actionBusy || orderGateClosed;");
+    const button = region("onClick={openReview}", "{orderActionLabel}");
+    expect(button).toContain("disabled={actionLocked}");
+    expect(button).toContain(
+      'cursor: actionBusy ? "default" : orderGateClosed ? "not-allowed" : "pointer",'
+    );
+    expect(button).toContain("opacity: actionLocked ? 0.5 : 1,");
   });
 });
 

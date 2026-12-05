@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import {
   AMO_STATUS_LABELS,
+  amoCardTiming,
   amoIdempotencyKey,
   amoLegIdentity,
   amoLimitsPresent,
@@ -383,6 +384,35 @@ describe("amoStatusMessage / AMO_STATUS_LABELS", () => {
   });
 });
 
+// The card's timing line used to read "Queued … · expires …" for every state,
+// so a filled/expired/cancelled record still looked like it was waiting.
+describe("amoCardTiming", () => {
+  it("reads forward while the record is still pending", () => {
+    expect(amoCardTiming({ status: "QUEUED" })).toEqual({
+      lead: "Queued for",
+      validity: "DAY validity ends",
+    });
+    expect(amoCardTiming({ status: "PROCESSING" })).toEqual({
+      lead: "Processing from",
+      validity: "DAY validity ends",
+    });
+  });
+
+  it("never describes a terminal record as still queued", () => {
+    for (const status of ["FILLED", "REJECTED", "EXPIRED", "CANCELLED"]) {
+      const timing = amoCardTiming({ status });
+      expect(timing.lead).toBe("Scheduled for");
+      expect(timing.validity).toBe("DAY validity to");
+      expect(timing.lead.toLowerCase()).not.toContain("queued");
+    }
+  });
+
+  it("tolerates a missing record", () => {
+    expect(amoCardTiming(null).lead).toBe("Scheduled for");
+    expect(amoCardTiming(undefined).lead).toBe("Scheduled for");
+  });
+});
+
 // Issue #160: a replayed client_order_id returns the record's REAL state, so a
 // queue response must never describe a terminal order as freshly queued.
 describe("amoQueueNotice", () => {
@@ -454,6 +484,22 @@ describe("amoRequestSignature / amoIdempotencyKey", () => {
       (r) => { r.legs.pop(); },
     ];
     for (const mutate of mutations) expect(sign(mutate)).not.toBe(base);
+  });
+
+  it("never signs an absent lot size as an explicit zero", () => {
+    // `Number(null)` is 0, so a missing lot size used to sign identically to a
+    // literal 0. The backend rejects both (lot_size must be >= 1), but the
+    // signature must not claim two different inputs are the same ticket.
+    const req = amo();
+    const clone = (lotSize) => {
+      const copy = JSON.parse(JSON.stringify(req));
+      if (lotSize === undefined) delete copy.legs[0].lot_size;
+      else copy.legs[0].lot_size = lotSize;
+      return copy;
+    };
+    expect(amoRequestSignature(clone(null))).toBe(amoRequestSignature(clone(undefined)));
+    expect(amoRequestSignature(clone(null))).not.toBe(amoRequestSignature(clone(0)));
+    expect(amoRequestSignature(req)).not.toBe(amoRequestSignature(clone(null)));
   });
 
   it("treats strategy tag/id and starting capital as material, each on its own", () => {

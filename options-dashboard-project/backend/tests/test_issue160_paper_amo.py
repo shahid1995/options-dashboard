@@ -729,7 +729,12 @@ class TestQueue:
         )
         db_session.expire_all()
         recovered = db_session.get(PaperAmoOrder, row.id)
-        assert recovered.status == "QUEUED" and recovered.claimed_at is not None
+        # Recovery requeues the row AND releases the lease it recovered: no
+        # claim metadata may survive into the QUEUED state.
+        assert recovered.status == "QUEUED"
+        assert recovered.claim_token is None
+        assert recovered.claim_expires_at is None
+        assert recovered.claimed_at is None
         cancelled = paper_amo.cancel_amo_order(db_session, "user-1", row.amo_id)
         assert cancelled.status == "CANCELLED"
         assert cancelled.claim_token is None
@@ -955,10 +960,19 @@ class TestFillTimeGates:
         assert secret not in (stored.failure_reason or "")
         assert all(v == 0 for v in _counts(db_session).values())
 
-    def test_transient_failures_are_capped_and_end_rejected(self, db_session):
+    def test_transient_failures_stay_queued_until_the_session_deadline(
+        self, db_session
+    ):
+        """Issue #160: retryable until the DAY deadline, never capped early.
+
+        The old five-error cap rejected the AMO hours before ``expires_at``.
+        Failures now only accumulate diagnostically; DAY validity (the
+        scheduled session close) is the single terminal bound.
+        """
         row, _ = _queue(db_session, "user-1", _legs())
         failure = PaperExecutionError("CHAIN_DATA_MISSING", "no fresh quotes")
-        for _ in range(paper_amo.MAX_ERROR_RETRIES + 1):
+        failures = 8  # well past the removed five-error cap
+        for attempt in range(1, failures + 1):
             claimed = _claim(db_session)
             assert claimed is not None
             with patch.object(
@@ -970,16 +984,31 @@ class TestFillTimeGates:
             ), patch.object(
                 paper_amo, "get_market_status", new=AsyncMock(return_value=_status())
             ):
-                asyncio.run(
+                out = asyncio.run(
                     paper_amo.process_claimed_order(
                         db_session, claimed, now=SESSION_NOW
                     )
                 )
+            assert out.status == "QUEUED"
+            assert out.failure_code == "CHAIN_DATA_MISSING"
+            db_session.expire_all()
+            stored = db_session.get(PaperAmoOrder, row.id)
+            assert stored.status == "QUEUED"
+            assert stored.error_count == attempt
+            assert stored.attempt_count == attempt
+            # Every release (including a requeue) drops the whole lease.
+            assert stored.claim_token is None
+            assert stored.claim_expires_at is None
+            assert stored.claimed_at is None
+        # Still inside DAY validity: after the deadline it expires, no fills.
+        assert paper_amo.expire_due_orders(
+            db_session, now=SESSION_CLOSED
+        ) == [row.amo_id]
         db_session.expire_all()
         stored = db_session.get(PaperAmoOrder, row.id)
-        assert stored.status == "REJECTED"
-        assert stored.failure_code == "AMO_RETRY_EXHAUSTED"
-        assert stored.error_count == paper_amo.MAX_ERROR_RETRIES
+        assert stored.status == "EXPIRED"
+        assert stored.failure_code == "AMO_DAY_VALIDITY_EXPIRED"
+        assert stored.error_count == failures
         assert all(v == 0 for v in _counts(db_session).values())
 
 
@@ -1345,6 +1374,7 @@ class TestSchedulerSafety:
         recovered = db_session.get(PaperAmoOrder, row.id)
         assert recovered.status == "QUEUED"
         assert recovered.claim_token is None and recovered.claim_expires_at is None
+        assert recovered.claimed_at is None
         # The restarted worker can claim it again (a retry, not a duplicate).
         again = paper_amo.claim_next_due_order(db_session, now=stale_at)
         assert again is not None and again.attempt_count == 2
@@ -1422,6 +1452,32 @@ class TestSchedulerSafety:
         db_session.expire_all()
         stored = db_session.get(PaperAmoOrder, row.id)
         assert stored.status == "EXPIRED"
+        # A terminal recovery releases the complete lease, claimed_at included.
+        assert stored.claim_token is None
+        assert stored.claim_expires_at is None
+        assert stored.claimed_at is None
+        assert all(v == 0 for v in _counts(db_session).values())
+
+    def test_terminal_transition_after_processing_releases_the_lease(
+        self, db_session
+    ):
+        """A PROCESSING -> REJECTED exit clears every claim column."""
+        row, _ = _queue(db_session, "user-1", _legs())
+        claimed = _claim(db_session)
+        assert claimed.claimed_at is not None
+        with _fill_seams(prices=_prices(_legs())):
+            out = asyncio.run(
+                paper_amo.process_claimed_order(db_session, claimed, now=SESSION_NOW)
+            )
+        # The authoritative engine fails closed without a Day-32 candidate.
+        assert out.status == "REJECTED"
+        assert out.failure_code == "STRATEGY_CANDIDATE_REQUIRED"
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, row.id)
+        assert stored.status == "REJECTED"
+        assert stored.claim_token is None
+        assert stored.claim_expires_at is None
+        assert stored.claimed_at is None
         assert all(v == 0 for v in _counts(db_session).values())
 
     def test_cancel_is_refused_while_processing(self, db_session):
@@ -1583,36 +1639,48 @@ class TestSchedulerPass:
             assert stored.status == "QUEUED"
             assert stored.attempt_count == 1  # attempted, never starved
 
-    def test_retry_budget_is_spent_across_passes_and_boundary_text_is_exact(
+    def test_transient_failures_survive_every_pass_until_the_session_close(
         self, db_session
     ):
+        """No pass count rejects the AMO; only the DAY deadline ends it."""
         row, _ = _queue(db_session, "user-1", _legs())
+        passes = 8  # well past the removed five-error cap
         with _scheduler_sessions(db_session), _fill_seams(), patch.object(
             paper_amo,
             "resolve_amo_market_prices",
             new=AsyncMock(side_effect=_transient_failure()),
         ):
-            for _ in range(paper_amo.MAX_ERROR_RETRIES):
-                asyncio.run(paper_amo.process_due_orders(limit=4, now=SESSION_NOW))
+            for expected in range(1, passes + 1):
+                summary = asyncio.run(
+                    paper_amo.process_due_orders(limit=4, now=SESSION_NOW)
+                )
+                assert summary["processed"] == 1
+                assert summary["failed"] == 0
                 db_session.expire_all()
                 stored = db_session.get(PaperAmoOrder, row.id)
                 assert stored.status == "QUEUED"
-            # Exactly MAX_ERROR_RETRIES failures spent, one per pass.
-            assert stored.error_count == paper_amo.MAX_ERROR_RETRIES
-            assert stored.attempt_count == paper_amo.MAX_ERROR_RETRIES
+                assert stored.error_count == expected  # one attempt per pass
+                assert stored.attempt_count == expected
+                assert stored.failure_code == "CHAIN_DATA_MISSING"
+                assert stored.claim_token is None
+                assert stored.claim_expires_at is None
+                assert stored.claimed_at is None
 
-            # The NEXT pass (the attempt after the budget) rejects, and the
-            # message reports that attempt too: MAX_ERROR_RETRIES + 1 failures.
-            asyncio.run(paper_amo.process_due_orders(limit=4, now=SESSION_NOW))
+            # The pass after the session close expires it instead of rejecting.
+            summary = asyncio.run(
+                paper_amo.process_due_orders(limit=4, now=SESSION_CLOSED)
+            )
+        assert summary == {
+            "recovered": 0,
+            "expired": 1,
+            "processed": 0,
+            "failed": 0,
+        }
         db_session.expire_all()
         stored = db_session.get(PaperAmoOrder, row.id)
-        assert stored.status == "REJECTED"
-        assert stored.failure_code == "AMO_RETRY_EXHAUSTED"
-        assert stored.error_count == paper_amo.MAX_ERROR_RETRIES
-        assert (
-            f"Gave up after {paper_amo.MAX_ERROR_RETRIES + 1} failed attempts"
-            in stored.failure_reason
-        )
+        assert stored.status == "EXPIRED"
+        assert stored.failure_code == "AMO_DAY_VALIDITY_EXPIRED"
+        assert stored.error_count == passes
         assert all(v == 0 for v in _counts(db_session).values())
 
 

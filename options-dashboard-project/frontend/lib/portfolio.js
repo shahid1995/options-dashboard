@@ -365,8 +365,11 @@ function amoSignaturePrice(value) {
   return Number.isFinite(n) ? Number(n.toFixed(6)) : value;
 }
 
-// Quantities are integer column values on the backend (`int(...)`).
+// Quantities are integer column values on the backend (`int(...)`). An absent
+// value stays null instead of collapsing to 0 (`Number(null)` is 0), so a
+// missing quantity can never sign identically to an explicit zero.
 function amoSignatureInt(value) {
+  if (value === null || value === undefined) return null;
   const n = Number(value);
   return Number.isFinite(n) ? Math.trunc(n) : value;
 }
@@ -566,6 +569,21 @@ export function amoStatusMessage(order) {
     default:
       return "Paper AMO record.";
   }
+}
+
+// Status-aware timing metadata for one AMO card. A still-pending record reads
+// forward ("Queued for …"), while a terminal record must never read as though
+// it were still waiting ("Scheduled for …"). `scheduled_for` is the session
+// the AMO was scheduled into and `expires_at` the end of that session's DAY
+// validity — neither is a contract-expiry date.
+const AMO_CARD_PENDING_TIMING = {
+  QUEUED: { lead: "Queued for", validity: "DAY validity ends" },
+  PROCESSING: { lead: "Processing from", validity: "DAY validity ends" },
+};
+const AMO_CARD_TERMINAL_TIMING = { lead: "Scheduled for", validity: "DAY validity to" };
+
+export function amoCardTiming(order) {
+  return AMO_CARD_PENDING_TIMING[order?.status] ?? AMO_CARD_TERMINAL_TIMING;
 }
 
 // Build the idempotent position-exit request (quantity in lots).

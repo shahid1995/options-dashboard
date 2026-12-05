@@ -63,6 +63,7 @@ import { historyToCsv, strategyStats, recordEquityPoint, isWithinMarketHours, sa
 import {
   AMO_REVIEW_INVALIDATED_MSG,
   AMO_STATUS_LABELS,
+  amoCardTiming,
   amoIdempotencyKey,
   amoLegIdentity,
   amoLimitsPresent,
@@ -1170,7 +1171,24 @@ export default function PaperTradingPage() {
       setAmoNotice(AMO_REVIEW_INVALIDATED_MSG);
       return;
     }
-    dispatchReviewedConfirm({ action }, { queueAmo, confirmExecute });
+    // Both handlers are async and normally report their own failures. A
+    // rejection that ESCAPES one of them must still be surfaced somewhere
+    // visible — never an unhandled rejection in the console, and never a bare
+    // log that hides the outcome from the user.
+    Promise.resolve(
+      dispatchReviewedConfirm({ action }, { queueAmo, confirmExecute })
+    ).catch((e) => {
+      if (isAuthError(e)) {
+        setSessionExpired(true);
+        return;
+      }
+      if (action === "amo") {
+        // Same channel as a refused queue: the panel's visible error line.
+        setAmoQueueError(amoQueueErrorMessage(e));
+        return;
+      }
+      alert(paperErrorMessage(e));
+    });
   };
 
   // Phase 6.9: V2 execution path — preview → confirm → execute
@@ -1849,6 +1867,11 @@ export default function PaperTradingPage() {
   if (orderGateClosed) orderActionTitle = orderGateReason;
   if (reviewOpen) orderActionTitle = "Review is open — confirm or cancel in the review panel below";
   if (orderInFlight) orderActionTitle = orderTiming === "amo" ? "Queuing the paper AMO…" : "Processing order…";
+  // Named button state rather than repeated nested ternaries: `actionBusy`
+  // means there is nothing to click right now, while a closed gate is a
+  // refusal the user can read from the title.
+  const actionBusy = orderInFlight || reviewOpen;
+  const actionLocked = actionBusy || orderGateClosed;
   // Price provenance: quotes are only ever labeled "live" while the market
   // is verified open; otherwise the UI shows last-available (closing) prices.
   const priceLive = marketStatus?.status === "open";
@@ -2343,7 +2366,9 @@ export default function PaperTradingPage() {
                 </div>
               )}
 
-              {amoNotice && (
+              {/* The AMO tab renders this same notice; exactly one copy is
+                  shown at a time, and the message survives tab navigation. */}
+              {amoNotice && builderTab !== "amo" && (
                 <div style={{ marginTop: 8, fontSize: 10.5, lineHeight: 1.55, color: C.gold, border: "1px solid rgba(201,161,90,0.45)", borderRadius: 8, padding: "8px 10px" }}>
                   {amoNotice}
                 </div>
@@ -2399,7 +2424,7 @@ export default function PaperTradingPage() {
                 </button>
                 <button
                   onClick={openReview}
-                  disabled={orderInFlight || reviewOpen || orderGateClosed}
+                  disabled={actionLocked}
                   title={orderActionTitle}
                   style={{
                     fontSize: 11.5,
@@ -2409,8 +2434,8 @@ export default function PaperTradingPage() {
                     border: "none",
                     borderRadius: 8,
                     padding: "8px 6px",
-                    cursor: orderInFlight || reviewOpen ? "default" : orderGateClosed ? "not-allowed" : "pointer",
-                    opacity: orderInFlight || reviewOpen || orderGateClosed ? 0.5 : 1,
+                    cursor: actionBusy ? "default" : orderGateClosed ? "not-allowed" : "pointer",
+                    opacity: actionLocked ? 0.5 : 1,
                   }}
                 >
                   {orderActionLabel}
@@ -2737,7 +2762,9 @@ export default function PaperTradingPage() {
                     <div style={{ fontSize: 11, color: C.red, marginBottom: 8, lineHeight: 1.5 }}>{amoCancelError}</div>
                   )}
                   {/* Queue/cancel confirmations land here too, where the user
-                      acts on the queue — not only in the ticket column. */}
+                      acts on the queue. The ticket column hides its copy of
+                      this notice while this tab is open, so it is never
+                      rendered twice. */}
                   {amoNotice && (
                     <div style={{ fontSize: 11, color: C.gold, border: "1px solid rgba(201,161,90,0.45)", borderRadius: 8, padding: "6px 10px", marginBottom: 8, lineHeight: 1.5 }}>{amoNotice}</div>
                   )}
@@ -3528,6 +3555,12 @@ function ReviewPanel({
   const gateOpen = isAmo ? sessionReady : marketOpen;
   const limitsPresent = amoLimitsPresent(strategy.legs, amoLimitPrices);
   const canExecute = structural.valid && !orderInFlight && (!isAmo || limitsPresent);
+  // Only an AMO is gated on the session here: a regular execution re-checks
+  // market hours live (`assertMarketOpen`) and the backend enforces its own
+  // gate, so a closed/unverified market read must not pre-emptively lock the
+  // confirm button for a regular order.
+  const executeGateClosed = isAmo && !gateOpen;
+  const executeDim = !canExecute || executeGateClosed;
   // One readable chain instead of a deeply nested ternary for the execute
   // button's explanation.
   let executeTitle;
@@ -3544,7 +3577,7 @@ function ReviewPanel({
   } else {
     executeTitle = marketOpen
       ? "Execute as a paper trade (market re-checked at execution time)"
-      : "Execution is blocked while the market is closed / unverified — the final check happens at execution time";
+      : "The market reads closed / unverified — execution re-checks market hours and the backend refuses a closed-market order";
   }
   // Phase 6.2: analytical capital recomputes on every strategy change (strike,
   // action, quantity, option type, expiry, leg add/remove) — a pure client
@@ -3810,9 +3843,9 @@ function ReviewPanel({
         </button>
         <button
           onClick={onExecute}
-          disabled={!canExecute || !gateOpen}
+          disabled={executeDim}
           title={executeTitle}
-          style={{ fontSize: 11.5, fontWeight: 800, color: "#0B0E14", background: C.gold, border: "none", borderRadius: 8, padding: "8px 16px", cursor: canExecute && gateOpen ? "pointer" : "default", opacity: canExecute && gateOpen ? 1 : 0.6 }}
+          style={{ fontSize: 11.5, fontWeight: 800, color: "#0B0E14", background: C.gold, border: "none", borderRadius: 8, padding: "8px 16px", cursor: executeDim ? "default" : "pointer", opacity: executeDim ? 0.6 : 1 }}
         >
           {orderInFlight ? (isAmo ? "Queuing…" : "Placing…") : isAmo ? "Queue Paper AMO" : "Execute Paper Trade"}
         </button>
@@ -3834,6 +3867,7 @@ function AmoOrderCard({ order, cancelling, cancelDisabled, onCancel }) {
   // Unknown/pending statuses (QUEUED, PROCESSING) stay in the pending colour.
   const statusColor = AMO_STATUS_COLORS[order.status] ?? C.gold;
   const legs = order.legs ?? [];
+  const timing = amoCardTiming(order);
   return (
     <div style={{ background: C.surface2, border: `1px solid ${C.border}`, borderRadius: 8, padding: "8px 10px" }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
@@ -3881,7 +3915,7 @@ function AmoOrderCard({ order, cancelling, cancelDisabled, onCancel }) {
         ))}
       </div>
       <div style={{ fontSize: 10, color: C.faint, marginTop: 3, lineHeight: 1.5 }}>
-        Queued {fmtIst(order.scheduled_for)} IST · expires {fmtIst(order.expires_at)} IST
+        {timing.lead} {fmtIst(order.scheduled_for)} IST · {timing.validity} {fmtIst(order.expires_at)} IST
         {order.amo_id ? ` · ref ${order.amo_id}` : ""}
         {order.attempt_count > 0 ? ` · ${order.attempt_count} attempt${order.attempt_count === 1 ? "" : "s"}` : ""}
       </div>
