@@ -143,7 +143,7 @@ export function bashSyntaxCheck(source) {
 // its exit status and output instead of throwing, so a test can assert on a step that
 // is supposed to fail.
 export function runBash(source, { cwd = process.cwd(), env = {} } = {}) {
-  const result = spawnSync('bash', ['-euo', 'pipefail', tempFile('step.sh', source)], {
+  const result = spawnSync(BASH, ['-euo', 'pipefail', tempFile('step.sh', source)], {
     cwd,
     env: { ...process.env, ...env },
     encoding: 'utf8',

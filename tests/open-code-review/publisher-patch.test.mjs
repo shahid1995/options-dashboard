@@ -18,14 +18,14 @@ const pinnedSourceCommit = /a758d9cbfb689937c7857ad64b2dd66adb58c0c2/.test(workf
 // mandatory: an unset or missing OCR_PATCHED_PUBLISHER fails the run instead of quietly
 // skipping every behavioural test.
 const patchedPublisher = process.env.OCR_PATCHED_PUBLISHER ?? '';
-assert.ok(
-  patchedPublisher !== '',
-  'OCR_PATCHED_PUBLISHER must point at the patched publisher built by the workflow',
-);
-assert.ok(
-  existsSync(patchedPublisher),
-  `OCR_PATCHED_PUBLISHER does not exist: ${patchedPublisher}`,
-);
+if (patchedPublisher === '') {
+  throw new Error(
+    'OCR_PATCHED_PUBLISHER must point at the patched publisher built by the workflow',
+  );
+}
+if (!existsSync(patchedPublisher)) {
+  throw new Error(`OCR_PATCHED_PUBLISHER does not exist: ${patchedPublisher}`);
+}
 
 // The anchor the patch step expects, read out of the step's own `apply('options', ...)`
 // call, so this suite cannot drift from the workflow it exercises.
