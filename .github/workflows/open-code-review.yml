@@ -654,10 +654,11 @@ jobs:
             const rawStderr = String(run.stderr || '');
             const token = String(process.env.OCR_LLM_TOKEN || '');
             const safeStderr = token ? rawStderr.split(token).join('[REDACTED]') : rawStderr;
+            const stdoutText = String(run.stdout || '');
             fs.writeFileSync(stderrPath, safeStderr, { mode: 0o600 });
 
             if (run.error || run.status !== 0) {
-              const providerRateLimited = coverageContract.isProviderRateLimited(safeStderr);
+              const providerRateLimited = coverageContract.isProviderRateLimited(safeStderr, stdoutText);
               const reason = providerRateLimited ? 'provider_rate_limited_http_429' :
                 (run.error ? 'process_error' : 'exit_' + run.status);
               failures.push({ sha, reason });
@@ -667,20 +668,32 @@ jobs:
                 reason,
                 providerError: providerRateLimited,
                 providerRateLimitedReviewInvocations: providerRateLimited ? 1 : 0,
+                stdoutBytes: Buffer.byteLength(stdoutText, 'utf8'),
+                stdoutEmpty: stdoutText.length === 0,
               });
               continue;
             }
 
             let result;
             try {
-              result = JSON.parse(String(run.stdout || ''));
-            } catch {
+              result = JSON.parse(stdoutText);
+            } catch (parseError) {
+              const stdoutBytes = Buffer.byteLength(stdoutText, 'utf8');
+              // Keep bounded diagnostics, not raw provider output. Raw stdout may
+              // contain model/provider content and is intentionally never uploaded.
               failures.push({ sha, reason: 'invalid_json' });
-              coverageRecords.push({ sha, status: 'failed', reason: 'invalid_json' });
+              coverageRecords.push({
+                sha,
+                status: 'failed',
+                reason: 'invalid_json',
+                stdoutBytes,
+                stdoutEmpty: stdoutText.length === 0,
+                stdoutParseError: parseError?.name || 'SyntaxError',
+              });
               continue;
             }
-            // Persist only parsed structured JSON; the stderr file is intentionally
-            // excluded from uploaded artifacts because it may contain provider details.
+            // Persist only parsed structured JSON; stderr and unparseable stdout
+            // are intentionally excluded from uploaded artifacts.
             fs.writeFileSync(resultPath, JSON.stringify(result, null, 2) + '\n', { mode: 0o600 });
 
             const inspected = coverageContract.inspectReviewResult(result, sha, safeStderr);
