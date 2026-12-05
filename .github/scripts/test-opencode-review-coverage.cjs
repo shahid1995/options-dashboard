@@ -6,6 +6,7 @@ const {
   isNoSupportedFilesResult,
   isProviderRateLimited,
   validateCoverage,
+  validateCoverageReport,
 } = require('./opencode-review-coverage.cjs');
 
 const item = (id, path) => ({ item_id: id, path, fingerprint: id + '-fingerprint' });
