@@ -95,8 +95,15 @@ def wait_for_postgres(
         try:
             connect_timeout = max(1, min(5, int(remaining) or 1))
             with connect(url, connect_timeout=connect_timeout) as conn:
+                # Parameterised on purpose: PostgreSQL's ``SET`` does not
+                # accept bind parameters, but ``set_config(name, value,
+                # is_local)`` does. ``is_local=True`` keeps the timeout
+                # transaction-scoped exactly as before, and the numeric value
+                # is bound as a parameter instead of being interpolated into
+                # the statement text.
                 conn.execute(
-                    f"SET statement_timeout = {max(1, int(remaining * 1000))}"
+                    "SELECT set_config('statement_timeout', %s, true)",
+                    (str(max(1, int(remaining * 1000))),),
                 )
                 conn.execute("SELECT 1")
             if clock() - started >= deadline:

@@ -1312,3 +1312,166 @@ def test_expired_candle_only_contract_stops_after_expiry_via_spec(db_session):
     # longer contributes; only the active contract does.
     assert oi_data[ts_next]["total_oi"] == 300
     assert oi_data[ts_next]["call_oi"] == 300
+
+
+class TestInstrumentClassificationAndMissingness:
+    """Priority-A review fixes (4809714583, 4809714586, 4809714576, 4809714571)."""
+
+    TS = datetime(2026, 8, 27, 10, 0)
+
+    def _candle(self, key, oi, ts=None):
+        from app.models import OptionCandle
+
+        ts = ts or self.TS
+        return OptionCandle(
+            instrument_key=key,
+            interval="3min",
+            open_time=ts,
+            open=100, high=105, low=95, close=102,
+            volume=10, open_interest=oi, fetched_at=ts,
+        )
+
+    def _spec(self, key, instrument_type, expiry):
+        from app.models import ContractSpec
+
+        return ContractSpec(
+            instrument_key=key,
+            underlying="NIFTY",
+            underlying_key="NSE_INDEX|Nifty 50",
+            expiry=expiry,
+            strike_price=24500.0,
+            instrument_type=instrument_type,
+            trading_symbol=key,
+            segment="NSE_FO",
+            exchange="NSE",
+            source="test",
+            source_reference="test",
+            fetched_at=self.TS,
+        )
+
+    def test_contract_spec_fallback_is_resolved_per_instrument(self, db_session):
+        """A row with no visible Greeks metadata must not inherit the last
+        instrument's ContractSpec.instrument_type (review 4809714586)."""
+        db_session.add_all([
+            self._candle("TEST|CE", 100),
+            self._candle("TEST|PE", 200),
+            self._spec("TEST|CE", "CE", "2026-09-03"),
+            self._spec("TEST|PE", "PE", "2026-09-03"),
+        ])
+        db_session.commit()
+
+        engine = GexResearchEngine(db_session)
+        out = engine._fetch_oi_data([self.TS])
+
+        assert out[self.TS]["call_oi"] == 100
+        assert out[self.TS]["put_oi"] == 200
+        assert out[self.TS]["total_oi"] == 300
+
+    def test_malformed_expiry_is_excluded_not_treated_as_perpetual(self, db_session):
+        db_session.add_all([
+            self._candle("TEST|CE", 100),
+            self._candle("TEST|PE", 200),
+            self._spec("TEST|CE", "CE", "2026-09-03"),
+            self._spec("TEST|PE", "PE", "2026-02-31"),  # not a real date
+        ])
+        db_session.commit()
+
+        engine = GexResearchEngine(db_session)
+        out = engine._fetch_oi_data([self.TS])
+
+        assert out[self.TS]["call_oi"] == 100
+        assert out[self.TS]["put_oi"] == 0
+        assert out[self.TS]["total_oi"] == 100
+
+    def test_expired_contract_stops_contributing(self, db_session):
+        db_session.add_all([
+            self._candle("TEST|CE", 100),
+            self._spec("TEST|CE", "CE", "2026-08-26"),
+        ])
+        db_session.commit()
+
+        engine = GexResearchEngine(db_session)
+        assert engine._fetch_oi_data([self.TS]) == {}
+
+    def test_absent_and_malformed_expiry_are_distinct(self):
+        from app.services.historical_gex_research import _parse_expiry
+
+        assert _parse_expiry(None) == (None, False)
+        assert _parse_expiry("") == (None, False)
+        assert _parse_expiry("   ") == (None, False)
+        assert _parse_expiry("2026-09-03")[1] is False
+        assert _parse_expiry("not-a-date") == (None, True)
+        assert _parse_expiry("2026-02-31") == (None, True)
+
+    def test_missing_observation_is_not_a_fabricated_zero(self, db_session):
+        engine = GexResearchEngine(db_session)
+        assert engine._fetch_oi_data([self.TS]) == {}
+
+    def test_a_real_zero_oi_observation_is_preserved(self, db_session):
+        db_session.add_all([
+            self._candle("TEST|CE", 0),
+            self._spec("TEST|CE", "CE", "2026-09-03"),
+        ])
+        db_session.commit()
+
+        engine = GexResearchEngine(db_session)
+        out = engine._fetch_oi_data([self.TS])
+        assert self.TS in out
+        assert out[self.TS]["total_oi"] == 0.0
+
+    def test_unclassified_market_totals_are_preserved(self, db_session):
+        """No usable type metadata: totals remain, call/put split stays zero."""
+        db_session.add(self._candle("TEST|CE", 123))
+        db_session.commit()
+
+        engine = GexResearchEngine(db_session)
+        out = engine._fetch_oi_data([self.TS])
+        assert out[self.TS]["total_oi"] == 123
+        assert out[self.TS]["call_oi"] == 0
+        assert out[self.TS]["put_oi"] == 0
+
+    def test_decision_offset_follows_the_configured_interval(self, monkeypatch):
+        import app.services.historical_gex_research as research
+
+        engine = GexResearchEngine.__new__(GexResearchEngine)
+        for interval, minutes in (("1min", 1), ("3min", 3), ("5min", 5)):
+            monkeypatch.setattr(research, "DEFAULT_INTERVAL", interval)
+            assert engine._decision_timestamp_for_observation(self.TS) == (
+                self.TS + timedelta(minutes=minutes)
+            )
+
+    def test_analytics_decision_offset_follows_the_configured_interval(self, monkeypatch):
+        import app.services.historical_gex_analytics as analytics
+
+        from app.services.historical_gex_analytics import GexAnalyticsEngine
+
+        engine = GexAnalyticsEngine.__new__(GexAnalyticsEngine)
+        for interval, minutes in (("1min", 1), ("3min", 3), ("5min", 5)):
+            monkeypatch.setattr(analytics, "DEFAULT_INTERVAL", interval)
+            assert engine._decision_timestamp_for_observation(self.TS) == (
+                self.TS + timedelta(minutes=minutes)
+            )
+
+
+def test_regime_percentiles_need_minimum_causal_evidence(db_session):
+    """A one- or two-observation sample must not produce a "strong" regime."""
+    from app.services.historical_gex_research import (
+        REGIME_PERCENTILE_MIN_SAMPLES,
+        GexResearchEngine,
+    )
+
+    start = datetime(2026, 8, 27, 10, 0)
+    series = {
+        start + timedelta(minutes=3 * i): {"net_gex": 100.0 * (i + 1)}
+        for i in range(REGIME_PERCENTILE_MIN_SAMPLES)
+    }
+
+    engine = GexResearchEngine.__new__(GexResearchEngine)
+    regimes = engine._compute_regimes(series)
+    ordered = sorted(series)
+
+    for ts in ordered[:-1]:
+        assert regimes[ts]["detailed_regime"] == "WEAK_POSITIVE"
+    assert regimes[ordered[-1]]["detailed_regime"] == "STRONG_POSITIVE"
+    # Causal: the first classification is unchanged by later samples.
+    assert regimes[ordered[0]]["detailed_regime"] == "WEAK_POSITIVE"

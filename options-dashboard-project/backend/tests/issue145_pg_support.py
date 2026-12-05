@@ -11,6 +11,7 @@ roles so a run can never collide with another run on the same server.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import pathlib
 import secrets
@@ -94,6 +95,21 @@ def _encode(value: str) -> str:
     return quote(value, safe="")
 
 
+def _is_ipv6_literal(host: str) -> bool:
+    """True only when ``host`` parses as an IPv6 address (zone id allowed).
+
+    ``make_url`` leaves the authority host percent-encoded, so a scoped
+    address arrives as ``fe80::1%25eth0``. The ``%25`` is normalised to the
+    ``%`` form only for the parse; the original spelling is what is rendered,
+    so libpq still decodes it exactly once.
+    """
+    try:
+        ipaddress.IPv6Address(host.replace("%25", "%", 1))
+    except ValueError:
+        return False
+    return True
+
+
 def _render_url(parsed, *, database, user, password, pairs) -> str:
     """Render a derived ``postgresql://``-style URL from the values libpq receives.
 
@@ -125,7 +141,11 @@ def _render_url(parsed, *, database, user, password, pairs) -> str:
         url += "@"
     if parsed.host is not None:
         host = parsed.host
-        url += f"[{host}]" if ":" in host else host
+        # Bracket only a real IPv6 literal. A bare ":" test treated any
+        # colon-containing value as IPv6 (and a colon cannot occur in a DNS
+        # name or IPv4 address anyway); parsing is the reliable discriminator
+        # and it accepts a scoped address.
+        url += f"[{host}]" if _is_ipv6_literal(host) else host
         if parsed.port is not None:
             url += f":{parsed.port}"
     if database is not None:
@@ -476,10 +496,27 @@ def admin_url() -> str | None:
     return value or None
 
 
+#: Bounded first contact with the disposable server. Without it a stalled
+#: endpoint made the job hang until the workflow's own timeout instead of
+#: failing with an actionable message.
+PG_VERSION_PROBE_TIMEOUT_SECONDS = 10
+
+
 def require_pg16_16(url: str) -> None:
-    with psycopg.connect(url) as conn:
-        row = conn.execute("SHOW server_version_num").fetchone()
-        banner = conn.execute("SHOW server_version").fetchone()[0]
+    try:
+        with psycopg.connect(
+            url, connect_timeout=PG_VERSION_PROBE_TIMEOUT_SECONDS
+        ) as conn:
+            row = conn.execute("SHOW server_version_num").fetchone()
+            banner = conn.execute("SHOW server_version").fetchone()[0]
+    except psycopg.OperationalError:
+        # No DSN, host, user or password is carried into the message or the
+        # chained exception: a connect error can quote the URL it failed on.
+        raise RuntimeError(
+            "the PostgreSQL endpoint did not answer within "
+            f"{PG_VERSION_PROBE_TIMEOUT_SECONDS}s; check that the disposable "
+            "server is running and reachable (connection details omitted)"
+        ) from None
     number = int(row[0])
     if number != REQUIRED_SERVER_VERSION_NUM:
         raise RuntimeError(
@@ -804,7 +841,17 @@ def _exposure_sequence(conn) -> tuple[str, str]:
 
 
 def grant_backfill_privileges(prov: Provisioned) -> None:
-    """ADR §8.3 Topology B: the migrator's entire application privilege set."""
+    """ADR §8.3 Topology B: the migrator's entire application privilege set.
+
+    The grant is issued over the cluster superuser connection because the
+    fixture has no owner session: in this topology the §8.3 grantor is the
+    schema owner, and the disposable cluster's superuser stands in for that
+    administrative role. This is fixture setup, not application behaviour —
+    the application itself always connects as the migrator and relies on the
+    grants below. The set is deliberately exactly SELECT on ``positions`` and
+    ``paper_orders``, SELECT/INSERT on ``strategy_leg_exposures`` and USAGE on
+    its sequence: no ``ALL``, no DDL, no ownership.
+    """
     if not prov.owner_role:
         raise RuntimeError(
             "the §8.3 backfill grants are a Topology B operation: in Topology A "
@@ -881,6 +928,18 @@ def drop(prov: Provisioned) -> None:
             roles.append(prov.owner_role)
         for role in roles:
             try:
+                # Revoke anything the role still holds before DROP ROLE. A
+                # grant or a default-privilege entry owned by the role is a
+                # dependency DROP ROLE refuses, and leaving it behind after
+                # the database drop is exactly how roles used to survive this
+                # fixture. DROP OWNED is a no-op for a role that holds
+                # nothing and is only issued for roles that still exist.
+                if conn.execute(
+                    "SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)
+                ).fetchone():
+                    conn.execute(
+                        sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role))
+                    )
                 conn.execute(
                     sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role))
                 )

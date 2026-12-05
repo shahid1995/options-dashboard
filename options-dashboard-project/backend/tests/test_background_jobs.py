@@ -4172,3 +4172,35 @@ class TestReenqueueAndClaimFencing:
         )
         db.refresh(run)
         assert run.status == "SUCCEEDED"
+
+
+def test_dead_letter_failure_returns_to_the_caller_instead_of_spinning(
+    session_factory, monkeypatch
+):
+    """Review 4809714551: a persistent transition failure must not busy-loop.
+
+    The row stays claimable for the worker's next poll, but ``claim_next``
+    must hand control back instead of re-selecting the same row immediately.
+    """
+    db = session_factory()
+    bj.enqueue(db, job_type="HISTORICAL_INGESTION", idempotency_key="spin:1")
+    job = db.execute(select(bj.BackgroundJob)).scalars().one()
+    job.status = bj.JobStatus.RUNNING.value
+    job.attempt_count = 5
+    job.lease_expires_at = bj._utcnow() - timedelta(minutes=1)
+    db.commit()
+
+    calls = {"n": 0}
+
+    def boom(*_args, **_kwargs):
+        calls["n"] += 1
+        if calls["n"] >= 3:
+            # Bounded failure signal: the old `continue` loop would reach this,
+            # the corrected code never re-enters the transition.
+            raise SystemExit("claim_next re-selected the same failed row")
+        raise RuntimeError("simulated transition failure")
+
+    monkeypatch.setattr(bj, "terminalize_manifests_for_job", boom)
+
+    assert bj.claim_next(db, worker_id="w1", max_attempts=1) is None
+    assert calls["n"] == 1

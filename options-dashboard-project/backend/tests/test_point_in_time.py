@@ -280,8 +280,9 @@ def test_historical_gex_selections_at_many_uses_one_bounded_load(
     db_session, monkeypatch,
 ):
     """Finding B structural proof: any number of decision timestamps must be
-    served by the shared bounded loader — one grouped seed plus one window
-    query — never one query per decision timestamp."""
+    served by the shared bounded loader in a SINGLE statement (the seed and
+    window branches are UNION ALL'd so they share one snapshot), never one
+    query per decision timestamp."""
     from sqlalchemy import Select
 
     decisions = [
@@ -300,7 +301,10 @@ def test_historical_gex_selections_at_many_uses_one_bounded_load(
     real_scalars = db_session.scalars
 
     def _capturing_scalars(statement, *args, **kwargs):
-        if isinstance(statement, Select):
+        element = getattr(statement, "element", None)
+        if element is not None and hasattr(element, "selects"):
+            captured.append(element)
+        elif isinstance(statement, Select):
             captured.append(statement)
         return real_scalars(statement, *args, **kwargs)
 
@@ -309,10 +313,12 @@ def test_historical_gex_selections_at_many_uses_one_bounded_load(
     pit.historical_gex_selections_at_many(
         decisions, instrument_keys=["TEST|CE", "TEST|PE"])
 
-    assert len(captured) == 2, (
-        "the bulk GEX read must be one bounded load (grouped seed + window), "
-        f"not one query per decision timestamp (got {len(captured)})"
+    assert len(captured) == 1, (
+        "the bulk GEX read must be one bounded statement (seed UNION ALL "
+        f"window), not one query per decision timestamp (got {len(captured)})"
     )
+    # One statement: the seed and window branches are UNION ALL'd together.
+    assert "UNION ALL" in str(captured[0]).upper()
 
 
 @pytest.mark.parametrize(
@@ -1366,7 +1372,10 @@ def test_bounded_seed_outer_scan_explicitly_bounded_by_lower(
     real_scalars = db_session.scalars
 
     def _capturing_scalars(statement, *args, **kwargs):
-        if isinstance(statement, Select):
+        element = getattr(statement, "element", None)
+        if element is not None and hasattr(element, "selects"):
+            captured.append(element)
+        elif isinstance(statement, Select):
             captured.append(statement)
         return real_scalars(statement, *args, **kwargs)
 
@@ -1375,9 +1384,10 @@ def test_bounded_seed_outer_scan_explicitly_bounded_by_lower(
     pit.option_candles_selections_at_many(
         SEED_MATRIX_DECISIONS, instrument_keys=["TEST|CE", "TEST|PE"])
 
-    # One grouped seed query plus one window query — the seed runs first.
-    assert len(captured) == 2
-    seed_statement = captured[0]
+    # ONE statement: the seed and window branches are UNION ALL'd, so the
+    # seed branch is the first member of the compound select.
+    assert len(captured) == 1
+    seed_statement = captured[0].selects[0]
 
     whereclause = seed_statement.whereclause
     criteria = (
@@ -1507,3 +1517,55 @@ def test_pit_reads_serve_persisted_hour_and_day_rows(db_session):
     daily = pit.nifty_candles("NIFTY", decision, interval="1day")
     assert [row.open_time for row in daily] == [day_ts]
 
+
+
+class TestIntervalAliasConsistency:
+    """Legacy ``day`` alias must match the persisted ``1day`` interval on BOTH
+    the aggregated inner query and the outer row filter (review 4809714595)."""
+
+    def test_option_candles_at_day_alias_matches_persisted_1day(self, db_session):
+        ts = BASE_TS
+        db_session.add(OptionCandle(
+            instrument_key="TEST|CE",
+            interval="1day",
+            open_time=ts,
+            open=100, high=105, low=95, close=102,
+            volume=10, open_interest=700, fetched_at=ts,
+        ))
+        db_session.commit()
+
+        pit = PointInTimeDataset(db_session)
+        decision = ts + timedelta(days=1)
+        by_alias = pit.option_candles_at(decision, interval="day")
+        by_canonical = pit.option_candles_at(decision, interval="1day")
+        assert len(by_alias) == 1
+        assert [r.instrument_key for r in by_alias] == ["TEST|CE"]
+        assert [r.id for r in by_alias] == [r.id for r in by_canonical]
+
+    def test_historical_gex_day_alias_matches_persisted_1day(self, db_session):
+        ts = BASE_TS
+        db_session.add(_gex(ts, interval="1day"))
+        db_session.commit()
+
+        pit = PointInTimeDataset(db_session)
+        decision = ts + timedelta(days=1)
+        assert len(pit.historical_gex("TEST|CE", decision, interval="day")) == 1
+        assert len(pit.historical_gex("TEST|CE", decision, interval="1day")) == 1
+        # The exact-observation seam resolves the same alias.
+        assert len(
+            pit.historical_gex_observed_at(decision, ts, interval="day")
+        ) == 1
+
+    def test_unsupported_interval_still_fails_loudly(self, db_session):
+        pit = PointInTimeDataset(db_session)
+        with pytest.raises(ValueError, match="Unsupported PIT candle interval"):
+            pit.option_candles_at(BASE_TS, interval="7min")
+
+    def test_cutoff_still_refuses_a_bar_that_has_not_completed(self, db_session):
+        ts = BASE_TS
+        db_session.add(_option(ts))
+        db_session.commit()
+        pit = PointInTimeDataset(db_session)
+        # Decision at the bar's open: the bar has not completed yet.
+        assert pit.option_candles_at(ts) == []
+        assert len(pit.option_candles_at(ts + timedelta(minutes=3))) == 1

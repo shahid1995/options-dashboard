@@ -19,7 +19,7 @@ from uuid import uuid4
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import case, delete, func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 import logging
@@ -939,8 +939,10 @@ def refresh_ingestion_run_metrics(
     # Missing rows are the unprocessed remainder, not the declared total: a
     # checkpoint that retrieved 80 of 90 rows contributed 80 rows and is 10
     # short, so counting its full `items_total` would report work that
-    # actually happened as missing. `case` (rather than a two-argument max)
-    # keeps this portable across SQLite, PostgreSQL and CockroachDB.
+    # actually happened as missing. The remainder is computed in Python
+    # (`max(0, ...)`) rather than with a SQL `CASE` expression, which keeps
+    # the arithmetic identical to the checkpoint values and portable across
+    # SQLite, PostgreSQL and CockroachDB.
     declared_total = sum(
         value["items_total"] for value in merged_checkpoints.values()
     )
@@ -1249,8 +1251,14 @@ def enforce_retention(
     # ``assert_recomputation_safe`` — the single dependency-validation
     # authority — so a non-recomputable dataset, a missing or inactive
     # dependency, or a cyclic chain blocks deletion instead of destroying
-    # the last copy. Raw targets never reach this point: the static guard
-    # above refuses them independently of this check.
+    # the last copy.
+    #
+    # Raw targets are refused independently of this check by the static
+    # guards above, so in practice the unconditional call only ever validates
+    # derived targets. Those are exactly the targets that must have a live
+    # recomputation path: refusing deletion when an unrelated (and therefore
+    # never retained) dependency is inactive is the conservative direction —
+    # it can withhold a deletion, never destroy the last copy.
     assert_recomputation_safe(db, dataset_key)
 
     model, timestamp_name, _clock_convention = model_roots

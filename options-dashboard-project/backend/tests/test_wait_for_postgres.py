@@ -38,9 +38,11 @@ URL = "postgresql://postgres:not-printed@127.0.0.1:5432/postgres"
 class _Conn:
     def __init__(self):
         self.statements = []
+        self.params = []
 
-    def execute(self, statement):
+    def execute(self, statement, params=None):
         self.statements.append(statement)
+        self.params.append(params)
         return self
 
     def __enter__(self):
@@ -168,7 +170,16 @@ def test_a_successful_connection_must_serve_a_statement():
     conn = _Conn()
     wait.wait_for_postgres(URL, connect=lambda _url, **_k: conn, attempts=1)
     assert conn.statements[-1] == "SELECT 1"
-    assert any(s.startswith("SET statement_timeout") for s in conn.statements)
+    # Bound through set_config rather than interpolated into a SET statement.
+    timeout_index = next(
+        i for i, s in enumerate(conn.statements)
+        if s.startswith("SELECT set_config('statement_timeout'")
+    )
+    # The value is bound, not interpolated, and it is transaction-local.
+    assert conn.params[timeout_index]
+    assert conn.params[timeout_index][0].isdigit()
+    assert conn.statements[timeout_index].endswith(", true)")
+    assert not any(s.startswith("SET statement_timeout") for s in conn.statements)
 
 
 def test_main_reports_a_non_retryable_failure_without_the_dsn(monkeypatch, capsys):

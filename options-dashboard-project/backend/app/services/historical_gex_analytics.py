@@ -38,7 +38,7 @@ from sqlalchemy import select, func, and_, text
 from sqlalchemy.orm import Session
 
 from app.models import HistoricalGexSnapshot, NiftyCandle
-from app.services.point_in_time import PointInTimeDataset
+from app.services.point_in_time import PointInTimeDataset, interval_duration
 
 logger = logging.getLogger(__name__)
 
@@ -234,8 +234,12 @@ class GexAnalyticsEngine:
         self.pit = PointInTimeDataset(db)
 
     def _decision_timestamp_for_observation(self, timestamp: datetime) -> datetime:
-        """Return the decision time at the end of the three-minute source bar."""
-        return timestamp + timedelta(minutes=3)
+        """Return the decision time at the end of the configured source bar.
+
+        The offset is derived from ``DEFAULT_INTERVAL`` rather than a literal,
+        so the bar length lives in exactly one place.
+        """
+        return timestamp + interval_duration(DEFAULT_INTERVAL)
 
     def _exact_rows(self, ts: datetime) -> list[HistoricalGexSnapshot]:
         """Snapshots whose source bar is exactly ``ts`` (no fallback).

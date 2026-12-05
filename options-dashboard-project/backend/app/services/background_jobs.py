@@ -462,12 +462,16 @@ def claim_next(
         )
         return or_(and_(*due), and_(*expired))
 
-    now = _utcnow()
-    conditions = [_runnable(now)]
-    if job_type is not None:
-        conditions.append(BackgroundJob.job_type == job_type)
-
     while True:
+        # Re-read the clock on EVERY pass. A `now` captured once before the
+        # loop made a rolled-back attempt re-select the same expired-lease row
+        # with the same stale cutoff, so the `continue` paths could spin
+        # without ever honouring the caller's poll interval.
+        now = _utcnow()
+        conditions = [_runnable(now)]
+        if job_type is not None:
+            conditions.append(BackgroundJob.job_type == job_type)
+
         candidate = (
             db.execute(
                 select(BackgroundJob)
@@ -551,7 +555,11 @@ def claim_next(
                     "manifest; leaving it claimable for the next poll",
                     candidate.id,
                 )
-                continue
+                # Return to the caller instead of `continue`-ing on the same
+                # row: the row is still claimable, and the worker's poll loop
+                # (which owns the configured interval) retries it. Looping
+                # here would re-select it immediately on every failure.
+                return None
             logger.warning(
                 "job %s dead-lettered after exhausting %s attempts",
                 candidate.id,
@@ -837,8 +845,6 @@ def prepare_run_rate_limiter(
     tools, tests) gets exactly the per-job construction this module always
     had; only ``run_worker`` shares one limiter across its jobs.
     """
-    from app.services.rate_limiter import GlobalRateLimiter
-
     if limiter is None:
         limiter = GlobalRateLimiter()
     # One resizable gate, never a replacement semaphore: a job boundary may

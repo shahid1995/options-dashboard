@@ -53,28 +53,42 @@ def _with_completed_candle_cutoff(
     return statement.where(column <= completed_through)
 
 
-def _completed_bar_open_time(decision_timestamp: datetime, interval: str) -> datetime:
-    """Return the latest fully completed candle's open time at a decision cutoff."""
-    # The persisted candle intervals are the repository's ``VALID_INTERVALS``
-    # set (``app/services/nifty_candles.py``, ``option_candles.py``,
-    # ``app/routers/candles.py``): 1min, 3min, 5min, 15min, 30min, 1hour, 1day.
-    # The map previously recognized a bare "day" and omitted "1hour", so a PIT
-    # read against valid persisted 1hour/1day rows raised ValueError
-    # (Day 49 correction). "day" is retained only as a legacy alias.
-    durations = {
-        "1min": 60,
-        "3min": 180,
-        "5min": 300,
-        "15min": 900,
-        "30min": 1800,
-        "1hour": 3600,
-        "1day": 86400,
-        "day": 86400,
-    }
-    seconds = durations.get(interval)
+# The persisted candle intervals are the repository's ``VALID_INTERVALS``
+# set (``app/services/nifty_candles.py``, ``option_candles.py``,
+# ``app/routers/candles.py``): 1min, 3min, 5min, 15min, 30min, 1hour, 1day.
+# The map previously recognized a bare "day" and omitted "1hour", so a PIT
+# read against valid persisted 1hour/1day rows raised ValueError
+# (Day 49 correction). "day" is retained only as a legacy alias.
+_INTERVAL_SECONDS = {
+    "1min": 60,
+    "3min": 180,
+    "5min": 300,
+    "15min": 900,
+    "30min": 1800,
+    "1hour": 3600,
+    "1day": 86400,
+    "day": 86400,
+}
+
+
+def interval_duration(interval: str) -> timedelta:
+    """Return the duration of a persisted candle interval.
+
+    This is the single canonical interval-to-duration mapping. Callers that
+    need a bar-completion offset (decision timestamps, research cutoffs) must
+    use it instead of duplicating a literal such as ``timedelta(minutes=3)``,
+    so changing the configured interval cannot leave one offset behind.
+    The legacy ``day`` alias resolves to the same duration as ``1day``.
+    """
+    seconds = _INTERVAL_SECONDS.get(interval)
     if seconds is None:
         raise ValueError(f"Unsupported PIT candle interval: {interval}")
-    return decision_timestamp - timedelta(seconds=seconds)
+    return timedelta(seconds=seconds)
+
+
+def _completed_bar_open_time(decision_timestamp: datetime, interval: str) -> datetime:
+    """Return the latest fully completed candle's open time at a decision cutoff."""
+    return decision_timestamp - interval_duration(interval)
 
 
 def _normalize_interval(interval: str) -> str:
@@ -196,7 +210,7 @@ class PointInTimeDataset:
         statement = _with_completed_candle_cutoff(
             select(OptionGreeks).where(
                 OptionGreeks.instrument_key == instrument_key,
-                OptionGreeks.interval == interval,
+                OptionGreeks.interval == _normalize_interval(interval),
                 OptionGreeks.status == "SUCCESS",
             ),
             OptionGreeks.open_time,
@@ -274,7 +288,7 @@ class PointInTimeDataset:
         )
 
         statement = select(OptionCandle).where(
-            OptionCandle.interval == interval,
+            OptionCandle.interval == _normalize_interval(interval),
             OptionCandle.open_time <= target,
             OptionCandle.instrument_key == latest_opens.c.latest_instrument_key,
             OptionCandle.open_time == latest_opens.c.latest_open_time,
@@ -310,7 +324,7 @@ class PointInTimeDataset:
                 func.max(OptionGreeks.open_time).label("latest_open_time"),
             )
             .where(
-                OptionGreeks.interval == interval,
+                OptionGreeks.interval == _normalize_interval(interval),
                 OptionGreeks.open_time <= target,
                 OptionGreeks.status == "SUCCESS",
                 OptionGreeks.calc_version == version,
@@ -325,7 +339,7 @@ class PointInTimeDataset:
         )
 
         statement = select(OptionGreeks).where(
-            OptionGreeks.interval == interval,
+            OptionGreeks.interval == _normalize_interval(interval),
             OptionGreeks.open_time <= target,
             OptionGreeks.status == "SUCCESS",
             OptionGreeks.calc_version == version,
@@ -394,22 +408,30 @@ class PointInTimeDataset:
             model.open_time == seed_opens.c.seed_open_time,
             *eligibility_filters(model),
         )
-        for row in self.db.scalars(seed_statement):
-            histories.setdefault(row.instrument_key, []).append(
-                (row.open_time, row))
-
-        # 2. Window rows strictly after the floor up to the latest target
-        #    (one bulk query).
+        # 2. Window rows strictly after the floor up to the latest target.
         window_statement = select(model).where(
             model.open_time > lower,
             model.open_time <= upper,
             *eligibility_filters(model),
         )
-        for row in self.db.scalars(window_statement.order_by(
-            model.instrument_key, model.open_time
-        )):
+
+        # Both branches are issued as ONE statement so a concurrent writer
+        # cannot be observed by the seed but not the window (or vice versa).
+        # Under READ COMMITTED every statement gets its own snapshot, so the
+        # previous two-statement load could combine rows from two different
+        # database states. UNION ALL keeps the branches disjoint (seed is
+        # ``<= lower``, window is ``> lower``), yields a single snapshot, and
+        # does not change the caller's transaction ownership or isolation
+        # level. Results are sorted per instrument afterwards because SQL does
+        # not guarantee the order of a set operation.
+        combined = select(model).from_statement(
+            seed_statement.union_all(window_statement)
+        )
+        for row in self.db.scalars(combined):
             histories.setdefault(row.instrument_key, []).append(
                 (row.open_time, row))
+        for history in histories.values():
+            history.sort(key=lambda item: item[0])
 
     @staticmethod
     def _resolve_bulk_selections(
@@ -687,7 +709,7 @@ class PointInTimeDataset:
             return []
 
         statement = select(HistoricalGexSnapshot).where(
-            HistoricalGexSnapshot.interval == interval,
+            HistoricalGexSnapshot.interval == _normalize_interval(interval),
             HistoricalGexSnapshot.open_time == observation,
             HistoricalGexSnapshot.calc_version == calc_version,
         )
@@ -793,7 +815,7 @@ class PointInTimeDataset:
         statement = _with_completed_candle_cutoff(
             select(HistoricalGexSnapshot).where(
                 HistoricalGexSnapshot.instrument_key == instrument_key,
-                HistoricalGexSnapshot.interval == interval,
+                HistoricalGexSnapshot.interval == _normalize_interval(interval),
                 HistoricalGexSnapshot.calc_version == calc_version,
                 HistoricalGexSnapshot.status == "SUCCESS",
             ),

@@ -143,3 +143,109 @@ class TestCredentialEncryption:
         """FYERS refresh token must encrypt/decrypt correctly."""
         token = "eyJhbGciOiJIUzI1NiJ9.refresh_token_data_here"
         assert decrypt(encrypt(token)) == token
+
+
+class TestVersionedCiphertextEnvelope:
+    """Priority-A S2053 remediation: per-ciphertext salts, legacy compatibility.
+
+    The legacy fixture below is built from the exact legacy algorithm (fixed
+    salt, 480k PBKDF2 iterations, bare Fernet token) *independently* of
+    app.crypto, so it proves stored production ciphertexts still decrypt.
+    """
+
+    LEGACY_SALT = b"strike-nova-10.2b-credential-encryption-v1"
+
+    def _legacy_token(self, plaintext: str) -> str:
+        import base64
+
+        from cryptography.fernet import Fernet
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+        from app.config import settings
+
+        kdf = PBKDF2HMAC(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=self.LEGACY_SALT,
+            iterations=480_000,
+        )
+        key = base64.urlsafe_b64encode(
+            kdf.derive(settings.TOKEN_ENCRYPTION_KEY.encode("utf-8"))
+        )
+        return Fernet(key).encrypt(plaintext.encode("utf-8")).decode("utf-8")
+
+    def test_legacy_ciphertext_still_decrypts(self):
+        legacy = self._legacy_token("legacy-broker-secret")
+        assert not legacy.startswith("v2:")
+        assert decrypt(legacy) == "legacy-broker-secret"
+
+    def test_new_encryption_uses_the_versioned_envelope(self):
+        token = encrypt("new-secret")
+        version, salt, ciphertext = token.split(":", 2)
+        assert version == "v2"
+        assert salt and ciphertext
+
+    def test_same_plaintext_gets_independent_salts_and_ciphertexts(self):
+        a = encrypt("same-plaintext")
+        b = encrypt("same-plaintext")
+        assert a != b
+        assert a.split(":")[1] != b.split(":")[1]
+        assert decrypt(a) == decrypt(b) == "same-plaintext"
+
+    @pytest.mark.parametrize(
+        "mutate",
+        [
+            lambda parts: ["v2", parts[1], parts[2][:-4] + "AAAA"],
+            lambda parts: ["v2", "AAAA", parts[2]],
+            lambda parts: ["v2", parts[1]],
+            lambda parts: ["v3", parts[1], parts[2]],
+            lambda parts: ["v2", parts[1], ""],
+        ],
+    )
+    def test_tampered_or_malformed_envelopes_fail_closed(self, mutate):
+        parts = encrypt("tamper-target").split(":", 2)
+        with pytest.raises(InvalidToken):
+            decrypt(":".join(mutate(parts)))
+
+    def test_unsupported_version_is_rejected_before_derivation(self):
+        with pytest.raises(InvalidToken, match="unsupported"):
+            decrypt("v99:AAAA:BBBB")
+
+    def test_a_wrong_key_decrypts_neither_format(self):
+        import app.crypto as crypto_mod
+        import app.config as config_mod
+
+        legacy = self._legacy_token("legacy-value")
+        current = encrypt("current-value")
+        orig_key = config_mod.settings.TOKEN_ENCRYPTION_KEY
+        orig_fernet = crypto_mod._fernet_instance
+        try:
+            config_mod.settings.TOKEN_ENCRYPTION_KEY = "a-totally-different-key"
+            crypto_mod._fernet_instance = None
+            with pytest.raises(InvalidToken):
+                decrypt(legacy)
+            with pytest.raises(InvalidToken):
+                decrypt(current)
+        finally:
+            config_mod.settings.TOKEN_ENCRYPTION_KEY = orig_key
+            crypto_mod._fernet_instance = orig_fernet
+
+    def test_no_secret_material_leaks_into_errors_or_repr(self):
+        token = encrypt("super-secret-plaintext")
+        salt = token.split(":")[1]
+        assert "super-secret-plaintext" not in repr(token)
+        try:
+            decrypt("v2:" + salt + ":not-a-token")
+        except InvalidToken as exc:
+            message = str(exc)
+            assert "super-secret-plaintext" not in message
+            assert salt not in message
+            assert "super-secret-plaintext" not in repr(exc)
+
+    def test_decrypt_does_not_rewrite_or_re_encrypt_legacy_rows(self):
+        legacy = self._legacy_token("in-place")
+        assert decrypt(legacy) == "in-place"
+        # The stored value is untouched: no implicit re-encryption/rotation.
+        assert decrypt(legacy) == "in-place"
+        assert not legacy.startswith("v2:")

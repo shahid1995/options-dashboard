@@ -59,7 +59,7 @@ from typing import Iterable, Optional
 from sqlalchemy import select, func, and_, distinct
 from sqlalchemy.orm import Session
 
-from app.services.point_in_time import PointInTimeDataset
+from app.services.point_in_time import PointInTimeDataset, interval_duration
 
 from app.models import (
     HistoricalGexSnapshot,
@@ -72,16 +72,38 @@ from app.models import (
 logger = logging.getLogger(__name__)
 
 
-def _expiry_date(raw_expiry: str) -> date | None:
-    """Parse a stored ``YYYY-MM-DD`` expiry string into a date.
+MALFORMED_EXPIRY = object()
 
-    Returns None for missing or malformed values so a data-quality defect
-    cannot silently become an eligibility decision.
+
+def _parse_expiry(raw_expiry: object) -> tuple[date | None, bool]:
+    """Return ``(expiry, malformed)`` for stored contract expiry metadata.
+
+    Three states are deliberately distinct:
+
+    - ``(date, False)``: a valid ``YYYY-MM-DD`` expiry.
+    - ``(None, False)``: genuinely absent expiry. The upstream contract does
+      not supply one, so no expiry constraint can be applied.
+    - ``(None, True)``: the value was present but not a valid date.
+
+    Callers must fail closed on the malformed state. Treating it as "no
+    expiry" would let a contract whose expiry was stored incorrectly keep
+    contributing open interest indefinitely, which is strictly worse than
+    omitting the observation.
     """
+    if raw_expiry is None:
+        return None, False
+    text = str(raw_expiry).strip()
+    if not text:
+        return None, False
     try:
-        return date.fromisoformat(str(raw_expiry))
-    except (TypeError, ValueError):
-        return None
+        return date.fromisoformat(text), False
+    except ValueError:
+        return None, True
+
+
+def _expiry_date(raw_expiry: object) -> date | None:
+    """Compatibility helper: the parsed expiry, ignoring malformedness."""
+    return _parse_expiry(raw_expiry)[0]
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -96,6 +118,14 @@ FORWARD_RETURN_INTERVALS = {3: "3min", 6: "6min", 9: "9min", 15: "15min", 30: "3
 
 # Regime classification thresholds (configurable, versioned)
 REGIME_VERSION = "regime_v1"
+# Minimum causal sample before percentile thresholds mean anything. Below it,
+# the 25th/75th percentiles describe the handful of values seen so far (with
+# one observation all three percentiles are that one value), so no contract
+# can be "strong" relative to a distribution it constitutes. The regime falls
+# back to the sign-based WEAK/FLIP bands; the simple positive/negative regime
+# is unaffected. The sample is strictly past-and-current (causal), so this
+# rule never introduces look-ahead.
+REGIME_PERCENTILE_MIN_SAMPLES = 5
 STRONG_POSITIVE_PCTILE = 75  # Net GEX above 75th percentile = STRONG_POSITIVE
 WEAK_POSITIVE_PCTILE = 25    # Net GEX between 25th-75th = WEAK_POSITIVE
 STRONG_NEGATIVE_PCTILE = 25  # Net GEX below 25th percentile = STRONG_NEGATIVE
@@ -253,8 +283,12 @@ class GexResearchEngine:
         self.pit = PointInTimeDataset(db)
 
     def _decision_timestamp_for_observation(self, timestamp: datetime) -> datetime:
-        """Return the decision time at the end of a three-minute observation bar."""
-        return timestamp + timedelta(minutes=3)
+        """Return the decision time at the end of the configured observation bar.
+
+        The offset comes from ``DEFAULT_INTERVAL`` through the canonical
+        interval mapping, so the bar length is defined in exactly one place.
+        """
+        return timestamp + interval_duration(DEFAULT_INTERVAL)
 
 
     # ==================================================================
@@ -322,8 +356,14 @@ class GexResearchEngine:
             # Forward returns (LABELS only — not features)
             fr = self._compute_forward_returns(ts, gex["spot"], nifty_candles)
 
-            # OI state (from option_candles at this timestamp)
-            oi = oi_data.get(ts, {})
+            # OI state (from option_candles at this timestamp). A timestamp
+            # with no visible candle observation has NO entry in ``oi_data``:
+            # it must be omitted rather than assembled with the zero defaults
+            # below, which would invent a zero-OI/zero-volume observation that
+            # the market never published.
+            oi = oi_data.get(ts)
+            if oi is None:
+                continue
 
             # Previous GEX for derivatives
             prev_ts = timestamps[i - 1] if i > 0 else None
@@ -539,7 +579,9 @@ class GexResearchEngine:
         type_by_decision: dict[datetime, dict[str, str]] = {
             ts: {} for ts in timestamps
         }
-        expiry_by_decision: dict[datetime, dict[str, date | None]] = {
+        # Raw expiry values are kept (not pre-parsed dates) so a genuinely
+        # absent expiry stays distinguishable from a malformed one.
+        expiry_by_decision: dict[datetime, dict[str, object]] = {
             ts: {} for ts in timestamps
         }
         # Key by the OBSERVATION timestamp the caller already uses: the PIT
@@ -552,7 +594,7 @@ class GexResearchEngine:
                 if row.option_type:
                     types.setdefault(instrument_key, row.option_type)
                 if instrument_key not in expiries:
-                    expiries[instrument_key] = _expiry_date(row.expiry)
+                    expiries[instrument_key] = row.expiry
 
         specs_by_key: dict[str, ContractSpec] = {}
         if instruments:
@@ -575,17 +617,31 @@ class GexResearchEngine:
             visible_types = type_by_decision.get(ts, {})
             visible_expiries = expiry_by_decision.get(ts, {})
             decision_selection = {}
+            malformed_expiries = 0
             for instrument_key, row in selection_by_decision[ts].items():
-                expiry = visible_expiries.get(instrument_key)
                 spec = specs_by_key.get(instrument_key)
-                if expiry is None and spec is not None:
-                    expiry = _expiry_date(spec.expiry)
+                expiry_raw = visible_expiries.get(instrument_key)
+                if not expiry_raw and spec is not None:
+                    expiry_raw = spec.expiry
+                expiry, malformed = _parse_expiry(expiry_raw)
+                if malformed:
+                    # Fail closed: a present-but-invalid expiry must not be
+                    # read as a never-expiring contract. Only the count is
+                    # logged — never the untrusted metadata value.
+                    malformed_expiries += 1
+                    continue
                 if expiry is not None and ts.date() > expiry:
                     # The research date is past this contract's expiry date:
                     # it is no longer an active research instrument, so its
                     # carried state (OI or volume) must not contribute.
                     continue
                 decision_selection[instrument_key] = row
+            if malformed_expiries:
+                logger.warning(
+                    "excluded %d GEX research instrument(s) with malformed "
+                    "contract expiry metadata at %s",
+                    malformed_expiries, ts,
+                )
             if not decision_selection:
                 # No OI observation was visible to this decision: omit the
                 # timestamp rather than invent a zero observation (matches the
@@ -602,8 +658,14 @@ class GexResearchEngine:
                     if row.open_time == ts
                     else 0.0
                 )
+                # Resolve the fallback spec for THIS row. Reusing a loop
+                # variable from the expiry-filter loop above leaked the last
+                # instrument's ContractSpec into every unclassified row, so a
+                # CE/PE row with no visible Greeks metadata could inherit
+                # another instrument's type.
+                row_spec = specs_by_key.get(row.instrument_key)
                 opt_type = visible_types.get(row.instrument_key) or (
-                    spec.instrument_type if spec is not None else ""
+                    row_spec.instrument_type if row_spec is not None else ""
                 )
                 total_oi += oi_val
                 total_vol += vol_val
@@ -748,19 +810,27 @@ class GexResearchEngine:
                 idx = int(pct / 100 * (n - 1))
                 return ordered_history[max(0, min(idx, n - 1))]
 
-            p25 = percentile(STRONG_NEGATIVE_PCTILE)
-            p75 = percentile(STRONG_POSITIVE_PCTILE)
             median_abs = percentile(50)
             flip_zone_threshold = abs(median_abs) * FLIP_ZONE_PCTILE / 100
+
+            # Percentile extremes require enough of a distribution to be
+            # meaningful (see REGIME_PERCENTILE_MIN_SAMPLES). Until then only
+            # the sign-based bands apply.
+            if n < REGIME_PERCENTILE_MIN_SAMPLES:
+                p25 = None
+                p75 = None
+            else:
+                p25 = percentile(STRONG_NEGATIVE_PCTILE)
+                p75 = percentile(STRONG_POSITIVE_PCTILE)
 
             # Classify
             if abs(net_gex) <= flip_zone_threshold:
                 regime = "GAMMA_FLIP_ZONE"
-            elif net_gex > p75:
+            elif p75 is not None and net_gex > p75:
                 regime = "STRONG_POSITIVE"
             elif net_gex > 0:
                 regime = "WEAK_POSITIVE"
-            elif net_gex < p25:
+            elif p25 is not None and net_gex < p25:
                 regime = "STRONG_NEGATIVE"
             elif net_gex < 0:
                 regime = "WEAK_NEGATIVE"
