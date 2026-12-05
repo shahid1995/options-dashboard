@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { blocksNamed, makeCore, readWorkflow, runGithubScript } from './workflow.mjs';
+import { blocksNamed, jobEnv, makeCore, readWorkflow, runGithubScript } from './workflow.mjs';
 
 const publishSource = blocksNamed(readWorkflow(), 'Publish one PR review and summary per commit')[0].text;
 const OWNER = 'shahid1995';
@@ -49,12 +49,10 @@ function makeWorkspace(spec) {
   const helperDir = path.join(workspace, '.ci-tools', 'open-code-review-action-source', 'scripts', 'github-actions');
   mkdirSync(helperDir, { recursive: true });
   writeFileSync(path.join(helperDir, 'post-review-comments.js'), STUB_SOURCE);
-  const resultPath = path.join(workspace, 'result.json');
-  writeFileSync(resultPath, JSON.stringify({ findings: [], stub: spec }));
   const stderrPath = path.join(workspace, 'result.stderr.log');
   writeFileSync(stderrPath, '');
   const outcomesPath = path.join(workspace, 'outcomes.json');
-  return { workspace, resultPath, stderrPath, outcomesPath };
+  return { workspace, stderrPath, outcomesPath };
 }
 
 function makeGithub({ spec }) {
@@ -95,8 +93,25 @@ function makeGithub({ spec }) {
   };
 }
 
-async function publish({ published, spec = {}, runId = 900, runAttempt = 1, prNumber = PR }) {
-  const { workspace, resultPath, stderrPath, outcomesPath } = makeWorkspace(spec);
+const ENV_KEYS = [
+  'GITHUB_WORKSPACE',
+  'GITHUB_WORKSPACE_DIR',
+  'RUNNER_TEMP_DIR',
+  'OUTCOMES_PATH',
+  'PR_NUMBER',
+  'OCR_SKIP_REASON',
+];
+
+async function publish({
+  published,
+  spec = {},
+  runId = 900,
+  runAttempt = 1,
+  prNumber = PR,
+  outcomesOverride,
+  outcomesPathOverride,
+}) {
+  const { workspace, stderrPath, outcomesPath } = makeWorkspace(spec);
   // Each attempt reads its own result file, so a per-commit publisher outcome
   // (including a per-commit failure) can be modelled independently.
   const items = published.map((item, index) => {
@@ -105,27 +120,36 @@ async function publish({ published, spec = {}, runId = 900, runAttempt = 1, prNu
       itemResultPath,
       JSON.stringify({ findings: [], stub: { ...spec, ...(item.spec || {}) } }),
     );
-    return { sha: SHA, resultPath: itemResultPath, stderrPath, complete: true, skipped: false, ...item, resultPath: itemResultPath };
+    return { sha: SHA, stderrPath, complete: true, skipped: false, ...item, resultPath: itemResultPath };
   });
-  writeFileSync(outcomesPath, JSON.stringify({ published: items }));
+  const resolvedOutcomesPath = outcomesPathOverride ?? outcomesPath;
+  const outcomes = outcomesOverride === undefined ? { published: items, failures: [] } : outcomesOverride;
+  // A relative override is the subject of a refusal test: writing it would drop a file
+  // in the repository root, so only the absolute paths this suite means to use exist.
+  if (path.isAbsolute(resolvedOutcomesPath)) {
+    writeFileSync(
+      resolvedOutcomesPath,
+      typeof outcomes === 'string' ? outcomes : JSON.stringify(outcomes),
+    );
+  }
 
-  const previous = { workspace: process.env.GITHUB_WORKSPACE, outcomes: process.env.OUTCOMES_PATH, pr: process.env.PR_NUMBER };
+  const previous = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
   process.env.GITHUB_WORKSPACE = workspace;
-  process.env.OUTCOMES_PATH = outcomesPath;
+  process.env.GITHUB_WORKSPACE_DIR = workspace;
+  process.env.RUNNER_TEMP_DIR = workspace;
+  process.env.OUTCOMES_PATH = resolvedOutcomesPath;
   process.env.PR_NUMBER = String(prNumber);
+  process.env.OCR_SKIP_REASON = jobEnv('OCR_SKIP_REASON');
   const core = makeCore();
   const github = makeGithub({ spec });
   const context = { repo: { owner: OWNER, repo: REPO }, runId, runAttempt };
   try {
     await runGithubScript(publishSource, { github, context, core });
   } finally {
-    process.env.GITHUB_WORKSPACE = previous.workspace;
-    if (previous.outcomes === undefined) delete process.env.OUTCOMES_PATH;
-    else process.env.OUTCOMES_PATH = previous.outcomes;
-    if (previous.pr === undefined) delete process.env.PR_NUMBER;
-    else process.env.PR_NUMBER = previous.pr;
-    if (previous.workspace === undefined) delete process.env.GITHUB_WORKSPACE;
-    else process.env.GITHUB_WORKSPACE = previous.workspace;
+    for (const key of ENV_KEYS) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
   }
   return { outputs: core.outputs, core, github, comments: [...github.comments.values()] };
 }
@@ -157,7 +181,7 @@ test('the deterministic per-SHA tag keeps retries on the same summary identity',
 test('a policy-terminal skip is marked skipped and counted', async () => {
   const { outputs, comments } = await publish({
     published: [{ complete: false, skipped: true }],
-    spec: { extraText: 'No supported files changed in this commit.' },
+    spec: { extraText: jobEnv('OCR_SKIP_REASON') },
   });
   assert.equal(outputs.completion_markers, '1');
   assert.equal(outputs.failure_count, '0');
@@ -287,4 +311,65 @@ test('an invalid PR number aborts before any publication', async () => {
   await assert.rejects(() => publish({ published: [], prNumber: 0 }), /Resolved PR number is invalid/);
 });
 
-// MORE_TESTS
+test('a relative or missing outcomes path is refused', async () => {
+  await assert.rejects(
+    () => publish({ published: [], outcomesPathOverride: 'outcomes.json' }),
+    /no absolute outcomes path/,
+  );
+});
+
+test('an outcomes file outside the workspace and temp roots is refused', async () => {
+  const outside = path.join(tmpdir(), `ocr-outside-${process.pid}.json`);
+  writeFileSync(outside, JSON.stringify({ published: [], failures: [] }));
+  await assert.rejects(
+    () => publish({ published: [], outcomesPathOverride: outside }),
+    /escapes the workspace and temp roots/,
+  );
+});
+
+test('malformed outcomes JSON fails closed instead of publishing nothing', async () => {
+  await assert.rejects(() => publish({ published: [], outcomesOverride: '{ not json' }));
+});
+
+test('outcomes that are not an object are refused', async () => {
+  await assert.rejects(() => publish({ published: [], outcomesOverride: [] }), /not an object/);
+});
+
+test('outcomes without the failures array are refused', async () => {
+  await assert.rejects(
+    () => publish({ published: [], outcomesOverride: { published: [] } }),
+    /published and failures arrays/,
+  );
+});
+
+test('a malformed published item is refused before any publication', async () => {
+  await assert.rejects(
+    () => publish({ published: [], outcomesOverride: { published: [{ sha: SHA }], failures: [] } }),
+    /Outcomes item 0 is malformed/,
+  );
+});
+
+test('an item marked both complete and skipped is refused', async () => {
+  await assert.rejects(
+    () =>
+      publish({
+        published: [],
+        outcomesOverride: {
+          published: [{ sha: SHA, resultPath: '/tmp/result.json', complete: true, skipped: true }],
+          failures: [],
+        },
+      }),
+    /both complete and skipped/,
+  );
+});
+
+test('a malformed failure entry is refused', async () => {
+  await assert.rejects(
+    () =>
+      publish({
+        published: [],
+        outcomesOverride: { published: [], failures: [{ sha: SHA }] },
+      }),
+    /failure entry 0 is malformed/,
+  );
+});

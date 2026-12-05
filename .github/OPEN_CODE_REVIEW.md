@@ -439,22 +439,26 @@ python3 -c "import yaml; yaml.safe_load(open('.github/workflows/open-code-review
 python3 -c "import json; json.load(open('.github/open-code-review-rules.json', 'r'))"
 
 # Focused workflow suites (YAML/bash/JS syntax, resolver, marker validation,
-# pagination, patch anchors, publication gates, concurrency and trust boundaries)
-node --test tests/open-code-review/*.test.mjs
-
-# The YAML-syntax suite needs PyYAML (`python3 -m pip install pyyaml`); on the
-# GitHub ubuntu runner it is already present. On a machine without it, that one
-# suite fails rather than silently skipping the syntax check.
-
-# Optional: verify the checked-in patched-publisher digest and exercise the
-# patched pagination/summary helpers against a real patched publisher file.
+# pagination, patch anchors, publication gates, concurrency and trust boundaries).
+# OCR_PATCHED_PUBLISHER is required: the publisher suites fail without it instead
+# of skipping, and the file is hashed against OCR_PUBLISHER_PATCHED_SHA256.
 OCR_PATCHED_PUBLISHER=/path/to/patched/post-review-comments.js \
-  node --test --test-reporter=tap "tests/open-code-review/*.test.mjs"
+  node --test tests/open-code-review/*.test.mjs
+
+# The YAML-syntax suite needs PyYAML (`python3 -m pip install pyyaml`). Without it
+# that one suite fails rather than silently skipping the syntax check.
 ```
 
 The focused suites extract the workflow's own inline scripts and exercise them against
 stubbed GitHub API clients. They prove the resolver, marker validation, patching and
 gates behave as documented; they cannot prove live GitHub behaviour.
+
+The `.github/workflows/open-code-review-selftest.yml` workflow runs the same suite in CI
+on any pull request that touches the review workflow, its rules or these tests. It builds
+the publisher by executing the review workflow's own preparation steps (pinned upstream
+archive, both digests verified) and passes that file as `OCR_PATCHED_PUBLISHER`, so the
+publisher suites run on the real patched bytes rather than being skipped. It uses
+`pull_request` with a read-only token because the tests execute code from the PR.
 
 ### GitHub Actions Verification
 

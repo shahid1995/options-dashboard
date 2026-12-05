@@ -7,6 +7,7 @@ import {
   bashSyntaxCheck,
   blocksNamed,
   extractBlocks,
+  jobEnv,
   nodeSyntaxCheck,
   readWorkflow,
 } from './workflow.mjs';
@@ -54,8 +55,13 @@ test('workflow parses as YAML with the expected trigger, job and permissions', (
   assert.equal(job.concurrency?.['cancel-in-progress'], false, 'concurrency must not cancel in progress');
   assert.equal(
     job.concurrency?.group,
-    'open-code-review-pr-${{ github.event.pull_request.number || github.event.issue.number }}',
+    'open-code-review-pr-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}',
     'the concurrency group must key on the PR number for both triggers',
+  );
+  assert.equal(
+    job['timeout-minutes'],
+    60,
+    'the job must carry the documented 60-minute bound instead of the 6-hour default',
   );
 
   const steps = job.steps;
@@ -108,12 +114,30 @@ test('permissions stay least privilege', () => {
 });
 
 test('concurrency is stable per PR and never cancels a running review', () => {
-  assert.match(source, /concurrency:\n\s+group: open-code-review-pr-\$\{\{ github\.event\.pull_request\.number \|\| github\.event\.issue\.number \}\}/);
-  assert.match(source, /cancel-in-progress:\s*false/);
+  const job = parseWorkflowDocument().jobs['open-code-review'];
+  assert.equal(job.concurrency['cancel-in-progress'], false);
   assert.doesNotMatch(source, /queue:\s*max/, 'queue: max requires a separate documented decision');
-  const group = /group: (.+)/.exec(source)[1];
-  assert.doesNotMatch(group, /head\.sha|comment\.id|run_id|run_attempt/, 'group must not carry per-event identity');
+  const group = job.concurrency.group;
+  assert.doesNotMatch(group, /head\.sha|comment\.id|run_attempt/, 'group must not carry per-event identity');
   assert.match(group, /pull_request\.number \|\| github\.event\.issue\.number/, 'both trigger kinds must map to the PR number');
+  assert.match(
+    group,
+    /\|\| github\.run_id \}\}$/,
+    'an event that exposes neither PR number must still get a non-empty, non-shared group',
+  );
+});
+
+test('the documented skip reason has exactly one definition', () => {
+  const reason = jobEnv('OCR_SKIP_REASON');
+  assert.equal(reason, 'No supported files changed.');
+  const definitions = [...source.matchAll(/OCR_SKIP_REASON:/g)];
+  assert.equal(definitions.length, 1, 'the skip reason must be defined only at job level');
+  const occurrences = [...source.matchAll(new RegExp(reason.replace(/\./g, '\\.'), 'g'))];
+  assert.equal(occurrences.length, 1, 'no script may repeat the skip-reason literal');
+  for (const fragment of ['Resolve PR and enumerate', 'Publish one PR review']) {
+    const block = blocksNamed(source, fragment)[0];
+    assert.match(block.text, /process\.env\.OCR_SKIP_REASON/, `${fragment} must read the job-level value`);
+  }
 });
 
 test('no workflow step checks out PR-controlled code', () => {
@@ -131,6 +155,21 @@ test('third-party actions are pinned to immutable commits', () => {
   for (const use of uses) {
     assert.match(use, /@[0-9a-f]{40}$/, `action is not pinned to a full SHA: ${use}`);
   }
+  // The self-test workflow is the one place that also runs PR-authored tests, so it
+  // gets the same pinning rule and an explicit read-only token.
+  const selfTest = readWorkflow('.github/workflows/open-code-review-selftest.yml');
+  const selfTestUses = [...selfTest.matchAll(/uses:\s*(\S+)/g)].map((match) => match[1]);
+  assert.ok(selfTestUses.length >= 1);
+  for (const use of selfTestUses) {
+    assert.match(use, /@[0-9a-f]{40}$/, `self-test action is not pinned to a full SHA: ${use}`);
+  }
+  assert.match(selfTest, /^permissions:\n  contents: read$/m, 'the self-test job must stay read-only');
+  assert.match(selfTest, /^  pull_request:$/m, 'the self-test must run on pull_request');
+  assert.doesNotMatch(
+    selfTest,
+    /^ {2}pull_request_target:/m,
+    'PR-authored tests must never get a write token through pull_request_target',
+  );
 });
 
 test('CLI and publisher sources remain immutable and content-addressed', () => {
@@ -156,10 +195,22 @@ test('publication is non-sticky, per commit, and gated on the publisher failure 
   assert.match(source, /issues\.getComment/, 'the published summary must be re-read and validated');
 });
 
-test('marker contract is versioned and carries run identity', () => {
-  const marker = /opencode-review-commit:v3:\(\[0-9a-f\]\{40\}\):\(complete\|skipped\|pending\):\(\[1-9\]\[0-9\]\*\):\(\[1-9\]\[0-9\]\*\)/;
-  assert.match(source, marker, 'the v3 marker regex must appear in both scripts');
+test('marker contract is versioned and carries run identity in every script that uses it', () => {
+  const contract = 'opencode-review-commit:v3:([0-9a-f]{40}):(complete|skipped|pending):([1-9][0-9]*):([1-9][0-9]*)';
+  const blocks = extractBlocks(source).filter((block) => block.key === 'script');
+  assert.equal(blocks.length, 2, 'expected the resolver and publisher scripts');
+  for (const block of blocks) {
+    assert.ok(
+      block.text.includes(contract),
+      `${block.stepName} must match the v3 marker contract exactly`,
+    );
+  }
   assert.doesNotMatch(source, /opencode-review-commit:v2/, 'v2 markers must not be honoured any more');
+  assert.match(
+    blocksNamed(source, 'Publish one PR review')[0].text,
+    /markerFor = \(sha, state\) =>/,
+    'the publisher must build the marker from the SHA, the state and the run identity',
+  );
 });
 
 test('the resolver step and the publish step are the expected blocks', () => {
@@ -174,8 +225,25 @@ test('the resolver step and the publish step are the expected blocks', () => {
 });
 
 test('the job fails when any commit stays incomplete', () => {
-  assert.match(source, /Fail if any commit remains incomplete/);
-  const gate = blocksNamed(source, 'Fail if any commit remains incomplete');
-  assert.equal(gate.length, 1);
-  assert.match(gate[0].text, /exit 1/);
+  const steps = parseWorkflowDocument().jobs['open-code-review'].steps;
+  const gate = steps.find((step) => step.name === 'Fail if any commit remains incomplete');
+  assert.ok(gate, 'the failure gate step must exist');
+  assert.equal(gate.if, 'always()', 'the gate must run even when an earlier step failed or was skipped');
+  for (const key of [
+    'RESOLVE_OUTCOME',
+    'REVIEW_OUTCOME',
+    'PUBLISH_OUTCOME',
+    'PENDING_COUNT',
+    'REVIEW_FAILURES',
+    'PUBLISH_FAILURES',
+    'COMPLETION_MARKERS',
+  ]) {
+    assert.ok(gate.env[key], `the gate must receive ${key} instead of inferring it`);
+  }
+  const text = gate.run;
+  assert.match(text, /\[ "\$\{COMPLETION_MARKERS\}" = "\$\{PENDING_COUNT\}" \]/);
+  assert.match(text, /\[ "\$\{REVIEW_OUTCOME\}" = 'success' \]/);
+  assert.match(text, /\[ "\$\{PUBLISH_OUTCOME\}" = 'success' \]/);
+  assert.match(text, /exit 0/, 'a run with no pending commits must not require a skipped publish step');
+  assert.doesNotMatch(text, /\|\| true/, 'the gate must never swallow a failure');
 });

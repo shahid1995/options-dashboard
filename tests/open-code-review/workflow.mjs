@@ -5,7 +5,7 @@
 // helpers extract those exact blocks from the committed YAML so the tests exercise
 // the bytes that actually run.
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { accessSync, constants, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -20,7 +20,9 @@ export function readWorkflow(relativePath = WORKFLOW_PATH) {
 }
 
 // Returns [{ stepName, key, text }] for every `script: |` / `run: |` block, in
-// document order. Extracted text is dedented by the block scalar's own indentation.
+// document order. Extracted text is dedented by the body's own indentation, which
+// must be exactly two columns deeper than the `script:`/`run:` key: anything else
+// would hand the checks a differently indented copy of the bytes that actually run.
 export function extractBlocks(source) {
   const lines = source.split('\n');
   const blocks = [];
@@ -33,6 +35,7 @@ export function extractBlocks(source) {
     }
     const indent = match[1].length;
     const body = [];
+    let bodyIndent = null;
     let cursor = index + 1;
     for (; cursor < lines.length; cursor += 1) {
       const line = lines[cursor];
@@ -42,9 +45,24 @@ export function extractBlocks(source) {
       }
       const indentation = line.length - line.trimStart().length;
       if (indentation <= indent) break;
-      body.push(line.slice(Math.min(indentation, indent + 2)));
+      if (bodyIndent === null) {
+        bodyIndent = indentation;
+        if (bodyIndent !== indent + 2) {
+          throw new Error(
+            `block scalar at line ${index + 1} is indented by ${bodyIndent - indent} column(s) instead of 2`,
+          );
+        }
+      }
+      if (indentation < bodyIndent) {
+        throw new Error(`block scalar at line ${index + 1} mixes indentation widths`);
+      }
+      body.push(line.slice(bodyIndent));
     }
     while (body.length > 0 && body[body.length - 1] === '') body.pop();
+    if (bodyIndent === null) {
+      index += 1;
+      continue;
+    }
     blocks.push({ stepName: precedingStepName(lines, index), key: match[2], text: body.join('\n') });
     index = cursor;
   }
@@ -63,6 +81,15 @@ function precedingStepName(lines, index) {
     if (match) return (match[1] ?? '').trim().replace(/^['"]|['"]$/g, '');
   }
   return '';
+}
+
+// Reads a job-level `env:` value straight out of the workflow, so the tests use the
+// same single source of truth the scripts read through process.env.
+export function jobEnv(name) {
+  const pattern = new RegExp(`^\\s+${name}:\\s*'([^']*)'\\s*$`, 'm');
+  const match = pattern.exec(readWorkflow());
+  if (!match) throw new Error(`job-level env ${name} is not defined in the workflow`);
+  return match[1];
 }
 
 export function blocksNamed(source, fragment) {
@@ -112,8 +139,25 @@ export function bashSyntaxCheck(source) {
   execFileSync(BASH, ['-n', tempFile('step.sh', source)], { stdio: 'pipe' });
 }
 
+// Runs a `run:` block the way the runner would (bash with -euo pipefail) and returns
+// its exit status and output instead of throwing, so a test can assert on a step that
+// is supposed to fail.
+export function runBash(source, { cwd = process.cwd(), env = {} } = {}) {
+  const result = spawnSync('bash', ['-euo', 'pipefail', tempFile('step.sh', source)], {
+    cwd,
+    env: { ...process.env, ...env },
+    encoding: 'utf8',
+  });
+  return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
+}
+
+// github-script bodies are CommonJS: they use require() and top-level await, because the
+// runner places them inside an async function. The check therefore parses exactly that
+// shape as a .cjs module instead of a module file that would reject require() or an
+// async function body that would reject top-level await.
 export function nodeSyntaxCheck(source) {
-  execFileSync(NODE, ['--check', tempFile('step.mjs', source)], { stdio: 'pipe' });
+  const wrapper = `module.exports = async function githubScript(github, context, core, require) {\n${source}\n};\n`;
+  execFileSync(NODE, ['--check', tempFile('step.cjs', wrapper)], { stdio: 'pipe' });
 }
 
 // Executes an actions/github-script body the way the runner does: the body becomes the

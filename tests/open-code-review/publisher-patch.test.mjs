@@ -14,12 +14,30 @@ const patchStep = blocksNamed(workflow, 'Apply repository-owned publisher patch'
 const patchDigest = /OCR_PUBLISHER_PATCHED_SHA256:\s*([0-9a-f]{64})/.exec(workflow)[1];
 const upstreamDigest = /OCR_PUBLISHER_SCRIPT_SHA256:\s*([0-9a-f]{64})/.exec(workflow)[1];
 const pinnedSourceCommit = /a758d9cbfb689937c7857ad64b2dd66adb58c0c2/.test(workflow);
-const patchedPublisher =
-  process.env.OCR_PATCHED_PUBLISHER && existsSync(process.env.OCR_PATCHED_PUBLISHER)
-    ? process.env.OCR_PATCHED_PUBLISHER
-    : null;
+// The publisher behaviour below is the reason this suite exists, so the patched file is
+// mandatory: an unset or missing OCR_PATCHED_PUBLISHER fails the run instead of quietly
+// skipping every behavioural test.
+const patchedPublisher = process.env.OCR_PATCHED_PUBLISHER ?? '';
+assert.ok(
+  patchedPublisher !== '',
+  'OCR_PATCHED_PUBLISHER must point at the patched publisher built by the workflow',
+);
+assert.ok(
+  existsSync(patchedPublisher),
+  `OCR_PATCHED_PUBLISHER does not exist: ${patchedPublisher}`,
+);
 
-// Runs the real patch step against a fixture file. `expectFailure` asserts the
+// The anchor the patch step expects, read out of the step's own `apply('options', ...)`
+// call, so this suite cannot drift from the workflow it exercises.
+const OPTIONS_ANCHOR = (() => {
+  const call = /apply\(\s*'options',\s*join\(([\s\S]*?)\),\s*join\(/.exec(patchStep.text);
+  assert.ok(call, 'the patch step must still patch the options destructuring');
+  const literals = [...call[1].matchAll(/'((?:[^'\\]|\\.)*)'/g)].map((match) => match[1]);
+  assert.ok(literals.length >= 2, 'the options anchor must be a multi-line literal');
+  return `${literals.join('\n')}\n`;
+})();
+
+// Runs the real patch step against a fixture file; the assertions here check that the
 // step refuses to execute an unexpectedly unpatched or ambiguous publisher.
 function runPatchStep(fixtureSource) {
   const directory = mkdtempSync(path.join(tmpdir(), 'ocr-patch-test-'));
@@ -39,8 +57,7 @@ test('the patch step fails closed when no anchor matches', () => {
 });
 
 test('the patch step fails closed when an anchor is ambiguous', () => {
-  const anchor = '  resolveOutdated = "",\n}) {\n';
-  assert.throws(runPatchStep(`${anchor}\n${anchor}\n`), /anchor is not unique: options/);
+  assert.throws(runPatchStep(`${OPTIONS_ANCHOR}\n${OPTIONS_ANCHOR}\n`), /anchor is not unique: options/);
 });
 
 test('the pinned source and patch digests are distinct and immutable', () => {
@@ -50,12 +67,12 @@ test('the pinned source and patch digests are distinct and immutable', () => {
   assert.notEqual(upstreamDigest, patchDigest);
 });
 
-test('the checked-in patched digest matches the patched publisher', { skip: patchedPublisher === null ? 'set OCR_PATCHED_PUBLISHER to the patched publisher file' : false }, () => {
+test('the checked-in patched digest matches the patched publisher', () => {
   const actual = createHash('sha256').update(readFileSync(patchedPublisher)).digest('hex');
   assert.equal(actual, patchDigest);
 });
 
-const publisher = patchedPublisher ? await import(pathToFileURL(patchedPublisher).href) : null;
+const publisher = await import(pathToFileURL(patchedPublisher).href);
 
 const OWNER = 'shahid1995';
 const REPO = 'options-dashboard';
@@ -64,7 +81,7 @@ const SHA = 'a'.repeat(40);
 const SUMMARY_TAG = `<!-- ocr-summary-run:pr${PR}-commit-${SHA} -->`;
 const log = () => {};
 
-function pageOf(count, total, { tag } = {}) {
+function pageOf(count, { tag } = {}) {
   return Array.from({ length: count }, (_, index) => ({
     id: index + 1,
     body: tag && index === count - 1 ? `${SUMMARY_TAG}\nbody` : 'ordinary comment',
@@ -72,7 +89,7 @@ function pageOf(count, total, { tag } = {}) {
   }));
 }
 
-function pagedGithub({ pages, perPage = 100 }) {
+function pagedGithub({ pages }) {
   let calls = 0;
   return {
     get calls() {
@@ -86,13 +103,10 @@ function pagedGithub({ pages, perPage = 100 }) {
         },
       },
     },
-    perPage,
   };
 }
 
-const behaviour = publisher === null ? { skip: 'set OCR_PATCHED_PUBLISHER to the patched publisher file' } : {};
-
-test('a truncated issue-comment scan fails closed instead of reporting "no marker"', behaviour, async () => {
+test('a truncated issue-comment scan fails closed instead of reporting "no marker"', async () => {
   const fullPages = Array.from({ length: 50 }, () => pageOf(100));
   const github = pagedGithub({ pages: fullPages });
   await assert.rejects(
@@ -111,8 +125,8 @@ test('a truncated issue-comment scan fails closed instead of reporting "no marke
   assert.equal(github.calls, 50);
 });
 
-test('a summary marker on a later page is still found', behaviour, async () => {
-  const pages = [pageOf(100), pageOf(100), pageOf(3, 203, { tag: true })];
+test('a summary marker on a later page is still found', async () => {
+  const pages = [pageOf(100), pageOf(100), pageOf(3, { tag: true })];
   const github = pagedGithub({ pages });
   const found = await publisher.findSummaryIssueComment({
     github,
@@ -127,7 +141,7 @@ test('a summary marker on a later page is still found', behaviour, async () => {
   assert.equal(found.id, 3);
 });
 
-test('non-sticky lookup ignores a summary that carries only the shared marker', behaviour, async () => {
+test('non-sticky lookup ignores a summary that carries only the shared marker', async () => {
   const pages = [[{ id: 1, body: '<!-- ocr-summary -->\nsticky summary from another commit' }]];
   const github = pagedGithub({ pages });
   const found = await publisher.findSummaryIssueComment({
@@ -142,7 +156,7 @@ test('non-sticky lookup ignores a summary that carries only the shared marker', 
   assert.equal(found, null, 'a shared-marker summary must not be adopted as this commit\'s summary');
 });
 
-test('a retry reuses the existing summary comment instead of creating another', behaviour, async () => {
+test('a retry reuses the existing summary comment instead of creating another', async () => {
   const existing = { id: 7, body: `${SUMMARY_TAG}\nexisting`, html_url: `https://github.com/${OWNER}/${REPO}/pull/${PR}#issuecomment-7` };
   let created = 0;
   const github = {
@@ -170,4 +184,3 @@ test('a retry reuses the existing summary comment instead of creating another', 
   assert.equal(created, 0, 'a retry must not create a second summary');
 });
 
-// MORE_PATCH_TESTS

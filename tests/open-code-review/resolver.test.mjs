@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { blocksNamed, makeCore, readWorkflow, runGithubScript } from './workflow.mjs';
+import { blocksNamed, jobEnv, makeCore, readWorkflow, runGithubScript } from './workflow.mjs';
 
 const resolverSource = blocksNamed(readWorkflow(), 'Resolve PR and enumerate')[0].text;
+const SKIP_REASON = jobEnv('OCR_SKIP_REASON');
+// The resolver reads the documented skip reason from the job environment, so the tests
+// supply the workflow's own value instead of a private copy of the string.
+process.env.OCR_SKIP_REASON = SKIP_REASON;
 const OWNER = 'shahid1995';
 const REPO = 'options-dashboard';
 
@@ -13,14 +17,13 @@ const SHA_B = sha('b');
 const SHA_C = sha('c');
 const SHA_MISSING = sha('d');
 
-function commentBody({ sha: commitSha, state, runId = 900, attempt = 1, link = true, extraMarker = '' }) {
+function commentBody({ sha: commitSha, state, runId = 900, attempt = 1, extraMarker = '' }) {
   return [
     '<!-- opencode-review-pr-review:nonce -->',
     extraMarker,
     `Reviewed commit: [\`${commitSha}\`](https://github.com/${OWNER}/${REPO}/commit/${commitSha}) — run ${runId}, attempt ${attempt}`,
-    state === 'skipped' ? 'No supported files changed in this commit.' : 'Summary body.',
+    state === 'skipped' ? SKIP_REASON : 'Summary body.',
     `<!-- opencode-review-commit:v3:${commitSha}:${state}:${runId}:${attempt} -->`,
-    link ? '' : '',
   ].join('\n');
 }
 
@@ -59,7 +62,7 @@ function makeGithub({ commits, comments, pr, paginateThrows = null }) {
   };
 }
 
-async function run({ commits, comments, pr, event = 'pull_request_target' }) {
+async function run({ commits, comments, pr, event = 'pull_request_target', paginateThrows = null }) {
   const core = makeCore();
   const context = {
     repo: { owner: OWNER, repo: REPO },
@@ -68,7 +71,11 @@ async function run({ commits, comments, pr, event = 'pull_request_target' }) {
         ? { issue: { number: 42 }, comment: { id: 7, body: '/open-code-review' } }
         : { pull_request: { number: 42 } },
   };
-  await runGithubScript(resolverSource, { github: makeGithub({ commits, comments, pr }), context, core });
+  await runGithubScript(resolverSource, {
+    github: makeGithub({ commits, comments, pr, paginateThrows }),
+    context,
+    core,
+  });
   return { outputs: core.outputs, core };
 }
 
@@ -101,7 +108,7 @@ test('policy-terminal skipped markers are honoured', async () => {
 });
 
 test('a skipped marker without the documented reason stays pending', async () => {
-  const body = commentBody({ sha: SHA_A, state: 'skipped' }).replace('No supported files changed in this commit.', 'Skipped for other reasons.');
+  const body = commentBody({ sha: SHA_A, state: 'skipped' }).replace(SKIP_REASON, 'Skipped for other reasons.');
   const { outputs } = await run({ commits: [COMMIT_A, COMMIT_B], comments: [makeComment({ id: 1, body })] });
   assert.deepEqual(JSON.parse(outputs.pending_commits), [SHA_A, SHA_B]);
 });
@@ -206,9 +213,18 @@ test('enumeration fails closed when GitHub reports more commits than were listed
 });
 
 test('enumeration fails closed when the comment scan is short', async () => {
+  // GitHub's `comments` count includes review comments, which issues.listComments does
+  // not return. The scan therefore never compares its length against that count; a
+  // failed page must fail the run instead.
+  const { outputs } = await run({ commits: [COMMIT_A, COMMIT_B], comments: [], pr: { comments: 2 } });
+  assert.deepEqual(JSON.parse(outputs.pending_commits), [SHA_A, SHA_B]);
+});
+
+test('a failed comment page fails closed instead of reading as "no markers"', async () => {
+  const paginateThrows = { route: 'issues.listComments', error: new Error('502 Bad Gateway') };
   await assert.rejects(
-    () => run({ commits: [COMMIT_A, COMMIT_B], comments: [], pr: { comments: 2 } }),
-    /comment scan is incomplete/,
+    () => run({ commits: [COMMIT_A], comments: [], paginateThrows }),
+    /502 Bad Gateway/,
   );
 });
 
@@ -221,6 +237,22 @@ test('enumeration fails closed when the listed head is stale', async () => {
 
 test('closed PRs are refused', async () => {
   await assert.rejects(() => run({ commits: [COMMIT_A], comments: [], pr: { state: 'closed' } }), /Refusing to review closed PR/);
+});
+
+test('the skipped marker match uses the workflow\'s documented reason', async () => {
+  assert.equal(SKIP_REASON, 'No supported files changed.');
+  const body = commentBody({ sha: SHA_A, state: 'skipped' });
+  assert.ok(body.includes(SKIP_REASON), 'the fixture must state the documented reason');
+});
+
+test('a missing skip reason is refused instead of classifying skipped markers', async () => {
+  const previous = process.env.OCR_SKIP_REASON;
+  delete process.env.OCR_SKIP_REASON;
+  try {
+    await assert.rejects(() => run({ commits: [COMMIT_A], comments: [] }), /OCR_SKIP_REASON is not configured/);
+  } finally {
+    process.env.OCR_SKIP_REASON = previous;
+  }
 });
 
 test('an event without a pull request is refused', async () => {
