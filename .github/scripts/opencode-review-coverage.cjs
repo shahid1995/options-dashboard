@@ -111,6 +111,10 @@ function validateCoverage(coverage) {
     shapeValid = false;
   }
 
+  // Item-level shape or identity defects make array-derived counts unreliable.
+  // Return the same unknown-count contract used for missing/malformed buckets.
+  if (!shapeValid) return invalidCoverage(errors);
+
   const failedDetails = coverage.failed.map((item) => ({
     path: item?.path,
     classification: typeof item?.classification === 'string' ? item.classification : 'unknown',
@@ -170,8 +174,12 @@ function isProviderRateLimited(stderr, stdout) {
     // explicit HTTP/status-code evidence in stderr below.
   }
 
-  const log = String(stderr || '');
-  return /(?:^|\n)[^\n]*(?:\bHTTP(?:\/\d(?:\.\d)?)?\s*[:=]?\s*429\b|\bstatus(?:[_ -]?code)\s*[:=]\s*429\b|\b429\s+too many requests\b)[^\n]*/i.test(log);
+  // Only accept a standalone HTTP response-status line from stderr. A status
+  // token embedded in echoed request/response content is not reliable evidence.
+  const responseStatusLine = /^HTTP(?:\/\d+(?:\.\d+)?)?\s+429(?:\s+Too Many Requests)?\s*$/i;
+  return String(stderr || '').split(/\r?\n/).some((line) =>
+    responseStatusLine.test(line.trim())
+  );
 }
 
 function invalidJsonDiagnostics(stdout, parseError) {
@@ -247,9 +255,13 @@ function inspectReviewResult(result, expectedSha, stderr) {
   const errors = [...coverage.errors];
   if (terminalState !== 'complete') errors.push('terminal_state_' + terminalState);
   const selection = selectionStats(stderr, coverage.selectedFiles);
-  const providerRetryFailedRequests = Number.isInteger(result?.retry_report?.failed_requests)
-    ? result.retry_report.failed_requests
-    : null;
+  // The OCR CLI omits retry_report when it made no retry requests. A present
+  // but malformed report remains unknown rather than being fabricated as zero.
+  const providerRetryFailedRequests = result?.retry_report == null
+    ? 0
+    : Number.isInteger(result.retry_report.failed_requests)
+      ? result.retry_report.failed_requests
+      : null;
 
   return {
     kind: 'review',
@@ -353,7 +365,37 @@ function validateCoverageReport(report, expectedShas) {
   return { complete: errors.length === 0, errors };
 }
 
+function aggregateCoverage(records, field, options = {}) {
+  if (!Array.isArray(records)) {
+    throw new TypeError('Coverage aggregate records must be an array.');
+  }
+  const excludeSkipped = options.excludeSkipped === true;
+  const applicableRecords = excludeSkipped
+    ? records.filter((record) => record?.status !== 'skipped')
+    : records;
+  const unmeasuredCommits = applicableRecords
+    .filter((record) => !Number.isInteger(record?.[field]))
+    .map((record) => record?.sha);
+  const knownSubtotal = applicableRecords
+    .map((record) => record?.[field])
+    .filter((value) => Number.isInteger(value))
+    .reduce((total, value) => total + value, 0);
+
+  return {
+    value: applicableRecords.length > 0 && unmeasuredCommits.length === 0
+      ? knownSubtotal
+      : null,
+    knownSubtotal,
+    measuredCommitCount: applicableRecords.length - unmeasuredCommits.length,
+    totalCommitCount: records.length,
+    includedCommitCount: applicableRecords.length,
+    excludedSkippedCommitCount: records.length - applicableRecords.length,
+    unmeasuredCommits,
+  };
+}
+
 module.exports = {
+  aggregateCoverage,
   isNoSupportedFilesResult,
   isProviderRateLimited,
   invalidJsonDiagnostics,
