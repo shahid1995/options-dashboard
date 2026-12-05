@@ -37,6 +37,17 @@ class Settings(BaseSettings):
     GEX_HISTORY_ENABLED: bool = False
     GEX_HISTORY_SAMPLE_SECONDS: int = 60   # 1-minute live GEX snapshot interval
     GEX_HISTORY_RETENTION_DAYS: int = 90   # matches IV history retention
+    # Issue #160 — paper After Market Orders (AMO) durable scheduler.
+    # PAPER-ONLY: it never places a broker/exchange order. Due AMO rows are
+    # claimed with a portable conditional UPDATE, so running this loop on more
+    # than one backend instance is safe (no duplicate simulated fills).
+    # Disabling it stops scheduled processing; queued orders then expire with
+    # their DAY validity instead of filling.
+    PAPER_AMO_SCHEDULER_ENABLED: bool = True
+    PAPER_AMO_SCHEDULER_INTERVAL_SECONDS: int = 60
+    # Lease held by one scheduler while it reads fresh market data; a lapsed
+    # lease is reclaimed by another instance (stale-claim recovery).
+    PAPER_AMO_CLAIM_LEASE_SECONDS: int = 120
     # Historical NIFTY candles (Phase 7.7 research)
     CANDLE_RETENTION_DAYS: int = 365
     CANDLE_INTERVAL: str = "3min"

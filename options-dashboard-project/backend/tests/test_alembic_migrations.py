@@ -153,6 +153,7 @@ def test_identity_module_has_no_engine_dependency():
 def test_day49_migrates_legacy_iv_timestamps_to_ist(temp_db):
     from alembic import command
     from alembic.config import Config
+    from alembic.script import ScriptDirectory
     from app.db import Base
     from app import models  # noqa: F401  (registers iv_observations metadata)
 
@@ -280,6 +281,7 @@ def _run_d49_migration(temp_db, rows):
     run the d49aa0000001 migration, and return the persisted values."""
     from alembic import command
     from alembic.config import Config
+    from alembic.script import ScriptDirectory
     from app.db import Base
     from app import models  # noqa: F401  (registers iv_observations metadata)
 
@@ -381,6 +383,7 @@ def test_day49_migration_downgrade_is_refused(temp_db):
     canonical IST; a blind reverse conversion would corrupt them)."""
     from alembic import command
     from alembic.config import Config
+    from alembic.script import ScriptDirectory
     from app.db import Base
 
     engine = create_engine(temp_db, connect_args={"check_same_thread": False})
@@ -446,6 +449,7 @@ def test_day49_migration_never_reexecutes_over_post_day49_rows(temp_db):
 
     from alembic import command
     from alembic.config import Config
+    from alembic.script import ScriptDirectory
     from app.db import Base
     from app import models  # noqa: F401  (registers iv_observations metadata)
 
@@ -504,7 +508,7 @@ def test_day49_migration_never_reexecutes_over_post_day49_rows(temp_db):
         ).scalar_one()
     engine.dispose()
 
-    assert revision == "d49aa0000001"
+    assert revision == ScriptDirectory.from_config(alembic_cfg).get_current_head()
     # Startup replay is a no-op: the canonical IST value is untouched
     # (no +5:30 double shift).
     assert str(stored).startswith("2026-09-30 10:00:00")

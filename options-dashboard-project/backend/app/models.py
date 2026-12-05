@@ -176,6 +176,81 @@ class PaperOrder(Base):
     __table_args__ = (UniqueConstraint("user_id", "client_order_id", name="uq_order_client_order"),)
 
 
+def _utcnow_naive() -> datetime:
+    """The single naive UTC clock for scheduling and lease columns.
+
+    Used by the Issue #160 AMO queue/lease columns AND the Day 47/48 job and
+    governance models: the AMO scheduler and the background-job service compare
+    these timestamps in SQL across process restarts, so naive UTC keeps the
+    comparisons identical on SQLite and PostgreSQL/CockroachDB (TIMESTAMP
+    WITHOUT TIME ZONE). Deliberately not the timezone-aware ``_utcnow`` above
+    (the historical convention for the rest of this module) nor the clock in
+    ``app/identity.py``; the two conventions are never mixed inside one column.
+    """
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+class PaperAmoOrder(Base):
+    """A durable paper After Market Order (Issue #160).
+
+    This row is the QUEUE record only: no ``PaperOrder``, position, journal,
+    cash or P&L row exists until the simulated fill succeeds at the eligible
+    session. ``client_order_id`` is the same idempotency key later handed to
+    the authoritative execution engine, so a crash between the fill and this
+    row's status update is recovered by the engine's replay branch.
+
+    Lifecycle: QUEUED → PROCESSING → FILLED | REJECTED | EXPIRED;
+    QUEUED → CANCELLED | EXPIRED; a stale PROCESSING claim returns to QUEUED.
+    Terminal states never transition again. Every cross-worker transition is
+    a conditional UPDATE on ``status`` + ``claim_token`` (no SELECT … FOR
+    UPDATE), so it is portable to SQLite, PostgreSQL and CockroachDB.
+
+    ``status`` deliberately lives here, NOT in ``ORDER_STATUSES``: a queued
+    AMO is not a paper order and must never be visible as one.
+    """
+
+    __tablename__ = "paper_amo_orders"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), index=True)
+    amo_id: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    # Same idempotency key used by the execution engine at fill time.
+    client_order_id: Mapped[str] = mapped_column(String(64))
+    symbol: Mapped[str] = mapped_column(String(16))
+    strategy_tag: Mapped[str] = mapped_column(String(64), default="Custom")
+    strategy_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    starting_capital: Mapped[float | None] = mapped_column(Float, nullable=True)
+    order_type: Mapped[str] = mapped_column(String(8), default="LIMIT")
+    time_in_force: Mapped[str] = mapped_column(String(8), default="DAY")
+    segment: Mapped[str] = mapped_column(String(32), default="INDEX_DERIVATIVES")
+    status: Mapped[str] = mapped_column(String(16), default="QUEUED", index=True)
+    # IST trade date the order is scheduled into (ISO string, calendar-derived).
+    session_date: Mapped[str] = mapped_column(String(10))
+    # Naive UTC: session open, and DAY-validity expiry (session close).
+    scheduled_for: Mapped[datetime] = mapped_column(DateTime)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    # JSON legs (including the per-leg LIMIT price) frozen at queue time.
+    request_payload: Mapped[str] = mapped_column(Text)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0)  # claims
+    error_count: Mapped[int] = mapped_column(Integer, default=0)  # transient failures
+    claim_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    claim_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    execution_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    failure_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    failure_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_naive)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=_utcnow_naive, onupdate=_utcnow_naive
+    )
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "client_order_id", name="uq_amo_client_order"),
+        Index("ix_amo_due", "status", "scheduled_for"),
+    )
+
+
 class Position(Base):
     """Netted paper position for one tradable instrument.
 
@@ -1141,21 +1216,6 @@ class GapBacktestResult(Base):
 # ---------------------------------------------------------------------------
 # Day 47 — Durable background jobs
 # ---------------------------------------------------------------------------
-
-
-def _utcnow_naive() -> datetime:
-    """Naive UTC timestamp for Day 47 job scheduling fields.
-
-    Scoped to the Day 47 job model and the Day 48 governance models: the
-    ``background_jobs``
-    service (``app/services/background_jobs.py``) stores and compares naive
-    UTC for cross-database comparability (SQLite string ordering,
-    PostgreSQL/CockroachDB TIMESTAMP WITHOUT TIME ZONE) and binds its own
-    clock as query parameters. The rest of this module keeps the historical
-    aware-``_utcnow`` convention; the two are never mixed inside the job
-    row's scheduling fields.
-    """
-    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 class JobStatus(str, enum.Enum):
