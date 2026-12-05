@@ -498,6 +498,8 @@ jobs:
           set -euo pipefail
           node <<'NODE'
           const fs = require('node:fs');
+          const path = require('node:path');
+          const coverageContract = require(path.join(process.cwd(), '.github/scripts/opencode-review-coverage.cjs'));
           const outcomesPath = process.env.OUTCOMES_PATH;
           const coveragePath = process.env.COVERAGE_PATH;
           if (!outcomesPath || !coveragePath || !fs.existsSync(outcomesPath) || !fs.existsSync(coveragePath)) {
@@ -519,8 +521,17 @@ jobs:
               if (result.status !== 'skipped' || result.message !== 'No supported files changed.') {
                 throw new Error('An explicitly skipped commit does not have the expected result envelope.');
               }
-            } else if (result?.manifest?.input?.resolved_head !== item.sha) {
-              throw new Error('A result artifact does not match its requested commit SHA.');
+            } else {
+              const inspected = coverageContract.inspectReviewResult(result, item.sha, '');
+              if (result?.manifest?.input?.resolved_head !== item.sha) {
+                throw new Error('A result artifact does not match its requested commit SHA.');
+              }
+              if (item.complete !== inspected.complete) {
+                throw new Error('The published outcome disagrees with independent manifest coverage validation.');
+              }
+              if (item.complete && !inspected.complete) {
+                throw new Error('A partial or incomplete manifest was classified as complete.');
+              }
             }
           }
           if (report.commits.length === 0 && outcomes.failures.length === 0) {
