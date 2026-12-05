@@ -576,6 +576,15 @@ jobs:
           if (!Array.isArray(pending) || !Array.isArray(missing)) {
             throw new Error('Pending/missing commit lists must be arrays.');
           }
+          const isCommitSha = (sha) => typeof sha === 'string' && /^[0-9a-f]{40}$/.test(sha);
+          if (
+            pending.some((sha) => !isCommitSha(sha)) ||
+            new Set(pending).size !== pending.length ||
+            missing.some((sha) => !isCommitSha(sha)) ||
+            new Set(missing).size !== missing.length
+          ) {
+            throw new Error('Available/missing commit lists must contain unique lowercase 40-character commit SHAs.');
+          }
 
           const outputDir = path.join(process.env.RUNNER_TEMP, 'ocr-commit-reviews');
           fs.mkdirSync(outputDir, { recursive: true });
@@ -750,38 +759,24 @@ jobs:
             (a, b) => (commitOrder.get(a.sha) ?? Number.MAX_SAFE_INTEGER) -
               (commitOrder.get(b.sha) ?? Number.MAX_SAFE_INTEGER)
           );
-          const sum = (field) => coverageRecords
-            .map((record) => record[field])
-            .filter((value) => Number.isInteger(value))
-            .reduce((total, value) => total + value, 0);
-          const aggregate = (field) => {
-            const unmeasuredCommits = coverageRecords
-              .filter((record) => !Number.isInteger(record[field]))
-              .map((record) => record.sha);
-            return {
-              value: unmeasuredCommits.length === 0 ? sum(field) : null,
-              knownSubtotal: sum(field),
-              measuredCommitCount: coverageRecords.length - unmeasuredCommits.length,
-              totalCommitCount: coverageRecords.length,
-              unmeasuredCommits,
-            };
-          };
-          const coveragePath = path.join(outputDir, 'coverage-summary.json');
+          const aggregate = (field, excludeSkipped = false) =>
+            coverageContract.aggregateCoverage(coverageRecords, field, { excludeSkipped });
+          const coveragePath = path.join(process.env.RUNNER_TEMP, 'ocr-coverage-summary.json');
           const coverageReport = {
             schema_version: 'strikenova.opencodereview-coverage/v1',
             commits: coverageRecords,
             failures,
             totals: {
-              changedFiles: aggregate('changedFiles'),
+              changedFiles: aggregate('changedFiles', true),
               selectedFiles: aggregate('selectedFiles'),
               completedFiles: aggregate('completedFiles'),
               reusedFiles: aggregate('reusedFiles'),
               failedFiles: aggregate('failedFiles'),
               waivedFiles: aggregate('waivedFiles'),
               providerFailedFiles: aggregate('providerFailedFiles'),
-              providerRetryFailedRequests: aggregate('providerRetryFailedRequests'),
+              providerRetryFailedRequests: aggregate('providerRetryFailedRequests', true),
               providerRateLimitedReviewInvocations: aggregate('providerRateLimitedReviewInvocations'),
-              notSelectedFiles: aggregate('notSelectedFiles'),
+              notSelectedFiles: aggregate('notSelectedFiles', true),
             },
           };
           fs.writeFileSync(coveragePath, JSON.stringify(coverageReport, null, 2) + '\n', { mode: 0o600 });
@@ -1110,11 +1105,20 @@ jobs:
           path: ${{ runner.temp }}/ocr-commit-reviews/*.json
           if-no-files-found: warn
 
+      - name: Upload structured coverage summary artifact
+        id: coverage_artifact
+        if: always() && steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ocr-coverage-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ocr-coverage-summary.json
+          if-no-files-found: warn
+
       # The evidence step is conditional on review succeeding. If review fails or
       # is skipped, steps.review.outcome is the authoritative failure signal below;
       # this separate evidence check catches only a failure after review ran.
       - name: Fail if any commit remains incomplete
-        if: always() && (steps.resolve.outcome == 'failure' || steps.fetch_objects.outcome == 'failure' || (steps.review.outputs.failure_count != '' && steps.review.outputs.failure_count != '0') || (steps.publish.outputs.failure_count != '' && steps.publish.outputs.failure_count != '0') || steps.review.outcome == 'failure' || steps.publish.outcome == 'failure' || steps.evidence.outcome == 'failure' || steps.artifacts.outcome == 'failure' || steps.coverage_contract_test.outcome == 'failure')
+        if: always() && (steps.resolve.outcome == 'failure' || steps.fetch_objects.outcome == 'failure' || (steps.review.outputs.failure_count != '' && steps.review.outputs.failure_count != '0') || (steps.publish.outputs.failure_count != '' && steps.publish.outputs.failure_count != '0') || steps.review.outcome == 'failure' || steps.publish.outcome == 'failure' || steps.evidence.outcome == 'failure' || steps.artifacts.outcome == 'failure' || steps.coverage_artifact.outcome == 'failure' || steps.coverage_contract_test.outcome == 'failure')
         shell: bash
         run: |
           echo "::error::One or more commit reviews did not complete and receive a completion marker. A later synchronize/manual run will retry unmarked commits."
