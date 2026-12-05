@@ -13,15 +13,71 @@ import {
 
 const source = readWorkflow();
 
-test('workflow is parseable YAML', () => {
-  // PyYAML is present on GitHub's ubuntu runners and in any environment that
-  // installs it (or uses a virtualenv). The structural checks below do not
-  // depend on it.
-  execFileSync('python3', [
-    '-c',
-    'import sys, yaml; yaml.safe_load(open(sys.argv[1], "r", encoding="utf-8"))',
-    WORKFLOW_PATH,
-  ]);
+// PyYAML is present on GitHub's ubuntu runners and in any environment that installs it
+// (or uses a virtualenv). Parsing in Python keeps the harness dependency-free while the
+// assertions below still run against the parsed document rather than a process exit code.
+const YAML_TO_JSON = [
+  'import json, sys, yaml',
+  'document = yaml.safe_load(open(sys.argv[1], "r", encoding="utf-8"))',
+  'print(json.dumps(document))',
+].join('\n');
+
+function parseWorkflowDocument() {
+  const json = execFileSync('python3', ['-c', YAML_TO_JSON, WORKFLOW_PATH], { encoding: 'utf8' });
+  return JSON.parse(json);
+}
+
+test('workflow parses as YAML with the expected trigger, job and permissions', () => {
+  const document = parseWorkflowDocument();
+  assert.ok(document && typeof document === 'object', 'workflow YAML must parse to a mapping');
+  assert.ok(!Array.isArray(document), 'workflow YAML must parse to a mapping, not a sequence');
+
+  // PyYAML implements YAML 1.1, where the bare `on` key is the boolean true, and JSON
+  // object keys are strings, so the trigger block arrives as document['true'].
+  const triggers = document.on ?? document['true'];
+  assert.ok(triggers && typeof triggers === 'object', 'the workflow must declare an `on` trigger');
+  assert.deepEqual(
+    triggers.pull_request_target?.types,
+    ['opened', 'synchronize', 'reopened', 'ready_for_review'],
+    'pull_request_target must fire on opened/synchronize/reopened/ready_for_review',
+  );
+  assert.deepEqual(triggers.issue_comment?.types, ['created'], 'issue_comment must fire on created');
+
+  const job = document.jobs?.['open-code-review'];
+  assert.ok(job && typeof job === 'object', 'the open-code-review job must exist');
+  assert.equal(job['runs-on'], 'ubuntu-latest');
+  assert.deepEqual(
+    job.permissions,
+    { contents: 'read', 'pull-requests': 'write' },
+    'job permissions must stay contents:read / pull-requests:write',
+  );
+  assert.equal(job.concurrency?.['cancel-in-progress'], false, 'concurrency must not cancel in progress');
+  assert.equal(
+    job.concurrency?.group,
+    'open-code-review-pr-${{ github.event.pull_request.number || github.event.issue.number }}',
+    'the concurrency group must key on the PR number for both triggers',
+  );
+
+  const steps = job.steps;
+  assert.ok(Array.isArray(steps) && steps.length >= 10, `expected the full step list, found ${steps?.length}`);
+  for (const step of steps) {
+    assert.ok(
+      typeof step.name === 'string' || typeof step.uses === 'string',
+      'every step must declare a name or a pinned action',
+    );
+    if (typeof step.uses === 'string') {
+      assert.match(step.uses, /@[0-9a-f]{40}$/, `step action is not pinned: ${step.uses}`);
+    }
+  }
+  const names = steps.map((step) => step.name).filter(Boolean);
+  for (const required of [
+    'Resolve PR and enumerate unreviewed commits',
+    'Review each pending commit independently',
+    'Publish one PR review and summary per commit',
+    'Fail if any commit remains incomplete',
+  ]) {
+    assert.ok(names.includes(required), `required step is missing: ${required}`);
+  }
 });
 
 test('every inline shell block passes bash -n', () => {

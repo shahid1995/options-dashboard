@@ -6,7 +6,7 @@
 // the bytes that actually run.
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -24,12 +24,16 @@ export function readWorkflow(relativePath = WORKFLOW_PATH) {
 export function extractBlocks(source) {
   const lines = source.split('\n');
   const blocks = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    const match = /^(\s*)(script|run):\s*\|\s*$/.exec(lines[i]);
-    if (!match) continue;
+  let index = 0;
+  while (index < lines.length) {
+    const match = /^(\s*)(script|run):\s*\|\s*$/.exec(lines[index]);
+    if (!match) {
+      index += 1;
+      continue;
+    }
     const indent = match[1].length;
     const body = [];
-    let cursor = i + 1;
+    let cursor = index + 1;
     for (; cursor < lines.length; cursor += 1) {
       const line = lines[cursor];
       if (line.trim() === '') {
@@ -41,16 +45,21 @@ export function extractBlocks(source) {
       body.push(line.slice(Math.min(indentation, indent + 2)));
     }
     while (body.length > 0 && body[body.length - 1] === '') body.pop();
-    blocks.push({ stepName: precedingStepName(lines, i), key: match[2], text: body.join('\n') });
-    i = cursor - 1;
+    blocks.push({ stepName: precedingStepName(lines, index), key: match[2], text: body.join('\n') });
+    index = cursor;
   }
   return blocks;
 }
 
+// A step key line is one literal prefix followed by the rest of the line, so the match
+// has no nested quantifier that could backtrack. Whitespace and quoting are normalised
+// afterwards, which keeps the extracted name identical to the old pattern.
+const STEP_NAME_LINE = /^[ \t]*- name:[ \t]*(.*)$/;
+
 function precedingStepName(lines, index) {
   for (let i = index; i >= 0; i -= 1) {
-    const match = /^\s*- name:\s*(.+?)\s*$/.exec(lines[i]);
-    if (match) return match[1].replace(/^['"]|['"]$/g, '');
+    const match = STEP_NAME_LINE.exec(lines[i]);
+    if (match) return match[1].trim().replace(/^['"]|['"]$/g, '');
   }
   return '';
 }
@@ -67,26 +76,59 @@ export function tempFile(name, contents, mode = 0o600) {
   return file;
 }
 
+// Executables are resolved to fixed, absolute paths instead of being looked up through
+// PATH, so a writable PATH entry cannot substitute a different binary for the check.
+const BASH_CANDIDATES = process.platform === 'win32'
+  ? [
+      'C:\\Program Files\\Git\\bin\\bash.exe',
+      'C:\\Program Files\\Git\\usr\\bin\\bash.exe',
+      'C:\\Program Files (x86)\\Git\\bin\\bash.exe',
+    ]
+  : ['/bin/bash', '/usr/bin/bash', '/usr/local/bin/bash', '/opt/homebrew/bin/bash'];
+
+function isExecutableFile(candidate) {
+  try {
+    if (!statSync(candidate).isFile()) return false;
+    if (process.platform !== 'win32') accessSync(candidate, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveBash() {
+  const candidate = BASH_CANDIDATES.find(isExecutableFile);
+  if (!candidate) {
+    throw new Error(`No fixed bash executable found in: ${BASH_CANDIDATES.join(', ')}`);
+  }
+  return candidate;
+}
+
+const BASH = resolveBash();
+const NODE = process.execPath;
+
 export function bashSyntaxCheck(source) {
-  execFileSync('bash', ['-n', tempFile('step.sh', source)], { stdio: 'pipe' });
+  execFileSync(BASH, ['-n', tempFile('step.sh', source)], { stdio: 'pipe' });
 }
 
 export function nodeSyntaxCheck(source) {
-  execFileSync('node', ['--check', tempFile('step.mjs', source)], { stdio: 'pipe' });
+  execFileSync(NODE, ['--check', tempFile('step.mjs', source)], { stdio: 'pipe' });
 }
 
-// Executes an actions/github-script body the way the runner does: as the body of an
-// async function with `github`, `context` and `core` (and CommonJS `require`) in scope.
-export function runGithubScript(source, { github, context, core, require: requireImpl = inlineRequire }) {
+// Executes an actions/github-script body the way the runner does: the body becomes the
+// body of an async function with `github`, `context` and `core` (and CommonJS `require`)
+// in scope. The function is materialised as a CommonJS module in a fresh temporary
+// directory and loaded with `require`, so the checked-in bytes are parsed by Node's
+// module loader exactly once instead of being compiled in-process from a string.
+export function runGithubScript(source, { github, context, core, require: requireImpl = inlineRequire } = {}) {
   const body = source.replace(/^/gm, '  ');
-  const wrapper = `(async () => {\n${body}\n})()`;
-  // eslint-disable-next-line no-new-func
-  return new Function('github', 'context', 'core', 'require', `return ${wrapper};`)(
-    github,
-    context,
-    core,
-    requireImpl,
-  );
+  const wrapper = `module.exports = async function githubScript(github, context, core, require) {\n${body}\n};\n`;
+  const scriptPath = tempFile('github-script-body.cjs', wrapper);
+  const githubScript = createRequire(scriptPath)(scriptPath);
+  if (typeof githubScript !== 'function') {
+    throw new TypeError('workflow github-script body did not produce an async function');
+  }
+  return githubScript(github, context, core, requireImpl);
 }
 
 export function makeCore() {
