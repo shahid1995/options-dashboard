@@ -201,11 +201,43 @@ jobs:
           echo "$rc" > issue145-regression.rc
           exit 0
 
+      # Issue #176 / PR #178: the two migration fixtures repaired in a1c7bc86
+      # (CodeRabbit #4799888626 and #4799888643) are gated here, in their own
+      # invocation and with their own JUnit/rc/log, so their evidence and
+      # failure state are attributable and cannot be confused with the
+      # integration or regression suites above or with the support job below.
+      #
+      # Selection: the whole Day41.1 migration-reality module (it shares one
+      # migrated database, so it is provisioned once) plus exactly the one
+      # repaired Alembic-chain test in the background-jobs module. The rest of
+      # ``test_background_jobs_integration.py`` is intentionally NOT selected:
+      # its queue/race classes need ``TEST_DATABASE_URL`` and its CockroachDB
+      # classes would only skip without a CockroachDB service, and a skip fails
+      # the gate. Selecting a single node id keeps the collected population
+      # deterministic: 11 tests, 0 skips, floor 11 in
+      # ``scripts/pytest_floors.json``.
+      #
+      # No second service container and no second credential are introduced:
+      # both fixtures use the same disposable ``ISSUE145_PG_ADMIN_URL`` server
+      # and provision/drop their own uniquely named databases and roles.
+      - name: ADR-017 leased migration-fixture tests (day41.1 reality + background jobs)
+        env:
+          STRIKENOVA_ENV: ""
+        run: |
+          set +e
+          python -m pytest -q -rs \
+              tests/test_day41_1_migration_reality.py \
+              tests/test_background_jobs_integration.py::test_alembic_chain_creates_working_background_jobs \
+              --junitxml=issue145-migration-fixtures.xml > issue145-migration-fixtures.log 2>&1
+          rc=$?
+          echo "$rc" > issue145-migration-fixtures.rc
+          exit 0
+
       - name: Gate on the actual test results
         if: always()
         run: |
           set -uo pipefail
-          for stem in issue145-application issue145-regression; do
+          for stem in issue145-application issue145-regression issue145-migration-fixtures; do
             rc=$(cat "$stem.rc" 2>/dev/null || echo "missing")
             echo "===== $stem (exit $rc) ====="
             tail -n 60 "$stem.log" 2>/dev/null || echo "no log produced"
@@ -235,9 +267,17 @@ jobs:
           # Re-run the matching command and update the number together with the
           # test that added or removed coverage; never lower it to make a run
           # pass.
+          #
+          # ``migration-fixtures`` is the Issue #176 gate over
+          # ``tests/test_day41_1_migration_reality.py`` and the repaired
+          # ``test_alembic_chain_creates_working_background_jobs``. Its floor
+          # is that selection's complete collected population (11), so a test
+          # that disappears or starts skipping fails this gate instead of
+          # quietly reducing the proof.
           python scripts/pytest_gate.py \
             --suite "integration|issue145-application.xml|issue145-application.rc" \
-            --suite "regression|issue145-regression.xml|issue145-regression.rc"
+            --suite "regression|issue145-regression.xml|issue145-regression.rc" \
+            --suite "migration-fixtures|issue145-migration-fixtures.xml|issue145-migration-fixtures.rc"
 
       - name: Drop leftover test databases and roles
         if: always()
@@ -260,6 +300,9 @@ jobs:
             options-dashboard-project/backend/issue145-regression.xml
             options-dashboard-project/backend/issue145-application.rc
             options-dashboard-project/backend/issue145-regression.rc
+            options-dashboard-project/backend/issue145-migration-fixtures.log
+            options-dashboard-project/backend/issue145-migration-fixtures.xml
+            options-dashboard-project/backend/issue145-migration-fixtures.rc
             options-dashboard-project/backend/scripts/pytest_gate.py
             options-dashboard-project/backend/scripts/pytest_floors.json
           # ``error``, not ``warn``: a run that fails before writing its log,
@@ -267,6 +310,23 @@ jobs:
           # uploading nothing. The gate step runs before this one and prints the
           # diagnostics, so the original failure is never concealed; this only
           # makes its missing evidence visible too.
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload migration-fixture evidence
+        if: always()
+        # A dedicated artifact for the Issue #176 gate: its XML, log and exit
+        # code are the evidence for exactly these two fixtures and are never
+        # mixed with the integration/regression files above, so a green run here
+        # cannot be confused with a green integration or regression suite.
+        uses: actions/upload-artifact@v4
+        with:
+          name: issue145-migration-fixtures-pg16-evidence
+          path: |
+            options-dashboard-project/backend/issue145-migration-fixtures.xml
+            options-dashboard-project/backend/issue145-migration-fixtures.log
+            options-dashboard-project/backend/issue145-migration-fixtures.rc
+            options-dashboard-project/backend/scripts/pytest_floors.json
           if-no-files-found: error
           retention-days: 14
 

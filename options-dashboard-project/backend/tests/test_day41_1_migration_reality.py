@@ -16,12 +16,15 @@ Verified here, from the ACTUAL PostgreSQL schema:
   duplicate_of column would break Lane-C duplicate classification INSERTs)
 
 The schema is built exactly as production builds it. ``tests/issue145_pg_support``
-provisions a disposable PostgreSQL 16.16 database with distinct owner,
-migrator and runtime roles (ADR-018) and applies the full chain through the
-supported guarded CLI (``python -m app.migrate upgrade head``) under the
-ADR-017 lease. Alembic is never invoked directly here: ``alembic/env.py``
-refuses a PostgreSQL connection that did not arrive through the lease, so a
-bare ``command.upgrade`` could not build a schema at all.
+provisions a disposable PostgreSQL 16.16 database in **Topology A** (ADR §8.3):
+no separate owner role is created, so the migration identity owns the database
+and every application object it creates, while a separate runtime login holds
+only public-schema ``USAGE`` and default DML grants on those objects. The
+harness then applies the full chain through the supported guarded CLI
+(``python -m app.migrate upgrade head``) under the ADR-017 lease. Alembic is
+never invoked directly here: ``alembic/env.py`` refuses a PostgreSQL connection
+that did not arrive through the lease, so a bare ``command.upgrade`` could not
+build a schema at all.
 
 The head revision is intentionally irreversible. It is left at head rather
 than rewound: PostgreSQL DDL only runs under the leased CLI, which has no
@@ -117,14 +120,17 @@ def migrated_pg():
     dependent test errored during setup and the teardown downgrade raised
     ``RuntimeError`` instead of the expected ``NotImplementedError``.
 
-    The disposable database and its owner/migrator/runtime roles now come from
-    the repository harness, which builds the schema with
-    ``python -m app.migrate upgrade head`` under the ADR-017 lease, on the
-    migration identity. Topology A is used deliberately: this module inspects
-    the schema the MIGRATION identity created and exercises the fill-ledger
-    objects it owns. The runtime identity's narrowed privileges (no schema
-    DDL, DML only on the objects it is granted) are asserted by the dedicated
-    privilege-boundary suites, not weakened or re-derived here.
+    The disposable database now comes from the repository harness, which
+    builds the schema with ``python -m app.migrate upgrade head`` under the
+    ADR-017 lease. Topology A is used deliberately: the harness creates **no**
+    owner role, so the MIGRATION identity owns the database and every object it
+    creates, and this module inspects exactly the schema that identity built
+    and exercises the fill-ledger objects it owns. The runtime identity is a
+    separate login with public-schema ``USAGE`` and default DML-only grants;
+    its narrowed privileges (no schema DDL, no ``SET ROLE``) are asserted by
+    the Topology B coverage in
+    ``tests/test_issue145_application_integration.py``, not weakened or
+    re-derived here.
     """
     global ENGINE, TestSession
 

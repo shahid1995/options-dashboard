@@ -398,6 +398,11 @@ REQUIRED_SUITES = {
     "restart",
     "compatibility",
     "credentials",
+    # Issue #176: the dedicated PostgreSQL 16.16 gate over the two repaired
+    # migration fixtures (``test_day41_1_migration_reality.py`` and the
+    # Alembic-chain test in ``test_background_jobs_integration.py``). It is a
+    # required suite like the rest: exactly one positive floor, no duplicate.
+    "migration-fixtures",
 }
 
 

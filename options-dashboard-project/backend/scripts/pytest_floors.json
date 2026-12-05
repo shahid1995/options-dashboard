@@ -4,5 +4,6 @@
   "support": 111,
   "restart": 45,
   "compatibility": 123,
-  "credentials": 214
+  "credentials": 214,
+  "migration-fixtures": 11
 }

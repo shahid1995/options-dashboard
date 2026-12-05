@@ -825,9 +825,11 @@ def test_alembic_chain_creates_working_background_jobs():
     lease, so the guard rejected the call before any schema assertion ran.
 
     The schema is now built the only supported way:
-    ``tests/issue145_pg_support`` provisions a disposable database with
-    distinct owner, migrator and runtime roles (ADR-018) and applies the full
-    chain through ``python -m app.migrate upgrade head`` under the lease.
+    ``tests/issue145_pg_support`` provisions a disposable database in
+    **Topology A** (ADR §8.3) — no separate owner role, so the migration
+    identity owns the database and the objects it creates — plus a separate
+    runtime login, and applies the full chain through
+    ``python -m app.migrate upgrade head`` under the lease.
 
     The queue is then exercised as the RUNTIME identity — the identity a
     worker uses in production — so this also proves the migrated table is
