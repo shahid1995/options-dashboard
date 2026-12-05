@@ -217,6 +217,7 @@ jobs:
       # contents:read rather than reintroducing a credential in the shared
       # workspace.
       - name: Materialize trusted PR base tree without repository credentials
+        id: materialize_base
         if: steps.resolve.outputs.pending_count != '0'
         env:
           BASE_REF: ${{ steps.resolve.outputs.base_ref }}
@@ -241,6 +242,7 @@ jobs:
       # verified against a pinned SHA-256 digest, so the executed publisher code is
       # content-addressed rather than only path-pinned.
       - name: Fetch pinned OpenCodeReview publisher source
+        id: fetch_publisher
         if: steps.resolve.outputs.pending_count != '0'
         env:
           OCR_SOURCE_SHA: a758d9cbfb689937c7857ad64b2dd66adb58c0c2
@@ -278,6 +280,7 @@ jobs:
       #   3. fail-closed pagination in readAllPages (a truncated scan throws instead
       #      of silently reporting "not found").
       - name: Apply repository-owned publisher patch and verify patched digest
+        id: patch_publisher
         if: steps.resolve.outputs.pending_count != '0'
         shell: bash
         env:
@@ -443,6 +446,11 @@ jobs:
           ' "${OCR_RULES_DIR}/.github/open-code-review-rules.json"
           printf 'Verified review rules from default branch %s\n' "${DEFAULT_BRANCH}"
 
+      - name: Test OpenCodeReview coverage contract
+        id: coverage_contract_test
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        shell: bash
+        run: node .github/scripts/test-opencode-review-coverage.cjs
       - name: Fetch PR Git objects without checking out PR code
         id: fetch_objects
         if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
@@ -481,6 +489,7 @@ jobs:
           NODE
 
       - name: Install pinned OpenCodeReview CLI
+        id: install_ocr
         if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
         shell: bash
         env:
@@ -521,6 +530,7 @@ jobs:
           done
 
       - name: Configure OpenCodeReview
+        id: configure_ocr
         if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
         shell: bash
         env:
@@ -545,9 +555,10 @@ jobs:
 
       - name: Review each pending commit independently
         id: review
-        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0' && steps.fetch_objects.outcome == 'success' && steps.review_rules.outcome == 'success'
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0' && steps.fetch_objects.outcome == 'success' && steps.review_rules.outcome == 'success' && steps.coverage_contract_test.outcome == 'success'
         env:
           PENDING_COMMITS_JSON: ${{ steps.fetch_objects.outputs.available_commits }}
+          ALL_PENDING_COMMITS_JSON: ${{ steps.resolve.outputs.pending_commits }}
           MISSING_COMMITS_JSON: ${{ steps.fetch_objects.outputs.missing_commits }}
           OCR_LLM_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
           OCR_LLM_TIMEOUT: '300'
@@ -559,11 +570,25 @@ jobs:
           const fs = require('node:fs');
           const path = require('node:path');
           const { spawnSync, execFileSync } = require('node:child_process');
+          // This helper is intentionally loaded only from the trusted PR base checkout.
+          // pull_request_target must never execute the PR head's helper or test code. Once
+          // this change is accepted into the target branch, subsequent review runs use
+          // the helper committed alongside this workflow in that trusted base tree.
+          const coverageContract = require(path.join(process.cwd(), '.github/scripts/opencode-review-coverage.cjs'));
 
           const pending = JSON.parse(process.env.PENDING_COMMITS_JSON);
           const missing = JSON.parse(process.env.MISSING_COMMITS_JSON || '[]');
           if (!Array.isArray(pending) || !Array.isArray(missing)) {
             throw new Error('Pending/missing commit lists must be arrays.');
+          }
+          const isCommitSha = (sha) => typeof sha === 'string' && /^[0-9a-f]{40}$/.test(sha);
+          if (
+            pending.some((sha) => !isCommitSha(sha)) ||
+            new Set(pending).size !== pending.length ||
+            missing.some((sha) => !isCommitSha(sha)) ||
+            new Set(missing).size !== missing.length
+          ) {
+            throw new Error('Available/missing commit lists must contain unique lowercase 40-character commit SHAs.');
           }
 
           const outputDir = path.join(process.env.RUNNER_TEMP, 'ocr-commit-reviews');
@@ -573,111 +598,271 @@ jobs:
             sha,
             reason: 'commit_object_unavailable_after_pr_head_update',
           }));
+          const coverageRecords = missing.map((sha) => ({
+            sha,
+            status: 'failed',
+            reason: 'commit_object_unavailable_after_pr_head_update',
+          }));
+          let allPending;
+          try {
+            allPending = JSON.parse(process.env.ALL_PENDING_COMMITS_JSON || '[]');
+          } catch {
+            throw new Error('All pending commit list is not valid JSON.');
+          }
+          if (
+            !Array.isArray(allPending) ||
+            allPending.some((sha) => typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) ||
+            new Set(allPending).size !== allPending.length ||
+            pending.some((sha) => !allPending.includes(sha)) ||
+            missing.some((sha) => !allPending.includes(sha))
+          ) {
+            throw new Error('All pending commit list must be a unique SHA array containing every available/missing commit.');
+          }
+          // Git only needs repository metadata; never propagate the model credential to it.
+          const gitEnv = { ...process.env };
+          delete gitEnv.OCR_LLM_TOKEN;
+
+          const commitOrder = new Map(allPending.map((sha, index) => [sha, index]));
 
           for (const sha of pending) {
-            if (!/^[0-9a-f]{40}$/.test(sha)) {
-              failures.push({ sha: String(sha), reason: 'malformed_sha' });
+            const resultPath = path.join(outputDir, sha + '.json');
+            const stderrPath = path.join(outputDir, sha + '.stderr.log');
+            let actualSha;
+            try {
+              actualSha = execFileSync(
+                'git',
+                ['rev-parse', '--verify', sha + '^{commit}'],
+                { encoding: 'utf8', env: gitEnv }
+              ).trim();
+            } catch {
+              failures.push({ sha, reason: 'commit_object_unavailable_before_review' });
+              coverageRecords.push({ sha, status: 'failed', reason: 'commit_object_unavailable_before_review' });
+              continue;
+            }
+            if (actualSha !== sha) {
+              failures.push({ sha, reason: 'git_sha_mismatch' });
+              coverageRecords.push({ sha, status: 'failed', reason: 'git_sha_mismatch' });
               continue;
             }
 
-            const resultPath = path.join(outputDir, `${sha}.json`);
-            const stderrPath = path.join(outputDir, `${sha}.stderr.log`);
-            const actualSha = execFileSync(
-              'git',
-              ['rev-parse', '--verify', `${sha}^{commit}`],
-              { encoding: 'utf8' }
-            ).trim();
-            if (actualSha !== sha) {
-              failures.push({ sha, reason: 'git_sha_mismatch' });
-              continue;
-            }
             const args = [
               'review',
               '--commit', sha,
               '--format', 'json',
               '--audience', 'agent',
               '--timeout', '15',
-              '--concurrency', '5',
+              // One in-flight subtask limits request bursts against the free model tier.
+              '--concurrency', '1',
               '--effort', 'high',
               '--rule', '.ci-tools/strikenova-review-rules/.github/open-code-review-rules.json',
             ];
 
-            process.stdout.write(`Starting single-commit review: ${sha}\n`);
+            process.stdout.write('Starting single-commit review: ' + sha + '\n');
             const run = spawnSync('ocr', args, {
               encoding: 'utf8',
               maxBuffer: 64 * 1024 * 1024,
               env: process.env,
             });
-            fs.writeFileSync(resultPath, run.stdout || '', { mode: 0o600 });
             const rawStderr = String(run.stderr || '');
             const token = String(process.env.OCR_LLM_TOKEN || '');
             const safeStderr = token ? rawStderr.split(token).join('[REDACTED]') : rawStderr;
+            const stdoutText = String(run.stdout || '');
             fs.writeFileSync(stderrPath, safeStderr, { mode: 0o600 });
 
             if (run.error || run.status !== 0) {
-              failures.push({
+              const providerRateLimited = coverageContract.isProviderRateLimited(safeStderr, stdoutText);
+              const reason = providerRateLimited ? 'provider_rate_limited_http_429' :
+                (run.error ? 'process_error' : 'exit_' + run.status);
+              failures.push({ sha, reason });
+              coverageRecords.push({
                 sha,
-                reason: run.error ? 'process_error' : `exit_${run.status}`,
+                status: 'failed',
+                reason,
+                providerError: providerRateLimited,
+                providerRateLimitedReviewInvocations: providerRateLimited ? 1 : 0,
+                stdoutBytes: Buffer.byteLength(stdoutText, 'utf8'),
+                stdoutEmpty: stdoutText.length === 0,
               });
               continue;
             }
 
             let result;
             try {
-              result = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
-            } catch {
+              result = JSON.parse(stdoutText);
+            } catch (parseError) {
+              // Keep bounded diagnostics, not raw provider output. Raw stdout may
+              // contain model/provider content and is intentionally never uploaded.
               failures.push({ sha, reason: 'invalid_json' });
-              continue;
-            }
-
-            const noSupportedFiles =
-              !result?.manifest &&
-              result?.status === 'skipped' &&
-              result?.message === 'No supported files changed.' &&
-              Array.isArray(result?.comments) &&
-              result.comments.length === 0;
-
-            if (noSupportedFiles) {
-              published.push({ sha, resultPath, stderrPath, complete: false, skipped: true });
-              continue;
-            }
-
-            const resolvedHead = result?.manifest?.input?.resolved_head;
-            if (resolvedHead !== sha) {
-              failures.push({
+              coverageRecords.push({
                 sha,
-                reason: resolvedHead ? 'manifest_sha_mismatch' : 'missing_manifest_sha',
+                status: 'failed',
+                reason: 'invalid_json',
+                ...coverageContract.invalidJsonDiagnostics(stdoutText, parseError),
+              });
+              continue;
+            }
+            // Persist only parsed structured JSON; stderr and unparseable stdout
+            // are intentionally excluded from uploaded artifacts.
+            fs.writeFileSync(resultPath, JSON.stringify(result, null, 2) + '\n', { mode: 0o600 });
+
+            const inspected = coverageContract.inspectReviewResult(result, sha, safeStderr);
+            if (inspected.kind === 'invalid') {
+              const reason = inspected.errors.join(',') || 'invalid_review_result';
+              failures.push({ sha, reason });
+              coverageRecords.push({
+                sha,
+                status: 'invalid',
+                kind: inspected.kind,
+                complete: false,
+                errors: inspected.errors,
               });
               continue;
             }
 
-            const terminalState = result?.manifest?.terminal_state;
-            if (!['complete', 'partial'].includes(terminalState)) {
-              failures.push({ sha, reason: `terminal_state_${terminalState || 'missing'}` });
-              continue;
-            }
-
-            published.push({
+            const item = {
               sha,
               resultPath,
               stderrPath,
-              complete: terminalState === 'complete',
+              complete: inspected.complete,
+              skipped: inspected.kind === 'skipped',
+              coverage: inspected,
+            };
+            published.push(item);
+            coverageRecords.push({
+              sha,
+              kind: inspected.kind,
+              complete: inspected.complete,
+              terminalState: inspected.terminalState ?? null,
+              status: item.skipped ? 'skipped' : item.complete ? 'complete' : 'partial',
+              changedFiles: inspected.changedFiles,
+              selectedFiles: inspected.selectedFiles,
+              completedFiles: inspected.completedFiles,
+              reusedFiles: inspected.reusedFiles,
+              failedFiles: inspected.failedFiles,
+              waivedFiles: inspected.waivedFiles,
+              providerFailedFiles: inspected.providerFailedFiles,
+              providerRetryFailedRequests: inspected.providerRetryFailedRequests,
+              providerRateLimitedReviewInvocations: inspected.providerRateLimitedReviewInvocations,
+              notSelectedFiles: inspected.notSelectedFiles,
+              selectionWarning: inspected.selectionWarning,
+              filteredPaths: inspected.filteredPaths,
+              failedDetails: inspected.failedDetails,
+              errors: inspected.errors,
             });
-            if (terminalState !== 'complete') {
-              failures.push({ sha, reason: `terminal_state_${terminalState}` });
+
+            if (!item.complete && !item.skipped) {
+              failures.push({
+                sha,
+                reason: inspected.errors.join(',') || 'coverage_incomplete',
+              });
             }
           }
+
+          coverageRecords.sort(
+            (a, b) => (commitOrder.get(a.sha) ?? Number.MAX_SAFE_INTEGER) -
+              (commitOrder.get(b.sha) ?? Number.MAX_SAFE_INTEGER)
+          );
+          const aggregate = (field, excludeSkipped = false) =>
+            coverageContract.aggregateCoverage(coverageRecords, field, { excludeSkipped });
+          const coveragePath = path.join(process.env.RUNNER_TEMP, 'ocr-coverage-summary.json');
+          const coverageReport = {
+            schema_version: 'strikenova.opencodereview-coverage/v1',
+            commits: coverageRecords,
+            failures,
+            totals: {
+              changedFiles: aggregate('changedFiles', true),
+              selectedFiles: aggregate('selectedFiles'),
+              completedFiles: aggregate('completedFiles'),
+              reusedFiles: aggregate('reusedFiles'),
+              failedFiles: aggregate('failedFiles'),
+              waivedFiles: aggregate('waivedFiles'),
+              providerFailedFiles: aggregate('providerFailedFiles'),
+              providerRetryFailedRequests: aggregate('providerRetryFailedRequests', true),
+              providerRateLimitedReviewInvocations: aggregate('providerRateLimitedReviewInvocations'),
+              notSelectedFiles: aggregate('notSelectedFiles', true),
+            },
+          };
+          fs.writeFileSync(coveragePath, JSON.stringify(coverageReport, null, 2) + '\n', { mode: 0o600 });
 
           const outcomesPath = path.join(process.env.RUNNER_TEMP, 'ocr-commit-review-outcomes.json');
           fs.writeFileSync(
             outcomesPath,
-            JSON.stringify({ published, failures }, null, 2),
+            JSON.stringify({ published, failures, coveragePath }, null, 2),
             { mode: 0o600 }
           );
-          fs.appendFileSync(process.env.GITHUB_OUTPUT, `outcomes_path=${outcomesPath}\n`);
-          fs.appendFileSync(process.env.GITHUB_OUTPUT, `failure_count=${failures.length}\n`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'outcomes_path=' + outcomesPath + '\n');
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'coverage_path=' + coveragePath + '\n');
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'failure_count=' + failures.length + '\n');
           process.stdout.write(
-            `Commit review pass finished: ${published.length} result(s) ready to publish; ${failures.length} failure(s) require retry.\n`
+            'Commit review pass finished: ' + published.length +
+            ' structured result(s) ready to publish; ' + failures.length +
+            ' failure(s) require retry. Coverage report: ' + coveragePath + '\n'
+          );
+          NODE
+
+      - name: Verify structured review evidence
+        id: evidence
+        if: always() && steps.review.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        env:
+          OUTCOMES_PATH: ${{ steps.review.outputs.outcomes_path }}
+          COVERAGE_PATH: ${{ steps.review.outputs.coverage_path }}
+          ALL_PENDING_COMMITS_JSON: ${{ steps.resolve.outputs.pending_commits }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const coverageContract = require(path.join(process.cwd(), '.github/scripts/opencode-review-coverage.cjs'));
+          const outcomesPath = process.env.OUTCOMES_PATH;
+          const coveragePath = process.env.COVERAGE_PATH;
+          if (!outcomesPath || !coveragePath || !fs.existsSync(outcomesPath) || !fs.existsSync(coveragePath)) {
+            throw new Error('OpenCodeReview outcomes or coverage artifact is missing.');
+          }
+          const outcomes = JSON.parse(fs.readFileSync(outcomesPath, 'utf8'));
+          const report = JSON.parse(fs.readFileSync(coveragePath, 'utf8'));
+          let allPending;
+          try {
+            allPending = JSON.parse(process.env.ALL_PENDING_COMMITS_JSON || '[]');
+          } catch {
+            throw new Error('Expected pending commit list is not valid JSON.');
+          }
+          if (!Array.isArray(outcomes.published) || !Array.isArray(outcomes.failures)) {
+            throw new Error('OpenCodeReview outcomes have an invalid schema.');
+          }
+          const reportValidation = coverageContract.validateCoverageReport(report, allPending);
+          if (!reportValidation.complete) {
+            throw new Error(
+              'Coverage report does not account for every pending commit exactly once: ' +
+              reportValidation.errors.join(', ')
+            );
+          }
+          for (const item of outcomes.published) {
+            if (!/^[0-9a-f]{40}$/.test(item.sha) || !fs.existsSync(item.resultPath)) {
+              throw new Error('A published result is missing its valid SHA or JSON file.');
+            }
+            const result = JSON.parse(fs.readFileSync(item.resultPath, 'utf8'));
+            if (item.skipped) {
+              if (result.status !== 'skipped' || result.message !== 'No supported files changed.') {
+                throw new Error('An explicitly skipped commit does not have the expected result envelope.');
+              }
+            } else {
+              const inspected = coverageContract.inspectReviewResult(result, item.sha, '');
+              if (result?.manifest?.input?.resolved_head !== item.sha) {
+                throw new Error('A result artifact does not match its requested commit SHA.');
+              }
+              if (item.complete !== inspected.complete) {
+                throw new Error('Published outcome disagrees with independent manifest coverage validation.');
+              }
+            }
+          }
+          if (report.commits.length === 0 && outcomes.failures.length === 0) {
+            throw new Error('Coverage report has neither commit records nor explicit failures.');
+          }
+          process.stdout.write(
+            'Verified ' + outcomes.published.length + ' readable per-commit result(s), ' +
+            report.commits.length + ' coverage record(s), and ' +
+            outcomes.failures.length + ' explicit failure(s).\n'
           );
           NODE
 
@@ -703,6 +888,14 @@ jobs:
               'post-review-comments.js'
             );
             const helper = require(helperPath);
+            // This script is a separate process from the review step; load the
+            // coverage contract from the trusted base checkout explicitly.
+            const coverageContract = require(path.join(
+              process.env.GITHUB_WORKSPACE,
+              '.github',
+              'scripts',
+              'opencode-review-coverage.cjs'
+            ));
             if (typeof helper.runPostReviewComments !== 'function') {
               throw new Error('Pinned OpenCodeReview publisher does not export runPostReviewComments.');
             }
@@ -758,6 +951,43 @@ jobs:
                   },
                 };
 
+                const result = JSON.parse(fs.readFileSync(item.resultPath, 'utf8'));
+                if (!item.skipped) {
+                  const stderr = item.stderrPath && fs.existsSync(item.stderrPath)
+                    ? fs.readFileSync(item.stderrPath, 'utf8')
+                    : '';
+                  const coverage = coverageContract.inspectReviewResult(result, item.sha, stderr);
+                  if (
+                    coverage.kind !== 'review' ||
+                    coverage.complete !== item.complete ||
+                    item.coverage?.complete !== coverage.complete
+                  ) {
+                    throw new Error('Publication coverage differs from a fresh inspection of the on-disk result manifest.');
+                  }
+                  const count = (value) => Number.isInteger(value) ? String(value) : 'unknown';
+                  const coverageText = [
+                    'Coverage: ' + count(coverage.selectedFiles) + ' selected, ' +
+                      count(coverage.completedFiles) + ' completed, ' +
+                      count(coverage.reusedFiles) + ' reused, ' +
+                      count(coverage.failedFiles) + ' failed, ' +
+                      count(coverage.waivedFiles) + ' waived.',
+                    'Changed files: ' + count(coverage.changedFiles) +
+                      '; not selected by OCR filters: ' + count(coverage.notSelectedFiles) + '.',
+                    'Provider-classified failed files: ' + count(coverage.providerFailedFiles) +
+                      '; failed retry requests: ' + count(coverage.providerRetryFailedRequests) +
+                      '; rate-limited review invocations without a result manifest: ' +
+                      count(coverage.providerRateLimitedReviewInvocations) + '.',
+                    coverage.selectionWarning || '',
+                    (Array.isArray(coverage.filteredPaths) && coverage.filteredPaths.length > 0)
+                      ? 'Examples filtered/not selected: ' + coverage.filteredPaths.slice(0, 8).map((entry) => entry.path).join(', ')
+                      : '',
+                  ].filter(Boolean).join(' ');
+                  const warnings = (Array.isArray(result.warnings) ? result.warnings : [])
+                    .filter((warning) => !warning || warning.type !== 'coverage');
+                  warnings.push({ type: 'coverage', message: coverageText });
+                  result.warnings = warnings;
+                  fs.writeFileSync(item.resultPath, JSON.stringify(result, null, 2) + '\n', { mode: 0o600 });
+                }
                 await runPostReviewComments({
                   github,
                   context,
@@ -870,6 +1100,7 @@ jobs:
             core.setOutput('completion_markers', String(completionMarkers));
 
       - name: Upload per-commit review artifacts
+        id: artifacts
         if: always() && steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -877,8 +1108,20 @@ jobs:
           path: ${{ runner.temp }}/ocr-commit-reviews/*.json
           if-no-files-found: warn
 
+      - name: Upload structured coverage summary artifact
+        id: coverage_artifact
+        if: always() && steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ocr-coverage-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ocr-coverage-summary.json
+          if-no-files-found: warn
+
+      # The evidence step is conditional on review succeeding. If review fails or
+      # is skipped, steps.review.outcome is the authoritative failure signal below;
+      # this separate evidence check catches only a failure after review ran.
       - name: Fail if any commit remains incomplete
-        if: always() && (steps.resolve.outcome == 'failure' || steps.fetch_objects.outcome == 'failure' || (steps.review.outputs.failure_count != '' && steps.review.outputs.failure_count != '0') || (steps.publish.outputs.failure_count != '' && steps.publish.outputs.failure_count != '0') || steps.review.outcome == 'failure' || steps.publish.outcome == 'failure')
+        if: always() && (steps.resolve.outcome == 'failure' || steps.materialize_base.outcome == 'failure' || steps.fetch_publisher.outcome == 'failure' || steps.patch_publisher.outcome == 'failure' || steps.review_rules.outcome == 'failure' || steps.fetch_objects.outcome == 'failure' || steps.install_ocr.outcome == 'failure' || steps.configure_ocr.outcome == 'failure' || (steps.review.outputs.failure_count != '' && steps.review.outputs.failure_count != '0') || (steps.publish.outputs.failure_count != '' && steps.publish.outputs.failure_count != '0') || steps.review.outcome == 'failure' || steps.publish.outcome == 'failure' || steps.evidence.outcome == 'failure' || steps.artifacts.outcome == 'failure' || steps.coverage_artifact.outcome == 'failure' || steps.coverage_contract_test.outcome == 'failure')
         shell: bash
         run: |
           echo "::error::One or more commit reviews did not complete and receive a completion marker. A later synchronize/manual run will retry unmarked commits."
