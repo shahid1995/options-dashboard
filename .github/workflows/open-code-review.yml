@@ -618,6 +618,10 @@ jobs:
           ) {
             throw new Error('All pending commit list must be a unique SHA array containing every available/missing commit.');
           }
+          // Git only needs repository metadata; never propagate the model credential to it.
+          const gitEnv = { ...process.env };
+          delete gitEnv.OCR_LLM_TOKEN;
+
           const commitOrder = new Map(allPending.map((sha, index) => [sha, index]));
 
           for (const sha of pending) {
@@ -628,7 +632,7 @@ jobs:
               actualSha = execFileSync(
                 'git',
                 ['rev-parse', '--verify', sha + '^{commit}'],
-                { encoding: 'utf8' }
+                { encoding: 'utf8', env: gitEnv }
               ).trim();
             } catch {
               failures.push({ sha, reason: 'commit_object_unavailable_before_review' });

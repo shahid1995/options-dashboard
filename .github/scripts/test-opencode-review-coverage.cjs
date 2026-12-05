@@ -301,6 +301,23 @@ assert.equal(inspectReviewResult(malformed, 'a'.repeat(40), '').selectedFiles, n
 
 
 const workflowSource = fs.readFileSync('.github/workflows/open-code-review.yml', 'utf8');
+const gitEnvironmentStart = workflowSource.indexOf('const gitEnv = { ...process.env };');
+assert.notEqual(gitEnvironmentStart, -1,
+  'Git child processes must receive an explicit scrubbed environment');
+assert.ok(workflowSource.includes('delete gitEnv.OCR_LLM_TOKEN;'),
+  'the OCR credential must be removed from the Git subprocess environment');
+const gitVerificationStart = workflowSource.indexOf('actualSha = execFileSync(');
+const gitVerificationEnd = workflowSource.indexOf(').trim();', gitVerificationStart);
+assert.ok(gitVerificationStart !== -1 && gitVerificationEnd > gitVerificationStart,
+  'the commit-object verification subprocess must exist');
+assert.ok(workflowSource.slice(gitVerificationStart, gitVerificationEnd).includes('env: gitEnv'),
+  'git rev-parse must use the credential-scrubbed environment');
+const ocrInvocationStart = workflowSource.indexOf("const run = spawnSync('ocr', args, {");
+const ocrInvocationEnd = workflowSource.indexOf('\n            });', ocrInvocationStart);
+assert.ok(ocrInvocationStart !== -1 && ocrInvocationEnd > ocrInvocationStart,
+  'the OCR CLI subprocess must exist');
+assert.ok(workflowSource.slice(ocrInvocationStart, ocrInvocationEnd).includes('env: process.env'),
+  'the OCR CLI must retain its token environment for authenticated provider calls');
 const failureGateStart = workflowSource.indexOf('- name: Fail if any commit remains incomplete');
 assert.notEqual(failureGateStart, -1, 'the fail-closed workflow gate must exist');
 const failureGateEnd = workflowSource.indexOf('\n        shell: bash', failureGateStart);
