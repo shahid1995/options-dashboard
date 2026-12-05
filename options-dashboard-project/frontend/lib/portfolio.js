@@ -269,10 +269,14 @@ function amoSignatureText(value, transform) {
 //   YYYYWwwD / YYYYWww  the same two week forms without separators
 //
 // It rejects partial dates (`YYYY-MM`), ordinal dates (`YYYY-DDD`), unpadded
-// fields, datetime strings with a time component and impossible dates.
-// Normalizing must therefore be symmetric: a form Python canonicalizes is
-// signed as its canonical date (one order, one key), while a form Python
-// rejects is kept raw so distinct inputs never collapse into one identity.
+// fields, datetime strings with a time component, surrounding whitespace and
+// impossible dates. `_material_leg` then falls back to the STRIPPED raw text
+// for anything it refuses, so the parse itself must see the value untouched:
+// `" 2026-W01-5 "` is material as `"2026-W01-5"`, NOT as the canonical date a
+// trimmed parse would produce. Normalizing must therefore be symmetric: a form
+// Python canonicalizes is signed as its canonical date (one order, one key),
+// while a form Python rejects keeps the identity the backend stores, so
+// distinct inputs never collapse into one signature.
 //
 // The UI itself only produces canonical dates (expiries come from the
 // backend's `/chains/{symbol}/expiries` list and from `addDays`, both
@@ -350,8 +354,12 @@ function backendIsoDate(text) {
 // a real order).
 function amoSignatureDate(value) {
   if (value === null || value === undefined) return null;
-  const text = String(value).trim();
-  return backendIsoDate(text) ?? text;
+  const text = String(value);
+  // Parse the RAW value, exactly like `_iso_or_none(str(value))`: surrounding
+  // whitespace makes the backend refuse the spelling, and its fallback is the
+  // stripped text. Trimming first would sign `" 2026-W01-5 "` as 2026-01-02, a
+  // canonical date the backend never derives from it.
+  return backendIsoDate(text) ?? text.trim();
 }
 
 // Prices are compared at the precision the backend persists: `request_material`

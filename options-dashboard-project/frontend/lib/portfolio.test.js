@@ -29,6 +29,10 @@ import {
   unrealizedPnl,
   validateExitQuantity,
 } from "./portfolio";
+// Generated from the REAL backend parser (CPython 3.12.3, the project runtime)
+// and consumed by backend/tests/test_amo_expiry_parity.py too. The AMO expiry
+// mirror in portfolio.js must agree with it, or the two can drift silently.
+import amoExpiryParity from "../../backend/tests/fixtures/amo_expiry_parity.json";
 
 const LOT = 65;
 
@@ -591,6 +595,78 @@ describe("amoRequestSignature / amoIdempotencyKey", () => {
       (r) => { r.starting_capital = 500000.000002; }, // differs above 6 dp
     ];
     for (const mutate of mutations) expect(sign(mutate)).not.toBe(base);
+  });
+});
+
+describe("AMO expiry parity (shared backend fixture)", () => {
+  // The signature's 7th element is the legs array; each leg's 2nd element is
+  // the normalized expiration date the backend would store.
+  const signatureFor = (expiration_date) =>
+    amoRequestSignature({ legs: [{ expiration_date }] });
+  const signedExpiry = (expiration_date) =>
+    JSON.parse(signatureFor(expiration_date))[6][0][1];
+
+  const accepted = amoExpiryParity.cases.filter((c) => c.expected !== null);
+  const rejected = amoExpiryParity.cases.filter((c) => c.expected === null);
+
+  it("covers accepted and rejected forms in the shared fixture", () => {
+    expect(accepted.length).toBeGreaterThan(0);
+    expect(rejected.length).toBeGreaterThan(0);
+  });
+
+  it("signs exactly the backend material identity for every fixture case", () => {
+    // `material` is paper_amo._material_leg(leg)[1] — the value the backend
+    // stores and compares. The signature must reproduce it verbatim, both for
+    // accepted spellings and for the raw text the backend keeps on rejection.
+    for (const { input, material } of [
+      ...amoExpiryParity.cases,
+      ...amoExpiryParity.whitespace_cases,
+    ]) {
+      expect(signedExpiry(input)).toBe(material);
+    }
+  });
+
+  it("signs every accepted form as the canonical date the backend parses", () => {
+    for (const { input, expected } of accepted) {
+      expect(signedExpiry(input)).toBe(expected);
+    }
+  });
+
+  it("yields ONE signature for every spelling of the same expiry", () => {
+    // A basic, week-date or week-only spelling of a date is the SAME order, so
+    // it can never mint a second idempotency key for it.
+    for (const { input, expected } of accepted) {
+      expect(signatureFor(input)).toBe(signatureFor(expected));
+    }
+  });
+
+  it("keeps every rejected form distinct instead of collapsing it into a valid date", () => {
+    // The backend refuses these at queue time (`_iso_or_none` -> None), so none
+    // of them may sign as a canonical date and two distinct rejects may not
+    // share a signature.
+    const canonical = new Set(accepted.map((c) => c.expected));
+    for (const { input } of rejected) {
+      expect(signedExpiry(input)).toBe(input);
+      expect(canonical.has(signedExpiry(input))).toBe(false);
+    }
+    const signatures = rejected.map(({ input }) => signatureFor(input));
+    expect(new Set(signatures).size).toBe(signatures.length);
+  });
+
+  it("leaves the canonical UI form unchanged", () => {
+    expect(signedExpiry("2026-01-02")).toBe("2026-01-02");
+  });
+
+  it("does not reframe a whitespace-padded week spelling as a calendar date", () => {
+    // Regression: the signature trimmed BEFORE parsing, so it signed
+    // " 2026-W01-5 " as 2026-01-02 while the backend's material stays the
+    // stripped text (the parser refuses padded input). Padding a canonical
+    // spelling still shares the canonical identity, exactly like the backend.
+    expect(signedExpiry(" 2026-W01-5 ")).toBe("2026-W01-5");
+    expect(signatureFor(" 2026-W01-5 ")).not.toBe(signatureFor("2026-01-02"));
+    expect(signedExpiry(" 2026-01-02 ")).toBe("2026-01-02");
+    expect(signatureFor(" 2026-01-02 ")).toBe(signatureFor("2026-01-02"));
+    expect(signedExpiry(" 2026-02-30 ")).toBe("2026-02-30");
   });
 });
 

@@ -1,0 +1,303 @@
+{
+  "description": "AMO expiry normalization contract shared by the backend parser and the frontend signature helper. 'expected' is paper_amo._iso_or_none(input) under CPython 3.12.3 (null = the backend refuses the AMO at queue time); 'material' is paper_amo._material_leg(leg)[1], the identity the stored AMO and its idempotency signature are built from. Generated from the real backend parser, never hand-written.",
+  "generated_with": "backend/.venv/bin/python (CPython 3.12.3)",
+  "cases": [
+    {
+      "input": "2026-01-02",
+      "expected": "2026-01-02",
+      "material": "2026-01-02"
+    },
+    {
+      "input": "2026-12-31",
+      "expected": "2026-12-31",
+      "material": "2026-12-31"
+    },
+    {
+      "input": "2024-02-29",
+      "expected": "2024-02-29",
+      "material": "2024-02-29"
+    },
+    {
+      "input": "0001-01-01",
+      "expected": "0001-01-01",
+      "material": "0001-01-01"
+    },
+    {
+      "input": "9999-12-31",
+      "expected": "9999-12-31",
+      "material": "9999-12-31"
+    },
+    {
+      "input": "20260102",
+      "expected": "2026-01-02",
+      "material": "2026-01-02"
+    },
+    {
+      "input": "20261231",
+      "expected": "2026-12-31",
+      "material": "2026-12-31"
+    },
+    {
+      "input": "2026-W01-1",
+      "expected": "2025-12-29",
+      "material": "2025-12-29"
+    },
+    {
+      "input": "2026-W01-7",
+      "expected": "2026-01-04",
+      "material": "2026-01-04"
+    },
+    {
+      "input": "2026-W53-4",
+      "expected": "2026-12-31",
+      "material": "2026-12-31"
+    },
+    {
+      "input": "2026-W53-7",
+      "expected": "2027-01-03",
+      "material": "2027-01-03"
+    },
+    {
+      "input": "2026W011",
+      "expected": "2025-12-29",
+      "material": "2025-12-29"
+    },
+    {
+      "input": "2026W017",
+      "expected": "2026-01-04",
+      "material": "2026-01-04"
+    },
+    {
+      "input": "2026W534",
+      "expected": "2026-12-31",
+      "material": "2026-12-31"
+    },
+    {
+      "input": "2026-W01",
+      "expected": "2025-12-29",
+      "material": "2025-12-29"
+    },
+    {
+      "input": "2026-W53",
+      "expected": "2026-12-28",
+      "material": "2026-12-28"
+    },
+    {
+      "input": "2020-W53",
+      "expected": "2020-12-28",
+      "material": "2020-12-28"
+    },
+    {
+      "input": "2015-W53",
+      "expected": "2015-12-28",
+      "material": "2015-12-28"
+    },
+    {
+      "input": "2026W01",
+      "expected": "2025-12-29",
+      "material": "2025-12-29"
+    },
+    {
+      "input": "2026W53",
+      "expected": "2026-12-28",
+      "material": "2026-12-28"
+    },
+    {
+      "input": "2021-W01-1",
+      "expected": "2021-01-04",
+      "material": "2021-01-04"
+    },
+    {
+      "input": "2020-W53-7",
+      "expected": "2021-01-03",
+      "material": "2021-01-03"
+    },
+    {
+      "input": "2016-W01-1",
+      "expected": "2016-01-04",
+      "material": "2016-01-04"
+    },
+    {
+      "input": "2015-W53-7",
+      "expected": "2016-01-03",
+      "material": "2016-01-03"
+    },
+    {
+      "input": "2026-W00-1",
+      "expected": null,
+      "material": "2026-W00-1"
+    },
+    {
+      "input": "2026-W54-1",
+      "expected": null,
+      "material": "2026-W54-1"
+    },
+    {
+      "input": "2025-W53-1",
+      "expected": null,
+      "material": "2025-W53-1"
+    },
+    {
+      "input": "2025-W53",
+      "expected": null,
+      "material": "2025-W53"
+    },
+    {
+      "input": "2026-W00",
+      "expected": null,
+      "material": "2026-W00"
+    },
+    {
+      "input": "2026-W01-0",
+      "expected": null,
+      "material": "2026-W01-0"
+    },
+    {
+      "input": "2026-W01-8",
+      "expected": null,
+      "material": "2026-W01-8"
+    },
+    {
+      "input": "2026W010",
+      "expected": null,
+      "material": "2026W010"
+    },
+    {
+      "input": "2026W018",
+      "expected": null,
+      "material": "2026W018"
+    },
+    {
+      "input": "2026-02-30",
+      "expected": null,
+      "material": "2026-02-30"
+    },
+    {
+      "input": "2025-02-29",
+      "expected": null,
+      "material": "2025-02-29"
+    },
+    {
+      "input": "2026-13-01",
+      "expected": null,
+      "material": "2026-13-01"
+    },
+    {
+      "input": "2026-00-10",
+      "expected": null,
+      "material": "2026-00-10"
+    },
+    {
+      "input": "2026-04-31",
+      "expected": null,
+      "material": "2026-04-31"
+    },
+    {
+      "input": "0000-01-01",
+      "expected": null,
+      "material": "0000-01-01"
+    },
+    {
+      "input": "2026-01-02T00:00:00",
+      "expected": null,
+      "material": "2026-01-02T00:00:00"
+    },
+    {
+      "input": "2026-01-02 00:00:00",
+      "expected": null,
+      "material": "2026-01-02 00:00:00"
+    },
+    {
+      "input": "20260102T000000",
+      "expected": null,
+      "material": "20260102T000000"
+    },
+    {
+      "input": "2026-W01-1T00:00:00",
+      "expected": null,
+      "material": "2026-W01-1T00:00:00"
+    },
+    {
+      "input": "2026-01",
+      "expected": null,
+      "material": "2026-01"
+    },
+    {
+      "input": "2026",
+      "expected": null,
+      "material": "2026"
+    },
+    {
+      "input": "2026-002",
+      "expected": null,
+      "material": "2026-002"
+    },
+    {
+      "input": "2026-1-2",
+      "expected": null,
+      "material": "2026-1-2"
+    },
+    {
+      "input": "2026012",
+      "expected": null,
+      "material": "2026012"
+    },
+    {
+      "input": "26-01-02",
+      "expected": null,
+      "material": "26-01-02"
+    },
+    {
+      "input": "2026/01/02",
+      "expected": null,
+      "material": "2026/01/02"
+    },
+    {
+      "input": "2026-01-02Z",
+      "expected": null,
+      "material": "2026-01-02Z"
+    },
+    {
+      "input": "+2026-01-02",
+      "expected": null,
+      "material": "+2026-01-02"
+    },
+    {
+      "input": "garbage",
+      "expected": null,
+      "material": "garbage"
+    },
+    {
+      "input": "",
+      "expected": null,
+      "material": ""
+    }
+  ],
+  "whitespace_cases": [
+    {
+      "input": " 2026-01-02 ",
+      "expected": null,
+      "material": "2026-01-02"
+    },
+    {
+      "input": " 2026-W01-5 ",
+      "expected": null,
+      "material": "2026-W01-5"
+    },
+    {
+      "input": " 2026-02-30 ",
+      "expected": null,
+      "material": "2026-02-30"
+    },
+    {
+      "input": " 20260102 ",
+      "expected": null,
+      "material": "20260102"
+    },
+    {
+      "input": "\t2026-01-02",
+      "expected": null,
+      "material": "2026-01-02"
+    }
+  ]
+}
