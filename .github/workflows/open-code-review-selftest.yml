@@ -78,21 +78,26 @@ jobs:
               'Fetch pinned OpenCodeReview publisher source',
               'Apply repository-owned publisher patch and verify patched digest',
           ]
+          # Actions leaves the env values as written, so the step env read from the YAML
+          # can still hold the unexpanded `${{ ... }}` text. Build the token here instead
+          # of writing it literally: the run body itself is subject to expansion.
+          opener = '$' + '{{'
           replacements = {
-              '${{ github.workspace }}': os.environ['GITHUB_WORKSPACE'],
-              '${{ runner.temp }}': os.environ['RUNNER_TEMP'],
+              opener + ' github.workspace }}': os.environ['GITHUB_WORKSPACE'],
+              opener + ' runner.temp }}': os.environ['RUNNER_TEMP'],
           }
+
+          def expand(text):
+              for expression, replacement in replacements.items():
+                  text = text.replace(expression, replacement)
+              return text
 
           for name in names:
               step = steps[name]
-              env = {key: str(value) for key, value in (step.get('env') or {}).items()}
-              for key, value in list(env.items()):
-                  for expression, replacement in replacements.items():
-                      value = value.replace(expression, replacement)
-                  env[key] = value
+              env = {key: expand(str(value)) for key, value in (step.get('env') or {}).items()}
               print(f'::group::prepare: {name}')
               subprocess.run(
-                  ['bash', '-euo', 'pipefail', '-c', step['run']],
+                  ['bash', '-euo', 'pipefail', '-c', expand(step['run'])],
                   env={**os.environ, **env},
                   check=True,
               )
@@ -104,5 +109,11 @@ jobs:
           OCR_PATCHED_PUBLISHER: ${{ github.workspace }}/.ci-tools/open-code-review-action-source/scripts/github-actions/post-review-comments.js
         run: |
           set -euo pipefail
-          test -f "${OCR_PATCHED_PUBLISHER}"
+          # Fail with the path and the tree, not with a bare exit code: a publisher
+          # built outside the workspace is the failure this assertion exists for.
+          if [ ! -f "${OCR_PATCHED_PUBLISHER}" ]; then
+            echo "::error::patched publisher missing at ${OCR_PATCHED_PUBLISHER}"
+            ls -a "${GITHUB_WORKSPACE}" "${GITHUB_WORKSPACE}/.ci-tools" 2>&1 || true
+            exit 1
+          fi
           node --test tests/open-code-review/*.test.mjs
