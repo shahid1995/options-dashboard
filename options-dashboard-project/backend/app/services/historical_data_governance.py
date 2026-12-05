@@ -19,7 +19,7 @@ from uuid import uuid4
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import case, delete, func, select
+from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.orm import Session
 
 import logging
@@ -32,6 +32,7 @@ from app.models import (
     HistoricalGexSnapshot,
     HistoricalIngestionRun,
     IngestionCheckpoint,
+    IngestionCheckpointHistory,
     IngestionLog,
     NiftyCandle,
     OptionCandle,
@@ -85,6 +86,16 @@ _STAGE_DATASET_KEYS = {
 
 class HistoricalDataGovernanceError(ValueError):
     """Raised when a governance contract cannot be satisfied safely."""
+
+
+class IngestionRunLost(HistoricalDataGovernanceError):
+    """Raised when a terminal manifest write lost its ownership race.
+
+    The write is a conditional UPDATE restricted to a still-``RUNNING``
+    manifest. A zero-row result means another claim already terminalized the
+    run (for example the replacement attempt's abandoned-manifest recovery),
+    so the caller must NOT treat its own outcome as recorded.
+    """
 
 
 def _utcnow_naive() -> datetime:
@@ -323,6 +334,125 @@ def assert_acquisition_allowed(
     )
 
 
+@dataclass(frozen=True)
+class AcquisitionAuthorization:
+    """One immutable policy state that both authorizes and is recorded.
+
+    ``snapshot`` is the exact catalog state the gate validated. Passing it to
+    :func:`start_ingestion_run` makes the manifest record the policy that
+    authorized acquisition instead of a later re-read: a policy edited between
+    authorization and manifest creation no longer silently authorizes broker
+    work under rules that were never checked.
+    """
+
+    policy: AcquisitionPolicy
+    snapshot: dict[str, Any]
+
+
+def _snapshot_dict(source, entitlement, policy, dataset_mapping):
+    return {
+        "source": source,
+        "entitlement": entitlement,
+        "policy": policy,
+        "dataset_mapping": dataset_mapping,
+    }
+
+
+def _assert_snapshot_allowed(
+    snapshot: dict[str, Any],
+    dataset_keys: list[str],
+    *,
+    purpose: str,
+) -> AcquisitionPolicy:
+    """Validate an already-captured policy snapshot (no second catalog read).
+
+    Mirrors :func:`assert_acquisition_allowed` exactly, but every decision is
+    derived from the snapshot that will be recorded on the manifest, so the
+    authorization decision and the recorded policy can never disagree.
+    """
+    if purpose not in _ALLOWED_PURPOSES:
+        raise HistoricalDataGovernanceError(f"unknown usage purpose: {purpose}")
+    allow_review_required = purpose in ACQUISITION_REVIEW_REQUIRED_PURPOSES
+    redistribution_gated = purpose == PURPOSE_PUBLIC
+
+    review_required: list[str] = []
+    redistribution_pending: list[str] = []
+    for key in dataset_keys:
+        entitlement = snapshot["entitlement"].get(key) or {}
+        status = entitlement.get("status")
+        if status not in {
+            ENTITLEMENT_VERIFIED,
+            ENTITLEMENT_NOT_APPLICABLE,
+        } and not (
+            allow_review_required and status == ENTITLEMENT_REVIEW_REQUIRED
+        ):
+            raise HistoricalDataGovernanceError(
+                f"historical dataset {key} has unresolved source entitlement: {status}"
+            )
+        if status == ENTITLEMENT_REVIEW_REQUIRED:
+            review_required.append(key)
+
+        usage = (snapshot["policy"].get(key) or {}).get("usage_policy")
+        allowed_usage = (
+            usage == USAGE_PUBLIC
+            or (
+                usage == USAGE_USER_SCOPED
+                and purpose
+                in {PURPOSE_INTERNAL_RESEARCH, PURPOSE_BACKTEST, PURPOSE_PRIVATE_USER}
+            )
+            or (
+                usage == USAGE_INTERNAL_ONLY
+                and purpose in {PURPOSE_INTERNAL_RESEARCH, PURPOSE_BACKTEST}
+            )
+        )
+        if not allowed_usage:
+            raise HistoricalDataGovernanceError(
+                f"usage purpose {purpose} is not permitted for {key}: {usage}"
+            )
+
+        redistribution = (snapshot["policy"].get(key) or {}).get(
+            "redistribution_status"
+        )
+        if redistribution != REDISTRIBUTION_ALLOWED:
+            redistribution_pending.append(key)
+            if redistribution_gated:
+                raise HistoricalDataGovernanceError(
+                    f"redistribution is not approved for {key}: {redistribution}"
+                )
+
+    return AcquisitionPolicy(
+        purpose=purpose,
+        entitlement_review_required=tuple(review_required),
+        redistribution_review_required=tuple(redistribution_pending),
+    )
+
+
+def authorize_ingestion(
+    db: Session,
+    dataset_keys: list[str],
+    *,
+    purpose: str,
+) -> AcquisitionAuthorization:
+    """Authorize acquisition and capture the state that authorized it.
+
+    One catalog read produces the snapshot; the gate validates THAT snapshot.
+    The returned object is immutable and is what the manifest must record.
+    """
+    if purpose not in _ALLOWED_PURPOSES:
+        raise HistoricalDataGovernanceError(f"unknown usage purpose: {purpose}")
+    if not dataset_keys:
+        raise HistoricalDataGovernanceError("at least one dataset key is required")
+    unique_keys = list(dict.fromkeys(dataset_keys))
+    for key in unique_keys:
+        get_dataset(db, key)
+    source, entitlement, policy, dataset_mapping = _snapshot_policy(db, unique_keys)
+    snapshot = _snapshot_dict(source, entitlement, policy, dataset_mapping)
+    return AcquisitionAuthorization(
+        policy=_assert_snapshot_allowed(snapshot, unique_keys, purpose=purpose),
+        snapshot=snapshot,
+    )
+
+
 def assert_recomputation_safe(
     db: Session,
     dataset_key: str,
@@ -412,6 +542,68 @@ def _snapshot_policy(
     return source, entitlement, policy, dataset_mapping
 
 
+def claim_is_owned(
+    db: Session,
+    background_job_id: str,
+    *,
+    worker_id: str,
+    now: datetime | None = None,
+) -> bool:
+    """Shared ownership predicate: does ``worker_id`` still own a live claim?
+
+    One predicate is used by every claim-fenced write in this module and by
+    the execution path, so "is the claim still valid?" has exactly one
+    definition. ``False`` is unambiguous ownership loss, never "found no
+    work", which lets a stale worker stop before it creates a manifest or
+    starts broker work.
+    """
+    if not worker_id:
+        return False
+    now = now or _utcnow_naive()
+    from app.models import BackgroundJob, JobStatus
+
+    return (
+        db.scalar(
+            select(BackgroundJob.id).where(
+                BackgroundJob.id == background_job_id,
+                BackgroundJob.status == JobStatus.RUNNING.value,
+                BackgroundJob.lease_owner == worker_id,
+                BackgroundJob.lease_expires_at.isnot(None),
+                BackgroundJob.lease_expires_at > now,
+            )
+        )
+        is not None
+    )
+
+
+def terminalize_manifests_for_job(
+    db: Session,
+    background_job_id: str,
+    *,
+    error_message: str,
+    now: datetime | None = None,
+) -> int:
+    """Terminalize every RUNNING manifest owned by a job that has no live claim.
+
+    Used by the queue when a claim is dead-lettered for exhausting its attempt
+    budget: the crashed attempt's manifest must not stay RUNNING with no worker
+    able to finalize it. No ownership predicate applies here BY DESIGN — the
+    queue transition is the authority that the claim is gone. The caller runs
+    this in the SAME transaction as that transition, so the queue row and the
+    manifest reach their terminal states together or not at all.
+    """
+    now = now or _utcnow_naive()
+    from sqlalchemy import update as _sqlalchemy_update
+
+    result = db.execute(
+        _sqlalchemy_update(HistoricalIngestionRun)
+        .where(HistoricalIngestionRun.background_job_id == background_job_id)
+        .where(HistoricalIngestionRun.status == RUN_RUNNING)
+        .values(status=RUN_FAILED, error_message=error_message, completed_at=now)
+    )
+    return result.rowcount or 0
+
+
 def recover_abandoned_manifest(
     db: Session,
     background_job_id: str,
@@ -440,18 +632,22 @@ def recover_abandoned_manifest(
         return 0
     now = now or _utcnow_naive()
 
-    # Ownership check: the same conditional lease contract ``complete_job`` uses.
-    # If this worker no longer owns the job, it must not touch any manifests.
+    # Ownership check and recovery write share ONE transaction. The job row is
+    # locked through the write, so the claim cannot be taken over between the
+    # check and the manifest update: an expired claim can never terminalize
+    # manifests after another worker has taken ownership.
     from app.models import BackgroundJob, JobStatus
 
     still_owned = db.scalar(
-        select(BackgroundJob.id).where(
+        select(BackgroundJob.id)
+        .where(
             BackgroundJob.id == background_job_id,
             BackgroundJob.status == JobStatus.RUNNING.value,
             BackgroundJob.lease_owner == worker_id,
             BackgroundJob.lease_expires_at.isnot(None),
             BackgroundJob.lease_expires_at > now,
         )
+        .with_for_update()
     )
     if still_owned is None:
         return 0
@@ -483,6 +679,7 @@ def start_ingestion_run(
     coverage_end: str | None = None,
     run_id: str | None = None,
     metadata: dict[str, Any] | None = None,
+    verified_snapshot: dict[str, Any] | None = None,
 ) -> HistoricalIngestionRun:
     """Create an auditable run manifest with immutable policy snapshots.
 
@@ -506,8 +703,26 @@ def start_ingestion_run(
         get_dataset(db, key)
 
     source, entitlement, policy, dataset_mapping = _snapshot_policy(db, unique_keys)
+    if verified_snapshot is not None:
+        # The manifest must record the policy that AUTHORIZED acquisition. If
+        # the catalog changed between authorization and manifest creation, the
+        # earlier approval is invalid: refuse rather than run broker work under
+        # a policy nobody validated.
+        current = _snapshot_dict(source, entitlement, policy, dataset_mapping)
+        if current != verified_snapshot:
+            raise HistoricalDataGovernanceError(
+                "dataset governance policy changed between acquisition "
+                "authorization and manifest creation; earlier approval is "
+                "invalid and execution is refused"
+            )
+
+    # The run id is generated BEFORE the insert/commit and kept in a local
+    # scalar. ``expire_on_commit=True`` expires the instance, so reading
+    # ``manifest.run_id`` after the commit can emit a refresh query; a failure
+    # there would strand a committed RUNNING manifest and hide its identity.
+    new_run_id = run_id or uuid4().hex
     manifest = HistoricalIngestionRun(
-        run_id=run_id or uuid4().hex,
+        run_id=new_run_id,
         background_job_id=background_job_id,
         dataset_keys_json=json.dumps(unique_keys, sort_keys=True),
         source_snapshot_json=json.dumps(source, sort_keys=True),
@@ -522,11 +737,10 @@ def start_ingestion_run(
     )
     db.add(manifest)
     db.commit()
-    # The run id is the immutable identity of this manifest. Keep it
-    # available independently of the post-commit refresh below, so a
-    # refresh failure cannot strand a committed RUNNING manifest and so
-    # the caller never depends on ORM state to know which run was created.
-    manifest_run_id = manifest.run_id
+    # The run id is the immutable identity of this manifest. It was captured
+    # before the commit, so a failed post-commit refresh cannot strand a
+    # committed RUNNING manifest or leave the caller unsure which run exists.
+    manifest_run_id = new_run_id
     try:
         db.refresh(manifest)
     except Exception:
@@ -649,38 +863,47 @@ def refresh_ingestion_run_metrics(
     # measured against it. This is `pipelines` narrowed to the ones that wrote
     # a checkpoint under this run id, so the checkpoint counts below are
     # unchanged by the narrowing.
+    # Run-scoped checkpoint evidence is the UNION of live checkpoint rows and
+    # the append-only history snapshots. The mutable checkpoint row is re-used
+    # by later runs, so it alone cannot speak for a finished run: a forced
+    # re-run that reassigns the row would otherwise silently rewrite this run's
+    # expected/missing counts. Live rows win for the current run; history is
+    # what keeps an older run's evidence intact.
     checkpoint_pipelines: list[str] = []
-    if pipelines:
-        checkpoint_pipelines = list(
-            db.execute(
-                select(IngestionCheckpoint.pipeline).where(
-                    IngestionCheckpoint.run_id == run_id,
-                    IngestionCheckpoint.pipeline.in_(pipelines),
-                ).distinct()
-            ).scalars()
-        )
-
     checkpoint_total = 0
     checkpoint_completed = 0
-    if checkpoint_pipelines:
-        checkpoint_total = int(
-            db.scalar(
-                select(func.count(IngestionCheckpoint.id)).where(
-                    IngestionCheckpoint.run_id == run_id,
-                    IngestionCheckpoint.pipeline.in_(checkpoint_pipelines),
-                )
+    merged_checkpoints: dict[tuple[str, str], dict[str, Any]] = {}
+    if pipelines:
+        for hist in db.execute(
+            select(IngestionCheckpointHistory).where(
+                IngestionCheckpointHistory.run_id == run_id,
+                IngestionCheckpointHistory.pipeline.in_(pipelines),
             )
-            or 0
+        ).scalars():
+            merged_checkpoints[(hist.pipeline, hist.instrument_key)] = {
+                "status": hist.status,
+                "items_processed": int(hist.items_processed or 0),
+                "items_total": int(hist.items_total or 0),
+            }
+        for live in db.execute(
+            select(IngestionCheckpoint).where(
+                IngestionCheckpoint.run_id == run_id,
+                IngestionCheckpoint.pipeline.in_(pipelines),
+            )
+        ).scalars():
+            merged_checkpoints[(live.pipeline, live.instrument_key)] = {
+                "status": live.status,
+                "items_processed": int(live.items_processed or 0),
+                "items_total": int(live.items_total or 0),
+            }
+        checkpoint_pipelines = sorted(
+            {pipeline for pipeline, _ in merged_checkpoints}
         )
-        checkpoint_completed = int(
-            db.scalar(
-                select(func.count(IngestionCheckpoint.id)).where(
-                    IngestionCheckpoint.run_id == run_id,
-                    IngestionCheckpoint.pipeline.in_(checkpoint_pipelines),
-                    IngestionCheckpoint.status == "COMPLETED",
-                )
-            )
-            or 0
+        checkpoint_total = len(merged_checkpoints)
+        checkpoint_completed = sum(
+            1
+            for value in merged_checkpoints.values()
+            if value["status"] == "COMPLETED"
         )
 
     # --- run-scoped operation evidence -------------------------------------
@@ -718,36 +941,17 @@ def refresh_ingestion_run_metrics(
     # short, so counting its full `items_total` would report work that
     # actually happened as missing. `case` (rather than a two-argument max)
     # keeps this portable across SQLite, PostgreSQL and CockroachDB.
-    declared_total = 0
-    unprocessed_total = 0
-    if checkpoint_pipelines:
-        declared_total = int(
-            db.scalar(
-                select(func.coalesce(func.sum(IngestionCheckpoint.items_total), 0)).where(
-                    IngestionCheckpoint.run_id == run_id,
-                    IngestionCheckpoint.pipeline.in_(checkpoint_pipelines),
-                )
-            )
-            or 0
-        )
-        unprocessed = (
-            func.coalesce(IngestionCheckpoint.items_total, 0)
-            - func.coalesce(IngestionCheckpoint.items_processed, 0)
-        )
-        unprocessed_total = int(
-            db.scalar(
-                select(
-                    func.coalesce(
-                        func.sum(case((unprocessed > 0, unprocessed), else_=0)), 0
-                    )
-                ).where(
-                    IngestionCheckpoint.run_id == run_id,
-                    IngestionCheckpoint.pipeline.in_(checkpoint_pipelines),
-                    IngestionCheckpoint.status != "COMPLETED",
-                )
-            )
-            or 0
-        )
+    declared_total = sum(
+        value["items_total"] for value in merged_checkpoints.values()
+    )
+    # The unprocessed remainder of the checkpoints that did not complete. A
+    # completed checkpoint contributes nothing; an incomplete one is short by
+    # exactly what it did not process.
+    unprocessed_total = sum(
+        max(0, value["items_total"] - value["items_processed"])
+        for value in merged_checkpoints.values()
+        if value["status"] != "COMPLETED"
+    )
 
     # The log operations that publish the checkpoint-backed pipelines. Rows
     # fetched by any other operation in this run have no declared expectation
@@ -826,10 +1030,28 @@ def finish_ingestion_run(
     if status not in {RUN_SUCCEEDED, RUN_FAILED, RUN_PARTIAL}:
         raise HistoricalDataGovernanceError(f"invalid ingestion-run status: {status}")
     run = refresh_ingestion_run_metrics(db, run_id)
-    run.status = _effective_terminal_status(status, run.completeness_status)
-    run.error_message = error_message
-    run.completed_at = _utcnow_naive()
+    effective = _effective_terminal_status(status, run.completeness_status)
+    # Fence the terminal write itself, not just the read that preceded it: the
+    # UPDATE only matches a manifest still RUNNING. A stale worker whose claim
+    # was reclaimed can therefore never overwrite the FAILED/ABANDONED state a
+    # newer owner already recorded (a zero-row update is reported as lost
+    # ownership, never as success).
+    result = db.execute(
+        update(HistoricalIngestionRun)
+        .where(HistoricalIngestionRun.run_id == run_id)
+        .where(HistoricalIngestionRun.status == RUN_RUNNING)
+        .values(
+            status=effective,
+            error_message=error_message,
+            completed_at=_utcnow_naive(),
+        )
+    )
     db.commit()
+    if (result.rowcount or 0) != 1:
+        raise IngestionRunLost(
+            f"ingestion run {run_id} was already terminalized by another "
+            "owner; this attempt's outcome was not recorded"
+        )
     db.refresh(run)
     return run
 
@@ -861,10 +1083,25 @@ def force_terminal_ingestion_run(
     )
     if run is None:
         raise HistoricalDataGovernanceError(f"unknown ingestion run: {run_id}")
-    run.status = _effective_terminal_status(status, run.completeness_status)
-    run.error_message = error_message
-    run.completed_at = _utcnow_naive()
+    effective = _effective_terminal_status(status, run.completeness_status)
+    # Same ownership fence as the normal finalizer: only a still-RUNNING
+    # manifest can be terminalized, so the last-resort write can never clobber
+    # a state another owner already established.
+    result = db.execute(
+        update(HistoricalIngestionRun)
+        .where(HistoricalIngestionRun.run_id == run_id)
+        .where(HistoricalIngestionRun.status == RUN_RUNNING)
+        .values(
+            status=effective,
+            error_message=error_message,
+            completed_at=_utcnow_naive(),
+        )
+    )
     db.commit()
+    if (result.rowcount or 0) != 1:
+        raise IngestionRunLost(
+            f"ingestion run {run_id} was already terminalized by another owner"
+        )
     db.refresh(run)
     return run
 
@@ -902,15 +1139,7 @@ def plan_retention(
         )
 
     model, timestamp_name, clock_convention = _RETENTION_TARGETS[dataset_key]
-    # ``now`` is an instant; it is normalized to naive UTC first and only then
-    # expressed in the clock the target column actually stores.
-    clock = _naive_utc(now) if now is not None else _utcnow_naive()
-    if clock_convention == CLOCK_IST_NAIVE:
-        cutoff = to_ist_naive(clock.replace(tzinfo=timezone.utc)) - timedelta(
-            days=row.retention_days
-        )
-    else:
-        cutoff = clock - timedelta(days=row.retention_days)
+    cutoff = _retention_cutoff(row.retention_days, clock_convention, now)
     timestamp_column = getattr(model, timestamp_name)
     candidate_rows = int(
         db.scalar(select(func.count()).select_from(model).where(timestamp_column < cutoff))
@@ -932,6 +1161,25 @@ def plan_retention(
     )
 
 
+def _retention_cutoff(
+    retention_days: int,
+    clock_convention: str,
+    now: datetime | None,
+) -> datetime:
+    """Cutoff expressed in the clock the target column actually stores.
+
+    ``now`` is an instant; it is normalized to naive UTC first and only then
+    expressed in the clock the column uses. A naive-UTC cutoff compared with a
+    naive-IST column is a 5h30 boundary error.
+    """
+    clock = _naive_utc(now) if now is not None else _utcnow_naive()
+    if clock_convention == CLOCK_IST_NAIVE:
+        return to_ist_naive(clock.replace(tzinfo=timezone.utc)) - timedelta(
+            days=retention_days
+        )
+    return clock - timedelta(days=retention_days)
+
+
 def enforce_retention(
     db: Session,
     dataset_key: str,
@@ -939,19 +1187,62 @@ def enforce_retention(
     now: datetime | None = None,
     execute: bool = False,
 ) -> RetentionPlan:
-    """Apply an allow-listed retention policy only on explicit opt-in."""
+    """Apply an allow-listed retention policy only on explicit opt-in.
+
+    A plan is NOT permanent authorization to delete. The deletion transaction
+    locks the catalog row and revalidates the CURRENT policy, enforcement flag,
+    raw-data protection and legal-hold state before removing anything, and the
+    cutoff is recomputed from the locked row. A policy set to LEGAL_HOLD/KEEP
+    or an enforcement flag turned off after planning therefore blocks the
+    previously planned deletion. Database row locking (not a process-local
+    lock) is what makes this safe across processes.
+    """
     plan = plan_retention(db, dataset_key, now=now)
     if not execute or not plan.executable:
         return plan
 
-    row = get_dataset(db, dataset_key)
+    # Lock the catalog row for the rest of THIS transaction: validation and
+    # deletion share one protected boundary, so an operator cannot change the
+    # policy between them.
+    row = db.scalar(
+        select(HistoricalDatasetGovernance)
+        .where(HistoricalDatasetGovernance.dataset_key == dataset_key)
+        .with_for_update()
+    )
+    if row is None:
+        raise HistoricalDataGovernanceError(
+            f"unknown historical dataset during retention: {dataset_key}"
+        )
+    if row.retention_policy in {RETENTION_KEEP, RETENTION_LEGAL_HOLD}:
+        raise HistoricalDataGovernanceError(
+            f"retention policy for {dataset_key} no longer permits deletion: "
+            f"{row.retention_policy}"
+        )
+    if row.retention_policy != RETENTION_DELETE_AFTER_DAYS:
+        raise HistoricalDataGovernanceError(
+            f"unsupported retention policy for {dataset_key}: {row.retention_policy}"
+        )
+    if not row.retention_enforced:
+        raise HistoricalDataGovernanceError(
+            f"retention enforcement was disabled for {dataset_key} after planning; "
+            "planned deletion is refused"
+        )
+    if row.retention_days is None or row.retention_days < 1:
+        raise HistoricalDataGovernanceError(
+            f"retention_days must be >= 1 for {dataset_key}"
+        )
     if dataset_key in _RAW_RETENTION_TARGETS or row.dataset_tier == "RAW":
         raise HistoricalDataGovernanceError(
             f"raw historical data cannot be deleted by the Day 48 retention service: "
             f"{dataset_key}"
         )
-    if plan.cutoff is None:
-        return plan
+
+    model_roots = _RETENTION_TARGETS[dataset_key]
+    # Recompute from the LOCKED row: the deletion uses the policy in force at
+    # deletion time, never the possibly-stale plan's value.
+    cutoff = _retention_cutoff(
+        row.retention_days, model_roots[2], now
+    )
 
     # Finding 5: executable deletion must satisfy the EXISTING recomputation
     # contract before a single row is removed. This reuses
@@ -962,17 +1253,17 @@ def enforce_retention(
     # above refuses them independently of this check.
     assert_recomputation_safe(db, dataset_key)
 
-    model, timestamp_name, _clock_convention = _RETENTION_TARGETS[dataset_key]
+    model, timestamp_name, _clock_convention = model_roots
     timestamp_column = getattr(model, timestamp_name)
     result = db.execute(
-        delete(model).where(timestamp_column < plan.cutoff)
+        delete(model).where(timestamp_column < cutoff)
     )
     db.commit()
     return RetentionPlan(
         dataset_key=plan.dataset_key,
-        tier=plan.tier,
-        policy=plan.policy,
-        cutoff=plan.cutoff,
+        tier=row.dataset_tier,
+        policy=row.retention_policy,
+        cutoff=cutoff,
         candidate_rows=plan.candidate_rows,
         executable=plan.executable,
         reason=plan.reason,

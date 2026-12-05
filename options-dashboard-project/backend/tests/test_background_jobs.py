@@ -1323,15 +1323,54 @@ class TestLeasePolicyPrecedence:
         delta = (job.lease_expires_at - job.started_at).total_seconds()
         assert 899 <= delta <= 901
 
-    def test_invalid_payload_lease_falls_back_to_default(self, session_factory):
+    def test_invalid_payload_lease_is_rejected_at_enqueue(self, session_factory):
+        """A NEW unrepresentable lease is refused, never silently clamped."""
         db = session_factory()
+        with pytest.raises(ValueError, match="lease_seconds"):
+            bj.enqueue(
+                db,
+                job_type="HISTORICAL_INGESTION",
+                idempotency_key="lease:4",
+                payload={"policy": {"lease_seconds": "not-a-number"}},
+            )
+        assert db.scalar(select(bj.BackgroundJob)) is None
+
+    def test_unrepresentable_stored_lease_does_not_block_the_queue(
+        self, session_factory
+    ):
+        """A legacy persisted 10**30 lease must not pin the queue head.
+
+        The stored policy is tolerated at claim time and falls back to the
+        default, so a later valid job is still claimable.
+        """
+        db = session_factory()
+        db.add(
+            bj.BackgroundJob(
+                id="bad-lease",
+                job_type="HISTORICAL_INGESTION",
+                idempotency_key="lease:4",
+                payload=json.dumps({"policy": {"lease_seconds": 10**30}}),
+                status=bj.JobStatus.PENDING.value,
+                attempt_count=0,
+                available_at=datetime.now(timezone.utc).replace(tzinfo=None)
+                - timedelta(minutes=5),
+            )
+        )
+        db.commit()
         bj.enqueue(
             db,
             job_type="HISTORICAL_INGESTION",
-            idempotency_key="lease:4",
-            payload={"policy": {"lease_seconds": "not-a-number"}},
+            idempotency_key="lease:5",
         )
-        job = bj.claim_next(db, worker_id="w1")
+        first = bj.claim_next(db, worker_id="w1")
+        assert first is not None
+        delta = (first.lease_expires_at - first.started_at).total_seconds()
+        assert 899 <= delta <= 901
+
+    def test_over_long_lease_override_is_ignored(self, session_factory):
+        db = session_factory()
+        bj.enqueue(db, job_type="HISTORICAL_INGESTION", idempotency_key="lease:6")
+        job = bj.claim_next(db, worker_id="w1", lease_seconds=10**30)
         delta = (job.lease_expires_at - job.started_at).total_seconds()
         assert 899 <= delta <= 901
 
@@ -3926,3 +3965,210 @@ def test_a_malformed_nifty_start_date_is_a_non_retryable_job_error():
 
     assert excinfo.value.retryable is False
     assert "nifty_start_date" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# PR #178 review remediation — queue/manifest state machine
+# ---------------------------------------------------------------------------
+
+
+class TestReenqueueAndClaimFencing:
+    """A terminal re-enqueue must be atomic against the state it observed."""
+
+    def test_second_producer_cannot_overwrite_a_claimed_rearm(self, session_factory):
+        """Two producers read one terminal row; the loser must not reset a
+        claimed (RUNNING) job back to PENDING."""
+        producer_one = session_factory()
+        job, _ = _enqueue(
+            producer_one, "rearm:race", payload={"stages": ["contracts"]}
+        )
+        job.status = JobStatus.SUCCEEDED.value
+        job.completed_at = _utcnow()
+        producer_one.commit()
+
+        # The second producer reads the row while it is still terminal.
+        producer_two = session_factory()
+        stale_view = producer_two.scalar(select(BackgroundJob))
+        assert stale_view.status == JobStatus.SUCCEEDED.value
+
+        # Producer one re-arms it and a worker claims it immediately.
+        _, created = bj.enqueue(
+            producer_one,
+            job_type="HISTORICAL_INGESTION",
+            idempotency_key="rearm:race",
+            payload={"stages": ["contracts"]},
+        )
+        assert created is False
+        claimed = bj.claim_next(producer_one, worker_id="worker-1", lease_seconds=900)
+        assert claimed is not None
+        assert claimed.status == JobStatus.RUNNING.value
+
+        # The second producer now re-enqueues from its stale terminal read.
+        returned, created = bj.enqueue(
+            producer_two,
+            job_type="HISTORICAL_INGESTION",
+            idempotency_key="rearm:race",
+            payload={"stages": ["contracts"]},
+        )
+        assert created is False
+
+        fresh = session_factory().scalar(select(BackgroundJob))
+        assert fresh.status == JobStatus.RUNNING.value
+        assert fresh.lease_owner == "worker-1"
+        assert fresh.attempt_count == 1
+        assert returned is not None
+
+    def test_dead_letter_terminalizes_the_abandoned_manifest(self, session_factory):
+        """A crash on the final permitted attempt must not leave RUNNING."""
+        from app.services import historical_data_governance as hdg
+
+        db = session_factory()
+        job, _ = _enqueue(
+            db,
+            "dead:manifest",
+            payload={"stages": ["contracts"], "policy": {"max_attempts": 1}},
+        )
+        claimed = bj.claim_next(db, worker_id="worker-1", lease_seconds=1)
+        assert claimed is not None
+
+        manifest = hdg.start_ingestion_run(
+            db,
+            dataset_keys=["UPSTOX_CONTRACT_SPECS"],
+            background_job_id=claimed.id,
+        )
+        # The worker crashed after committing RUNNING: lease expires.
+        claimed.lease_expires_at = _utcnow() - timedelta(seconds=1)
+        db.commit()
+
+        assert bj.claim_next(db, worker_id="worker-2", lease_seconds=900) is None
+
+        stored_job = db.scalar(select(BackgroundJob))
+        db.refresh(stored_job)
+        assert stored_job.status == JobStatus.DEAD_LETTERED.value
+        stored_run = db.scalar(
+            select(HistoricalIngestionRun).where(
+                HistoricalIngestionRun.run_id == manifest.run_id
+            )
+        )
+        db.refresh(stored_run)
+        assert stored_run.status == "FAILED"
+        assert stored_run.completed_at is not None
+
+    def test_stale_worker_stops_before_creating_a_manifest(
+        self, session_factory, monkeypatch
+    ):
+        """Claim loss is distinguishable from 'nothing to recover'."""
+        from app.services import historical_data_governance as hdg
+
+        constructed = []
+
+        class _Orch:
+            def __init__(self, *a, **kw):
+                constructed.append(True)
+                raise AssertionError("orchestrator must not be constructed")
+
+        TestLeaseRecoveryManifestTerminalization._stub(monkeypatch, _Orch)
+
+        db = session_factory()
+        _enqueue(db, "stale:claim", payload={"stages": ["contracts"]})
+        claimed = bj.claim_next(db, worker_id="owner", lease_seconds=900)
+        assert claimed is not None
+
+        with pytest.raises(bj.JobExecutionError):
+            bj.execute_historical_ingestion(db, claimed, worker_id="someone-else")
+
+        assert constructed == []
+        assert (
+            db.scalar(select(func.count()).select_from(HistoricalIngestionRun)) == 0
+        )
+
+    def test_both_finalization_failures_leave_the_queue_job_unresolved(
+        self, session_factory, monkeypatch
+    ):
+        """G: a stranded manifest must not be reported as SUCCEEDED work."""
+        from app.services import historical_data_governance as hdg
+
+        class _Result:
+            operation = "backfill_all"
+            status = "SUCCESS"
+            api_calls = 0
+            rows_fetched = 0
+            rows_inserted = 0
+            rows_skipped = 0
+            errors = []
+            metadata = {}
+
+        class _Orch:
+            def __init__(self, db, client, *, force=False, rate_limiter=None):
+                self.run_id = None
+
+            async def run_all(
+                self, *, stages=None, nifty_start_date=None, options_concurrency=None
+            ):
+                return _Result()
+
+        TestLeaseRecoveryManifestTerminalization._stub(monkeypatch, _Orch)
+
+        db = session_factory()
+        _enqueue(db, "gov-terminal:both-fail", payload={"stages": ["contracts"]})
+        claimed = bj.claim_next(db, worker_id="worker-1", lease_seconds=900)
+        assert claimed is not None
+
+        def _boom(*a, **kw):
+            raise RuntimeError("database unavailable")
+
+        monkeypatch.setattr(bj, "finish_ingestion_run", _boom)
+        monkeypatch.setattr(bj, "force_terminal_ingestion_run", _boom)
+
+        with pytest.raises(bj.JobExecutionError) as excinfo:
+            bj.execute_historical_ingestion(db, claimed, worker_id="worker-1")
+        assert excinfo.value.retryable is True
+
+        # The outcome is NOT claimed as recorded: the manifest is still RUNNING.
+        run = db.scalar(select(HistoricalIngestionRun))
+        db.refresh(run)
+        assert run.status == "RUNNING"
+
+    def test_successful_fallback_finalization_allows_completion(
+        self, session_factory, monkeypatch
+    ):
+        """The fallback path still records a terminal manifest and succeeds."""
+        from app.services import historical_data_governance as hdg
+
+        class _Result:
+            operation = "backfill_all"
+            status = "SUCCESS"
+            api_calls = 0
+            rows_fetched = 0
+            rows_inserted = 0
+            rows_skipped = 0
+            errors = []
+            metadata = {}
+
+        class _Orch:
+            def __init__(self, db, client, *, force=False, rate_limiter=None):
+                self.run_id = None
+
+            async def run_all(
+                self, *, stages=None, nifty_start_date=None, options_concurrency=None
+            ):
+                return _Result()
+
+        TestLeaseRecoveryManifestTerminalization._stub(monkeypatch, _Orch)
+
+        db = session_factory()
+        _enqueue(db, "gov-terminal:fallback", payload={"stages": ["contracts"]})
+        claimed = bj.claim_next(db, worker_id="worker-1", lease_seconds=900)
+        assert claimed is not None
+
+        monkeypatch.setattr(
+            bj, "finish_ingestion_run", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("refresh failed"))
+        )
+        summary = bj.execute_historical_ingestion(db, claimed, worker_id="worker-1")
+        run = db.scalar(
+            select(HistoricalIngestionRun).where(
+                HistoricalIngestionRun.run_id == summary["governance_run_id"]
+            )
+        )
+        db.refresh(run)
+        assert run.status == "SUCCEEDED"

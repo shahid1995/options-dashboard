@@ -49,6 +49,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.models import (
+    IngestionCheckpointHistory,
     ContractSpec,
     IngestionCheckpoint,
     IngestionLog,
@@ -168,6 +169,30 @@ def _upsert_checkpoint(
     existing = _get_checkpoint(db, pipeline, instrument_key)
 
     if existing:
+        # Reassigning this mutable resume marker to a DIFFERENT run would erase
+        # the earlier run's evidence. Snapshot that run's row first, so its
+        # manifest keeps reporting what it actually produced.
+        if run_id and existing.run_id and existing.run_id != run_id:
+            already = db.scalar(
+                select(IngestionCheckpointHistory.id).where(
+                    IngestionCheckpointHistory.run_id == existing.run_id,
+                    IngestionCheckpointHistory.pipeline == pipeline,
+                    IngestionCheckpointHistory.instrument_key == instrument_key,
+                )
+            )
+            if already is None:
+                db.add(
+                    IngestionCheckpointHistory(
+                        run_id=existing.run_id,
+                        pipeline=pipeline,
+                        instrument_key=instrument_key,
+                        status=existing.status,
+                        items_processed=existing.items_processed,
+                        items_total=existing.items_total,
+                        error_message=existing.error_message,
+                        snapshot_at=now_str,
+                    )
+                )
         existing.status = status
         existing.items_processed = items_processed
         existing.items_total = items_total
@@ -741,10 +766,12 @@ class BackfillOrchestrator:
         result = BackfillResult(operation="option_candles")
         start_time = time.time()
         concurrency = max(1, min(concurrency, MAX_CONCURRENCY))
-        # Update the rate limiter's concurrency ceiling
-        self._rate_limiter._concurrency = concurrency
-        self._rate_limiter._semaphore = asyncio.Semaphore(concurrency)
-        self._current_concurrency = concurrency
+        # Apply this run's concurrency ceiling through the limiter's single
+        # resizable gate. Never replace the synchronisation object: other
+        # tasks may already hold slots on it (worker-lifetime limiter), and a
+        # replacement would strand them.
+        self._rate_limiter.apply_run_ceiling(concurrency)
+        self._current_concurrency = self._rate_limiter.concurrency
 
         try:
             # Discover instruments from contract_specs
@@ -771,12 +798,28 @@ class BackfillOrchestrator:
                     select(OptionCandle.instrument_key).distinct()
                 ).scalars().all()
             )
+            # Existing candles are NOT proof that an instrument finished: a
+            # task can store 80 of 90 candles and then fail to write its
+            # COMPLETED checkpoint. The checkpoint is the completion signal, so
+            # an instrument whose checkpoint is missing, FAILED or PENDING stays
+            # eligible even when it has durable candles. The candle upsert is
+            # idempotent, so retrying an already-partially-stored instrument is
+            # safe.
+            completed_checkpoints = set(
+                self.db.execute(
+                    select(IngestionCheckpoint.instrument_key).where(
+                        IngestionCheckpoint.pipeline == PIPELINE_OPTIONS,
+                        IngestionCheckpoint.status == "COMPLETED",
+                    )
+                ).scalars().all()
+            )
 
             # Filter to instruments needing work
             if not self.force:
                 remaining = [
                     s for s in specs
                     if s.instrument_key not in instruments_with_data
+                    or s.instrument_key not in completed_checkpoints
                 ]
             else:
                 remaining = list(specs)
@@ -1158,10 +1201,34 @@ class BackfillOrchestrator:
         tasks = [process_one(spec) for spec in remaining]
         gathered = await asyncio.gather(*tasks, return_exceptions=True)
 
-        # Phase 7.24.8C: Re-raise401 so run_options top-level handler catches it
+        # Cancellation must propagate, never be classified as an instrument
+        # failure: the caller's shutdown/cancel semantics are preserved.
+        for exc in gathered:
+            if isinstance(exc, asyncio.CancelledError):
+                raise exc
+
+        # Phase 7.24.8C: Re-raise 401 so run_options top-level handler catches it
         for exc in gathered:
             if isinstance(exc, UpstoxAuthenticationError):
                 raise exc
+
+        # Classify every remaining task outcome against the instrument it
+        # belongs to. A failure that happens BEFORE the per-instrument handler
+        # (session-factory error, limiter error, an exception raised while
+        # acquiring) previously vanished here, so run_options could report
+        # SUCCESS with no instrument having run. Every such outcome is now an
+        # options-stage error, and the limiter slot release is independent of
+        # this accounting (the task's own finally already released it).
+        for spec, exc in zip(remaining, gathered):
+            if isinstance(exc, BaseException):
+                result.errors.append(
+                    f"{spec.instrument_key}: {type(exc).__name__}: {exc}"
+                )
+                logger.warning(
+                    "Instrument %s failed before its per-instrument handler: %s",
+                    spec.instrument_key,
+                    exc,
+                )
 
     # ------------------------------------------------------------------
     # Backward-compat aliases

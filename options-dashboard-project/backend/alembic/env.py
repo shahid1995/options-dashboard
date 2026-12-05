@@ -63,9 +63,22 @@ def _render_as_batch(url: str) -> bool:
 
 
 def run_migrations_offline() -> None:
-    """Run migrations in offline mode using the resolved dialect."""
+    """Run migrations in offline mode using the resolved dialect.
+
+    SQLite rendering stays available (local/CLI use). PostgreSQL DDL is
+    REFUSED here: ``--sql`` would print the whole DDL chain without a lease
+    or identity check, and an operator could pipe it straight into ``psql``,
+    contradicting the contract that PostgreSQL schema changes only happen
+    through ``python -m app.migrate upgrade head`` under the ADR-017 lease.
+    """
     _clear_run_diagnostics()
     url = _resolve_database_url()
+    if not _render_as_batch(url):
+        raise RuntimeError(
+            "refusing offline (--sql) Alembic rendering for a non-SQLite "
+            "target: PostgreSQL DDL must run under the ADR-017 lease via "
+            "'python -m app.migrate upgrade head'"
+        )
     context.configure(
         url=url,
         target_metadata=target_metadata,

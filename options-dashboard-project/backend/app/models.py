@@ -865,6 +865,42 @@ class IngestionCheckpoint(Base):
     )
 
 
+class IngestionCheckpointHistory(Base):
+    """Append-only per-run snapshot of an ingestion checkpoint.
+
+    ``ingestion_checkpoint`` is a MUTABLE resume marker keyed
+    ``(pipeline, instrument_key)``: a later run overwrites its ``run_id``,
+    which would otherwise erase the earlier run's evidence and silently
+    change its manifest metrics after the fact.
+
+    This table keeps the evidence a specific run produced. A snapshot is
+    written whenever a checkpoint row is about to be reassigned to a different
+    run, and manifest refresh reads the union of live checkpoints and these
+    snapshots for the run id. Auditability of a finished run is therefore
+    independent of what later runs do to the mutable resume marker.
+    """
+
+    __tablename__ = "ingestion_checkpoint_history"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(32), index=True)
+    pipeline: Mapped[str] = mapped_column(String(32), index=True)
+    instrument_key: Mapped[str] = mapped_column(String(64), index=True)
+
+    status: Mapped[str] = mapped_column(String(16))
+    items_processed: Mapped[int] = mapped_column(Integer, default=0)
+    items_total: Mapped[int] = mapped_column(Integer, default=0)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    snapshot_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "run_id", "pipeline", "instrument_key",
+            name="uq_ingestion_checkpoint_history_run",
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Phase 7.8A — Historical GEX Foundation
 # ---------------------------------------------------------------------------

@@ -36,7 +36,9 @@ The supported deployment path already guarantees that ordering:
   rows.
 
 **Operational prerequisite (must hold):** the revision is applied by the
-application startup path, or by an operator running `alembic upgrade head`
+application startup path. On PostgreSQL the supported operator command is
+`python -m app.migrate upgrade head` (a bare `alembic upgrade head` fails
+closed there); SQLite may still use the bare Alembic command
 out-of-band *before* any process running Day-49 code writes IV observations.
 No supported workflow performs `alembic stamp` past this revision or an
 intervening downgrade. If a deployment ever separates "run migrations" from

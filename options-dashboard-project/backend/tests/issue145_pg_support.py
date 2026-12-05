@@ -242,6 +242,23 @@ def _validate_admin_url(url: str) -> None:
     _require_authority_host(url)
     _reject_unsupported_endpoint_parameters(url)
     _reject_ambiguous_target_parameters(url)
+    _reject_ambient_endpoint_overrides()
+
+
+def _reject_ambient_endpoint_overrides() -> None:
+    """Refuse libpq environment overrides that reroute the connection.
+
+    ``PGHOSTADDR`` overrides the host the URL names, so a validated scratch
+    URL could still connect to a different cluster (and then run provisioning
+    DDL there). The check runs before ANY connection attempt and never echoes
+    the value or the DSN.
+    """
+    if os.environ.get("PGHOSTADDR"):
+        raise ValueError(
+            "PGHOSTADDR is set in the environment: libpq would override the "
+            "disposable PostgreSQL URL's host. Unset it before running these "
+            "tests"
+        )
 
 
 def _require_authority_host(url: str) -> None:
@@ -256,11 +273,20 @@ def _require_authority_host(url: str) -> None:
     """
     from sqlalchemy.engine import make_url
 
-    if not make_url(url).host:
+    host = make_url(url).host
+    if not host:
         raise ValueError(
             "the disposable PostgreSQL admin URL must name a host in its "
             "authority: a hostless URL would connect over libpq's default "
             "socket to an unspecified server"
+        )
+    if "," in host:
+        # A comma-separated failover list would connect to the first host that
+        # answers while the derived URLs keep the list, which the guarded
+        # migration parser rejects afterwards. Refuse before any DDL.
+        raise ValueError(
+            "the disposable PostgreSQL admin URL must name exactly one host; "
+            "multi-host failover lists are not supported"
         )
 
 

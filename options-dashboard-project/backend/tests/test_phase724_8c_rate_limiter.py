@@ -541,8 +541,9 @@ class TestCheckpointResume:
         strikes = [25000, 25050]
         _add_specs_for_expiry(db, "2024-10-03", strikes)
 
-        # Pre-populate one instrument
+        # Pre-populate one instrument and its completion signal
         _add_option_candle(db, "NSE_FO|250000|2024-10-03", datetime(2024, 10, 3, 9, 15))
+        _add_completed_checkpoint(db, "NSE_FO|250000|2024-10-03")
 
         client = _mock_client()
         cfg = _fast_config()
@@ -668,6 +669,8 @@ class TestExistingDataNeverRedownloaded:
         _add_specs_for_expiry(db, "2024-10-03", strikes)
         _add_option_candle(db, "NSE_FO|250000|2024-10-03", datetime(2024, 10, 3, 9, 15))
         _add_option_candle(db, "NSE_FO|250001|2024-10-03", datetime(2024, 10, 3, 9, 15))
+        _add_completed_checkpoint(db, "NSE_FO|250000|2024-10-03")
+        _add_completed_checkpoint(db, "NSE_FO|250001|2024-10-03")
 
         client = _mock_client()
         cfg = _fast_config()
@@ -1221,3 +1224,97 @@ class TestSessionFactoryLifecycleOrdering:
         # for BOTH tasks, so no semaphore slot leaks.
         assert events.count("factory") == 2
         assert events.count("release") == events.count("granted") == 2
+
+
+def _add_completed_checkpoint(db, instrument_key: str) -> None:
+    """Mark an instrument COMPLETED for the options pipeline.
+
+    Completion is the checkpoint contract; durable candles alone are not proof
+    that an instrument finished.
+    """
+    db.add(
+        IngestionCheckpoint(
+            pipeline=PIPELINE_OPTIONS,
+            instrument_key=instrument_key,
+            status="COMPLETED",
+            items_processed=1,
+            items_total=1,
+        )
+    )
+    db.commit()
+
+
+# ---------------------------------------------------------------------------
+# PR #178 review remediation — resizable gate liveness
+# ---------------------------------------------------------------------------
+
+
+class TestResizableGateLiveness:
+    """A concurrency change must never strand a waiter on a dead object."""
+
+    async def test_429_resize_does_not_strand_a_blocked_waiter(self):
+        cfg = RateLimiterConfig(
+            initial_concurrency=2,
+            min_concurrency=1,
+            max_concurrency=4,
+            reduce_concurrency_threshold=1,
+            initial_interval=0.0,
+        )
+        limiter = GlobalRateLimiter(config=cfg)
+        await limiter.acquire()
+        await limiter.acquire()
+
+        waiter = asyncio.create_task(limiter.acquire())
+        await asyncio.sleep(0)
+        assert not waiter.done()
+
+        # A 429 shrinks concurrency to 1 while two slots are held.
+        await limiter.on_429(retry_after=0.0)
+        assert limiter.concurrency == 1
+        assert limiter.gate_limit == 1
+
+        # The first release only shrinks the over-committed count back to the
+        # new limit; the second hands the slot to the waiter. Before the gate
+        # fix, the waiter was left on a replaced semaphore and never finished.
+        limiter.release()
+        assert not waiter.done()
+        limiter.release()
+        await asyncio.wait_for(waiter, timeout=1.0)
+        limiter.release()
+
+        assert limiter.gate_limit == 1
+
+    async def test_success_increase_does_not_replace_the_gate(self):
+        cfg = RateLimiterConfig(
+            initial_concurrency=4,
+            min_concurrency=1,
+            max_concurrency=4,
+            initial_interval=0.0,
+        )
+        limiter = GlobalRateLimiter(config=cfg)
+        gate = limiter._gate
+        limiter._set_concurrency(1)
+        await limiter._maybe_increase_concurrency()
+        assert limiter.concurrency == 2
+        assert limiter._gate is gate
+
+    def test_run_ceiling_never_raises_an_adaptively_reduced_concurrency(self):
+        cfg = RateLimiterConfig(
+            initial_concurrency=4, min_concurrency=1, max_concurrency=6
+        )
+        limiter = GlobalRateLimiter(config=cfg)
+        limiter._set_concurrency(1)
+
+        limiter.apply_run_ceiling(4)
+
+        # Adaptive safety state survives the job boundary...
+        assert limiter.concurrency == 1
+        assert limiter.gate_limit == 1
+        # ...while the recovery ceiling is the new job's request.
+        assert limiter.config.initial_concurrency == 4
+
+    def test_a_fresh_limiter_adopts_the_run_ceiling(self):
+        limiter = GlobalRateLimiter()
+        limiter.apply_run_ceiling(3)
+        assert limiter.concurrency == 3
+        assert limiter.gate_limit == 3

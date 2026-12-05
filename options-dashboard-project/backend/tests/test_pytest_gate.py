@@ -502,3 +502,39 @@ def test_the_floors_path_cannot_be_supplied_on_the_command_line(tmp_path):
     report, rc = _spec_files(tmp_path)
     with pytest.raises(SystemExit):
         gate.main(["--floors", str(tmp_path / "floors.json"), "--suite", f"support|{report}|{rc}"])
+
+
+# ---------------------------------------------------------------------------
+# PR #178 review remediation: floor-file robustness
+# ---------------------------------------------------------------------------
+
+
+def test_non_utf8_floors_file_is_a_gate_error(tmp_path):
+    gate = _load_gate()
+    path = tmp_path / "floors.json"
+    path.write_bytes(b"\xff\xfe{not json")
+    with pytest.raises(gate.GateError, match="UTF-8"):
+        gate.load_floors(path)
+
+
+def test_exact_duplicate_floor_label_is_rejected(tmp_path):
+    gate = _load_gate()
+    path = tmp_path / "floors.json"
+    path.write_text('{"integration": 10, "integration": 1}', encoding="utf-8")
+    with pytest.raises(gate.GateError, match="repeats suite label"):
+        gate.load_floors(path)
+
+
+def test_labels_that_collide_after_normalisation_are_rejected(tmp_path):
+    gate = _load_gate()
+    path = tmp_path / "floors.json"
+    path.write_text('{"integration": 10, " integration ": 1}', encoding="utf-8")
+    with pytest.raises(gate.GateError, match="more than once"):
+        gate.load_floors(path)
+
+
+def test_a_single_valid_label_is_still_accepted(tmp_path):
+    gate = _load_gate()
+    path = tmp_path / "floors.json"
+    path.write_text('{"integration": 115}', encoding="utf-8")
+    assert gate.load_floors(path) == {"integration": 115}

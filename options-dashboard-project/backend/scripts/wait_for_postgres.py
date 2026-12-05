@@ -84,9 +84,25 @@ def wait_for_postgres(
     started = clock()
     last: BaseException | None = None
     for attempt in range(1, attempts + 1):
+        # The deadline covers the WHOLE probe, not only connection setup: a
+        # server that accepts the socket and then stalls before SELECT 1 (or
+        # during close) must not run past it. The remaining budget bounds the
+        # connect timeout, the server-side statement timeout and the floor
+        # delay between attempts.
+        remaining = deadline - (clock() - started)
+        if remaining <= 0:
+            break
         try:
-            with connect(url, connect_timeout=5) as conn:
+            connect_timeout = max(1, min(5, int(remaining) or 1))
+            with connect(url, connect_timeout=connect_timeout) as conn:
+                conn.execute(
+                    f"SET statement_timeout = {max(1, int(remaining * 1000))}"
+                )
                 conn.execute("SELECT 1")
+            if clock() - started >= deadline:
+                # The probe completed only after the budget was spent: report
+                # exhaustion rather than readiness.
+                break
             return attempt
         except psycopg.Error as exc:
             if not is_retryable(exc):

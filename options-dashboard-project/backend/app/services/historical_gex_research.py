@@ -431,6 +431,7 @@ class GexResearchEngine:
         stmt = (
             select(HistoricalGexSnapshot.open_time)
             .where(HistoricalGexSnapshot.calc_version == self.calc_version)
+            .where(HistoricalGexSnapshot.interval == DEFAULT_INTERVAL)
             .where(HistoricalGexSnapshot.status == "SUCCESS")
             .distinct()
             .order_by(HistoricalGexSnapshot.open_time)
@@ -522,8 +523,6 @@ class GexResearchEngine:
         # a failed IV solve still carries the contract's identity. The
         # authoritative ``contract_specs`` metadata is the fallback for a
         # contract with no usable Greeks metadata at all.
-        ik_to_type: dict[str, str] = {}
-        expiry_by_instrument: dict[str, date | None] = {}
         greek_selections = self.pit.option_greeks_selections_at_many(
             decision_timestamps,
             instrument_keys=instruments,
@@ -531,32 +530,38 @@ class GexResearchEngine:
             calc_version="greeks_v3",
             successful_only=False,
         )
-        for _, selection in greek_selections:
+        # Metadata is resolved PER DECISION, from that decision's own selection.
+        # A Greeks row first available at 10:03 must not classify the 10:00
+        # candle: merging every decision's rows into one global map leaked
+        # future metadata into earlier decisions. ContractSpec is the fallback
+        # for fields a decision cannot see (and expiry eligibility uses the
+        # same per-decision value, so it cannot leak either).
+        type_by_decision: dict[datetime, dict[str, str]] = {
+            ts: {} for ts in timestamps
+        }
+        expiry_by_decision: dict[datetime, dict[str, date | None]] = {
+            ts: {} for ts in timestamps
+        }
+        # Key by the OBSERVATION timestamp the caller already uses: the PIT
+        # accessor returns its own cutoff objects, which are not necessarily
+        # the same datetime objects/keys as ``timestamps``.
+        for observation_ts, (_, selection) in zip(timestamps, greek_selections):
+            types = type_by_decision.setdefault(observation_ts, {})
+            expiries = expiry_by_decision.setdefault(observation_ts, {})
             for instrument_key, row in selection.items():
                 if row.option_type:
-                    ik_to_type.setdefault(instrument_key, row.option_type)
-                if instrument_key not in expiry_by_instrument:
-                    expiry_by_instrument[instrument_key] = _expiry_date(
-                        row.expiry)
+                    types.setdefault(instrument_key, row.option_type)
+                if instrument_key not in expiries:
+                    expiries[instrument_key] = _expiry_date(row.expiry)
 
-        unresolved = [
-            instrument_key
-            for instrument_key in instruments
-            if not ik_to_type.get(instrument_key)
-            or expiry_by_instrument.get(instrument_key) is None
-        ]
-        if unresolved:
-            specs = self.db.execute(
+        specs_by_key: dict[str, ContractSpec] = {}
+        if instruments:
+            for spec in self.db.execute(
                 select(ContractSpec).where(
-                    ContractSpec.instrument_key.in_(unresolved)
+                    ContractSpec.instrument_key.in_(instruments)
                 )
-            ).scalars()
-            for spec in specs:
-                if not ik_to_type.get(spec.instrument_key):
-                    ik_to_type[spec.instrument_key] = spec.instrument_type
-                if expiry_by_instrument.get(spec.instrument_key) is None:
-                    expiry_by_instrument[spec.instrument_key] = _expiry_date(
-                        spec.expiry)
+            ).scalars():
+                specs_by_key[spec.instrument_key] = spec
 
         result: dict[datetime, dict] = {}
         for ts in sorted(selection_by_decision):
@@ -567,9 +572,14 @@ class GexResearchEngine:
             call_vol = 0.0
             put_vol = 0.0
 
+            visible_types = type_by_decision.get(ts, {})
+            visible_expiries = expiry_by_decision.get(ts, {})
             decision_selection = {}
             for instrument_key, row in selection_by_decision[ts].items():
-                expiry = expiry_by_instrument.get(instrument_key)
+                expiry = visible_expiries.get(instrument_key)
+                spec = specs_by_key.get(instrument_key)
+                if expiry is None and spec is not None:
+                    expiry = _expiry_date(spec.expiry)
                 if expiry is not None and ts.date() > expiry:
                     # The research date is past this contract's expiry date:
                     # it is no longer an active research instrument, so its
@@ -592,7 +602,9 @@ class GexResearchEngine:
                     if row.open_time == ts
                     else 0.0
                 )
-                opt_type = ik_to_type.get(row.instrument_key, "")
+                opt_type = visible_types.get(row.instrument_key) or (
+                    spec.instrument_type if spec is not None else ""
+                )
                 total_oi += oi_val
                 total_vol += vol_val
                 if opt_type == "CE":

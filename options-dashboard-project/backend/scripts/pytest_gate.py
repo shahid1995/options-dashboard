@@ -240,12 +240,37 @@ def load_floors(path: pathlib.Path) -> dict[str, int]:
     """
     try:
         raw = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        # A non-UTF-8 floors file is a configuration error, not a traceback:
+        # report it through the documented status-2 path like any other
+        # malformed configuration.
+        raise GateError(
+            f"the floors file {path} is not valid UTF-8"
+        ) from None
     except OSError as exc:
         raise GateError(f"cannot read the floors file {path} ({type(exc).__name__})") from None
+
+    duplicate_keys: list[str] = []
+
+    def _pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        seen: dict[str, object] = {}
+        for key, value in pairs:
+            if key in seen:
+                duplicate_keys.append(key)
+            seen[key] = value
+        return seen
+
     try:
-        document = json.loads(raw)
+        document = json.loads(raw, object_pairs_hook=_pairs)
     except ValueError as exc:
         raise GateError(f"the floors file {path} is not valid JSON ({exc})") from None
+    if duplicate_keys:
+        # A repeated key would silently keep the last value; the ceiling that
+        # applies must be unambiguous.
+        raise GateError(
+            f"the floors file {path} repeats suite label(s): "
+            + ", ".join(sorted(set(duplicate_keys)))
+        )
     if not isinstance(document, dict):
         raise GateError(f"the floors file {path} must contain a JSON object")
     floors: dict[str, int] = {}
@@ -260,7 +285,16 @@ def load_floors(path: pathlib.Path) -> dict[str, int]:
             raise GateError(
                 f"the floors file {path} has a non-positive floor for {label!r}"
             )
-        floors[label.strip()] = value
+        normalized = label.strip()
+        if normalized in floors:
+            # ``"integration"`` and ``" integration "`` are the same suite;
+            # keeping the last value would make the effective floor depend on
+            # document order.
+            raise GateError(
+                f"the floors file {path} declares {normalized!r} more than once "
+                "after normalisation"
+            )
+        floors[normalized] = value
     if not floors:
         raise GateError(f"the floors file {path} declares no suites")
     return floors
@@ -319,7 +353,13 @@ def check(suite: Suite, errors: list[str]) -> int | None:
     # unlinked in between. ``_read_report`` guards its own I/O the same way, and
     # an unreadable artifact must fail this suite rather than escape ``check()``
     # as an unhandled traceback that hides every later suite.
-    if not suite.rc.is_file():
+    try:
+        rc_is_file = suite.rc.is_file()
+    except OSError as exc:
+        # e.g. PermissionError while traversing the parent directory (3.12+).
+        fail(f"cannot inspect pytest exit code at {suite.rc} ({type(exc).__name__})")
+        rc_is_file = False
+    if not rc_is_file:
         fail(f"no recorded pytest exit code at {suite.rc}")
         exit_code = None
     else:
@@ -354,7 +394,12 @@ def check(suite: Suite, errors: list[str]) -> int | None:
     if exit_code != 0:
         fail(f"pytest exited {exit_code}")
         return None
-    if not suite.report.is_file():
+    try:
+        report_is_file = suite.report.is_file()
+    except OSError as exc:
+        fail(f"cannot inspect JUnit XML report at {suite.report} ({type(exc).__name__})")
+        return None
+    if not report_is_file:
         fail(f"no JUnit XML report at {suite.report}")
         return None
     try:

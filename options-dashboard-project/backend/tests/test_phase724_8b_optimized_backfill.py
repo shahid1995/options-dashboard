@@ -450,8 +450,11 @@ class TestCheckpointResume:
         strikes = [25000, 25050]
         _add_specs_for_expiry(db, "2024-10-03", strikes)
 
-        # Pre-populate data
+        # Pre-populate data AND the completion signal: an instrument is only
+        # finished when its checkpoint is COMPLETED (a durable candle alone can
+        # be a partially-completed batch awaiting retry).
         _add_option_candle(db, "NSE_FO|250000|2024-10-03", datetime(2024, 10, 3, 9, 15))
+        _add_completed_checkpoint(db, "NSE_FO|250000|2024-10-03")
 
         client = _mock_client()
         orch = BackfillOrchestrator(db, client)
@@ -500,12 +503,15 @@ class TestExistingDataSkipping:
         # Pre-populate data for BOTH CE and PE
         _add_option_candle(db, "NSE_FO|250000|2024-10-03", datetime(2024, 10, 3, 9, 15))
         _add_option_candle(db, "NSE_FO|250001|2024-10-03", datetime(2024, 10, 3, 9, 15))
+        _add_completed_checkpoint(db, "NSE_FO|250000|2024-10-03")
+        _add_completed_checkpoint(db, "NSE_FO|250001|2024-10-03")
+
 
         client = _mock_client()
         orch = BackfillOrchestrator(db, client)
         await orch.run_options(concurrency=1)
 
-        # API should not be called — all instruments have data
+        # API should not be called — all instruments are completed
         client.get_expired_historical_candles.assert_not_called()
 
 
@@ -709,3 +715,134 @@ class TestUniverseFilterIntegration:
         ).scalar()
         assert result.metadata["total_instruments"] < total_specs
         assert result.metadata["universe"] == "ATM_5"
+
+
+def _add_completed_checkpoint(db, instrument_key: str) -> None:
+    """Mark an instrument COMPLETED for the options pipeline.
+
+    Completion is the checkpoint contract: existing candles alone do not prove
+    an instrument finished (a failed batch can leave partially durable rows
+    that must be retried).
+    """
+    db.add(
+        IngestionCheckpoint(
+            pipeline=PIPELINE_OPTIONS,
+            instrument_key=instrument_key,
+            status="COMPLETED",
+            items_processed=1,
+            items_total=1,
+        )
+    )
+    db.commit()
+
+
+# ---------------------------------------------------------------------------
+# PR #178 review remediation — retry and failure classification
+# ---------------------------------------------------------------------------
+
+
+class TestPartialDurabilityAndTaskFailures:
+    async def test_partial_durable_instrument_is_retried_until_completed(self, db):
+        """80-of-90 durable candles + FAILED checkpoint must be retried.
+
+        Existing candles are not proof of completion: the checkpoint is. The
+        retry re-fetches and upserts idempotently, then records COMPLETED.
+        """
+        _add_nifty_candles(db, date(2024, 9, 30))
+        _add_specs_for_expiry(db, "2024-10-03", [25000])
+        ik = "NSE_FO|250000|2024-10-03"
+        _add_option_candle(db, ik, datetime(2024, 10, 3, 9, 15))
+        db.add(
+            IngestionCheckpoint(
+                pipeline=PIPELINE_OPTIONS,
+                instrument_key=ik,
+                status="FAILED",
+                items_processed=80,
+                items_total=90,
+                error_message="completion write failed",
+            )
+        )
+        db.commit()
+
+        client = _mock_client()
+        orch = BackfillOrchestrator(db, client)
+        await orch.run_options(concurrency=1)
+
+        assert client.get_expired_historical_candles.call_count >= 1
+        checkpoint = db.scalar(
+            select(IngestionCheckpoint).where(
+                IngestionCheckpoint.instrument_key == ik
+            )
+        )
+        db.refresh(checkpoint)
+        assert checkpoint.status == "COMPLETED"
+        assert checkpoint.items_processed == checkpoint.items_total
+
+    async def test_completed_instrument_with_candles_is_still_skipped(self, db):
+        _add_nifty_candles(db, date(2024, 9, 30))
+        _add_specs_for_expiry(db, "2024-10-03", [25000])
+        ik = "NSE_FO|250000|2024-10-03"
+        _add_option_candle(db, ik, datetime(2024, 10, 3, 9, 15))
+        _add_completed_checkpoint(db, ik)
+
+        client = _mock_client()
+        orch = BackfillOrchestrator(db, client)
+        await orch.run_options(concurrency=1)
+
+        called = {
+            call.args[0]
+            for call in client.get_expired_historical_candles.call_args_list
+        }
+        assert ik not in called
+
+    async def test_task_session_factory_failure_is_an_options_stage_failure(self, db):
+        """A factory error must never produce an options-stage SUCCESS."""
+        _add_nifty_candles(db, date(2024, 9, 30))
+        _add_specs_for_expiry(db, "2024-10-03", [25000, 25050])
+
+        def _broken_factory():
+            raise RuntimeError("session factory down")
+
+        result = await BackfillOrchestrator(
+            db, _mock_client(), session_factory=_broken_factory
+        ).run_options(concurrency=2)
+
+        assert result.status == "PARTIAL"
+        assert any("session factory down" in error for error in result.errors)
+
+    async def test_task_session_factory_failure_releases_every_slot(self, db):
+        """Grant/factory/release pairing is per instrument, not a global count."""
+        _add_nifty_candles(db, date(2024, 9, 30))
+        _add_specs_for_expiry(db, "2024-10-03", [25000, 25050])
+        from app.services.rate_limiter import GlobalRateLimiter, RateLimiterConfig
+
+        limiter = GlobalRateLimiter(config=RateLimiterConfig(
+            initial_concurrency=2, min_concurrency=1, max_concurrency=4,
+            initial_interval=0.0,
+        ))
+
+        grants = []
+        releases = []
+        original_acquire = limiter.acquire
+        original_release = limiter.release
+
+        async def _acquire():
+            grants.append(True)
+            return await original_acquire()
+
+        def _release():
+            releases.append(True)
+            return original_release()
+
+        limiter.acquire = _acquire
+        limiter.release = _release
+
+        def _broken_factory():
+            raise RuntimeError("factory down")
+
+        await BackfillOrchestrator(
+            db, _mock_client(), rate_limiter=limiter, session_factory=_broken_factory
+        ).run_options(concurrency=2)
+
+        assert len(grants) == len(releases) == 4
+        assert limiter._gate.active == 0

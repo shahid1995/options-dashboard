@@ -1176,3 +1176,32 @@ def test_importer_grant_fails_loudly_when_the_sequence_is_missing(monkeypatch):
 
     assert "no id sequence" in str(exc.value)
     assert not [statement for statement in fake.statements if "SEQUENCE" in statement]
+
+
+# ---------------------------------------------------------------------------
+# PR #178 review remediation: ambient endpoint overrides
+# ---------------------------------------------------------------------------
+
+
+def test_ambient_pghostaddr_is_rejected_before_any_connection(monkeypatch):
+    """libpq would silently reroute a validated scratch URL via PGHOSTADDR."""
+    monkeypatch.setenv("PGHOSTADDR", "10.9.8.7")
+    with pytest.raises(ValueError, match="PGHOSTADDR"):
+        pg_support._validate_admin_url(
+            "postgresql://user:secret@127.0.0.1:5432/postgres"
+        )
+
+
+def test_explicit_single_host_scratch_url_is_still_valid(monkeypatch):
+    monkeypatch.delenv("PGHOSTADDR", raising=False)
+    pg_support._validate_admin_url(
+        "postgresql://user:secret@127.0.0.1:5432/postgres"
+    )
+
+
+def test_multi_host_failover_authority_is_rejected_before_connecting(monkeypatch):
+    monkeypatch.delenv("PGHOSTADDR", raising=False)
+    with pytest.raises(ValueError, match="one host"):
+        pg_support._validate_admin_url(
+            "postgresql://user:secret@h1,h2/postgres"
+        )

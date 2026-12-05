@@ -2645,6 +2645,26 @@ def run_startup_backfill(work: MigrationWork) -> None:
 # ---------------------------------------------------------------------------
 
 
+def refuse_unsupported_standalone_target(tool_name: str) -> None:
+    """Fail fast when a standalone CLI is pointed at PostgreSQL.
+
+    The runtime engine refuses PostgreSQL connections until startup has proven
+    the cluster/database identity (see ``_verify_logical_target``), and these
+    tools never run the FastAPI lifespan or the guarded migration path. Without
+    this check the operator sees an opaque "no target proven" guard error on
+    the tool's first query; instead the unsupported target is stated up front.
+    SQLite (the supported target for these tools) is unaffected.
+    """
+    if engine.dialect.name != "postgresql":
+        return
+    raise SystemExit(
+        f"{tool_name}: PostgreSQL is not a supported target for this standalone "
+        "tool. Run it against the local SQLite database, or use the "
+        "application/worker path, which proves the runtime target during "
+        "startup."
+    )
+
+
 def init_db():
     """Initialize database on application startup.
 

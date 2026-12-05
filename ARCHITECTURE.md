@@ -159,9 +159,17 @@ Historical data acquisition is governed independently from queue mechanics:
   follow-ups rather than presented as compliant. `execute_historical_ingestion`
   remains the only durable enforcement point today.
 - **Terminal manifests:** once a manifest is committed as `RUNNING`, every
-  exit path finalizes it, including orchestrator construction failure, a
-  failure of the finalization itself, and `BaseException` exits such as
-  `KeyboardInterrupt`, `SystemExit`, and `asyncio.CancelledError`.
+  exit path *attempts* to finalize it, including orchestrator construction
+  failure, a failure of the finalization itself, and `BaseException` exits
+  such as `KeyboardInterrupt`, `SystemExit`, and `asyncio.CancelledError`.
+  Finalization is a conditional write restricted to a still-`RUNNING`
+  manifest, so a worker that lost its claim cannot overwrite a state another
+  owner established. If both the normal finalizer and its last-resort
+  fallback fail (for example during a database outage), the manifest stays
+  `RUNNING` and the queue job is deliberately left unresolved (reported as a
+  retryable execution failure) until a later claim's abandoned-manifest
+  recovery, or the attempt-exhaustion dead-letter, marks it `FAILED` — it is
+  not reported as a successful job in the meantime.
 - **Retention:** deletion is dry-run-first and uses a static allow-list of
   governed ORM targets. The current catalog keeps raw datasets and disables
   enforcement for derived datasets until a controlled policy enables it.

@@ -77,6 +77,15 @@ def _completed_bar_open_time(decision_timestamp: datetime, interval: str) -> dat
     return decision_timestamp - timedelta(seconds=seconds)
 
 
+def _normalize_interval(interval: str) -> str:
+    """Resolve the legacy ``day`` alias to the interval that is persisted.
+
+    ``day`` only affected the cutoff calculation before; the row filter still
+    used ``day`` and therefore matched nothing, because writers store ``1day``.
+    """
+    return "1day" if interval == "day" else interval
+
+
 class PointInTimeDataset:
     """Server-side historical feature access bounded by a decision timestamp.
 
@@ -101,7 +110,7 @@ class PointInTimeDataset:
         statement = _with_completed_candle_cutoff(
             select(NiftyCandle).where(
                 NiftyCandle.symbol == symbol.upper(),
-                NiftyCandle.interval == interval,
+                NiftyCandle.interval == _normalize_interval(interval),
             ),
             NiftyCandle.open_time,
             cutoff,
@@ -129,7 +138,7 @@ class PointInTimeDataset:
         statement = _with_completed_candle_cutoff(
             select(OptionCandle).where(
                 OptionCandle.instrument_key == instrument_key,
-                OptionCandle.interval == interval,
+                OptionCandle.interval == _normalize_interval(interval),
             ),
             OptionCandle.open_time,
             cutoff,
@@ -217,7 +226,7 @@ class PointInTimeDataset:
             select(NiftyCandle)
             .where(
                 NiftyCandle.symbol == symbol.upper(),
-                NiftyCandle.interval == interval,
+                NiftyCandle.interval == _normalize_interval(interval),
                 NiftyCandle.open_time <= target,
             )
             .order_by(NiftyCandle.open_time.desc())
@@ -236,6 +245,7 @@ class PointInTimeDataset:
         cutoff = _require_cutoff(decision_timestamp)
         target = _completed_bar_open_time(cutoff, interval)
         if instrument_keys is not None and not instrument_keys:
+            # Flat accessor: an empty universe yields no rows.
             return []
 
         # Grouped greatest-n-per-group selection (Codacy HIGH, Day 49):
@@ -251,7 +261,7 @@ class PointInTimeDataset:
                 func.max(OptionCandle.open_time).label("latest_open_time"),
             )
             .where(
-                OptionCandle.interval == interval,
+                OptionCandle.interval == _normalize_interval(interval),
                 OptionCandle.open_time <= target,
                 *(
                     [OptionCandle.instrument_key.in_(instrument_keys)]
@@ -284,6 +294,7 @@ class PointInTimeDataset:
         cutoff = _require_cutoff(decision_timestamp)
         target = _completed_bar_open_time(cutoff, interval)
         if instrument_keys is not None and not instrument_keys:
+            # Flat accessor: an empty universe yields no rows.
             return []
 
         version = calc_version or DEFAULT_GREEKS_CALC_VERSION
@@ -459,12 +470,13 @@ class PointInTimeDataset:
         if not cutoffs:
             return []
         if instrument_keys is not None and not instrument_keys:
+            # Flat accessor: an empty universe yields no rows.
             return []
 
         targets = [_completed_bar_open_time(cutoff, interval) for cutoff in cutoffs]
 
         def _greeks_eligibility(entity):
-            predicates = [entity.interval == interval]
+            predicates = [entity.interval == _normalize_interval(interval)]
             if successful_only:
                 predicates.append(entity.status == "SUCCESS")
             predicates.append(
@@ -503,12 +515,13 @@ class PointInTimeDataset:
         if not cutoffs:
             return []
         if instrument_keys is not None and not instrument_keys:
+            # Flat accessor: an empty universe yields no rows.
             return []
 
         targets = [_completed_bar_open_time(cutoff, interval) for cutoff in cutoffs]
 
         def _candle_eligibility(entity):
-            predicates = [entity.interval == interval]
+            predicates = [entity.interval == _normalize_interval(interval)]
             if instrument_keys is not None:
                 predicates.append(
                     entity.instrument_key.in_(instrument_keys))
@@ -708,13 +721,14 @@ class PointInTimeDataset:
         if not cutoffs:
             return []
         if instrument_keys is not None and not instrument_keys:
+            # Flat accessor: an empty universe yields no rows.
             return []
 
         targets = [_completed_bar_open_time(cutoff, interval) for cutoff in cutoffs]
 
         def _gex_eligibility(entity):
             predicates = [
-                entity.interval == interval,
+                entity.interval == _normalize_interval(interval),
                 entity.calc_version == calc_version,
             ]
             if successful_only:

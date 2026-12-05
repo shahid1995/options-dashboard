@@ -18,6 +18,7 @@ from app.models import (
     DataCompleteness,
     HistoricalDatasetGovernance,
     IngestionCheckpoint,
+    IngestionCheckpointHistory,
     IngestionLog,
     OptionGreeks,
     OptionCandle,
@@ -701,6 +702,7 @@ def _destructive_greeks_target(
     *,
     recomputable: bool = True,
     dependencies: list[str] | None = None,
+    now: datetime | None = None,
 ):
     """Enable destructive retention for the GREEKS derived target with one
     already-expired row, so a delete would actually remove data unless a
@@ -724,12 +726,11 @@ def _destructive_greeks_target(
         if dependencies is not None
         else ["UPSTOX_OPTION_CANDLES_3MIN"],
     )
-    db.add(
-        _option_greek(
-            open_time=datetime.now(timezone.utc).replace(tzinfo=None)
-            - timedelta(days=60)
-        )
-    )
+    # The expired row must be derived from the SAME clock the assertions use.
+    # Reading the real clock while calling the service with a fixed ``now``
+    # makes the test expire silently as wall-clock time advances.
+    reference = (now or datetime.now(timezone.utc)).replace(tzinfo=None)
+    db.add(_option_greek(open_time=reference - timedelta(days=60)))
     db.commit()
 
 
@@ -873,11 +874,12 @@ def test_retention_deletion_allowed_for_valid_recomputation_chain(db):
     governed delete — the new guard must not make retention a no-op."""
     key = "STRIKENOVA_OPTION_GREEKS"
     _catalog(db, key="UPSTOX_OPTION_CANDLES_3MIN")
-    _destructive_greeks_target(db, dependencies=["UPSTOX_OPTION_CANDLES_3MIN"])
-
-    plan = hdg.enforce_retention(
-        db, key, now=datetime(2026, 10, 1, tzinfo=timezone.utc), execute=True
+    fixed_now = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    _destructive_greeks_target(
+        db, dependencies=["UPSTOX_OPTION_CANDLES_3MIN"], now=fixed_now
     )
+
+    plan = hdg.enforce_retention(db, key, now=fixed_now, execute=True)
     assert plan.executable is True
     assert plan.deleted_rows == 1
     assert db.scalar(select(func.count()).select_from(OptionGreeks)) == 0
@@ -1619,17 +1621,33 @@ def test_production_partial_checkpoint_declares_genuine_expectation(
     asyncio.run(orchestrator.run_options())
     db.refresh(cp_a)
     db.refresh(cp_b)
-    # Run 1's evidence is untouched by the retry.
-    assert cp_a.run_id == run.run_id
-    assert cp_a.items_total == 5
-    assert cp_a.items_processed == 4
-    # B's checkpoint now speaks for run 2, which declared nothing.
+    # The MUTABLE resume marker now speaks for run 2 (A is retried because its
+    # checkpoint never completed), but run 1's durable evidence is preserved in
+    # the append-only history instead of being erased.
+    assert cp_a.run_id == run2.run_id
+    history = db.scalar(
+        select(IngestionCheckpointHistory).where(
+            IngestionCheckpointHistory.run_id == run.run_id,
+            IngestionCheckpointHistory.instrument_key == key_a,
+        )
+    )
+    assert history is not None
+    assert history.status == "FAILED"
+    assert history.items_total == 5
+    assert history.items_processed == 4
+    # B's checkpoint also speaks for run 2, which declared nothing.
     assert cp_b.run_id == run2.run_id
 
     refreshed2 = hdg.refresh_ingestion_run_metrics(db, run2.run_id)
-    assert refreshed2.expected_records is None
-    assert refreshed2.actual_records == 0
-    assert refreshed2.missing_records == 0
+    # Run 2 did NOT inherit run 1's numbers: it retried the unfinished
+    # instrument (its checkpoint never reached COMPLETED, even though candles
+    # are durable) and walked the same failure path, so its expectation comes
+    # from ITS OWN attempt — not from the earlier run's stored manifest.
+    assert refreshed2.expected_records == 5
+    assert refreshed2.actual_records == 5
+    assert refreshed2.missing_records == 1
+    assert refreshed2.checkpoints_total == 2
+    assert refreshed2.completeness_status == "PARTIAL"
 
     # Re-reading run 1's stored metrics after the retry changes nothing.
     db.refresh(finished)
@@ -1674,3 +1692,195 @@ def test_fetch_failure_without_declaration_never_fabricates_expectation(db):
     finished = hdg.finish_ingestion_run(db, run.run_id, status=hdg.RUN_SUCCEEDED)
     assert finished.status == hdg.RUN_PARTIAL
     assert finished.expected_records is None
+
+
+# ---------------------------------------------------------------------------
+# PR #178 review remediation — manifest fencing, policy snapshots, retention
+# ---------------------------------------------------------------------------
+
+
+def _run_manifest(db, *, run_id: str, dataset_key: str = "UPSTOX_OPTION_CANDLES_3MIN"):
+    if hdg.HistoricalDatasetGovernance is not None:
+        existing = db.scalar(
+            select(HistoricalDatasetGovernance).where(
+                HistoricalDatasetGovernance.dataset_key == dataset_key
+            )
+        )
+        if existing is None:
+            _catalog(db, key=dataset_key)
+    run = hdg.start_ingestion_run(db, dataset_keys=[dataset_key], run_id=run_id)
+    return run
+
+
+def test_terminal_manifest_write_is_fenced_against_a_newer_owner(db):
+    """F: a stale worker cannot overwrite a terminal state it does not own."""
+    run = _run_manifest(db, run_id="fence-terminal-1")
+
+    # A newer owner terminalizes the manifest FAILED.
+    hdg.finish_ingestion_run(db, run.run_id, status=hdg.RUN_FAILED, error_message="owner B")
+
+    # The stale worker now tries to record SUCCEEDED. The conditional write
+    # matches no row and reports lost ownership instead of clobbering FAILED.
+    with pytest.raises(hdg.IngestionRunLost):
+        hdg.finish_ingestion_run(db, run.run_id, status=hdg.RUN_SUCCEEDED)
+
+    stored = db.scalar(
+        select(HistoricalIngestionRun).where(
+            HistoricalIngestionRun.run_id == run.run_id
+        )
+    )
+    db.refresh(stored)
+    assert stored.status == hdg.RUN_FAILED
+    assert stored.error_message == "owner B"
+
+
+def test_force_terminal_write_is_fenced_too(db):
+    """F: the last-resort write uses the same ownership fence."""
+    run = _run_manifest(db, run_id="fence-terminal-2")
+    hdg.finish_ingestion_run(db, run.run_id, status=hdg.RUN_FAILED)
+
+    with pytest.raises(hdg.IngestionRunLost):
+        hdg.force_terminal_ingestion_run(db, run.run_id, status=hdg.RUN_SUCCEEDED)
+
+    stored = db.scalar(
+        select(HistoricalIngestionRun).where(
+            HistoricalIngestionRun.run_id == run.run_id
+        )
+    )
+    db.refresh(stored)
+    assert stored.status == hdg.RUN_FAILED
+
+
+def test_policy_change_between_authorization_and_manifest_is_refused(db):
+    """D: the manifest may only record the policy that authorized acquisition."""
+    key = "UPSTOX_OPTION_CANDLES_3MIN"
+    _catalog(db, key=key)
+
+    authorization = hdg.authorize_ingestion(
+        db, [key], purpose=hdg.PURPOSE_INTERNAL_RESEARCH
+    )
+    assert authorization.snapshot["policy"][key]["usage_policy"] == hdg.USAGE_INTERNAL_ONLY
+
+    # An operator tightens the policy after approval but before the manifest.
+    row = hdg.get_dataset(db, key)
+    row.usage_policy = "RESTRICTED_UNKNOWN"
+    db.commit()
+
+    with pytest.raises(hdg.HistoricalDataGovernanceError, match="changed between"):
+        hdg.start_ingestion_run(
+            db,
+            dataset_keys=[key],
+            verified_snapshot=authorization.snapshot,
+        )
+    assert (
+        db.scalar(select(func.count()).select_from(HistoricalIngestionRun)) == 0
+    )
+
+
+def test_authorize_ingestion_validates_the_snapshot_it_records(db):
+    """D: one read authorizes and is recorded — no second, unvalidated read."""
+    key = "UPSTOX_OPTION_CANDLES_3MIN"
+    _catalog(db, key=key, usage_policy=hdg.USAGE_INTERNAL_ONLY)
+    authorization = hdg.authorize_ingestion(
+        db, [key], purpose=hdg.PURPOSE_INTERNAL_RESEARCH
+    )
+    run = hdg.start_ingestion_run(
+        db, dataset_keys=[key], run_id="authz-snapshot", verified_snapshot=authorization.snapshot
+    )
+    recorded = json.loads(run.policy_snapshot_json)
+    assert recorded[key]["usage_policy"] == hdg.USAGE_INTERNAL_ONLY
+
+
+def test_authorize_ingestion_rejects_an_internal_only_public_run(db):
+    """Governance restrictions are preserved for INTERNAL_ONLY datasets."""
+    key = "UPSTOX_OPTION_CANDLES_3MIN"
+    _catalog(
+        db,
+        key=key,
+        usage_policy=hdg.USAGE_INTERNAL_ONLY,
+        entitlement_status=hdg.ENTITLEMENT_VERIFIED,
+    )
+    with pytest.raises(hdg.HistoricalDataGovernanceError, match="not permitted"):
+        hdg.authorize_ingestion(db, [key], purpose=hdg.PURPOSE_PUBLIC)
+
+
+def test_retention_revalidates_legal_hold_inside_the_delete_transaction(db, monkeypatch):
+    """A planned deletion is not permanent authorization to delete.
+
+    Simulates the race deterministically: the plan was produced while deletion
+    was allowed, the catalog then moves to LEGAL_HOLD, and the delete
+    transaction must revalidate the CURRENT policy instead of trusting the plan.
+    """
+    key = "STRIKENOVA_OPTION_GREEKS"
+    fixed_now = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    _destructive_greeks_target(db, now=fixed_now)
+
+    stale_plan = hdg.plan_retention(db, key, now=fixed_now)
+    assert stale_plan.executable is True
+
+    row = hdg.get_dataset(db, key)
+    row.retention_policy = hdg.RETENTION_LEGAL_HOLD
+    db.commit()
+
+    monkeypatch.setattr(hdg, "plan_retention", lambda *a, **kw: stale_plan)
+    with pytest.raises(hdg.HistoricalDataGovernanceError, match="no longer permits"):
+        hdg.enforce_retention(db, key, now=fixed_now, execute=True)
+    assert db.scalar(select(func.count()).select_from(OptionGreeks)) == 1
+
+
+def test_retention_revalidates_disabled_enforcement_inside_the_delete_transaction(
+    db, monkeypatch
+):
+    key = "STRIKENOVA_OPTION_GREEKS"
+    fixed_now = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    _destructive_greeks_target(db, now=fixed_now)
+    stale_plan = hdg.plan_retention(db, key, now=fixed_now)
+
+    row = hdg.get_dataset(db, key)
+    row.retention_enforced = False
+    db.commit()
+
+    monkeypatch.setattr(hdg, "plan_retention", lambda *a, **kw: stale_plan)
+    with pytest.raises(hdg.HistoricalDataGovernanceError, match="enforcement was disabled"):
+        hdg.enforce_retention(db, key, now=fixed_now, execute=True)
+    assert db.scalar(select(func.count()).select_from(OptionGreeks)) == 1
+
+
+def test_checkpoint_history_preserves_an_earlier_runs_evidence(db):
+    """J: a later run re-using the mutable checkpoint cannot erase run 1."""
+    from app.services.backfill_orchestrator import PIPELINE_OPTIONS, _upsert_checkpoint
+
+    _upsert_checkpoint(
+        db,
+        PIPELINE_OPTIONS,
+        "NSE_FO|HISTORY|28-07-2026",
+        status="FAILED",
+        run_id="run-history-1",
+        items_processed=80,
+        items_total=90,
+        error_message="completion write failed",
+    )
+    db.commit()
+    _upsert_checkpoint(
+        db,
+        PIPELINE_OPTIONS,
+        "NSE_FO|HISTORY|28-07-2026",
+        status="COMPLETED",
+        run_id="run-history-2",
+        items_processed=90,
+        items_total=90,
+    )
+    db.commit()
+
+    snapshot = db.scalar(
+        select(IngestionCheckpointHistory).where(
+            IngestionCheckpointHistory.run_id == "run-history-1"
+        )
+    )
+    assert snapshot is not None
+    assert snapshot.status == "FAILED"
+    assert snapshot.items_processed == 80
+    assert snapshot.items_total == 90
+    # The mutable marker now speaks for run 2 only.
+    live = db.scalar(select(IngestionCheckpoint))
+    assert live.run_id == "run-history-2"

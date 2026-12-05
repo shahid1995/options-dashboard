@@ -73,12 +73,15 @@ from app.services.historical_data_governance import (
     RUN_PARTIAL,
     RUN_SUCCEEDED,
     HistoricalDataGovernanceError,
-    assert_acquisition_allowed,
+    IngestionRunLost,
+    authorize_ingestion,
+    claim_is_owned,
     dataset_keys_for_stages,
     finish_ingestion_run,
     force_terminal_ingestion_run,
     recover_abandoned_manifest,
     start_ingestion_run,
+    terminalize_manifests_for_job,
 )
 from app.services.rate_limiter import GlobalRateLimiter  # stdlib-only module, no cycle
 from app.utils.retry import retry_on_serialization  # noqa: E402 (patch point for tests)
@@ -92,6 +95,10 @@ DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_BACKOFF_BASE_SECONDS = 30.0
 DEFAULT_BACKOFF_CAP_SECONDS = 3600.0
 DEFAULT_LEASE_SECONDS = 900
+# Largest accepted lease: one day. This is a REFUSAL bound, not a clamp: a
+# larger value (e.g. 10**30) overflows ``timedelta`` and would leave the due
+# job at the queue head forever, blocking every later job.
+MAX_LEASE_SECONDS = 86400
 
 # Heartbeat period floor: a lease shorter than ~1.5s (test-scale only) still
 # gets at least this long between renewal attempts instead of busy-looping.
@@ -168,8 +175,52 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def _validated_lease_seconds(value: Any) -> int | None:
+    """Return a representable lease duration, or ``None`` when it is not.
+
+    The bound is explicit and the timestamp arithmetic is exercised, so a
+    value that passes the numeric check but overflows ``timedelta`` is still
+    refused. ``None`` means "invalid", never "clamp".
+    """
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return None
+    if seconds < 1 or seconds > MAX_LEASE_SECONDS:
+        return None
+    try:
+        _utcnow() + timedelta(seconds=seconds)
+    except (OverflowError, ValueError):  # pragma: no cover - defensive
+        return None
+    return seconds
+
+
+def _validate_new_policy(payload: dict[str, Any] | None) -> None:
+    """Fail closed on a NEWLY supplied unrepresentable lease duration.
+
+    A policy stored by an older/other writer is tolerated at claim time (it
+    falls back to the default so queue progress is never blocked), but a new
+    enqueue must not record one.
+    """
+    if not isinstance(payload, dict):
+        return
+    policy = payload.get("policy")
+    if not isinstance(policy, dict) or "lease_seconds" not in policy:
+        return
+    seconds = _validated_lease_seconds(policy.get("lease_seconds"))
+    if seconds is None:
+        raise ValueError(
+            "payload policy 'lease_seconds' must be a whole number of seconds "
+            f"between 1 and {MAX_LEASE_SECONDS}"
+        )
+
+
 def policy_from_payload(payload_json: str | None) -> JobPolicy:
-    """Resolve the retry/lease policy stored in the job payload JSON."""
+    """Resolve the retry/lease policy stored in the job payload JSON.
+
+    An unrepresentable persisted ``lease_seconds`` falls back to
+    ``DEFAULT_LEASE_SECONDS``: one malformed row must not block the queue.
+    """
     try:
         data = json.loads(payload_json or "{}")
     except (TypeError, ValueError):
@@ -177,6 +228,16 @@ def policy_from_payload(payload_json: str | None) -> JobPolicy:
     policy = data.get("policy") if isinstance(data, dict) else None
     if not isinstance(policy, dict):
         return JobPolicy()
+    stored_lease = _validated_lease_seconds(
+        policy.get("lease_seconds", DEFAULT_LEASE_SECONDS)
+    )
+    if stored_lease is None:
+        logger.warning(
+            "stored job policy has an unrepresentable lease_seconds (%r); "
+            "using the default so the queue keeps making progress",
+            policy.get("lease_seconds"),
+        )
+        stored_lease = DEFAULT_LEASE_SECONDS
     try:
         return JobPolicy(
             max_attempts=max(1, int(policy.get("max_attempts", DEFAULT_MAX_ATTEMPTS))),
@@ -186,7 +247,7 @@ def policy_from_payload(payload_json: str | None) -> JobPolicy:
             backoff_cap_seconds=max(
                 0.0, float(policy.get("backoff_cap_seconds", DEFAULT_BACKOFF_CAP_SECONDS))
             ),
-            lease_seconds=max(1, int(policy.get("lease_seconds", DEFAULT_LEASE_SECONDS))),
+            lease_seconds=stored_lease,
         )
     except (TypeError, ValueError):
         return JobPolicy()
@@ -263,11 +324,19 @@ def enqueue(
     )
     if job is not None:
         if job.status in _TERMINAL_STATUSES:
-            _rearm(job, payload=payload, available_at=available_at or _utcnow())
-            db.commit()
-            return job, False
+            _validate_new_policy(payload)
+            if _rearm(
+                db, job, payload=payload, available_at=available_at or _utcnow()
+            ):
+                return job, False
+            # Lost the race: the row is no longer terminal (a worker claimed
+            # the re-armed job, or another producer re-armed it first). Return
+            # the CURRENT row unchanged — never a stale PENDING overwrite of a
+            # live claim, and never a reset of a RUNNING job.
+            db.refresh(job)
         return job, False
 
+    _validate_new_policy(payload)
     job = BackgroundJob(
         id=str(uuid.uuid4()),
         job_type=job_type,
@@ -298,28 +367,58 @@ def enqueue(
         if winner is None:  # pragma: no cover - defensive
             raise
         if winner.status in _TERMINAL_STATUSES:
-            _rearm(winner, payload=payload, available_at=available_at or _utcnow())
-            db.commit()
+            if _rearm(
+                db, winner, payload=payload, available_at=available_at or _utcnow()
+            ):
+                return winner, False
+            db.refresh(winner)
         return winner, False
 
 
 def _rearm(
+    db: Session,
     job: BackgroundJob,
     *,
     payload: dict[str, Any] | None,
     available_at: datetime,
-) -> None:
-    """Reset a terminal job row into a fresh PENDING lifecycle in place."""
-    job.status = JobStatus.PENDING.value
-    job.attempt_count = 0
-    job.payload = json.dumps(payload if payload is not None else json.loads(job.payload or "{}"))
-    job.available_at = available_at
-    job.lease_owner = None
-    job.lease_expires_at = None
-    job.started_at = None
-    job.completed_at = None
-    job.last_error = None
-    job.dead_letter_reason = None
+) -> bool:
+    """Reset a TERMINAL row to a fresh PENDING lifecycle, atomically.
+
+    The reset is a single conditional UPDATE restricted to the terminal
+    states. Two producers may both read the same terminal row; only the first
+    UPDATE matches (it moves the row to PENDING). The second producer's UPDATE
+    then matches zero rows — including the case where a worker already claimed
+    the re-armed row and moved it to RUNNING — and it must return the current
+    row instead of writing PENDING over a live claim.
+
+    Returns True when this caller performed the reset.
+    """
+    if payload is not None:
+        new_payload = json.dumps(payload)
+    else:
+        try:
+            new_payload = json.dumps(json.loads(job.payload or "{}"))
+        except (TypeError, ValueError):
+            new_payload = "{}"
+    result = db.execute(
+        update(BackgroundJob)
+        .where(BackgroundJob.id == job.id)
+        .where(BackgroundJob.status.in_(list(_TERMINAL_STATUSES)))
+        .values(
+            status=JobStatus.PENDING.value,
+            attempt_count=0,
+            payload=new_payload,
+            available_at=available_at,
+            lease_owner=None,
+            lease_expires_at=None,
+            started_at=None,
+            completed_at=None,
+            last_error=None,
+            dead_letter_reason=None,
+        )
+    )
+    db.commit()
+    return (result.rowcount or 0) == 1
 
 
 # --------------------------------------------------------------------------
@@ -384,8 +483,19 @@ def claim_next(
             return None
 
         stored = policy_from_payload(candidate.payload)
+        explicit_lease = (
+            _validated_lease_seconds(lease_seconds)
+            if lease_seconds is not None
+            else None
+        )
+        if lease_seconds is not None and explicit_lease is None:
+            logger.warning(
+                "ignoring unrepresentable lease_seconds override %r; using the "
+                "job's stored policy",
+                lease_seconds,
+            )
         effective_lease = (
-            lease_seconds if lease_seconds is not None else stored.lease_seconds
+            explicit_lease if explicit_lease is not None else stored.lease_seconds
         )
         if max_attempts is not None:
             policy = JobPolicy(lease_seconds=effective_lease, max_attempts=max_attempts)
@@ -396,25 +506,52 @@ def claim_next(
 
         budget_exhausted = candidate.attempt_count >= policy.max_attempts
         if budget_exhausted:
-            updated = db.execute(
-                update(BackgroundJob)
-                .where(BackgroundJob.id == candidate.id)
-                .where(_runnable(now))
-                .values(
-                    status=JobStatus.DEAD_LETTERED.value,
-                    lease_owner=None,
-                    lease_expires_at=None,
-                    completed_at=now,
-                    dead_letter_reason=(
-                        f"max attempts ({policy.max_attempts}) exhausted "
-                        f"after {candidate.attempt_count} attempts; "
-                        f"last error: {candidate.last_error or 'n/a'}"
-                    ),
-                )
+            reason = (
+                f"max attempts ({policy.max_attempts}) exhausted "
+                f"after {candidate.attempt_count} attempts; "
+                f"last error: {candidate.last_error or 'n/a'}"
             )
-            db.commit()
-            if (updated.rowcount or 0) == 0:
-                continue  # lost the row to a racing worker; try the next
+            try:
+                updated = db.execute(
+                    update(BackgroundJob)
+                    .where(BackgroundJob.id == candidate.id)
+                    .where(_runnable(now))
+                    .values(
+                        status=JobStatus.DEAD_LETTERED.value,
+                        lease_owner=None,
+                        lease_expires_at=None,
+                        completed_at=now,
+                        dead_letter_reason=reason,
+                    )
+                )
+                if (updated.rowcount or 0) == 0:
+                    db.rollback()
+                    continue  # lost the row to a racing worker; try the next
+                # A worker that crashed on its FINAL permitted attempt leaves a
+                # committed RUNNING manifest with no claim that can finalize it.
+                # Terminalize it in the SAME transaction as the queue
+                # transition, so the two terminal states commit together or
+                # not at all (a failure here rolls the dead-letter back and
+                # the next poll retries both).
+                terminalize_manifests_for_job(
+                    db,
+                    candidate.id,
+                    error_message=(
+                        "abandoned attempt: job dead-lettered after exhausting "
+                        f"{policy.max_attempts} attempts before the manifest "
+                        "was finalized"
+                    ),
+                    now=now,
+                )
+                db.commit()
+            except Exception:
+                db.rollback()
+                logger.exception(
+                    "could not dead-letter exhausted job %s atomically with its "
+                    "manifest; leaving it claimable for the next poll",
+                    candidate.id,
+                )
+                continue
             logger.warning(
                 "job %s dead-lettered after exhausting %s attempts",
                 candidate.id,
@@ -704,12 +841,10 @@ def prepare_run_rate_limiter(
 
     if limiter is None:
         limiter = GlobalRateLimiter()
-    limiter.config.initial_concurrency = max(1, int(concurrency))
-    limiter._concurrency = max(
-        limiter.config.min_concurrency,
-        min(limiter.config.initial_concurrency, limiter.config.max_concurrency),
-    )
-    limiter._semaphore = asyncio.Semaphore(limiter._concurrency)
+    # One resizable gate, never a replacement semaphore: a job boundary may
+    # arrive while waiters/in-flight tasks depend on the shared limiter (the
+    # worker preserves it across jobs), so resizing must preserve them.
+    limiter.apply_run_ceiling(max(1, int(concurrency)))
     return limiter
 
 
@@ -841,11 +976,16 @@ def execute_historical_ingestion(
     # records BEFORE anything is acquired. This runs before the manifest is
     # created, so a job refused by policy leaves no manifest behind at all.
     try:
-        acquisition_policy = assert_acquisition_allowed(
+        # ONE catalog read authorizes AND supplies the snapshot the manifest
+        # records. A policy edited after this point cannot silently authorize
+        # broker work: start_ingestion_run re-reads the catalog and refuses if
+        # it no longer equals the state this gate approved.
+        authorization = authorize_ingestion(
             db,
             dataset_keys,
             purpose=PURPOSE_INTERNAL_RESEARCH,
         )
+        acquisition_policy = authorization.policy
     except HistoricalDataGovernanceError as exc:
         raise JobExecutionError(
             "historical acquisition is not permitted by the dataset "
@@ -861,7 +1001,22 @@ def execute_historical_ingestion(
     # so a stale worker whose lease expired (or whose job was reclaimed) is a
     # no-op here.
     if worker_id is not None:
+        if not claim_is_owned(db, job.id, worker_id=worker_id):
+            # A stale worker must stop BEFORE creating a manifest or starting
+            # broker work. This is distinguishable from "nothing to recover":
+            # ownership is queried directly, not inferred from a recovery count.
+            raise JobExecutionError(
+                "claim is no longer valid before manifest creation; refusing "
+                "to start ingestion",
+                retryable=False,
+            )
         recover_abandoned_manifest(db, job.id, worker_id=worker_id)
+        if not claim_is_owned(db, job.id, worker_id=worker_id):
+            raise JobExecutionError(
+                "claim was lost while recovering the abandoned manifest; "
+                "refusing to start ingestion",
+                retryable=False,
+            )
 
     governance_run = start_ingestion_run(
         db,
@@ -870,6 +1025,7 @@ def execute_historical_ingestion(
         purpose=PURPOSE_INTERNAL_RESEARCH,
         coverage_start=coverage_start,
         coverage_end=coverage_end,
+        verified_snapshot=authorization.snapshot,
         metadata={
             "job_type": job.job_type,
             "stages": stages,
@@ -891,6 +1047,7 @@ def execute_historical_ingestion(
     terminal_status = None
     terminal_error = None
     pending_failure = None
+    finalization_failed = False
     summary = {}
     try:
         orchestrator = BackfillOrchestrator(
@@ -974,16 +1131,45 @@ def execute_historical_ingestion(
             from app.models import BackgroundJob, JobStatus as _JobStatus
 
             now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
-            still_owned = db.scalar(
-                select(BackgroundJob.id).where(
-                    BackgroundJob.id == governance_run.background_job_id,
-                    BackgroundJob.status == _JobStatus.RUNNING.value,
-                    BackgroundJob.lease_owner == worker_id,
-                    BackgroundJob.lease_expires_at.isnot(None),
-                    BackgroundJob.lease_expires_at > now_naive,
+
+            def _still_owned() -> bool:
+                return (
+                    db.scalar(
+                        select(BackgroundJob.id).where(
+                            BackgroundJob.id == governance_run.background_job_id,
+                            BackgroundJob.status == _JobStatus.RUNNING.value,
+                            BackgroundJob.lease_owner == worker_id,
+                            BackgroundJob.lease_expires_at.isnot(None),
+                            BackgroundJob.lease_expires_at > now_naive,
+                        )
+                    )
+                    is not None
                 )
-            )
-            if still_owned is None:
+
+            try:
+                still_owned = _still_owned()
+            except Exception:
+                # The execution session may need a rollback after a failed
+                # flush/commit. A broken session must never bypass cleanup: roll
+                # back and retry the ownership check on a known-usable
+                # transaction. If it still cannot be verified, fail CLOSED
+                # (treat as lost) so the manifest is never recorded as success.
+                logger.exception(
+                    "ownership check for job %s failed before finalization; "
+                    "rolling back and retrying",
+                    governance_run.background_job_id,
+                )
+                try:
+                    db.rollback()
+                    still_owned = _still_owned()
+                except Exception:
+                    logger.exception(
+                        "ownership could not be verified for job %s; "
+                        "terminalizing the manifest as failed",
+                        governance_run.background_job_id,
+                    )
+                    still_owned = False
+            if not still_owned:
                 terminal_status = RUN_FAILED
                 terminal_error = (
                     (terminal_error or "")
@@ -994,15 +1180,27 @@ def execute_historical_ingestion(
         # finalized on EVERY exit path — success, failure, cancellation or
         # shutdown — and the `or RUN_FAILED` fallback keeps that guarantee
         # even if a future exit path forgets to decide a status.
-        _finalize_governance_run(
+        finalized = _finalize_governance_run(
             db,
             governance_run_id,
             status=terminal_status or RUN_FAILED,
             error_message=terminal_error,
         )
+        if not finalized:
+            finalization_failed = True
 
     if pending_failure is not None:
         raise pending_failure
+    if finalization_failed:
+        # The manifest is still RUNNING with no terminal write recorded. The
+        # queue must not mark this job SUCCEEDED while its manifest is
+        # unresolved: surface it as a retryable execution failure so the next
+        # claim re-runs and recovery/terminalization completes.
+        raise JobExecutionError(
+            "historical ingestion finished but its governance manifest could "
+            "not be terminalized; the queue job is left unresolved for retry",
+            retryable=True,
+        )
     return summary
 
 
@@ -1012,16 +1210,24 @@ def _finalize_governance_run(
     *,
     status: str,
     error_message: str | None,
-) -> None:
+) -> bool:
     """Leave a manifest terminal even when the metric refresh itself fails.
 
-    ``finish_ingestion_run`` aggregates evidence and commits; either step can
-    fail on a poisoned session. Falling back to a bare terminal write keeps
-    the guarantee that a committed manifest never stays RUNNING.
+    Returns True when a terminal state is known to be recorded: either this
+    attempt wrote it, or another owner already terminalized the run (the
+    conditional write reports that as lost ownership — the manifest is still
+    terminal, which is all this function promises). Returns False when BOTH
+    attempts failed, which the caller must treat as an unresolved outcome.
     """
     try:
         finish_ingestion_run(db, run_id, status=status, error_message=error_message)
-        return
+        return True
+    except IngestionRunLost:
+        logger.warning(
+            "run %s was already terminalized by another owner; not overwriting",
+            run_id,
+        )
+        return True
     except Exception:
         logger.exception(
             "metrics refresh failed while finalizing historical governance "
@@ -1032,11 +1238,19 @@ def _finalize_governance_run(
         force_terminal_ingestion_run(
             db, run_id, status=status, error_message=error_message
         )
+        return True
+    except IngestionRunLost:
+        logger.warning(
+            "run %s was already terminalized by another owner; not overwriting",
+            run_id,
+        )
+        return True
     except Exception:
         logger.exception(
             "could not write a terminal state for historical governance run %s",
             run_id,
         )
+        return False
 
 def execute_job(
     db: Session,

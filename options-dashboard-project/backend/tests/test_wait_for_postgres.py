@@ -14,6 +14,7 @@ import importlib.util
 import pathlib
 
 import psycopg
+import pytest
 
 SCRIPT_PATH = (
     pathlib.Path(__file__).resolve().parents[1] / "scripts" / "wait_for_postgres.py"
@@ -107,7 +108,9 @@ def test_exhaustion_raises_a_bounded_failure():
 
 
 def test_a_deadline_stops_the_retries_before_the_attempt_budget():
-    ticks = iter([0.0, 100.0, 200.0, 300.0, 400.0])
+    # started, then the first attempt's pre-probe read — already past the 10 s
+    # deadline, so the loop stops BEFORE opening a connection.
+    ticks = iter([0.0, 20.0, 100.0, 200.0, 300.0])
 
     connect = _Failing(99, lambda: _operational("08006"))
     try:
@@ -124,9 +127,9 @@ def test_a_deadline_stops_the_retries_before_the_attempt_budget():
         pass
     else:
         raise AssertionError("the deadline must end the retry loop")
-    # The first attempt fails, then the clock check shows the 10 s deadline has
-    # passed, so the loop stops well before the 10-attempt budget.
-    assert connect.calls == 1
+    # The deadline now bounds the WHOLE probe, so the first attempt is not even
+    # started once the remaining budget is exhausted.
+    assert connect.calls == 0
 
 
 def test_authentication_failure_is_not_retried():
@@ -164,7 +167,8 @@ def test_a_non_driver_error_is_never_swallowed():
 def test_a_successful_connection_must_serve_a_statement():
     conn = _Conn()
     wait.wait_for_postgres(URL, connect=lambda _url, **_k: conn, attempts=1)
-    assert conn.statements == ["SELECT 1"]
+    assert conn.statements[-1] == "SELECT 1"
+    assert any(s.startswith("SET statement_timeout") for s in conn.statements)
 
 
 def test_main_reports_a_non_retryable_failure_without_the_dsn(monkeypatch, capsys):
@@ -195,3 +199,66 @@ def test_main_reports_exhaustion_as_an_error(monkeypatch, capsys):
     monkeypatch.setattr(wait, "DEFAULT_DELAY_SECONDS", 0)
     assert wait.main() == 1
     assert "::error::" in capsys.readouterr().out
+
+
+def test_the_deadline_bounds_a_probe_that_stalls_after_connecting():
+    """A server that accepts the socket but stalls the query must not run free.
+
+    The previous loop only checked the deadline between attempts, so a
+    ``SELECT 1`` (or the close) that never returned could hold the step until
+    the job timeout. The probe now carries the remaining budget into a
+    server-side statement timeout and re-checks the deadline after the probe.
+    """
+    helper = _load_helper()
+    now = [0.0]
+
+    class _Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, *args):
+            if sql.strip() == "SELECT 1":
+                now[0] += 500.0  # the query stalled far past the deadline
+            return None
+
+    with pytest.raises(helper.RetryExhausted):
+        helper.wait_for_postgres(
+            "postgresql://user:secret@127.0.0.1:5432/postgres",
+            connect=lambda url, **kw: _Conn(),
+            attempts=3,
+            delay=0,
+            deadline=90,
+            sleep=lambda seconds: None,
+            clock=lambda: now[0],
+        )
+    assert now[0] >= 90
+
+
+def test_a_probe_inside_the_deadline_still_succeeds():
+    helper = _load_helper()
+
+    class _Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, *args):
+            return None
+
+    assert (
+        helper.wait_for_postgres(
+            "postgresql://user:secret@127.0.0.1:5432/postgres",
+            connect=lambda url, **kw: _Conn(),
+            attempts=3,
+            delay=0,
+            deadline=90,
+            sleep=lambda seconds: None,
+            clock=lambda: 0.0,
+        )
+        == 1
+    )
