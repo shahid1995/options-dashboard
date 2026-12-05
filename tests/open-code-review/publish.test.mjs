@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -217,6 +217,21 @@ test('a summary published on another PR is rejected', async () => {
   });
   assert.equal(outputs.completion_markers, '0');
   assert.equal(outputs.failure_count, '1');
+});
+
+test('a summary whose re-read URL moved is rejected', async () => {
+  const { outputs, core } = await publish({
+    published: [{ complete: true }],
+    spec: { urlOverride: `${COMMENT_URL}9999` },
+  });
+  assert.equal(outputs.completion_markers, '0');
+  assert.equal(outputs.failure_count, '1');
+  // The specific refusal, not just any failure: a comment re-read at another address means
+  // the URL the publisher validated and the comment it inspected are not the same object.
+  assert.ok(
+    core.messages.error.some((message) => /does not match the re-read comment/.test(message)),
+    'the mismatch must be reported as its own refusal',
+  );
 });
 
 test('a missing summary URL is rejected', async () => {

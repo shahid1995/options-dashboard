@@ -103,14 +103,17 @@ test('every inline JavaScript block passes node --check', () => {
 });
 
 test('permissions stay least privilege', () => {
-  const permissions = /permissions:\n((?:\s{6}\S.*\n)+)/.exec(source);
-  assert.ok(permissions, 'workflow permissions block is missing');
-  const body = permissions[1];
-  assert.match(body, /contents:\s*read/);
-  assert.match(body, /pull-requests:\s*write/);
-  assert.doesNotMatch(body, /contents:\s*write/, 'contents: write must never be granted');
-  assert.doesNotMatch(body, /actions:\s*(write|read)/, 'no extra workflow permissions are allowed');
-  assert.doesNotMatch(body, /write-all|id-token:\s*write/);
+  // Read from the parsed job instead of a text capture: a one-line mapping or a different
+  // indentation is still the same granted permission set, and must not fail the suite for
+  // a formatting change or, worse, silently match nothing.
+  const { permissions } = parseWorkflowDocument().jobs['open-code-review'];
+  assert.deepEqual(
+    permissions,
+    { contents: 'read', 'pull-requests': 'write' },
+    'the job must grant exactly contents:read and pull-requests:write',
+  );
+  assert.doesNotMatch(source, /contents:\s*['"]?write/, 'contents: write must never be granted');
+  assert.doesNotMatch(source, /write-all|id-token:\s*(write|read)/);
 });
 
 test('concurrency is stable per PR and never cancels a running review', () => {
@@ -125,6 +128,13 @@ test('concurrency is stable per PR and never cancels a running review', () => {
     /\|\| github\.run_id \}\}$/,
     'an event that exposes neither PR number must still get a non-empty, non-shared group',
   );
+});
+
+test('jobEnv reads the job block, never a step-level duplicate', () => {
+  // OCR_SOURCE_SHA only exists on a step, so resolving it as a job-level value would prove
+  // the helper scans the whole file and could return a step's value for a job key.
+  assert.throws(() => jobEnv('OCR_SOURCE_SHA'), /job-level env OCR_SOURCE_SHA is not defined/);
+  assert.throws(() => jobEnv('OCR_SKIP_REASON.*'), /plain identifiers/);
 });
 
 test('the documented skip reason has exactly one definition', () => {

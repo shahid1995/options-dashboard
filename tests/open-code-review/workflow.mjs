@@ -79,23 +79,53 @@ export function extractBlocks(source) {
 const STEP_NAME_LINE = /^[ \t]*- name:[ \t]*(\S.*)?/;
 
 function precedingStepName(lines, index) {
+  const keyIndent = lines[index].search(/\S/);
   for (let i = index; i >= 0; i -= 1) {
     const match = STEP_NAME_LINE.exec(lines[i]);
     if (match) return (match[1] ?? '').trim().replace(/^['"]|['"]$/g, '');
+    // A list item at the step's own indentation starts a new step. If that step has no
+    // `name:` of its own, this block belongs to no named step: walking further back would
+    // attribute it to the previous step, and a test selecting that name would then assert
+    // against the wrong bytes. Block-scalar bodies are indented deeper than their key, so
+    // a shell or YAML list inside them can never be mistaken for a step boundary.
+    const indent = lines[i].search(/\S/);
+    if (indent >= 0 && indent <= keyIndent && /^\s*-(\s|$)/.test(lines[i])) return '';
   }
   return '';
 }
 
 // Reads a job-level `env:` value straight out of the workflow, so the tests use the
-// same single source of truth the scripts read through process.env. Single-quoted,
-// double-quoted and bare scalars all resolve to the same value, which is what YAML
-// would hand the runner.
+// same single source of truth the scripts read through process.env. Only the shallowest
+// `env:` block — the job's own — is read: a step-level `env:` sits deeper and applies to
+// that step alone, so it can neither stand in for nor shadow a job value. Single-quoted,
+// double-quoted and bare scalars all resolve to the same value, which is what YAML would
+// hand the runner.
 export function jobEnv(name) {
-  const pattern = new RegExp(`^\\s+${name}:\\s*(?:'([^']*)'|"([^"]*)"|([^#\\s][^#]*?))\\s*$`, 'm');
-  const match = pattern.exec(readWorkflow());
-  if (!match) throw new Error(`job-level env ${name} is not defined in the workflow`);
-  const value = match[1] ?? match[2] ?? match[3].trim();
-  return value;
+  if (!/^\w+$/.test(name)) {
+    throw new Error(`job-level env keys are plain identifiers, got ${JSON.stringify(name)}`);
+  }
+  const entry = new RegExp(`^(\\s+)${name}:\\s*(?:'([^']*)'|"([^"]*)"|([^#\\s][^#]*?))\\s*$`);
+  const lines = readWorkflow().split('\n');
+  // Only the shallowest `env:` block is a job-level one. A step's own `env:` sits deeper
+  // and applies to that step alone, so treating it as a source would let a step value stand
+  // in for the job value the scripts actually inherit.
+  const jobEnvIndent = Math.min(
+    ...lines
+      .map((line) => /^(\s+)env:\s*$/.exec(line))
+      .filter(Boolean)
+      .map((header) => header[1].length),
+  );
+  for (let i = 0; i < lines.length; i += 1) {
+    const header = /^(\s+)env:\s*$/.exec(lines[i]);
+    if (!header || header[1].length !== jobEnvIndent) continue;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (lines[j].trim() === '') continue;
+      if (lines[j].search(/\S/) <= jobEnvIndent) break;
+      const match = entry.exec(lines[j]);
+      if (match) return (match[2] ?? match[3] ?? match[4]).trim();
+    }
+  }
+  throw new Error(`job-level env ${name} is not defined in the workflow`);
 }
 
 export function blocksNamed(source, fragment) {

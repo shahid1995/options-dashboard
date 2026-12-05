@@ -17,6 +17,32 @@ import {
   runGithubScript,
 } from './workflow.mjs';
 
+test('a block under a step without a name is not attributed to the previous step', () => {
+  const synthetic = [
+    'jobs:',
+    '  review:',
+    '    steps:',
+    '      - name: first',
+    '        run: |',
+    '          echo one',
+    '      - uses: actions/checkout@0000000000000000000000000000000000000000',
+    '        run: |',
+    '          echo two',
+    '      - name: third',
+    '        script: |',
+    '          return 3;',
+    '',
+  ].join('\n');
+  const blocks = extractBlocks(synthetic).map((block) => [block.stepName, block.text.trim()]);
+  assert.deepEqual(blocks, [
+    ['first', 'echo one'],
+    // The nameless step keeps its own block instead of inheriting `first`, so a test
+    // selecting a step by name can never execute another step's bytes.
+    ['', 'echo two'],
+    ['third', 'return 3;'],
+  ]);
+});
+
 test('extractBlocks returns every shell and script block in document order', () => {
   const source = readWorkflow();
   const blocks = extractBlocks(source);
@@ -139,8 +165,10 @@ test('runGithubScript isolates each body in its own module scope', async () => {
 test('syntax checks use fixed absolute executables and still reject broken blocks', () => {
   assert.doesNotThrow(() => bashSyntaxCheck('set -euo pipefail\necho ok\n'));
   assert.doesNotThrow(() => nodeSyntaxCheck('const value = 1;\n'));
-  assert.throws(() => bashSyntaxCheck('if [ -z "x" ]; then\n'), /Command failed/);
-  assert.throws(() => nodeSyntaxCheck('const = ;'), /Command failed/);
+  // Assert on the failure the check reports, not on execFileSync's own message wording.
+  const failed = (error) => typeof error.status === 'number' && error.status !== 0;
+  assert.throws(() => bashSyntaxCheck('if [ -z "x" ]; then\n'), failed);
+  assert.throws(() => nodeSyntaxCheck('const = ;'), failed);
 });
 
 test('syntax checks ignore a poisoned PATH', () => {

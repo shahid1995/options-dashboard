@@ -23,10 +23,13 @@ const SUCCESS = {
 // Runs the committed gate body with bash -euo pipefail, exactly as the runner would, and
 // reports its exit status. A runner failure (bash missing, script killed) is rethrown by
 // runBash instead of being read as "the gate rejected the run".
+// An `undefined` override removes the variable, rather than relying on a spread to
+// overwrite it with `undefined` and a later cleanup pass to delete it.
 function runGate(overrides = {}) {
-  const env = { ...process.env, ...SUCCESS, ...overrides };
-  for (const [key, value] of Object.entries(env)) {
+  const env = { ...process.env, ...SUCCESS };
+  for (const [key, value] of Object.entries(overrides)) {
     if (value === undefined) delete env[key];
+    else env[key] = value;
   }
   return runBash(gate.text, { env });
 }

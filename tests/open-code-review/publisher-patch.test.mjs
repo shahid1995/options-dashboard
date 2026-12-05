@@ -11,8 +11,12 @@ import { blocksNamed, readWorkflow } from './workflow.mjs';
 
 const workflow = readWorkflow();
 const patchStep = blocksNamed(workflow, 'Apply repository-owned publisher patch')[0];
-const patchDigest = /OCR_PUBLISHER_PATCHED_SHA256:\s*([0-9a-f]{64})/.exec(workflow)[1];
-const upstreamDigest = /OCR_PUBLISHER_SCRIPT_SHA256:\s*([0-9a-f]{64})/.exec(workflow)[1];
+const patchedDigestMatch = /OCR_PUBLISHER_PATCHED_SHA256:\s*([0-9a-f]{64})/.exec(workflow);
+const upstreamDigestMatch = /OCR_PUBLISHER_SCRIPT_SHA256:\s*([0-9a-f]{64})/.exec(workflow);
+assert.ok(patchedDigestMatch, 'the workflow must define OCR_PUBLISHER_PATCHED_SHA256');
+assert.ok(upstreamDigestMatch, 'the workflow must define OCR_PUBLISHER_SCRIPT_SHA256');
+const patchDigest = patchedDigestMatch[1];
+const upstreamDigest = upstreamDigestMatch[1];
 const pinnedSourceCommit = /a758d9cbfb689937c7857ad64b2dd66adb58c0c2/.test(workflow);
 // The publisher behaviour below is the reason this suite exists, so the patched file is
 // mandatory: an unset or missing OCR_PATCHED_PUBLISHER fails the run instead of quietly
