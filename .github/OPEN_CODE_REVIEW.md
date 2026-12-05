@@ -21,6 +21,8 @@ For the audit that motivated this architecture, see the review-publication audit
 
 **The patched file is not, and must never be claimed to be, the upstream file.** The patch is applied by the "Apply repository-owned publisher patch and verify patched digest" step, which only matches exact, asserted-unique anchors and fails the job if an anchor is missing or ambiguous. After patching, the workflow also runs `node --check` on the result. Any upstream change breaks patching loudly instead of silently executing unverified code.
 
+After verifying the upstream helper's SHA-256, the workflow copies only that self-contained helper into a clean execution directory; the pinned helper uses only Node's built-in `crypto` module, so other archive members cannot enter its module-resolution path.
+
 The patch is limited to publication mechanics and adds three inputs to the publisher:
 
 | Added input | Purpose |
@@ -32,7 +34,7 @@ The patch is limited to publication mechanics and adds three inputs to the publi
 
 It also converts silent page-cap truncation into a fail-closed error (see *Pagination and lookup integrity*).
 
-**OCR CLI Version:** `1.12.11` (pinned for reproducibility; `ocr version` output is asserted to contain `1.12.11`)
+**OCR CLI Version:** `1.12.11` (pinned for reproducibility). The workflow accepts exactly one standalone `1.12.11` version token and requires `ocr review --help` to advertise every option it passes (`--commit`, `--format`, `--timeout`, `--concurrency`, `--effort`, `--rule`, `--audience`). The complete job is bounded to 60 minutes; a timeout or failed upstream step leaves affected commits without terminal markers for retry.
 
 ### Triggers
 
@@ -82,28 +84,19 @@ The workflow uses `pull_request_target` which:
 - Does not execute PR code
 - Uses no `actions/checkout` in the privileged job: the trusted base tree is materialized from the resolved base ref and PR code is fetched only as read-only git objects, so no repository credential is present in the workspace while third-party code runs
 - Installs the pinned CLI with `--ignore-scripts`, so package lifecycle scripts never execute in the privileged job
+- Reads the review rules from the repository's **default branch** (materialized with `git show`, never `actions/checkout`), so a PR that targets a non-default branch cannot weaken the rules applied to it
+- Verifies the installed CLI reports exactly the pinned version and advertises every option the review step uses, before any review runs
+- Runs the CLI with `--audience agent` (summary-only output) and redacts the LLM token from captured stderr before writing it to disk
 
 ### Issue Comment Trigger Restriction
 
-The workflow does NOT execute for arbitrary issue comments. The `if` condition enforces:
-
-```yaml
-if: |
-  github.event_name == 'pull_request_target' ||
-  (
-    github.event_name == 'issue_comment' &&
-    github.event.issue.pull_request != null &&
-    (
-      contains(github.event.comment.body, '/open-code-review') ||
-      contains(github.event.comment.body, '@open-code-review')
-    ) &&
-    (
-      github.event.comment.author_association == 'OWNER' ||
-      github.event.comment.author_association == 'MEMBER' ||
-      github.event.comment.author_association == 'COLLABORATOR'
-    )
-  )
-```
+The workflow does NOT execute for arbitrary issue comments. The job's `if`
+condition requires that the event is attached to a pull request, that the comment
+body is exactly `/open-code-review` or `@open-code-review`, that the commenter is
+not a bot, and that the commenter's author association is `OWNER`, `MEMBER` or
+`COLLABORATOR`. `pull_request_target` runs are likewise limited to same-repository
+PRs or PRs opened by one of those associations; the authoritative condition is in
+`.github/workflows/open-code-review.yml`.
 
 This prevents:
 - Arbitrary users from triggering reviews
@@ -145,12 +138,12 @@ The workflow explicitly sets `llm_protocol: openai` for OpenRouter compatibility
 | Sticky summary | ❌ Disabled | `sticky_summary: 'false'` — each commit keeps its own summary |
 | Incremental review | ✅ Enabled | `incremental: true` |
 | Manual trigger | ✅ Enabled | `/open-code-review` or `@open-code-review` |
-| Artifacts upload | ✅ Enabled | per-commit result JSON + stderr |
+| Artifacts upload | ✅ Enabled | per-commit result JSON (`*.json`) |
 | Review effort | ✅ High | `--effort high` |
 | Review concurrency | ✅ 5 | `--concurrency 5` |
 | Commit coverage | ✅ All pending commits | API enumeration per run |
 | Completion markers | ✅ v3 | in-comment, bot-validated |
-| Custom rules | ✅ Enabled | `.github/open-code-review-rules.json` |
+| Custom rules | ✅ Enabled | `.github/open-code-review-rules.json` from the **default branch** |
 
 ## Custom Rules
 
@@ -165,6 +158,11 @@ Custom rules are defined in `.github/open-code-review-rules.json` and focus on:
 - **Performance**: Query limits, database indexes
 - **Maintainability**: Environment-based configuration, type hints
 
+At review time the rules file is read from the repository's default branch and
+copied to `.ci-tools/strikenova-review-rules/.github/open-code-review-rules.json`,
+which is the path passed to `ocr review --rule`. Editing the rules on a feature
+branch therefore does not change the rules applied to that branch's PRs.
+
 ## Review Flow
 
 ```
@@ -176,6 +174,9 @@ Enumerate the PR's CURRENT commit list via the API (fail closed if the list
 cannot be proven complete), scan PR comments for valid v3 completion markers
         ↓
 Skip commits whose marker is terminal (`complete`, or policy-terminal `skipped`)
+        ↓
+Materialize the trusted PR base tree, then the review rules from the repository's
+DEFAULT branch (git only, no PR code checked out, no repository credential)
         ↓
 For each remaining commit, independently:
     ocr review --commit <sha> (JSON result, manifest resolved_head must equal sha)
@@ -191,7 +192,7 @@ Fail the job if any commit did not reach a terminal, validated state
 
 ## Artifacts
 
-- `ocr-per-commit-reviews-<run_id>-<run_attempt>` — one `<sha>.json` result and `<sha>.stderr.log` per attempted commit.
+- `ocr-per-commit-reviews-<run_id>-<run_attempt>` — one `<sha>.json` result per attempted commit. Only `*.json` is uploaded; the per-commit stderr logs stay in the runner's temporary directory (they are still redacted, see below).
 
 Download from the workflow run's **Artifacts** section. Artifacts contain model findings for reviewed commits only; no credentials or tokens are written to them.
 
@@ -438,16 +439,11 @@ python3 -c "import yaml; yaml.safe_load(open('.github/workflows/open-code-review
 # Validate JSON syntax
 python3 -c "import json; json.load(open('.github/open-code-review-rules.json', 'r'))"
 
-# Focused workflow suites (YAML/bash/JS syntax, resolver, marker validation,
-# pagination, patch anchors, publication gates, concurrency and trust boundaries).
-# OCR_PATCHED_PUBLISHER is required: the publisher suites fail without it instead
-# of skipping, and the file is hashed against OCR_PUBLISHER_PATCHED_SHA256.
+# Focused workflow suites; PyYAML and the checked-in patched publisher are required.
 OCR_PATCHED_PUBLISHER=/path/to/patched/post-review-comments.js \
   node --test tests/open-code-review/*.test.mjs
-
-# The YAML-syntax suite needs PyYAML (`python3 -m pip install pyyaml`). Without it
-# that one suite fails rather than silently skipping the syntax check.
 ```
+
 
 The focused suites extract the workflow's own inline scripts and exercise them against
 stubbed GitHub API clients. They prove the resolver, marker validation, patching and
@@ -468,6 +464,7 @@ publisher suites run on the real patched bytes rather than being skipped. It use
 4. Verify inline comments appear (if findings exist)
 5. Verify artifacts are uploaded
 6. Test manual trigger with `/open-code-review` and confirm it reviews only unmarked commits
+7. Confirm the job log shows the default-branch rules path and that `--audience agent` was used
 
 ### Post-merge live verification (required)
 

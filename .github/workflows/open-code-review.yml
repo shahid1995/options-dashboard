@@ -92,6 +92,23 @@ jobs:
               repo,
               pull_number: prNumber,
             });
+            const { data: repository } = await github.rest.repos.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+            });
+            // The review rules are taken from the default branch, never from the
+            // PR base tree, so the resolved ref is validated before it is used in
+            // a git refspec below.
+            const defaultBranch = String(repository.default_branch || '');
+            if (
+              !/^[A-Za-z0-9._/-]+$/.test(defaultBranch) ||
+              defaultBranch.startsWith('-') ||
+              defaultBranch.includes('..')
+            ) {
+              throw new Error(
+                `Repository default branch is empty or malformed: ${JSON.stringify(defaultBranch)}`
+              );
+            }
             if (pr.state !== 'open') {
               throw new Error(`Refusing to review closed PR #${prNumber}.`);
             }
@@ -200,6 +217,7 @@ jobs:
             core.setOutput('pr_number', String(prNumber));
             core.setOutput('base_ref', pr.base.ref);
             core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('default_branch', defaultBranch);
             core.setOutput('pending_commits', JSON.stringify(pending));
             core.setOutput('pending_count', String(pending.length));
             core.setOutput('completed_count', String(completed.size));
@@ -268,6 +286,8 @@ jobs:
           OCR_SOURCE_SHA: a758d9cbfb689937c7857ad64b2dd66adb58c0c2
           OCR_PUBLISHER_SCRIPT_SHA256: 1d5decf90627353f1e7a2cad291d4ee4ec0a661d9724b93b2d7d5246f33462e2
           OCR_SOURCE_DIR: ${{ github.workspace }}/.ci-tools/open-code-review-action-source
+          OCR_PUBLISHER_SOURCE_PATH: ${{ github.workspace }}/.ci-tools/open-code-review-action-source/scripts/github-actions/post-review-comments.js
+          OCR_PUBLISHER_PATH: ${{ github.workspace }}/.ci-tools/verified-open-code-review-publisher/post-review-comments.js
         shell: bash
         run: |
           set -euo pipefail
@@ -284,6 +304,10 @@ jobs:
           printf '%s  %s\n' "${OCR_PUBLISHER_SCRIPT_SHA256}" \
             "${OCR_SOURCE_DIR}/scripts/github-actions/post-review-comments.js" \
             | sha256sum -c -
+          # The pinned publisher helper has no third-party module dependencies; copy only
+          # the verified file into a clean directory so no other archive member can load.
+          mkdir -p "$(dirname "${OCR_PUBLISHER_PATH}")"
+          install -m 600 "${OCR_PUBLISHER_SOURCE_PATH}" "${OCR_PUBLISHER_PATH}"
 
       # Supply chain: the upstream publisher verified above is NOT executed as-is.
       # This repository applies a small, reviewed patch (inline below) and then
@@ -304,7 +328,7 @@ jobs:
         shell: bash
         env:
           OCR_PUBLISHER_PATCHED_SHA256: b74f687fea60b13f6e831f1731f4e65da38a42c45858f9cf6e7204700a7f2ab2
-          OCR_PUBLISHER_PATH: ${{ github.workspace }}/.ci-tools/open-code-review-action-source/scripts/github-actions/post-review-comments.js
+          OCR_PUBLISHER_PATH: ${{ github.workspace }}/.ci-tools/verified-open-code-review-publisher/post-review-comments.js
         run: |
           set -euo pipefail
           node <<'NODE'
@@ -430,7 +454,43 @@ jobs:
           printf '%s  %s\n' "${OCR_PUBLISHER_PATCHED_SHA256}" "${OCR_PUBLISHER_PATH}" | sha256sum -c -
           node --check "${OCR_PUBLISHER_PATH}"
 
+      # SonarCloud S7631: the review rules come from the repository's own default
+      # branch, never from the PR base tree, so a PR targeting a non-default branch
+      # cannot weaken them. They are materialized with git rather than
+      # actions/checkout, which keeps the job's GITHUB_TOKEN out of .git/config
+      # while the third-party CLI and publisher run.
+      - name: Materialize trusted review rules from the default branch
+        id: review_rules
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        env:
+          DEFAULT_BRANCH: ${{ steps.resolve.outputs.default_branch }}
+          OCR_RULES_DIR: ${{ github.workspace }}/.ci-tools/strikenova-review-rules
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${DEFAULT_BRANCH}" in
+            ''|*[!A-Za-z0-9._/-]*)
+              echo "::error::Resolved default branch is empty or malformed."
+              exit 1
+              ;;
+          esac
+          rm -rf "${OCR_RULES_DIR}"
+          mkdir -p "${OCR_RULES_DIR}/.github"
+          git fetch --no-tags origin \
+            "refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
+          git show "refs/remotes/origin/${DEFAULT_BRANCH}:.github/open-code-review-rules.json" \
+            > "${OCR_RULES_DIR}/.github/open-code-review-rules.json"
+          node -e '
+            const fs = require("node:fs");
+            const parsed = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new Error("Default-branch review rules are not a JSON object.");
+            }
+          ' "${OCR_RULES_DIR}/.github/open-code-review-rules.json"
+          printf 'Verified review rules from default branch %s\n' "${DEFAULT_BRANCH}"
+
       - name: Fetch PR Git objects without checking out PR code
+        id: fetch_objects
         if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
         env:
           PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
@@ -440,28 +500,44 @@ jobs:
           set -euo pipefail
           git fetch --no-tags origin "pull/${PR_NUMBER}/head"
           node <<'NODE'
+          const fs = require('node:fs');
           const { execFileSync } = require('node:child_process');
           const pending = JSON.parse(process.env.PENDING_COMMITS_JSON);
           if (!Array.isArray(pending)) throw new Error('Pending commit list is not an array.');
-          // A missing object (e.g. the PR head moved between resolution and this
-          // fetch) is reported but does not abort the whole pass: the review step
-          // re-verifies every SHA and records a per-commit failure, so one
-          // unreachable object cannot mask the reviews of the other commits and
-          // the final gate still fails closed for the missing one.
+          // A missing object after a concurrent PR head update is a per-SHA failure.
+          // Continue with reachable commits, but keep missing SHAs unmarked so the
+          // final gate fails and a later synchronize/manual run can retry them.
+          const available = [];
           const missing = [];
           for (const sha of pending) {
             if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`Invalid commit SHA: ${sha}`);
             try {
-              execFileSync('git', ['cat-file', '-e', `${sha}^{commit}`], { stdio: 'ignore' });
-            } catch {
-              missing.push(sha);
+              execFileSync('git', ['cat-file', '-e', `${sha}^{commit}`], {
+                stdio: ['ignore', 'ignore', 'pipe'],
+              });
+              available.push(sha);
+            } catch (error) {
+              const stderr = Buffer.isBuffer(error.stderr)
+                ? error.stderr.toString('utf8')
+                : String(error.stderr || error.message || '');
+              const missingObject = error.status === 128 &&
+                /Not a valid object name|could not get object info/i.test(stderr);
+              if (missingObject) {
+                missing.push(sha);
+                process.stdout.write('::warning::Commit ' + sha + ' is unavailable after PR head update: ' + stderr.trim() + '\n');
+                continue;
+              }
+              throw new Error(`git cat-file failed for ${sha}: ${stderr || `status ${error.status ?? 'unknown'}`}`);
             }
           }
-          if (missing.length > 0) {
-            process.stdout.write(`::warning::Commit object(s) not reachable after fetch: ${missing.join(', ')}\n`);
-          }
+          fs.appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            'available_commits=' + JSON.stringify(available) + '\n' +
+            'missing_commits=' + JSON.stringify(missing) + '\n'
+          );
           process.stdout.write(
-            `Fetched ${pending.length} pending commit object(s); ${missing.length} unreachable.\n`
+            'Fetched ' + available.length + ' pending commit object(s); ' +
+            missing.length + ' became unavailable after the PR head update.\n'
           );
           NODE
 
@@ -481,14 +557,32 @@ jobs:
             exit 1
           fi
           printf '%s\n' "${OCR_VERSION_OUTPUT}"
-          # Anchored on whole version tokens so a bump (1.12.110, 11.12.11x) fails
-          # instead of silently matching as a substring.
-          OCR_VERSION_ESCAPED="${OCR_VERSION//./\\.}"
-          if ! printf '%s\n' "${OCR_VERSION_OUTPUT}" \
-            | grep -Eq "(^|[^0-9])${OCR_VERSION_ESCAPED}([^0-9]|$)"; then
-            echo "::error::Expected OpenCodeReview CLI ${OCR_VERSION}, got: ${OCR_VERSION_OUTPUT}"
+          if ! OCR_VERSION_OUTPUT="$(ocr version 2>&1)"; then
+            echo "::error::'ocr version' failed: ${OCR_VERSION_OUTPUT}"
             exit 1
           fi
+          printf '%s\n' "${OCR_VERSION_OUTPUT}"
+          # Accept exactly one standalone semantic-version token; reject suffixed or
+          # look-alike versions and unexpected extra version strings.
+          OCR_VERSION_REPORTED="$(printf '%s' "${OCR_VERSION_OUTPUT}" | node -e '
+            const input = require("node:fs").readFileSync(0, "utf8");
+            const matches = [...input.matchAll(/(?:^|\s)v?(\d+\.\d+\.\d+)(?=$|\s|\()/g)];
+            process.stdout.write(matches.length === 1 ? matches[0][1] : "");
+          ')"
+          if [ "${OCR_VERSION_REPORTED}" != "${OCR_VERSION}" ]; then
+            echo "::error::Expected OpenCodeReview CLI ${OCR_VERSION}, reported '${OCR_VERSION_OUTPUT:-<no output>}'\."
+            exit 1
+          fi
+          OCR_REVIEW_HELP="$(ocr review --help 2>&1)"
+          for required_flag in --commit --format --timeout --concurrency --effort --rule --audience; do
+            case "${OCR_REVIEW_HELP}" in
+              *"${required_flag}"*) ;;
+              *)
+                echo "::error::OpenCodeReview CLI ${OCR_VERSION} does not advertise the required ${required_flag} option."
+                exit 1
+                ;;
+            esac
+          done
 
       - name: Configure OpenCodeReview
         if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
@@ -498,7 +592,8 @@ jobs:
           OCR_LLM_MODEL: ${{ vars.OCR_LLM_MODEL }}
         run: |
           set -euo pipefail
-          # Match the existing workflow's explicit OpenAI-compatible protocol.
+          # The pinned CLI clears provider/model on a missing config too; keep this fail-fast
+          # so malformed or unreadable configuration cannot be silently ignored.
           ocr config unset provider
           ocr config set llm.auth_token ""
           ocr config set llm.extra_headers ""
@@ -515,9 +610,10 @@ jobs:
 
       - name: Review each pending commit independently
         id: review
-        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0' && steps.fetch_objects.outcome == 'success' && steps.review_rules.outcome == 'success'
         env:
-          PENDING_COMMITS_JSON: ${{ steps.resolve.outputs.pending_commits }}
+          PENDING_COMMITS_JSON: ${{ steps.fetch_objects.outputs.available_commits }}
+          MISSING_COMMITS_JSON: ${{ steps.fetch_objects.outputs.missing_commits }}
           OCR_LLM_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
           OCR_LLM_TIMEOUT: '300'
           RUNNER_TEMP: ${{ runner.temp }}
@@ -530,12 +626,18 @@ jobs:
           const { spawnSync, execFileSync } = require('node:child_process');
 
           const pending = JSON.parse(process.env.PENDING_COMMITS_JSON);
-          if (!Array.isArray(pending)) throw new Error('Pending commit list is not an array.');
+          const missing = JSON.parse(process.env.MISSING_COMMITS_JSON || '[]');
+          if (!Array.isArray(pending) || !Array.isArray(missing)) {
+            throw new Error('Pending/missing commit lists must be arrays.');
+          }
 
           const outputDir = path.join(process.env.RUNNER_TEMP, 'ocr-commit-reviews');
           fs.mkdirSync(outputDir, { recursive: true });
           const published = [];
-          const failures = [];
+          const failures = missing.map((sha) => ({
+            sha,
+            reason: 'commit_object_unavailable_after_pr_head_update',
+          }));
 
           for (const sha of pending) {
             if (!/^[0-9a-f]{40}$/.test(sha)) {
@@ -566,10 +668,11 @@ jobs:
               'review',
               '--commit', sha,
               '--format', 'json',
+              '--audience', 'agent',
               '--timeout', '15',
               '--concurrency', '5',
               '--effort', 'high',
-              '--rule', '.github/open-code-review-rules.json',
+              '--rule', '.ci-tools/strikenova-review-rules/.github/open-code-review-rules.json',
             ];
 
             process.stdout.write(`Starting single-commit review: ${sha}\n`);
@@ -579,7 +682,10 @@ jobs:
               env: process.env,
             });
             fs.writeFileSync(resultPath, run.stdout || '', { mode: 0o600 });
-            fs.writeFileSync(stderrPath, run.stderr || '', { mode: 0o600 });
+            const rawStderr = String(run.stderr || '');
+            const token = String(process.env.OCR_LLM_TOKEN || '');
+            const safeStderr = token ? rawStderr.split(token).join('[REDACTED]') : rawStderr;
+            fs.writeFileSync(stderrPath, safeStderr, { mode: 0o600 });
 
             if (run.error || run.status !== 0) {
               failures.push({
@@ -802,9 +908,14 @@ jobs:
                 // The publisher's own failure counter must be zero: a summary
                 // written while required comment writes failed must never be
                 // attested as complete.
-                if (helperOutputs.comments_failed !== '0') {
+                if (
+                  !Object.prototype.hasOwnProperty.call(helperOutputs, 'comments_failed') ||
+                  !/^\d+$/.test(helperOutputs.comments_failed) ||
+                  Number(helperOutputs.comments_failed) !== 0
+                ) {
                   throw new Error(
-                    `OpenCodeReview reported ${helperOutputs.comments_failed ?? 'unknown'} failed comment write(s); refusing to claim completion.`
+                    'OpenCodeReview did not confirm zero failed comment writes (reported: ' +
+                    (helperOutputs.comments_failed ?? 'missing') + ').'
                   );
                 }
 
@@ -879,11 +990,11 @@ jobs:
             core.setOutput('completion_markers', String(completionMarkers));
 
       - name: Upload per-commit review artifacts
-        if: always() && steps.resolve.outputs.pending_count != '0'
+        if: always() && steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ocr-per-commit-reviews-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ocr-commit-reviews/
+          path: ${{ runner.temp }}/ocr-commit-reviews/*.json
           if-no-files-found: warn
 
       # Enforceable failure gate. It verifies the required upstream outcomes
@@ -897,6 +1008,8 @@ jobs:
         if: always()
         env:
           RESOLVE_OUTCOME: ${{ steps.resolve.outcome }}
+          FETCH_OUTCOME: ${{ steps.fetch_objects.outcome }}
+          RULES_OUTCOME: ${{ steps.review_rules.outcome }}
           REVIEW_OUTCOME: ${{ steps.review.outcome }}
           PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
           PENDING_COUNT: ${{ steps.resolve.outputs.pending_count }}
@@ -925,6 +1038,10 @@ jobs:
               ;;
           esac
 
+          [ "${FETCH_OUTCOME}" = 'success' ] \
+            || fail "PR commit-object fetch did not succeed (outcome: '${FETCH_OUTCOME}')."
+          [ "${RULES_OUTCOME}" = 'success' ] \
+            || fail "Trusted default-branch review-rules materialization did not succeed (outcome: '${RULES_OUTCOME}')."
           [ "${REVIEW_OUTCOME}" = 'success' ] \
             || fail "Per-commit review step did not succeed (outcome: '${REVIEW_OUTCOME}') for ${PENDING_COUNT} pending commit(s)."
           [ "${PUBLISH_OUTCOME}" = 'success' ] \
