@@ -131,7 +131,7 @@ jobs:
       - name: Run the focused workflow test suite
         shell: bash
         env:
-          OCR_PATCHED_PUBLISHER: ${{ github.workspace }}/.ci-tools/open-code-review-action-source/scripts/github-actions/post-review-comments.js
+          OCR_PATCHED_PUBLISHER: ${{ github.workspace }}/.ci-tools/verified-open-code-review-publisher/post-review-comments.js
         run: |
           set -euo pipefail
           # Fail with the path and the tree, not with a bare exit code: a publisher

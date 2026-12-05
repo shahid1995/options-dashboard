@@ -205,7 +205,11 @@ test('publication is non-sticky, per commit, and gated on the publisher failure 
   assert.match(source, /summaryMarkerPending/);
   assert.match(source, /summaryMarkerFinal/);
   assert.match(source, /commitAttribution/);
-  assert.match(source, /comments_failed !== '0'/, 'a failed comment write must block completion');
+  assert.match(
+    source,
+    /hasOwnProperty\.call\(helperOutputs, 'comments_failed'\)/,
+    'a missing or failed comment counter must block completion'
+  );
   assert.match(source, /issues\.getComment/, 'the published summary must be re-read and validated');
 });
 
@@ -245,6 +249,8 @@ test('the job fails when any commit stays incomplete', () => {
   assert.equal(gate.if, 'always()', 'the gate must run even when an earlier step failed or was skipped');
   for (const key of [
     'RESOLVE_OUTCOME',
+    'FETCH_OUTCOME',
+    'RULES_OUTCOME',
     'REVIEW_OUTCOME',
     'PUBLISH_OUTCOME',
     'PENDING_COUNT',
@@ -260,4 +266,65 @@ test('the job fails when any commit stays incomplete', () => {
   assert.match(text, /\[ "\$\{PUBLISH_OUTCOME\}" = 'success' \]/);
   assert.match(text, /exit 0/, 'a run with no pending commits must not require a skipped publish step');
   assert.doesNotMatch(text, /\|\| true/, 'the gate must never swallow a failure');
+});
+
+
+
+test('trusted review rules are materialized from a validated default branch', () => {
+  const resolver = blocksNamed(source, 'Resolve PR and enumerate')[0];
+  assert.ok(resolver, 'the resolver step must exist');
+  assert.match(resolver.text, /github\.rest\.repos\.get/);
+  assert.match(resolver.text, /defaultBranch\.startsWith\('-'\)/);
+  assert.match(resolver.text, /defaultBranch\.includes\('\.\.'\)/);
+  assert.match(resolver.text, /core\.setOutput\('default_branch', defaultBranch\)/);
+
+  const rules = blocksNamed(source, 'Materialize trusted review rules')[0];
+  assert.ok(rules, 'the trusted rules step must exist');
+  assert.match(rules.text, /refs\/heads\/\$\{DEFAULT_BRANCH\}/);
+  assert.match(rules.text, /git show/);
+  assert.match(rules.text, /refs\/remotes\/origin\/\$\{DEFAULT_BRANCH\}:\.github\/open-code-review-rules\.json/);
+});
+
+test('missing commit objects are reported individually while unexpected Git errors fail', () => {
+  const fetchStep = blocksNamed(source, 'Fetch PR Git objects')[0];
+  assert.ok(fetchStep, 'the PR object-fetch step must exist');
+  assert.match(fetchStep.text, /available\.push\(sha\)/);
+  assert.match(fetchStep.text, /missing\.push\(sha\)/);
+  assert.match(fetchStep.text, /Not a valid object name/);
+  assert.match(fetchStep.text, /git cat-file failed for/);
+  assert.match(fetchStep.text, /available_commits=/);
+  assert.match(fetchStep.text, /missing_commits=/);
+
+  const review = blocksNamed(source, 'Review each pending commit independently')[0];
+  assert.ok(review, 'the per-commit review step must exist');
+  assert.match(review.text, /MISSING_COMMITS_JSON/);
+  assert.match(review.text, /commit_object_unavailable_after_pr_head_update/);
+});
+
+test('provider configuration fails closed and only a verified publisher source is executed', () => {
+  const configure = blocksNamed(source, 'Configure OpenCodeReview')[0];
+  assert.ok(configure, 'configuration step must exist');
+  assert.match(configure.text, /ocr config unset provider/);
+  assert.doesNotMatch(configure.text, /ocr config unset provider[\s\S]{0,200}?\|\|\s*true/);
+
+  const fetchSource = blocksNamed(source, 'Fetch pinned OpenCodeReview publisher source')[0];
+  assert.ok(fetchSource, 'pinned publisher-source step must exist');
+  assert.match(fetchSource.text, /install -m 600/);
+  assert.match(fetchSource.text, /OCR_PUBLISHER_SOURCE_PATH/);
+
+  const patchStep = blocksNamed(source, 'Apply repository-owned publisher patch')[0];
+  assert.ok(patchStep, 'publisher patch step must exist');
+  assert.match(patchStep.text, /sha256sum -c -/);
+
+  const publish = blocksNamed(source, 'Publish one PR review and summary per commit')[0];
+  assert.ok(publish, 'publisher step must exist');
+  assert.match(publish.text, /process\.env\.OCR_PUBLISHER_PATH/);
+  assert.match(publish.text, /!path\.isAbsolute\(helperPath\)/);
+  assert.match(publish.text, /fs\.existsSync\(helperPath\)/);
+  assert.doesNotMatch(publish.text, /open-code-review-action-source/);
+  assert.match(
+    source,
+    /OCR_PUBLISHER_PATH:\s*\$\{\{\s*github\.workspace\s*\}\}\/\.ci-tools\/verified-open-code-review-publisher\/post-review-comments\.js/,
+    'the publishing step must receive the exact verified patched publisher path',
+  );
 });
