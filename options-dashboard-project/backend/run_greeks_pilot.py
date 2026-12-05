@@ -614,6 +614,12 @@ def _print_final_summary(stats: dict, elapsed: float, conn_path: str) -> None:
 # ---------------------------------------------------------------------------
 
 def main():
+    # Same contract as run_gap_research: no startup target proof here, so a
+    # PostgreSQL target is refused explicitly rather than failing on the first
+    # guarded query.
+    from app.db import refuse_unsupported_standalone_target
+
+    refuse_unsupported_standalone_target("run_greeks_pilot")
     parser = argparse.ArgumentParser(
         description="Phase 7.23C — Safe, Resumable Historical Greeks Reconstruction"
     )

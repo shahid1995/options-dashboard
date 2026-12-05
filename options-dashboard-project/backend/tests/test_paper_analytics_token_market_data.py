@@ -1149,3 +1149,289 @@ def test_oauth_and_legacy_sources_keep_calendar_fallback(
         # Never hand the StrikeNova platform session token to the broker.
         assert SESSION_TOKEN not in str(sent)
     assert _paper_state_counts(db_session) == before
+
+# ---- Option A: legacy journal keeps platform-only calendar access ----------
+#
+# ``POST /paper/fills`` and ``POST /paper/trades/{id}/legs/{id}/close`` record
+# user-supplied fill/exit prices, so they need no live broker quote. They are
+# the ONLY routes allowed to fall back to the local exchange calendar when the
+# authenticated session carries no broker market-data credential; every
+# server-authoritative paper route still fails closed (403). A credential that
+# IS configured keeps its previous semantics: a rejected Analytics Token stays
+# 502 MARKET_DATA_UNAUTHORIZED with no calendar fallback and no state change.
+
+
+def legacy_fill_payload() -> dict:
+    """A journal-only fill body (client-supplied prices, single leg)."""
+    return {
+        "symbol": "NIFTY",
+        "strategy_tag": "Long Call",
+        "starting_capital": 500000,
+        "legs": [
+            {
+                "symbol": "NIFTY",
+                "action": "buy",
+                "option_type": "call",
+                "strike_price": 24350,
+                "premium": 125.25,
+                "quantity": 1,
+                "lot_size": LOT,
+                "expiration_date": EXPIRY,
+            }
+        ],
+    }
+
+
+@pytest.fixture()
+def open_calendar():
+    """Deterministically report the local NSE calendar as OPEN.
+
+    The platform-only path resolves status from the calendar with no broker
+    credential, so a wall-clock dependent result would make these tests flaky.
+    """
+    opened = market_status_service.MarketStatus(
+        status="open",
+        source="calendar",
+        trade_date="2026-08-14",
+        checked_at="2026-08-14T10:00:00+05:30",
+        message="Local NSE calendar: within the continuous session window.",
+        segment="INDEX_DERIVATIVES",
+        session_state="OPEN",
+    )
+    with patch.object(
+        market_status_service, "calendar_status", return_value=opened
+    ):
+        yield opened
+
+
+def _forbid_broker_adapter():
+    """Patch the broker adapter factory and record any credential handed to it.
+
+    The platform-only legacy journal path must create NO broker adapter and
+    send NO credential at all; a non-empty ``sent`` list fails the assertion.
+    """
+    sent: list[str | None] = []
+    adapter = MagicMock()
+    adapter.get_market_status = AsyncMock(
+        side_effect=AssertionError("legacy journal path must not call the broker")
+    )
+    adapter.get_option_chain = AsyncMock(
+        side_effect=AssertionError("legacy journal path must not read the chain")
+    )
+
+    def _create(*_args, **kwargs):
+        sent.append(kwargs.get("access_token"))
+        return adapter
+
+    return (
+        patch.object(market_status_service.gateway, "create", side_effect=_create),
+        adapter,
+        sent,
+    )
+
+
+@pytest.mark.parametrize(
+    "session_token",
+    [
+        f"email:{uuid4()}:platformonly",
+        f"account:{uuid4()}:platformonly",
+        f"google:{uuid4()}:platformonly",
+    ],
+)
+def test_platform_only_fill_succeeds_when_calendar_open(
+    client, db_session, open_calendar, session_token
+):
+    """A platform-only session journals a fill on the local calendar alone."""
+    from app.models import Trade
+
+    session_id, _uid = seed_user(db_session, session_token=session_token)
+    patcher, adapter, sent = _forbid_broker_adapter()
+
+    with patcher:
+        resp = client.post(
+            "/paper/fills", headers=headers(session_id), json=legacy_fill_payload()
+        )
+
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["status"] == "open"
+    assert db_session.query(Trade).count() == 1
+    # No broker credential was fabricated, probed or sent.
+    assert sent == []
+    assert adapter.get_market_status.await_count == 0
+    assert session_token not in resp.text
+
+
+def test_platform_only_leg_close_succeeds_when_calendar_open(
+    client, db_session, open_calendar
+):
+    """A platform-only session closes a journal leg on the local calendar alone."""
+    session_id, _uid = seed_user(
+        db_session, session_token=f"email:{uuid4()}:platformonly"
+    )
+    patcher, adapter, sent = _forbid_broker_adapter()
+
+    with patcher:
+        opened = client.post(
+            "/paper/fills", headers=headers(session_id), json=legacy_fill_payload()
+        )
+    assert opened.status_code == 201, opened.text
+    trade = opened.json()
+    leg_id = trade["legs"][0]["id"]
+
+    with patcher:
+        resp = client.post(
+            f"/paper/trades/{trade['id']}/legs/{leg_id}/close",
+            headers=headers(session_id),
+            json={"exit_price": 130.0},
+        )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "closed"
+    assert body["realized_pnl"] == pytest.approx(308.75)
+    assert sent == []
+    assert adapter.get_market_status.await_count == 0
+
+
+def test_platform_only_fill_blocked_when_calendar_closed(
+    client, db_session, closed_calendar
+):
+    """The local calendar still closes the legacy journal when it says closed."""
+    session_id, _uid = seed_user(
+        db_session, session_token=f"email:{uuid4()}:platformonly"
+    )
+    before = _paper_state_counts(db_session)
+    patcher, _adapter, sent = _forbid_broker_adapter()
+
+    with patcher:
+        resp = client.post(
+            "/paper/fills", headers=headers(session_id), json=legacy_fill_payload()
+        )
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == paper_router.MARKET_CLOSED_MSG
+    assert sent == []
+    assert _paper_state_counts(db_session) == before
+
+
+def test_platform_only_leg_close_blocked_when_calendar_closed(
+    client, db_session, closed_calendar
+):
+    """A closed calendar blocks a platform-only leg close; nothing is mutated."""
+    from app.models import Trade
+    from app.schemas import OrderFillIn
+    from app.services.journal import handlePaperOrderFill
+
+    session_id, user_id = seed_user(
+        db_session, session_token=f"email:{uuid4()}:platformonly"
+    )
+    # Seed the journal trade directly, so the only gate under test is the
+    # closed-calendar rejection of the close request itself.
+    trade = handlePaperOrderFill(user_id, OrderFillIn(**legacy_fill_payload()), db_session)
+    trade_id, leg_id = trade.id, trade.legs[0].id
+    before = _paper_state_counts(db_session)
+    patcher, _adapter, sent = _forbid_broker_adapter()
+
+    with patcher:
+        resp = client.post(
+            f"/paper/trades/{trade_id}/legs/{leg_id}/close",
+            headers=headers(session_id),
+            json={"exit_price": 130.0},
+        )
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == paper_router.MARKET_CLOSED_MSG
+    assert sent == []
+    assert _paper_state_counts(db_session) == before
+    assert db_session.query(Trade).one().status == "open"
+
+
+@pytest.mark.parametrize("oauth_token", [OAUTH_BROKER_TOKEN, None])
+def test_legacy_journal_keeps_calendar_fallback_for_non_analytics_sources(
+    client, db_session, closed_calendar, oauth_token
+):
+    """OAuth/legacy credentials keep the historical calendar fallback here too."""
+    session_id, user_id = create_test_identity(db_session, SESSION_TOKEN)
+    if oauth_token:
+        make_connection(db_session, user_id, oauth_token=oauth_token)
+        db_session.commit()
+    before = _paper_state_counts(db_session)
+    patcher, _adapter, sent = _rejecting_market_status(_auth_rejection())
+
+    with patcher:
+        resp = client.post(
+            "/paper/fills", headers=headers(session_id), json=legacy_fill_payload()
+        )
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == paper_router.MARKET_CLOSED_MSG
+    assert "MARKET_DATA_UNAUTHORIZED" not in resp.text
+    expected = oauth_token if oauth_token else SESSION_TOKEN
+    assert sent == [expected]
+    assert _paper_state_counts(db_session) == before
+
+
+def test_legacy_journal_rejected_analytics_token_does_not_mutate(
+    client, db_session, open_calendar
+):
+    """A rejected saved Analytics Token fails the journal write closed (502).
+
+    The journal routes accept a missing credential, but a credential that IS
+    configured must never be silently replaced by the local calendar: the
+    rejection is surfaced and nothing is written.
+    """
+    from app.models import Trade
+
+    session_id, _uid = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+    before = _paper_state_counts(db_session)
+    patcher, _adapter, sent = _rejecting_market_status(_auth_rejection())
+
+    with patcher:
+        resp = client.post(
+            "/paper/fills", headers=headers(session_id), json=legacy_fill_payload()
+        )
+
+    assert resp.status_code == 502, resp.text
+    assert resp.json()["detail"].startswith("MARKET_DATA_UNAUTHORIZED:")
+    assert paper_router.MARKET_CLOSED_MSG not in resp.json()["detail"]
+    assert ANALYTICS_TOKEN not in resp.text
+    assert sent == [ANALYTICS_TOKEN]
+    assert db_session.query(Trade).count() == 0
+    assert _paper_state_counts(db_session) == before
+
+
+@pytest.mark.parametrize(
+    "path, body",
+    [
+        ("/paper/executions", exec_payload("platform-only-exec")),
+        ("/paper/positions/1/exit", {"client_order_id": "platform-only-exit", "quantity": 1}),
+        ("/paper/positions/exit-all", {"client_order_id": "platform-only-bulk"}),
+        (
+            "/paper/executions/1/exit-all",
+            {"client_order_id": "platform-only-strategy-bulk"},
+        ),
+        (
+            "/paper/exit-intent",
+            {"client_order_id": "platform-only-intent", "scope": "PORTFOLIO"},
+        ),
+    ],
+)
+def test_other_paper_routes_still_require_a_market_data_credential(
+    client, db_session, open_calendar, path, body
+):
+    """The platform-only exception is scoped to the two legacy journal routes."""
+    session_id, _uid = seed_user(
+        db_session, session_token=f"email:{uuid4()}:platformonly"
+    )
+    before = _paper_state_counts(db_session)
+    patcher, adapter, sent = _forbid_broker_adapter()
+
+    with patcher:
+        resp = client.post(path, headers=headers(session_id), json=body)
+
+    assert resp.status_code == 403, resp.text
+    assert "Analytics Token" in resp.json()["detail"]
+    assert "MARKET_DATA_UNAUTHORIZED" not in resp.text
+    assert sent == []
+    assert adapter.get_option_chain.call_count == 0
+    assert _paper_state_counts(db_session) == before

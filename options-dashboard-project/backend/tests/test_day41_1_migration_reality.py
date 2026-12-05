@@ -11,38 +11,60 @@ Verified here, from the ACTUAL PostgreSQL schema:
   fill_eq_key, all alias columns, all lineage columns
 - every index and PK on the five Day41 tables
 - ORM ↔ actual-PostgreSQL agreement for columns/indexes/PKs (the full matrix)
-- alembic_version is a single row at the Day41 head (b3e5f8a1c7d2)
+- alembic_version is a single row at the CURRENT chain head (d50aa0000001)
 - the fill-ledger functions WORK against the migrated schema (the missing
   duplicate_of column would break Lane-C duplicate classification INSERTs)
-- upgrade AND downgrade of the Day41 chain both succeed on PostgreSQL
 
-Skipped unless TEST_DATABASE_URL points at PostgreSQL.  The database must
-already exist and be EMPTY (the harness creates a disposable one); tests run
-the full Alembic chain from base via the alembic command API.
+The schema is built exactly as production builds it. ``tests/issue145_pg_support``
+provisions a disposable PostgreSQL 16.16 database in **Topology A** (ADR §8.3):
+no separate owner role is created, so the migration identity owns the database
+and every application object it creates, while a separate runtime login holds
+only public-schema ``USAGE`` and default DML grants on those objects. The
+harness then applies the full chain through the supported guarded CLI
+(``python -m app.migrate upgrade head``) under the ADR-017 lease. Alembic is
+never invoked directly here: ``alembic/env.py`` refuses a PostgreSQL connection
+that did not arrive through the lease, so a bare ``command.upgrade`` could not
+build a schema at all.
+
+The head revision is intentionally irreversible. It is left at head rather
+than rewound: PostgreSQL DDL only runs under the leased CLI, which has no
+downgrade path, and the ``NotImplementedError`` refusal is asserted by
+``tests/test_alembic_migrations.py``.
+
+Skipped unless ISSUE145_PG_ADMIN_URL points at a disposable PostgreSQL 16.16
+server whose admin role can CREATE ROLE/DATABASE (the GitHub Actions service
+container or a local scratch cluster). The database must be disposable: the
+fixture creates it from empty and drops it, with its roles, afterwards.
 """
 from __future__ import annotations
 
 import os
 
 import pytest
-from sqlalchemy import create_engine, inspect, text
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import inspect, text
 
-DB_URL = os.getenv("TEST_DATABASE_URL", "")
-if not DB_URL or not DB_URL.startswith(("postgresql+psycopg://", "postgresql://")):
+if not os.getenv("ISSUE145_PG_ADMIN_URL"):
     pytest.skip(
-        "TEST_DATABASE_URL must point at an EMPTY disposable PostgreSQL "
-        "database for migration-reality verification",
+        "ISSUE145_PG_ADMIN_URL must point at a disposable PostgreSQL 16.16 "
+        "server so the ADR-017 migration lease can be provisioned",
         allow_module_level=True,
     )
 
-ENGINE = create_engine(DB_URL, pool_pre_ping=True)
-TestSession = sessionmaker(bind=ENGINE, expire_on_commit=False)
+# Bound by the ``migrated_pg`` fixture before any test body runs: the engine
+# can only be created once the disposable database and its roles exist.
+ENGINE = None
+TestSession = None
 
-# Tracks the ACTUAL current chain head.  Day41.2 (cross-D1 family lock +
-# S2 evidence) extended the chain: b3e5f8a1c7d2 (Day41.1) is now an ancestor.
-DAY41_HEAD = "e2b4c6d8f0a1"
-PRE_DAY41_BASE = "f7aa24156f6d"  # revision the Day41 chain extends
+# The ACTUAL current chain head — the single revision a full ``upgrade head``
+# must land on.  Earlier heads (Day41.1 b3e5f8a1c7d2, Day41.2 e2b4c6d8f0a1,
+# Day49 d49aa0000001) are ancestors of it, not the head.  This constant must be
+# refreshed whenever a new head is added; ``alembic heads`` prints the
+# authoritative value.
+#
+# It was stale at d49aa0000001: the fixture could never build a schema (the
+# unleased upgrade was refused), so the assertion never ran and silently
+# missed the d50aa0000001 ingestion-checkpoint-history revision.
+CURRENT_ALEMBIC_HEAD = "d50aa0000001"
 
 DAY41_TABLES = (
     "broker_raw_observation",
@@ -88,41 +110,65 @@ REQUIRED_COLUMNS: dict[str, set[str]] = {
 }
 
 
-def _alembic_cfg():
-    from alembic import command  # noqa: F401 — import verifies availability
-    from alembic.config import Config
-
-    backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    cfg = Config(os.path.join(backend_dir, "alembic.ini"))
-    cfg.set_main_option("script_location", os.path.join(backend_dir, "alembic"))
-    cfg.set_main_option("sqlalchemy.url", DB_URL)
-    cfg.attributes["configure_logger"] = False
-    return cfg
-
-
 @pytest.fixture(scope="module")
 def migrated_pg():
-    """Run the REAL Alembic chain base→head on the disposable database."""
-    from alembic import command
+    """Provision a disposable database and migrate it THROUGH the lease.
 
-    cfg = _alembic_cfg()
-    command.upgrade(cfg, "head")
-    yield
-    # Downgrade-consistency proof: the Day41 chain must reverse cleanly.
-    command.downgrade(cfg, PRE_DAY41_BASE)
+    CodeRabbit #4799888643: this fixture used to run ``command.upgrade`` with
+    no ``connection``/``lease_guard`` on whatever ``TEST_DATABASE_URL`` named.
+    ``alembic/env.py`` refuses an unleased PostgreSQL target outright, so every
+    dependent test errored during setup and the teardown downgrade raised
+    ``RuntimeError`` instead of the expected ``NotImplementedError``.
+
+    The disposable database now comes from the repository harness, which
+    builds the schema with ``python -m app.migrate upgrade head`` under the
+    ADR-017 lease. Topology A is used deliberately: the harness creates **no**
+    owner role, so the MIGRATION identity owns the database and every object it
+    creates, and this module inspects exactly the schema that identity built
+    and exercises the fill-ledger objects it owns. The runtime identity is a
+    separate login with public-schema ``USAGE`` and default DML-only grants;
+    its narrowed privileges (no schema DDL, no ``SET ROLE``) are asserted by
+    the Topology B coverage in
+    ``tests/test_issue145_application_integration.py``, not weakened or
+    re-derived here.
+    """
+    global ENGINE, TestSession
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db import normalize_database_url
+    from tests import issue145_pg_support as support
+
+    prov = support.provision_schema_ready(topology=support.TOPOLOGY_A)
+    try:
+        ENGINE = create_engine(
+            normalize_database_url(prov.migrator_url), pool_pre_ping=True
+        )
+        TestSession = sessionmaker(bind=ENGINE, expire_on_commit=False)
+        yield prov
+    finally:
+        if ENGINE is not None:
+            ENGINE.dispose()
+        ENGINE = None
+        TestSession = None
+        # The database and the roles the harness created are dropped together;
+        # nothing this fixture provisioned survives the module.
+        support.drop(prov)
 
 
 # ---------------------------------------------------------------------------
 # Actual-PostgreSQL schema verification (from the catalog, not the ORM)
 # ---------------------------------------------------------------------------
 
-def test_alembic_head_is_day41_single_row(migrated_pg) -> None:
+def test_alembic_head_is_current_single_row(migrated_pg) -> None:
+    """The chain lands on exactly one row, and that row is the current head."""
     with ENGINE.connect() as conn:
         rows = conn.execute(
             text("SELECT version_num FROM alembic_version")
         ).fetchall()
     assert len(rows) == 1, f"expected a single alembic_version row, got {rows}"
-    assert rows[0][0] == DAY41_HEAD
+    assert rows[0][0] == CURRENT_ALEMBIC_HEAD
 
 
 def test_day41_tables_exist_in_actual_pg_schema(migrated_pg) -> None:

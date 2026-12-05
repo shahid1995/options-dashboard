@@ -19,7 +19,7 @@ import logging
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import HTTPException, Request
 
@@ -253,6 +253,85 @@ class RateLimiterMetrics:
         }
 
 
+class _CapacityGate:
+    """Resizable concurrency gate that never strands a waiter.
+
+    A plain ``asyncio.Semaphore`` cannot be resized: replacing it while
+    tasks hold the old instance leaves new waiters blocked on an object
+    nobody will ever release into. This gate keeps ONE synchronisation
+    object for the limiter's lifetime. Resizing only changes the limit;
+    in-flight holders keep their slot, and a release either hands the
+    slot to the next waiter or returns capacity to the pool.
+
+    Semantics: ``active`` counts granted slots (including a slot already
+    transferred to a waiter). Shrinking below ``active`` lets the current
+    holders finish without admitting anyone new until the count falls
+    back under the limit.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit = max(1, int(limit))
+        self._active = 0
+        self._waiters: list[Any] = []
+
+    @property
+    def limit(self) -> int:
+        return self._limit
+
+    @property
+    def active(self) -> int:
+        return self._active
+
+    async def acquire(self) -> None:
+        if self._active < self._limit:
+            self._active += 1
+            return
+        loop = _asyncio.get_running_loop()
+        waiter = loop.create_future()
+        self._waiters.append(waiter)
+        try:
+            await waiter
+        except _asyncio.CancelledError:
+            if waiter.done() and not waiter.cancelled():
+                # The slot was transferred to us before cancellation; give
+                # it back so capacity is not lost.
+                self.release()
+            else:
+                try:
+                    self._waiters.remove(waiter)
+                except ValueError:  # pragma: no cover - already handed off
+                    pass
+            raise
+
+    def release(self) -> None:
+        if self._active > self._limit:
+            # Still over the (shrunken) limit: shrink back to it without
+            # admitting a waiter yet.
+            self._active -= 1
+            return
+        while self._waiters:
+            waiter = self._waiters.pop(0)
+            if waiter.done():
+                continue
+            # Transfer this slot: active is unchanged.
+            waiter.set_result(None)
+            return
+        if self._active > 0:
+            self._active -= 1
+
+    def resize(self, limit: int) -> None:
+        self._limit = max(1, int(limit))
+        # Grant any capacity the new limit makes available, oldest waiter
+        # first. A resize never increases ``active`` beyond the number of
+        # slots already granted plus the waiters we admit here.
+        while self._waiters and self._active < self._limit:
+            waiter = self._waiters.pop(0)
+            if waiter.done():
+                continue
+            self._active += 1
+            waiter.set_result(None)
+
+
 class GlobalRateLimiter:
     """Global adaptive rate limiter shared by all backfill workers.
 
@@ -282,14 +361,22 @@ class GlobalRateLimiter:
         self._concurrency: int = max(
             cfg.min_concurrency, min(cfg.initial_concurrency, cfg.max_concurrency)
         )
-        self._semaphore: _asyncio.Semaphore = _asyncio.Semaphore(self._concurrency)
+        # ONE gate for the limiter's lifetime. Concurrency changes resize
+        # it; they never replace it, so waiters and in-flight holders always
+        # share the same synchronisation object.
+        self._gate = _CapacityGate(self._concurrency)
 
         self._interval: float = float(cfg.initial_interval)
         self._last_request: float | None = None
         self._cooldown_until: float = 0.0
         self._cooldown_total: float = 0.0
         self._consecutive_429s: int = 0
+        # Adaptive state is worker-lifetime, but asyncio synchronization
+        # primitives are event-loop-local. The worker currently executes
+        # each job through asyncio.run(), so the lock is rebound lazily
+        # when the next job enters a different event loop.
         self._lock = _asyncio.Lock()
+        self._lock_loop = None
 
         self._total_requests: int = 0
         self._successful: int = 0
@@ -323,7 +410,18 @@ class GlobalRateLimiter:
     # -- worker lifecycle ---------------------------------------------------------
 
     async def acquire(self) -> None:
-        """Acquire a worker slot after global pacing and cooldown."""
+        """Acquire a worker slot after global pacing and cooldown.
+
+        ``run_worker`` preserves this limiter across jobs, while each
+        historical-ingestion job currently runs inside a fresh
+        ``asyncio.run()`` event loop. The adaptive/cooldown state remains
+        shared across those loops; only this async mutex is rebound when
+        the loop changes.
+        """
+        loop = _asyncio.get_running_loop()
+        if self._lock_loop is not loop:
+            self._lock = _asyncio.Lock()
+            self._lock_loop = loop
         async with self._lock:
             remaining = self._cooldown_until - time.monotonic()
             if remaining > 0:
@@ -334,13 +432,43 @@ class GlobalRateLimiter:
                     await _asyncio.sleep(gap)
             self._last_request = time.monotonic()
             self._total_requests += 1
-        await self._semaphore.acquire()
+        await self._gate.acquire()
 
     def release(self) -> None:
+        # Never raises: releasing without a matching acquire must not turn a
+        # successful run into a failure.
         try:
-            self._semaphore.release()
-        except ValueError:
-            pass  # release when nothing acquired
+            self._gate.release()
+        except Exception:  # pragma: no cover - defensive
+            pass
+
+    @property
+    def gate_limit(self) -> int:
+        """The concurrency the gate currently admits (observability/tests)."""
+        return self._gate.limit
+
+    def _set_concurrency(self, value: int) -> None:
+        """Apply a concurrency level to the one shared gate."""
+        cfg = self._config
+        ceiling = min(cfg.initial_concurrency, cfg.max_concurrency)
+        self._concurrency = max(cfg.min_concurrency, min(int(value), ceiling))
+        self._gate.resize(self._concurrency)
+
+    def apply_run_ceiling(self, concurrency: int) -> None:
+        """Apply one job's requested concurrency ceiling to the shared limiter.
+
+        Adaptive state is worker-lifetime: a reduction earned by a 429 in an
+        earlier job must not be undone by the next job's request. The job
+        ceiling can therefore only LOWER the current concurrency, never raise
+        it back above the adaptively-reduced value. The recovery ceiling
+        (``config.initial_concurrency``) is still the job's request, so
+        successes may step concurrency back up toward it, never beyond.
+        """
+        requested = max(1, int(concurrency))
+        self._config.initial_concurrency = requested
+        target = min(self._concurrency, min(requested, self._config.max_concurrency))
+        self._concurrency = max(self._config.min_concurrency, target)
+        self._gate.resize(self._concurrency)
 
     async def on_success(self) -> None:
         """Record a successful request and gradually recover throughput."""
@@ -383,8 +511,7 @@ class GlobalRateLimiter:
             self._consecutive_429s >= cfg.reduce_concurrency_threshold
             and self._concurrency > cfg.min_concurrency
         ):
-            self._concurrency -= 1
-            self._semaphore = _asyncio.Semaphore(self._concurrency)
+            self._set_concurrency(self._concurrency - 1)
 
     async def on_error(self) -> None:
         """Record a non-429 instrument failure (never throttles)."""
@@ -415,15 +542,14 @@ class GlobalRateLimiter:
         self._concurrency = max(
             cfg.min_concurrency, min(cfg.initial_concurrency, cfg.max_concurrency)
         )
-        self._semaphore = _asyncio.Semaphore(self._concurrency)
+        self._gate.resize(self._concurrency)
 
     async def _maybe_increase_concurrency(self) -> None:
         """Step concurrency back toward its configured ceiling after success."""
         cfg = self._config
         ceiling = min(cfg.initial_concurrency, cfg.max_concurrency)
         if self._concurrency < ceiling:
-            self._concurrency += 1
-            self._semaphore = _asyncio.Semaphore(self._concurrency)
+            self._set_concurrency(self._concurrency + 1)
 
     # -- observability -------------------------------------------------------------
 

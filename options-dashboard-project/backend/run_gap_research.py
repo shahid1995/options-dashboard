@@ -329,6 +329,12 @@ def _cmd_merge_stores(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # This standalone tool does not run the startup target proof, so the runtime
+    # engine would refuse its first PostgreSQL query. State the unsupported
+    # target up front instead of surfacing an opaque guard error.
+    from app.db import refuse_unsupported_standalone_target
+
+    refuse_unsupported_standalone_target("run_gap_research")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
 
