@@ -7,6 +7,7 @@ const {
   isProviderRateLimited,
   validateCoverage,
   validateCoverageReport,
+  aggregateCoverage,
   selectionStats,
   invalidJsonDiagnostics,
 } = require('./opencode-review-coverage.cjs');
@@ -21,6 +22,14 @@ const completeCoverage = {
 };
 
 assert.equal(validateCoverage(completeCoverage).complete, true, 'completed + reused should cover every selected item');
+const mixedMalformedCoverage = structuredClone(completeCoverage);
+mixedMalformedCoverage.completed[0] = null;
+const mixedMalformedResult = validateCoverage(mixedMalformedCoverage);
+assert.equal(mixedMalformedResult.complete, false);
+assert.equal(mixedMalformedResult.selectedFiles, null,
+  'an invalid item in one otherwise well-formed bucket must make coverage counts unknown');
+assert.equal(mixedMalformedResult.completedFiles, null);
+
 const missingCoverageShape = validateCoverage(null);
 assert.equal(missingCoverageShape.selectedFiles, null,
   'missing coverage must report unknown counts rather than fabricated zeroes');
@@ -96,10 +105,14 @@ const providerInspection = inspectReviewResult(providerFailureResult, 'd'.repeat
 assert.equal(providerInspection.providerFailedFiles, 1);
 assert.equal(providerInspection.providerRetryFailedRequests, 2);
 
-assert.equal(isProviderRateLimited('HTTP 429'), true, 'a bare HTTP 429 must be classified as rate limited');
-assert.equal(isProviderRateLimited('HTTP/1.1 429'), true);
-assert.equal(isProviderRateLimited('status_code: 429'), true);
-assert.equal(isProviderRateLimited('429 Too Many Requests'), true);
+assert.equal(isProviderRateLimited('HTTP 429'), true, 'a standalone HTTP 429 response line must be classified');
+assert.equal(isProviderRateLimited('HTTP/1.1 429 Too Many Requests'), true);
+assert.equal(isProviderRateLimited('status_code: 429'), false,
+  'a bare status field in unstructured stderr is not sufficient provider-response evidence');
+assert.equal(isProviderRateLimited('429 Too Many Requests'), false,
+  'a status phrase without an HTTP response context is not sufficient evidence');
+assert.equal(isProviderRateLimited('payload echoed HTTP 429 from an earlier request'), false,
+  'HTTP status tokens embedded in echoed content must not classify this invocation');
 assert.equal(isProviderRateLimited('HTTP 503 unavailable'), false);
 assert.equal(isProviderRateLimited('this documentation mentions a rate limit but no request failed', ''),
   false, 'generic rate-limit mentions must not classify an unrelated process failure');
@@ -194,6 +207,31 @@ assert.ok(validateCoverageReport(validCoverageReport, [shaA, shaA]).errors.inclu
 assert.ok(validateCoverage({ selected: [], completed: [], reused: [], failed: [], waived: [] })
   .errors.includes('no_selected_items'), 'zero selected items must be represented as an explicit skip');
 
+
+const aggregateRows = [
+  { sha: shaA, status: 'complete', changedFiles: 8, providerRetryFailedRequests: 0 },
+  { sha: shaB, status: 'skipped', changedFiles: null, providerRetryFailedRequests: null },
+  { sha: shaC, status: 'complete', changedFiles: 3, providerRetryFailedRequests: 2 },
+];
+const changedFileAggregate = aggregateCoverage(aggregateRows, 'changedFiles', { excludeSkipped: true });
+assert.equal(changedFileAggregate.value, 11,
+  'skipped commits must not make measured changed-file totals unknown');
+assert.equal(changedFileAggregate.knownSubtotal, 11);
+assert.equal(changedFileAggregate.measuredCommitCount, 2);
+assert.equal(changedFileAggregate.totalCommitCount, 3);
+assert.equal(changedFileAggregate.includedCommitCount, 2);
+assert.equal(changedFileAggregate.excludedSkippedCommitCount, 1);
+assert.deepEqual(changedFileAggregate.unmeasuredCommits, []);
+const retryAggregate = aggregateCoverage(aggregateRows, 'providerRetryFailedRequests', { excludeSkipped: true });
+assert.equal(retryAggregate.value, 2,
+  'skipped commits must not contaminate retry-failure totals');
+const unknownAggregate = aggregateCoverage([
+  { sha: shaA, status: 'complete', changedFiles: 8 },
+], 'changedFiles', { excludeSkipped: true });
+assert.equal(unknownAggregate.value, null,
+  'a real reviewed commit with an unavailable metric must keep the total unknown');
+assert.deepEqual(unknownAggregate.unmeasuredCommits, [shaA]);
+
 const result = {
   manifest: {
     terminal_state: 'complete',
@@ -212,6 +250,11 @@ assert.equal(inspected.notSelectedFiles, 2);
 assert.equal(inspected.filteredPaths.length, 1);
 assert.equal(inspected.providerRateLimitedReviewInvocations, 0,
   'a readable result manifest records zero invocations that failed without a manifest');
+assert.equal(inspected.providerRetryFailedRequests, 0,
+  'an omitted retry report means no retry requests failed');
+const malformedRetryReport = { ...result, retry_report: {} };
+assert.equal(inspectReviewResult(malformedRetryReport, 'a'.repeat(40), '').providerRetryFailedRequests, null,
+  'a present retry report with an invalid count remains unknown');
 assert.equal(inspected.selectionWarning, null);
 const missingSelectionHeader = selectionStats('upstream OCR log format changed', 3);
 assert.equal(missingSelectionHeader.changedFiles, null);
