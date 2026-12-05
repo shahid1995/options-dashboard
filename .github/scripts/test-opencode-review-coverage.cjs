@@ -7,6 +7,7 @@ const {
   isProviderRateLimited,
   validateCoverage,
   validateCoverageReport,
+  selectionStats,
 } = require('./opencode-review-coverage.cjs');
 
 const item = (id, path) => ({ item_id: id, path, fingerprint: id + '-fingerprint' });
@@ -19,6 +20,10 @@ const completeCoverage = {
 };
 
 assert.equal(validateCoverage(completeCoverage).complete, true, 'completed + reused should cover every selected item');
+const missingCoverageShape = validateCoverage(null);
+assert.equal(missingCoverageShape.selectedFiles, null,
+  'missing coverage must report unknown counts rather than fabricated zeroes');
+assert.equal(missingCoverageShape.providerFailedFiles, null);
 
 const partialCoverage = structuredClone(completeCoverage);
 partialCoverage.completed.pop();
@@ -105,6 +110,17 @@ const validCoverageReport = {
 };
 assert.equal(validateCoverageReport(validCoverageReport, [shaA, shaB]).complete, true,
   'each pending commit must have exactly one coverage record');
+const missingFailureEntry = structuredClone(validCoverageReport);
+missingFailureEntry.failures = [];
+assert.ok(validateCoverageReport(missingFailureEntry, [shaA, shaB]).errors.includes('coverage_failure_status_mismatch'),
+  'a failed commit status must have a matching failure entry');
+const mismatchedFailureEntry = structuredClone(validCoverageReport);
+mismatchedFailureEntry.failures.push({ sha: shaA, reason: 'spurious failure' });
+assert.ok(validateCoverageReport(mismatchedFailureEntry, [shaA, shaB]).errors.includes('coverage_failure_status_mismatch'),
+  'a complete commit must not have a failure entry');
+const duplicateFailureEntry = structuredClone(validCoverageReport);
+duplicateFailureEntry.failures.push({ sha: shaB, reason: 'duplicate failure' });
+assert.ok(validateCoverageReport(duplicateFailureEntry, [shaA, shaB]).errors.includes('coverage_failure_sha_duplicate'));
 assert.ok(validateCoverageReport({
   schema_version: 'strikenova.opencodereview-coverage/v1',
   commits: [],
@@ -141,6 +157,14 @@ assert.equal(inspected.complete, true);
 assert.equal(inspected.changedFiles, 5);
 assert.equal(inspected.notSelectedFiles, 2);
 assert.equal(inspected.filteredPaths.length, 1);
+assert.equal(inspected.providerRateLimitedReviewInvocations, 0,
+  'a readable result manifest records zero invocations that failed without a manifest');
+assert.equal(inspected.selectionWarning, null);
+const missingSelectionHeader = selectionStats('upstream OCR log format changed', 3);
+assert.equal(missingSelectionHeader.changedFiles, null);
+assert.equal(missingSelectionHeader.notSelectedFiles, null);
+assert.ok(missingSelectionHeader.selectionWarning,
+  'an unrecognized non-empty OCR log must make selection-metric degradation visible');
 
 assert.equal(
   inspectReviewResult(result, 'b'.repeat(40), '').errors[0],
@@ -163,5 +187,7 @@ assert.equal(inspectReviewResult(skipped, 'c'.repeat(40), '').kind, 'skipped');
 const malformed = structuredClone(result);
 malformed.manifest.coverage.failed = null;
 assert.equal(inspectReviewResult(malformed, 'a'.repeat(40), '').complete, false);
+assert.equal(inspectReviewResult(malformed, 'a'.repeat(40), '').selectedFiles, null,
+  'malformed coverage arrays must not be presented as zero selected files');
 
 console.log('OpenCodeReview coverage contract assertions passed.');
