@@ -173,6 +173,18 @@ function isProviderRateLimited(stderr, stdout) {
   const log = String(stderr || '');
   return /(?:^|\n)[^\n]*(?:\bHTTP(?:\/\d(?:\.\d)?)?\s*[:=]?\s*429\b|\bstatus(?:[_ -]?code)\s*[:=]\s*429\b|\b429\s+too many requests\b)[^\n]*/i.test(log);
 }
+
+function invalidJsonDiagnostics(stdout, parseError) {
+  const text = String(stdout || '');
+  return {
+    stdoutBytes: Buffer.byteLength(text, 'utf8'),
+    stdoutEmpty: text.length === 0,
+    stdoutParseError: typeof parseError?.name === 'string' && parseError.name.length > 0
+      ? parseError.name
+      : 'SyntaxError',
+  };
+}
+
 function selectionStats(stderr, selectedFiles) {
   const log = String(stderr || '');
   const header = log.match(/\[ocr\]\s+(\d+)\s+file\(s\)\s+changed,\s+reviewing\s+\d+/i);
@@ -344,6 +356,7 @@ function validateCoverageReport(report, expectedShas) {
 module.exports = {
   isNoSupportedFilesResult,
   isProviderRateLimited,
+  invalidJsonDiagnostics,
   validateCoverageReport,
   inspectReviewResult,
   selectionStats,
