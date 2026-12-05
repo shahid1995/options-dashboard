@@ -1,0 +1,146 @@
+# Focused tests for the OpenCodeReview workflow itself.
+#
+# This workflow deliberately uses `pull_request` (never `pull_request_target`) and a
+# read-only token: the tests execute code from the pull request, so the job must never
+# run with a write-capable identity, repository secrets, or persisted credentials.
+#
+# The publisher is not stubbed here. The two preparation steps are read out of the
+# review workflow's own YAML and executed verbatim (pinned upstream archive, verified
+# upstream digest, repository-owned patch, verified patched digest), so CI runs the
+# same bytes the review job would, and a drift between the workflow and its tests
+# fails the run instead of hiding in an untested branch.
+#
+# Scope: the preparation steps are executed by name and only their `run:` bodies are
+# run. Their `if:` conditions are not evaluated here (a missing step name is a hard
+# error below, so a rename cannot be skipped silently), and only the two action
+# expressions the bodies need - the workspace and the runner temp directory - are
+# expanded. Any other expression left in a body is a hard error rather than something
+# that is handed to bash as literal text.
+name: OpenCodeReview workflow self-test
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/open-code-review.yml'
+      - '.github/workflows/open-code-review-selftest.yml'
+      - '.github/open-code-review-rules.json'
+      - 'tests/open-code-review/**'
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/open-code-review.yml'
+      - '.github/workflows/open-code-review-selftest.yml'
+      - '.github/open-code-review-rules.json'
+      - 'tests/open-code-review/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ocr-selftest-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  self-test:
+    name: Workflow tests
+    runs-on: ubuntu-latest
+    # Ten minutes covers the pinned archive download and the suite (well under a
+    # minute locally); the default 360 would only delay a hung job's feedback.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up the workflow test toolchain
+        shell: bash
+        env:
+          VENV_DIR: ${{ runner.temp }}/ocr-workflow-tests-venv
+        run: |
+          set -euo pipefail
+          node --version
+          python3 --version
+          python3 -m venv "${VENV_DIR}"
+          # Pinned like every other tool the harness executes with, so an upstream
+          # release cannot change this suite's behaviour without a repo change.
+          "${VENV_DIR}/bin/python" -m pip install --quiet --disable-pip-version-check 'pyyaml==6.0.4'
+          "${VENV_DIR}/bin/python" -c 'import yaml; print("pyyaml", yaml.__version__)'
+          echo "${VENV_DIR}/bin" >> "${GITHUB_PATH}"
+
+      - name: Build the patched publisher from the review workflow's own steps
+        # The steps are executed from their committed YAML with their own env, so the
+        # pinned source commit and both digests have exactly one definition.
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          import os
+          import subprocess
+
+          import yaml
+
+          with open('.github/workflows/open-code-review.yml', encoding='utf-8') as handle:
+              workflow = yaml.safe_load(handle)
+
+          steps = {step['name']: step for step in workflow['jobs']['open-code-review']['steps']}
+          names = [
+              'Fetch pinned OpenCodeReview publisher source',
+              'Apply repository-owned publisher patch and verify patched digest',
+          ]
+          # A renamed or removed preparation step must fail with the name that drifted,
+          # not with an unhelpful KeyError from the lookup below.
+          missing = [name for name in names if name not in steps]
+          if missing:
+              raise SystemExit(
+                  'preparation step drift: the review workflow no longer defines ' + ', '.join(missing)
+              )
+          # Actions leaves the env values as written, so the step env read from the YAML
+          # can still hold the unexpanded action-expression text. Build the delimiter here
+          # instead of writing it literally: this run body is itself subject to expansion,
+          # and a literal expression in it would be rejected when the file is parsed.
+          opener = '$' + '{{'
+          replacements = {
+              opener + ' github.workspace }}': os.environ['GITHUB_WORKSPACE'],
+              opener + ' runner.temp }}': os.environ['RUNNER_TEMP'],
+          }
+
+          def expand(label, text):
+              for expression, replacement in replacements.items():
+                  text = text.replace(expression, replacement)
+              # Only the two expressions above may reach the shell. Anything else would be
+              # passed to bash as literal text, so it fails here with the place it came from.
+              if opener in text:
+                  raise SystemExit(f'unhandled action expression in {label}: {text[:200]}')
+              return text
+
+          for name in names:
+              step = steps[name]
+              env = {
+                  key: expand(f'{name} env.{key}', str(value))
+                  for key, value in (step.get('env') or {}).items()
+              }
+              print(f'::group::prepare: {name}')
+              subprocess.run(
+                  ['bash', '-euo', 'pipefail', '-c', expand(f'{name} run', step['run'])],
+                  env={**os.environ, **env},
+                  check=True,
+              )
+              print('::endgroup::')
+          PY
+
+      - name: Run the focused workflow test suite
+        shell: bash
+        env:
+          OCR_PATCHED_PUBLISHER: ${{ github.workspace }}/.ci-tools/open-code-review-action-source/scripts/github-actions/post-review-comments.js
+        run: |
+          set -euo pipefail
+          # Fail with the path and the tree, not with a bare exit code: a publisher
+          # built outside the workspace is the failure this assertion exists for.
+          if [ ! -f "${OCR_PATCHED_PUBLISHER}" ]; then
+            echo "::error::patched publisher missing at ${OCR_PATCHED_PUBLISHER}"
+            ls -a "${GITHUB_WORKSPACE}" "${GITHUB_WORKSPACE}/.ci-tools" 2>&1 || true
+            exit 1
+          fi
+          node --test tests/open-code-review/*.test.mjs
