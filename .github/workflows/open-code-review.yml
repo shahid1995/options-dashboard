@@ -392,8 +392,7 @@ jobs:
             fs.writeFileSync(stderrPath, safeStderr, { mode: 0o600 });
 
             if (run.error || run.status !== 0) {
-              const reason = run.error ? 'process_error' : 'exit_' + run.status;
-              const providerRateLimited = /(?:HTTP\\s*)?429\\s+Too Many Requests|rate.?limit/i.test(safeStderr);
+              const providerRateLimited = /(?:HTTP\s*)?429\s+Too Many Requests|rate.?limit/i.test(safeStderr);
               const reason = providerRateLimited ? 'provider_rate_limited_http_429' :
                 (run.error ? 'process_error' : 'exit_' + run.status);
               failures.push({ sha, reason });
