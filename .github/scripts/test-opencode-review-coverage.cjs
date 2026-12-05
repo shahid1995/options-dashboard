@@ -96,9 +96,41 @@ assert.equal(providerInspection.providerFailedFiles, 1);
 assert.equal(providerInspection.providerRetryFailedRequests, 2);
 
 assert.equal(isProviderRateLimited('HTTP 429'), true, 'a bare HTTP 429 must be classified as rate limited');
+assert.equal(isProviderRateLimited('HTTP/1.1 429'), true);
+assert.equal(isProviderRateLimited('status_code: 429'), true);
 assert.equal(isProviderRateLimited('429 Too Many Requests'), true);
-assert.equal(isProviderRateLimited('provider rate limit reached'), true);
 assert.equal(isProviderRateLimited('HTTP 503 unavailable'), false);
+assert.equal(isProviderRateLimited('this documentation mentions a rate limit but no request failed', ''),
+  false, 'generic rate-limit mentions must not classify an unrelated process failure');
+assert.equal(isProviderRateLimited('a log line contains the number 429 but no HTTP status', ''),
+  false, 'an unrelated 429 token must not classify a provider failure');
+const failed429RetryReport = {
+  retry_report: {
+    requests: [{
+      outcome: 'failed',
+      attempts: [{
+        outcome: 'error',
+        error_class: 'rate_limited',
+        status_code: 429,
+      }],
+    }],
+  },
+};
+assert.equal(isProviderRateLimited('', JSON.stringify(failed429RetryReport)), true,
+  'a terminally failed structured provider request with HTTP 429 must be classified');
+const recovered429RetryReport = {
+  retry_report: {
+    requests: [{
+      outcome: 'recovered',
+      attempts: [
+        { outcome: 'error', error_class: 'rate_limited', status_code: 429 },
+        { outcome: 'success', status_code: 200 },
+      ],
+    }],
+  },
+};
+assert.equal(isProviderRateLimited('', JSON.stringify(recovered429RetryReport)), false,
+  'a recovered 429 must not misclassify a different terminal process failure');
 
 const shaA = 'a'.repeat(40);
 const shaB = 'b'.repeat(40);
