@@ -148,8 +148,30 @@ function isNoSupportedFilesResult(result) {
     result.comments.length === 0;
 }
 
-function isProviderRateLimited(stderr) {
-  return /(?:\b429\b|too many requests|rate.?limit)/i.test(String(stderr || ''));
+function isProviderRateLimited(stderr, stdout) {
+  // Prefer the OCR CLI's structured retry report when it is available. Only
+  // classify a terminally failed provider request with an explicit HTTP 429.
+  try {
+    const parsed = JSON.parse(String(stdout || ''));
+    const requests = parsed?.retry_report?.requests;
+    if (Array.isArray(requests) && requests.some((request) =>
+      request?.outcome === 'failed' &&
+      Array.isArray(request.attempts) &&
+      request.attempts.some((attempt) =>
+        attempt?.outcome === 'error' &&
+        attempt?.error_class === 'rate_limited' &&
+        attempt?.status_code === 429
+      )
+    )) {
+      return true;
+    }
+  } catch {
+    // The CLI can emit non-JSON stdout on a failed invocation; inspect only
+    // explicit HTTP/status-code evidence in stderr below.
+  }
+
+  const log = String(stderr || '');
+  return /(?:^|\\n)[^\\n]*(?:\\bHTTP(?:\\/\\d(?:\\.\\d)?)?\\s*[:=]?\\s*429\\b|\\bstatus(?:[_ -]?code)\\s*[:=]\\s*429\\b|\\b429\\s+too many requests\\b)[^\\n]*/i.test(log);
 }
 
 function selectionStats(stderr, selectedFiles) {
