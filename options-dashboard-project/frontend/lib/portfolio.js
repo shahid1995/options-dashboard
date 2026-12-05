@@ -255,6 +255,105 @@ function amoSignatureText(value, transform) {
   return transform ? transform(text) : text;
 }
 
+// Expiry normalization for the signature, mirroring the backend exactly.
+//
+// The backend parses every leg's `expiration_date` with Python's
+// `date.fromisoformat` (`paper_amo._iso_or_none`), stores the normalized
+// `YYYY-MM-DD` form (`_material_leg`), and REFUSES the AMO when the value does
+// not parse. On Python 3.12 that parser accepts these forms and nothing else:
+//
+//   YYYY-MM-DD        canonical, stored unchanged
+//   YYYYMMDD          basic format, stored as YYYY-MM-DD
+//   YYYY-Www-D        ISO week date, stored as the calendar date
+//   YYYY-Www          ISO week date (Monday), stored as the calendar date
+//   YYYYWwwD / YYYYWww  the same two week forms without separators
+//
+// It rejects partial dates (`YYYY-MM`), ordinal dates (`YYYY-DDD`), unpadded
+// fields, datetime strings with a time component and impossible dates.
+// Normalizing must therefore be symmetric: a form Python canonicalizes is
+// signed as its canonical date (one order, one key), while a form Python
+// rejects is kept raw so distinct inputs never collapse into one identity.
+//
+// The UI itself only produces canonical dates (expiries come from the
+// backend's `/chains/{symbol}/expiries` list and from `addDays`, both
+// `YYYY-MM-DD`; `buildAmoRequest` passes `leg.expiry` through untouched), but
+// the signature still mirrors the accepted forms so a value delivered in a
+// basic/week spelling can never mint a second key for the same order.
+const DAY_MS = 86400000;
+const ISO_CALENDAR_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_BASIC_DATE = /^(\d{4})(\d{2})(\d{2})$/;
+const ISO_WEEK_DATE = /^(\d{4})-W(\d{2})(?:-(\d))?$/;
+const ISO_BASIC_WEEK_DATE = /^(\d{4})W(\d{2})(\d)?$/;
+
+const pad2 = (n) => String(n).padStart(2, "0");
+
+// A UTC date built through setUTCFullYear so years below 100 are not remapped
+// to the 1900s by Date's two-digit-year rule. Day 0 means "last day of the
+// previous month", which is how month lengths stay leap-year correct.
+function utcDate(year, month, day) {
+  const d = new Date(0);
+  d.setUTCHours(0, 0, 0, 0);
+  d.setUTCFullYear(year, month - 1, day);
+  return d;
+}
+
+function isoDateString(d) {
+  return `${String(d.getUTCFullYear()).padStart(4, "0")}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+}
+
+function validCalendarDate(year, month, day) {
+  if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1) return false;
+  return day <= utcDate(year, month + 1, 0).getUTCDate();
+}
+
+// ISO weeks are counted Monday-first; week 1 is the week containing Jan 4.
+function isoWeeksInYear(year) {
+  const dec28 = utcDate(year, 12, 28);
+  const weekday = (dec28.getUTCDay() + 6) % 7; // Monday = 0
+  const thursday = new Date(dec28.getTime() + (3 - weekday) * DAY_MS);
+  const yearStart = utcDate(thursday.getUTCFullYear(), 1, 1);
+  return Math.floor((thursday.getTime() - yearStart.getTime()) / DAY_MS / 7) + 1;
+}
+
+function isoWeekDateString(year, week, weekday) {
+  const jan4 = utcDate(year, 1, 4);
+  const jan4Weekday = (jan4.getUTCDay() + 6) % 7; // Monday = 0
+  const mondayOfWeek1 = jan4.getTime() - jan4Weekday * DAY_MS;
+  return isoDateString(new Date(mondayOfWeek1 + ((week - 1) * 7 + (weekday - 1)) * DAY_MS));
+}
+
+// Canonical `YYYY-MM-DD` for every date form the backend accepts, else null.
+function backendIsoDate(text) {
+  let match = ISO_CALENDAR_DATE.exec(text) || ISO_BASIC_DATE.exec(text);
+  if (match) {
+    const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+    return validCalendarDate(year, month, day)
+      ? `${String(year).padStart(4, "0")}-${pad2(month)}-${pad2(day)}`
+      : null;
+  }
+  match = ISO_WEEK_DATE.exec(text) || ISO_BASIC_WEEK_DATE.exec(text);
+  if (match) {
+    const year = Number(match[1]);
+    const week = Number(match[2]);
+    const weekday = match[3] ? Number(match[3]) : 1;
+    if (year < 1 || year > 9999) return null;
+    if (week < 1 || week > isoWeeksInYear(year)) return null;
+    if (weekday < 1 || weekday > 7) return null;
+    return isoWeekDateString(year, week, weekday);
+  }
+  return null;
+}
+
+// The expiry value the backend will persist, for signature purposes: the
+// canonical date when the backend would normalize it, otherwise the raw
+// trimmed string (which the backend refuses, so it can never share a key with
+// a real order).
+function amoSignatureDate(value) {
+  if (value === null || value === undefined) return null;
+  const text = String(value).trim();
+  return backendIsoDate(text) ?? text;
+}
+
 // Prices are compared at the precision the backend persists: `request_material`
 // rounds every price to 6 dp (`round(float(x), 6)`), so two values that differ
 // only below that precision are the SAME ticket and must reuse their key.
@@ -300,7 +399,7 @@ export function amoRequestSignature(request) {
     request?.time_in_force ?? null,
     (request?.legs ?? []).map((l) => [
       amoSignatureText(l?.symbol, (s) => s.toUpperCase()),
-      amoSignatureText(l?.expiration_date),
+      amoSignatureDate(l?.expiration_date),
       amoSignaturePrice(l?.strike_price),
       amoSignatureText(l?.option_type, (s) => s.toUpperCase()),
       amoSignatureText(l?.action, (s) => s.toLowerCase()),
@@ -378,6 +477,14 @@ export function resolveReviewedExecution({ reviewTiming, marketStatus, marketSta
   return { action: "amo", reason: "market-closed" };
 }
 
+// The timing the review panel must DISPLAY and gate on: exactly the intent
+// frozen when the review opened, never the mutable timing selector. An absent
+// frozen intent maps to the resolver's regular default, so the panel can never
+// show one timing while `resolveReviewedExecution` acts on another.
+export function reviewPanelTiming(reviewTiming) {
+  return reviewTiming === "amo" ? "amo" : "regular";
+}
+
 // Lifecycle labels for a queued paper AMO. QUEUED/PROCESSING are pending —
 // nothing has filled. FILLED is the only state that produced a simulated
 // paper fill; REJECTED/EXPIRED/CANCELLED never mutated positions or cash.
@@ -400,6 +507,36 @@ export function amoQueueNotice(order) {
   if (!order?.status) return null;
   const label = AMO_STATUS_LABELS[order.status] ?? order.status;
   return `This client order id already identifies an AMO that is now ${label}. Nothing was queued now. ${amoStatusMessage(order)} A new paper AMO needs a new client order id.`;
+}
+
+// Shared explanation for the two ambiguous queue failures, where the client
+// cannot know whether the backend committed the AMO before the result was lost.
+const AMO_QUEUE_RETRY_TAIL =
+  " Submitting the same unchanged ticket again is safe: it reuses the same client order id, so the backend replays the first result instead of queuing a second AMO. Check the Scheduled AMO tab before editing the ticket or submitting a different order — an edited ticket is a different order with a new id and would be queued separately.";
+
+// What the confirm panel says after a failed queue attempt.
+//
+// A transport failure or a 5xx can happen AFTER the backend committed the AMO
+// but BEFORE the client saw the response, so neither may be presented as "not
+// queued". A definitive 4xx is a real refusal, so its specific backend message
+// is preserved. The caller keeps the existing idempotency key on every failure
+// path (see `queueAmo`): that is what makes the retry of the same unchanged
+// ticket a replay rather than a duplicate.
+export function amoQueueErrorMessage(error) {
+  const status = error?.response?.status;
+  if (status == null) {
+    return (
+      "The queue request ended without a response, so the outcome is unknown: this AMO may or may not have been queued in StrikeNova." +
+      AMO_QUEUE_RETRY_TAIL
+    );
+  }
+  if (status >= 500) {
+    return (
+      `The server could not confirm the queue result (HTTP ${status}), so this AMO may already be queued in StrikeNova, and the client could not verify it.` +
+      AMO_QUEUE_RETRY_TAIL
+    );
+  }
+  return paperErrorMessage(error);
 }
 
 // One-line explanation of what a given AMO state means for the user. Never

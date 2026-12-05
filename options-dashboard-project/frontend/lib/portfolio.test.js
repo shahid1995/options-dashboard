@@ -5,6 +5,7 @@ import {
   amoLegIdentity,
   amoLimitsPresent,
   amoMarketVerifiedClosed,
+  amoQueueErrorMessage,
   amoQueueNotice,
   amoRequestSignature,
   amoStatusMessage,
@@ -20,6 +21,7 @@ import {
   portfolioDisplay,
   reconcileAmoLimits,
   resolveReviewedExecution,
+  reviewPanelTiming,
   sameAmoLimitPrices,
   strategyFilterOptions,
   toFrontendPosition,
@@ -848,5 +850,201 @@ describe("reconcileAmoLimits purity", () => {
     const out = run({ l1: "41.25", l2: "18" }, seeded.identities, moreQty);
     expect(out.prices.l1).toBe("44");
     expect(out.prices.l2).toBe("18");
+  });
+});
+
+// The review panel is reused for both timings, so its displayed timing decides
+// which limits, gate and confirm text it shows. It must read the intent frozen
+// when the review opened — the mutable selector is not an input at all.
+describe("reviewPanelTiming", () => {
+  const CLOSED = { status: "closed" };
+
+  it("projects the frozen intent and defaults an absent one to the regular review", () => {
+    expect(reviewPanelTiming("amo")).toBe("amo");
+    expect(reviewPanelTiming("regular")).toBe("regular");
+    // Absent frozen intent: the resolver's own default, never a selector guess.
+    for (const absent of [null, undefined, "", "AMO", "other"]) {
+      expect(reviewPanelTiming(absent)).toBe("regular");
+    }
+  });
+
+  it("cannot be turned into an AMO panel when the selector changes after a regular review opens", () => {
+    // The user opens a regular review, then flips the builder selector to AMO.
+    // Neither the panel nor the dispatch reads that later value, so both stay
+    // regular: the panel must not show AMO limits while confirming executes.
+    const frozen = "regular";
+    expect(reviewPanelTiming(frozen)).toBe("regular");
+    expect(resolveReviewedExecution({ reviewTiming: frozen, marketStatus: CLOSED }).action).toBe("regular");
+  });
+
+  it("cannot be turned into a regular panel when the selector changes after an AMO review opens", () => {
+    const frozen = "amo";
+    expect(reviewPanelTiming(frozen)).toBe("amo");
+    expect(resolveReviewedExecution({ reviewTiming: frozen, marketStatus: CLOSED }).action).toBe("amo");
+  });
+
+  it("agrees with the dispatch resolver in every market state, and never converts an invalidated AMO review", () => {
+    const states = [
+      { marketStatus: CLOSED },
+      { marketStatus: { status: "open" } },
+      { marketStatus: { status: "unknown" } },
+      { marketStatus: null },
+      {},
+      { marketStatus: CLOSED, marketStatusError: true },
+    ];
+    for (const frozen of ["amo", "regular", null]) {
+      for (const state of states) {
+        // The panel shows what was frozen; the resolver acts on that same value.
+        expect(reviewPanelTiming(frozen) === "amo").toBe(frozen === "amo");
+        const resolution = resolveReviewedExecution({ reviewTiming: frozen, ...state });
+        // A frozen AMO review either queues an AMO or is refused (invalidated
+        // when its market read can no longer be verified) — never regular. A
+        // frozen regular review always stays on the regular path.
+        if (frozen === "amo") {
+          expect(["amo", "invalidated"]).toContain(resolution.action);
+        } else {
+          expect(resolution.action).toBe("regular");
+        }
+      }
+    }
+  });
+});
+
+// A queue attempt can lose its result after the backend committed the AMO.
+describe("amoQueueErrorMessage", () => {
+  const retryGuidance = (msg) => {
+    expect(msg).toContain("same unchanged ticket");
+    expect(msg).toContain("Scheduled AMO");
+    expect(msg).toContain("new id");
+  };
+
+  it("reports an UNKNOWN outcome when the request never got a response", () => {
+    // `lib/api.js` leaves `error.response` unset for a transport failure.
+    const msg = amoQueueErrorMessage(new Error("Could not reach the server. Check your connection and try again."));
+    expect(msg).toContain("outcome is unknown");
+    expect(msg).toContain("may or may not have been queued");
+    expect(msg).not.toContain("nothing was queued");
+    retryGuidance(msg);
+  });
+
+  it("says a 5xx may already have queued the AMO, and that the client could not verify it", () => {
+    const msg = amoQueueErrorMessage({ response: { status: 503, data: { detail: "upstream unavailable" } } });
+    expect(msg).toContain("HTTP 503");
+    expect(msg).toContain("may already be queued");
+    expect(msg).toContain("could not verify");
+    expect(msg).not.toContain("nothing was queued");
+    retryGuidance(msg);
+  });
+
+  it("covers every 5xx, including the gateway errors that hide a committed AMO", () => {
+    for (const status of [500, 502, 504]) {
+      expect(amoQueueErrorMessage({ response: { status, data: {} } })).toContain(`HTTP ${status}`);
+    }
+  });
+
+  it("preserves the backend's specific 4xx refusal instead of guessing", () => {
+    const detail = "AMO_EXPIRATION_DATE_INVALID: Leg 1 has an invalid expiry. The AMO was not queued.";
+    expect(amoQueueErrorMessage({ response: { status: 422, data: { detail } } })).toBe(detail);
+    expect(amoQueueErrorMessage({ response: { status: 400, data: { detail: "AMO_LIMIT_NOT_MET: Leg 2 needs a limit price." } } }))
+      .toBe("AMO_LIMIT_NOT_MET: Leg 2 needs a limit price.");
+    // A known code still resolves through the shared human-readable defaults.
+    expect(amoQueueErrorMessage({ response: { status: 409, data: { detail: "DUPLICATE_REQUEST: " } } }))
+      .toBe("This request was already processed.");
+  });
+
+  it("leaves a 401 as a definitive refusal; the caller routes it to session expiry first", () => {
+    expect(amoQueueErrorMessage({ response: { status: 401, data: { detail: "Session expired" } } }))
+      .toBe("Session expired");
+  });
+});
+
+// The backend stores every accepted expiry as `YYYY-MM-DD` (`_iso_or_none`),
+// so the signature must be computed from that same canonical date: a retry
+// spelled in another accepted form is the SAME ticket, not a second order.
+describe("AMO signature expiry parity with the backend's date.fromisoformat", () => {
+  const request = (expiry) =>
+    buildAmoRequest({
+      symbol: "NIFTY",
+      strategy: { name: "Custom", id: null },
+      legs: [
+        { id: "l1", type: "call", strike: 24350, expiry, action: "buy", qty: 1 },
+        { id: "l2", type: "call", strike: 24550, expiry, action: "sell", qty: 1 },
+      ],
+      lotSize: LOT,
+      multiplier: 1,
+      startingCapital: 500000,
+      limitPrices: { l1: "40.5", l2: "18" },
+    });
+  const signatureFor = (expiry) => amoRequestSignature(request(expiry));
+
+  it("keeps one identity for every spelling the backend canonicalizes", () => {
+    // Each spelling was verified on the project's runtime (Python 3.12.3) to
+    // parse to 2026-01-27 before this expectation was written.
+    const canonical = signatureFor("2026-01-27");
+    for (const equivalent of ["20260127", "2026-W05-2", "2026W052"]) {
+      expect(signatureFor(equivalent)).toBe(canonical);
+    }
+    // A week-only ISO date is that week's Monday.
+    expect(signatureFor("2026-W05")).toBe(signatureFor("2026-01-26"));
+    expect(signatureFor("2026W05")).toBe(signatureFor("2026-01-26"));
+  });
+
+  it("reuses the client's key when a retry only re-spells the expiry", () => {
+    const first = amoIdempotencyKey(null, request("2026-01-27"));
+    const retry = amoIdempotencyKey(first, request("20260127"));
+    expect(retry).toEqual(first);
+    expect(retry.id).toBe(first.id);
+  });
+
+  it("matches Python's ISO week arithmetic around year boundaries", () => {
+    // Verified with Python 3.12.3 on the project runtime.
+    expect(signatureFor("2020-W53-1")).toBe(signatureFor("2020-12-28")); // 2020 has 53 ISO weeks
+    expect(signatureFor("2025-W52-7")).toBe(signatureFor("2025-12-28"));
+    expect(signatureFor("2026-W53-1")).toBe(signatureFor("2026-12-28")); // 2026 has 53 ISO weeks
+    expect(signatureFor("2026-W01-1")).toBe(signatureFor("2025-12-29")); // week 1 of 2026 starts in 2025
+    // 2025 only has 52 ISO weeks, so Python rejects week 53 of 2025.
+    expect(signatureFor("2025-W53-1")).not.toBe(signatureFor("2025-12-29"));
+  });
+
+  it("keeps materially different dates distinct", () => {
+    const base = signatureFor("2026-01-27");
+    for (const other of ["2026-01-28", "2026-W05-3", "2026-W06", "2027-01-27", "2026-W06-1"]) {
+      expect(signatureFor(other)).not.toBe(base);
+    }
+  });
+
+  it("never normalizes a value the backend rejects, so it cannot share a real identity", () => {
+    // Python 3.12.3 rejects every one of these; the queue answers 4xx, so the
+    // raw string stays in the signature and can never collapse onto a real date.
+    const rejected = [
+      "2026-01-27T00:00:00",
+      "2026-01-27 00:00:00",
+      "20260127T000000",
+      "2026-1-27",
+      "2026-01-27Z",
+      "2026-02-30",
+      "20260230",
+      "2026-13-01",
+      "0000-01-01",
+      "2026-W54-1",
+      "2026-W05-8",
+      "2025-001",
+    ];
+    const base = signatureFor("2026-01-27");
+    const signatures = rejected.map(signatureFor);
+    for (const signature of signatures) expect(signature).not.toBe(base);
+    // Rejected values stay distinct from each other too.
+    expect(new Set(signatures).size).toBe(rejected.length);
+  });
+
+  it("documents the invariant that the UI's own expiry source is already canonical", () => {
+    // `buildAmoRequest` forwards `leg.expiry` untouched, and the builder only
+    // produces `YYYY-MM-DD` (chain expiries from the backend and `addDays`), so
+    // in the app only the canonical branch is exercised; the basic and week
+    // forms exist purely to stay symmetric with the backend's parser.
+    expect(request("2026-01-27").legs.map((l) => l.expiration_date)).toEqual([
+      "2026-01-27",
+      "2026-01-27",
+    ]);
   });
 });

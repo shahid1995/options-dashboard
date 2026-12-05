@@ -67,6 +67,7 @@ import {
   amoLegIdentity,
   amoLimitsPresent,
   amoMarketVerifiedClosed,
+  amoQueueErrorMessage,
   amoQueueNotice,
   amoStatusMessage,
   buildAmoRequest,
@@ -81,6 +82,7 @@ import {
   portfolioDisplay,
   reconcileAmoLimits,
   resolveReviewedExecution,
+  reviewPanelTiming,
   sameAmoLimitPrices,
   strategyFilterOptions,
   toFrontendPosition,
@@ -1052,7 +1054,11 @@ export default function PaperTradingPage() {
           setSessionExpired(true);
           return;
         }
-        setAmoQueueError(paperErrorMessage(e));
+        // A transport failure or a 5xx does not prove nothing was queued: the
+        // AMO may already exist server-side. The idempotency key is NOT cleared
+        // here — retrying the same unchanged ticket reuses it and the backend
+        // replays the first result, while editing the ticket mints a new key.
+        setAmoQueueError(amoQueueErrorMessage(e));
         return;
       }
       // A replayed client order id returns that AMO in its CURRENT state; only a
@@ -2423,7 +2429,7 @@ export default function PaperTradingPage() {
                   orderInFlight={orderInFlight}
                   onCancel={cancelReview}
                   onExecute={executeReviewed}
-                  timing={reviewTiming ?? orderTiming}
+                  timing={reviewPanelTiming(reviewTiming)}
                   amoSession={amoSession}
                   amoSessionError={amoSessionError}
                   amoLimitPrices={amoLimitPrices}
