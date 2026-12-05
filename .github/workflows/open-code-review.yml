@@ -648,7 +648,7 @@ jobs:
                 status: 'failed',
                 reason,
                 providerError: providerRateLimited,
-                providerRetryFailedRequests: providerRateLimited ? 1 : 0,
+                providerRateLimitedReviewInvocations: providerRateLimited ? 1 : 0,
               });
               continue;
             }
@@ -722,6 +722,7 @@ jobs:
               waivedFiles: sum('waivedFiles'),
               providerFailedFiles: sum('providerFailedFiles'),
               providerRetryFailedRequests: sum('providerRetryFailedRequests'),
+              providerRateLimitedReviewInvocations: sum('providerRateLimitedReviewInvocations'),
               notSelectedFiles: sum('notSelectedFiles'),
             },
           };
@@ -886,7 +887,9 @@ jobs:
                     'Changed files: ' + count(coverage.changedFiles) +
                       '; not selected by OCR filters: ' + count(coverage.notSelectedFiles) + '.',
                     'Provider-classified failed files: ' + count(coverage.providerFailedFiles) +
-                      '; failed retry requests: ' + count(coverage.providerRetryFailedRequests) + '.',
+                      '; failed retry requests: ' + count(coverage.providerRetryFailedRequests) +
+                      '; rate-limited review invocations without a result manifest: ' +
+                      count(coverage.providerRateLimitedReviewInvocations) + '.',
                     (Array.isArray(coverage.filteredPaths) && coverage.filteredPaths.length > 0)
                       ? 'Examples filtered/not selected: ' + coverage.filteredPaths.slice(0, 8).map((entry) => entry.path).join(', ')
                       : '',
