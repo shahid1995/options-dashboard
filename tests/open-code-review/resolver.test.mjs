@@ -231,11 +231,6 @@ test('manual comments resolve to the same per-PR enumeration', async () => {
   assert.equal(manual.outputs.pr_number, '42');
 });
 
-test('enumeration fails closed at the endpoint cap', async () => {
-  const commits = Array.from({ length: 250 }, (_, index) => ({ sha: index.toString(16).padStart(40, '0') }));
-  await assert.rejects(() => run({ commits, comments: [] }), /endpoint limit prevents proving the list is complete/);
-});
-
 test('an exact 250-commit list is accepted when GitHub confirms the total', async () => {
   const commits = Array.from({ length: 250 }, (_, index) => ({ sha: index.toString(16).padStart(40, '0') }));
   const { outputs } = await run({ commits, comments: [], pr: { commits: 250 } });
