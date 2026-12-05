@@ -63,8 +63,10 @@ export function extractBlocks(source) {
     }
     while (body.length > 0 && body[body.length - 1] === '') body.pop();
     if (bodyIndent === null) {
-      index += 1;
-      continue;
+      // An empty body would otherwise vanish from `blocks`, and a suite that selects a
+      // block by step name would then read a different block's bytes or fail with a
+      // confusing `undefined`. Fail here, where the cause is visible.
+      throw new Error(`block scalar at line ${index + 1} has no body`);
     }
     blocks.push({ stepName: precedingStepName(lines, index), key: match[2], text: body.join('\n') });
     index = cursor;

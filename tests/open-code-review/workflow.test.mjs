@@ -57,6 +57,18 @@ test('extractBlocks returns every shell and script block in document order', () 
   }
 });
 
+test('an empty block scalar fails loudly instead of vanishing', () => {
+  // A dropped block would leave a name-based lookup pointing at another block (or at
+  // `undefined`), so a silently emptied step must be reported at its own line.
+  assert.throws(
+    () =>
+      extractBlocks(
+        'jobs:\n  demo:\n    steps:\n      - name: empty\n        run: |\n      - name: real\n        run: |\n          true\n',
+      ),
+    /block scalar at line 5 has no body/,
+  );
+});
+
 test('extractBlocks does not rescan block bodies for nested block keys', () => {
   const source = [
     'jobs:',
