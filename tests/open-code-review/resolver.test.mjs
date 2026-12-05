@@ -53,13 +53,16 @@ const COMMIT_A = { sha: SHA_A };
 const COMMIT_B = { sha: SHA_B };
 const COMMIT_C = { sha: SHA_C };
 
-function makeGithub({ commits, comments, pr, paginateThrows = null }) {
+function makeGithub({ commits, comments, pr, paginateThrows = null, defaultBranch = 'main' }) {
   const prPayload = { number: 42, state: 'open', commits: commits.length, comments: comments.length, base: { ref: 'main', sha: '0'.repeat(40) }, head: { sha: commits.at(-1)?.sha ?? '0'.repeat(40) }, ...pr };
   return {
     rest: {
       pulls: {
         get: async () => ({ data: prPayload }),
         listCommits: 'pulls.listCommits',
+      },
+      repos: {
+        get: async () => ({ data: { default_branch: defaultBranch } }),
       },
       issues: {
         listComments: 'issues.listComments',
@@ -75,7 +78,7 @@ function makeGithub({ commits, comments, pr, paginateThrows = null }) {
   };
 }
 
-async function run({ commits, comments, pr, event = 'pull_request_target', paginateThrows = null }) {
+async function run({ commits, comments, pr, event = 'pull_request_target', paginateThrows = null, defaultBranch = 'main' }) {
   const core = makeCore();
   const context = {
     repo: { owner: OWNER, repo: REPO },
@@ -85,12 +88,27 @@ async function run({ commits, comments, pr, event = 'pull_request_target', pagin
         : { pull_request: { number: 42 } },
   };
   await runGithubScript(resolverSource, {
-    github: makeGithub({ commits, comments, pr, paginateThrows }),
+    github: makeGithub({ commits, comments, pr, paginateThrows, defaultBranch }),
     context,
     core,
   });
   return { outputs: core.outputs, core };
 }
+
+test('the resolver returns the validated default branch', async () => {
+  const { outputs } = await run({ commits: [COMMIT_A], comments: [], defaultBranch: 'feature/rules' });
+  assert.equal(outputs.default_branch, 'feature/rules');
+});
+
+test('empty and malformed default branches fail closed', async () => {
+  for (const defaultBranch of ['', '--upload-pack=evil', 'a..b', 'main;echo unsafe']) {
+    await assert.rejects(
+      () => run({ commits: [COMMIT_A], comments: [], defaultBranch }),
+      /Repository default branch is empty or malformed/,
+      `default branch ${JSON.stringify(defaultBranch)} must be rejected`,
+    );
+  }
+});
 
 test('a fresh PR queues every listed commit', async () => {
   const { outputs } = await run({ commits: [COMMIT_A, COMMIT_B, COMMIT_C], comments: [] });

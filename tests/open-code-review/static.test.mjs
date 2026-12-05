@@ -282,6 +282,7 @@ test('trusted review rules are materialized from a validated default branch', ()
   assert.ok(rules, 'the trusted rules step must exist');
   assert.match(rules.text, /refs\/heads\/\$\{DEFAULT_BRANCH\}/);
   assert.match(rules.text, /git show/);
+  assert.match(rules.text, /refs\/remotes\/origin\/\$\{DEFAULT_BRANCH\}:\.github\/open-code-review-rules\.json/);
 });
 
 test('missing commit objects are reported individually while unexpected Git errors fail', () => {

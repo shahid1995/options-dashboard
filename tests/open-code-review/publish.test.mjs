@@ -112,6 +112,7 @@ async function publish({
   prNumber = PR,
   outcomesOverride,
   outcomesPathOverride,
+  publisherPathOverride,
 }) {
   const { workspace, publisherPath, stderrPath, outcomesPath } = makeWorkspace();
   // Each attempt reads its own result file, so a per-commit publisher outcome
@@ -140,7 +141,8 @@ async function publish({
   process.env.GITHUB_WORKSPACE_DIR = workspace;
   process.env.RUNNER_TEMP_DIR = workspace;
   process.env.OUTCOMES_PATH = resolvedOutcomesPath;
-  process.env.OCR_PUBLISHER_PATH = publisherPath;
+  if (publisherPathOverride === null) delete process.env.OCR_PUBLISHER_PATH;
+  else process.env.OCR_PUBLISHER_PATH = publisherPathOverride ?? publisherPath;
   process.env.PR_NUMBER = String(prNumber);
   process.env.OCR_SKIP_REASON = jobEnv('OCR_SKIP_REASON');
   const core = makeCore();
@@ -327,6 +329,13 @@ test('an outcomes file outside the workspace and temp roots is refused', async (
   await assert.rejects(
     () => publish({ published: [], outcomesPathOverride: outside }),
     /escapes the workspace and temp roots/,
+  );
+});
+
+test('publication fails closed when the verified publisher path is missing', async () => {
+  await assert.rejects(
+    () => publish({ published: [{ complete: true }], publisherPathOverride: null }),
+    /Verified patched publisher module is missing or not an absolute regular file/,
   );
 });
 
