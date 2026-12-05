@@ -45,7 +45,9 @@ describe("review panel timing is the frozen review intent", () => {
 
   it("refuses an invalidated AMO review instead of converting it to a regular order", () => {
     expect(executeReviewed).toContain('if (action === "invalidated") {');
-    expect(executeReviewed).toContain("setAmoNotice(AMO_REVIEW_INVALIDATED_MSG);");
+    // The notice lives in the shared cleanup helper the branch calls, so the
+    // confirm path cannot drift from the invalidation effect.
+    expect(executeReviewed).toContain("invalidateAmoReview();");
     expect(executeReviewed.indexOf("action === \"invalidated\"")).toBeLessThan(
       executeReviewed.indexOf("dispatchReviewedConfirm(")
     );
@@ -184,5 +186,90 @@ describe("ambiguous queue failure keeps the ticket and its idempotency key", () 
     const afterCatch = queueAmo.slice(queueAmo.indexOf("// A replayed client order id"));
     // Exactly the replayed-AMO branch and the successful-queue path drop the key.
     expect(afterCatch.split("amoClientOrderIdRef.current = null").length - 1).toBe(2);
+  });
+});
+
+// Medium-severity finding: the confirm-time `invalidated` branch duplicated the
+// invalidation effect's cleanup but dropped `setOrderTiming("regular")` and the
+// frozen limit-price reset. After a confirm-time invalidation the selector kept
+// reading "AMO" with stale seeded prices until the effect happened to run on
+// the same status change — two divergent cleanups for one event. All seven
+// steps now live in `invalidateAmoReview`, and both paths call only it.
+describe("both AMO-review invalidation paths run one complete cleanup", () => {
+  const helper = region(
+    "const invalidateAmoReview = useCallback(() => {",
+    "// Issue #160 (review intent)"
+  );
+  const effect = region(
+    'if (!reviewOpen || reviewTiming !== "amo") return;',
+    "// Issue #160: keep the frozen LIMIT prices tied"
+  );
+  const executeReviewed = region(
+    "const executeReviewed = () => {",
+    "// Phase 6.9: V2 execution path"
+  );
+
+  const STEPS = [
+    "setReviewOpen(false);",
+    "setReviewTiming(null);",
+    'setOrderTiming("regular");',
+    "setAmoQueueError(null);",
+    "amoLimitIdentitiesRef.current = {};",
+    "commitAmoLimitPrices({});",
+    "setAmoNotice(AMO_REVIEW_INVALIDATED_MSG);",
+  ];
+
+  it("performs every step of the invalidation cleanup", () => {
+    for (const step of STEPS) {
+      expect(helper, `invalidateAmoReview does not run ${step}`).toContain(step);
+    }
+  });
+
+  it("is the invalidation effect's only cleanup", () => {
+    expect(effect).toContain("invalidateAmoReview();");
+    for (const step of STEPS) {
+      expect(effect, `the effect inlines ${step}`).not.toContain(step);
+    }
+  });
+
+  it("is called from the confirm-time invalidated branch, not re-implemented", () => {
+    expect(executeReviewed).toContain('if (action === "invalidated") {');
+    const branchStart = executeReviewed.indexOf('if (action === "invalidated") {');
+    const branchEnd = executeReviewed.indexOf("return;", branchStart);
+    expect(branchEnd).toBeGreaterThan(branchStart);
+    const branch = executeReviewed.slice(branchStart, branchEnd);
+    expect(branch).toContain("invalidateAmoReview();");
+    for (const step of STEPS) {
+      expect(branch, `the invalidated branch inlines ${step}`).not.toContain(step);
+    }
+  });
+
+  it("closes the review before any dispatch, so nothing falls through", () => {
+    // The helper closes the panel and the branch returns; an invalidated AMO
+    // review can never reach `queueAmo` or `confirmExecute`.
+    expect(executeReviewed.indexOf("invalidateAmoReview();")).toBeLessThan(
+      executeReviewed.indexOf("dispatchReviewedConfirm(")
+    );
+  });
+
+  it("keeps the server-authoritative status check in both paths", () => {
+    const resolution = "resolveReviewedExecution({ reviewTiming, marketStatus, marketStatusError })";
+    expect(effect).toContain(resolution);
+    expect(executeReviewed).toContain(resolution);
+    // The confirm path still dispatches from the frozen intent, never the
+    // mutable selector.
+    expect(executeReviewed).not.toContain("orderTiming");
+  });
+
+  it("resets only the review/timing/limit state, not the ticket", () => {
+    for (const untouched of [
+      "setLegs(",
+      "setStrategyName(",
+      "setDynamicTemplateId(",
+      "amoClientOrderIdRef.current = null",
+      "setBuilderTab(",
+    ]) {
+      expect(helper, `invalidateAmoReview resets ${untouched}`).not.toContain(untouched);
+    }
   });
 });

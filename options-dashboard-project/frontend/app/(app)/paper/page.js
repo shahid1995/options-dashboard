@@ -256,6 +256,12 @@ export default function PaperTradingPage() {
   const [amoQueueError, setAmoQueueError] = useState(null);
   const [amoNotice, setAmoNotice] = useState(null);
   const [amoCancelInFlight, setAmoCancelInFlight] = useState(null);
+  // The cancel mutex. The state above is only the render indicator; two clicks
+  // before a re-render read the same rendered value, so a state check cannot
+  // make the guard atomic. This ref is checked and set synchronously, so only
+  // the first confirmed cancellation runs — whichever card it targets; the
+  // backend CAS still protects the order itself.
+  const amoCancelInFlightRef = useRef(null);
   // A failed cancel is reported here rather than through `amoError`: the
   // cancel path reloads the list, and a successful reload clears `amoError`,
   // which would silently discard the error the user needs to see.
@@ -588,6 +594,24 @@ export default function PaperTradingPage() {
     }
   }, [orderTiming, marketStatus, commitAmoLimitPrices]);
 
+  // The ONE cleanup for every way an open AMO review is invalidated: the effect
+  // below (the server status changed under the review) and the confirm-time
+  // guard in `executeReviewed` (the review was already stale when confirmed).
+  // Two copies used to drift — the confirm path left the timing selector on
+  // "AMO" and the reviewed limit prices frozen. Both paths call THIS, so an
+  // invalidated review always closes completely and never becomes a regular
+  // order. `commitAmoLimitPrices` is stable, so the helper identity is stable
+  // and the effect cannot re-run for a new one.
+  const invalidateAmoReview = useCallback(() => {
+    setReviewOpen(false);
+    setReviewTiming(null);
+    setOrderTiming("regular");
+    setAmoQueueError(null);
+    amoLimitIdentitiesRef.current = {};
+    commitAmoLimitPrices({});
+    setAmoNotice(AMO_REVIEW_INVALIDATED_MSG);
+  }, [commitAmoLimitPrices]);
+
   // Issue #160 (review intent): an open AMO review stays valid only while the
   // SERVER still verifies the market as closed. The frozen reviewed intent is
   // re-resolved whenever the status changes; a reopen (or a status that can no
@@ -598,14 +622,8 @@ export default function PaperTradingPage() {
     if (!reviewOpen || reviewTiming !== "amo") return;
     const { action } = resolveReviewedExecution({ reviewTiming, marketStatus, marketStatusError });
     if (action === "amo") return;
-    setReviewOpen(false);
-    setReviewTiming(null);
-    setOrderTiming("regular");
-    setAmoQueueError(null);
-    amoLimitIdentitiesRef.current = {};
-    commitAmoLimitPrices({});
-    setAmoNotice(AMO_REVIEW_INVALIDATED_MSG);
-  }, [reviewOpen, reviewTiming, marketStatus, marketStatusError, commitAmoLimitPrices]);
+    invalidateAmoReview();
+  }, [reviewOpen, reviewTiming, marketStatus, marketStatusError, invalidateAmoReview]);
 
   // Issue #160: keep the frozen LIMIT prices tied to the instrument they were
   // entered for. A leg keeps its typed price only while its material identity
@@ -1106,8 +1124,14 @@ export default function PaperTradingPage() {
   // Cancel is only offered for QUEUED. The backend is authoritative: a
   // cancelled AMO can never fill, and PROCESSING rows reject cancellation.
   const cancelAmo = async (amoId) => {
-    if (amoCancelInFlight) return;
+    // Synchronous lock, not the rendered state: a second click (on this card or
+    // any other) reaches this check before React has re-rendered the first
+    // one's `setAmoCancelInFlight`, and must not start a second request.
+    if (amoCancelInFlightRef.current) return;
     if (typeof window !== "undefined" && !window.confirm("Cancel this queued paper AMO? A cancelled AMO never fills.")) return;
+    // Acquired only AFTER confirmation: dismissing the dialog leaves no lock.
+    // Set before the first await so the whole request is covered.
+    amoCancelInFlightRef.current = amoId;
     setAmoCancelInFlight(amoId);
     setAmoCancelError(null);
     try {
@@ -1124,6 +1148,10 @@ export default function PaperTradingPage() {
       );
       await loadAmoOrders();
     } finally {
+      // Every exit after acquisition releases the lock and the render
+      // indicator together: success, API failure, session expiry or an
+      // unexpected throw.
+      amoCancelInFlightRef.current = null;
       setAmoCancelInFlight(null);
     }
   };
@@ -1165,10 +1193,12 @@ export default function PaperTradingPage() {
     if (orderInFlightRef.current) return;
     const { action } = resolveReviewedExecution({ reviewTiming, marketStatus, marketStatusError });
     if (action === "invalidated") {
-      setReviewOpen(false);
-      setReviewTiming(null);
-      setAmoQueueError(null);
-      setAmoNotice(AMO_REVIEW_INVALIDATED_MSG);
+      // The SAME cleanup the invalidation effect runs, applied here instead of
+      // deferred to it: the review is already known invalid, so its panel,
+      // timing and frozen limit prices must be cleared now, not on a later
+      // render. `invalidateAmoReview` closes the review; `return` keeps the
+      // ticket from falling through to either execution handler.
+      invalidateAmoReview();
       return;
     }
     // Both handlers are async and normally report their own failures. A
