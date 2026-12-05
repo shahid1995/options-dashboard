@@ -1,0 +1,109 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const {
+  inspectReviewResult,
+  isNoSupportedFilesResult,
+  validateCoverage,
+} = require('./opencode-review-coverage.cjs');
+
+const item = (id, path) => ({ item_id: id, path, fingerprint: id + '-fingerprint' });
+const completeCoverage = {
+  selected: [item('a', 'app/a.py'), item('b', 'tests/test_a.py'), item('c', 'docs/a.md')],
+  completed: [item('a', 'app/a.py'), item('b', 'tests/test_a.py')],
+  reused: [item('c', 'docs/a.md')],
+  failed: [],
+  waived: [],
+};
+
+assert.equal(validateCoverage(completeCoverage).complete, true, 'completed + reused should cover every selected item');
+
+const partialCoverage = structuredClone(completeCoverage);
+partialCoverage.completed.pop();
+partialCoverage.failed.push(item('c', 'docs/a.md'));
+partialCoverage.reused = [];
+assert.equal(validateCoverage(partialCoverage).complete, false, 'a failed item must block completion');
+
+const waivedCoverage = structuredClone(completeCoverage);
+waivedCoverage.waived.push(waivedCoverage.reused.pop());
+assert.equal(validateCoverage(waivedCoverage).complete, false, 'a waived item must block completion');
+
+const underAccountedCoverage = structuredClone(completeCoverage);
+underAccountedCoverage.reused = [];
+assert.ok(validateCoverage(underAccountedCoverage).errors.includes('selected_items_not_fully_accounted'));
+
+const overlappingCoverage = structuredClone(completeCoverage);
+overlappingCoverage.completed.push(overlappingCoverage.reused[0]);
+assert.ok(validateCoverage(overlappingCoverage).errors.includes('coverage_outcome_overlap'));
+
+const unknownCoverage = structuredClone(completeCoverage);
+unknownCoverage.completed[0] = item('not-selected', 'app/other.py');
+assert.ok(validateCoverage(unknownCoverage).errors.includes('completed_item_not_selected'));
+
+const identityMismatch = structuredClone(completeCoverage);
+identityMismatch.completed[0] = { ...identityMismatch.completed[0], path: 'app/renamed.py' };
+assert.ok(validateCoverage(identityMismatch).errors.includes('completed_item_identity_mismatch'),
+  'an outcome must preserve the selected item path and fingerprint');
+
+const providerFailureCoverage = structuredClone(completeCoverage);
+providerFailureCoverage.failed.push({
+  ...providerFailureCoverage.selected[0],
+  classification: 'provider',
+  reason: 'provider or subtask request failed',
+});
+providerFailureCoverage.completed.shift();
+const providerFailureResult = {
+  manifest: {
+    terminal_state: 'partial',
+    input: { resolved_head: 'd'.repeat(40) },
+    coverage: providerFailureCoverage,
+  },
+  retry_report: { failed_requests: 2 },
+};
+const providerInspection = inspectReviewResult(providerFailureResult, 'd'.repeat(40), '');
+assert.equal(providerInspection.providerFailedFiles, 1);
+assert.equal(providerInspection.providerRetryFailedRequests, 2);
+
+assert.ok(validateCoverage({ selected: [], completed: [], reused: [], failed: [], waived: [] })
+  .errors.includes('no_selected_items'), 'zero selected items must be represented as an explicit skip');
+
+const result = {
+  manifest: {
+    terminal_state: 'complete',
+    input: { resolved_head: 'a'.repeat(40) },
+    coverage: completeCoverage,
+  },
+};
+const inspected = inspectReviewResult(
+  result,
+  'a'.repeat(40),
+  '[ocr] 5 file(s) changed, reviewing 3 in /repo\n[ocr] Skipping generated.py — filtered by path/extension rules'
+);
+assert.equal(inspected.complete, true);
+assert.equal(inspected.changedFiles, 5);
+assert.equal(inspected.notSelectedFiles, 2);
+assert.equal(inspected.filteredPaths.length, 1);
+
+assert.equal(
+  inspectReviewResult(result, 'b'.repeat(40), '').errors[0],
+  'manifest_sha_mismatch',
+  'a result for a different commit must be rejected'
+);
+
+const partialResult = structuredClone(result);
+partialResult.manifest.terminal_state = 'partial';
+assert.equal(inspectReviewResult(partialResult, 'a'.repeat(40), '').complete, false);
+
+const skipped = {
+  status: 'skipped',
+  message: 'No supported files changed.',
+  comments: [],
+};
+assert.equal(isNoSupportedFilesResult(skipped), true);
+assert.equal(inspectReviewResult(skipped, 'c'.repeat(40), '').kind, 'skipped');
+
+const malformed = structuredClone(result);
+malformed.manifest.coverage.failed = null;
+assert.equal(inspectReviewResult(malformed, 'a'.repeat(40), '').complete, false);
+
+console.log('OpenCodeReview coverage contract: 19 assertions passed.');
