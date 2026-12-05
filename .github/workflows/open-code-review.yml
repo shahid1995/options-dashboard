@@ -720,8 +720,9 @@ jobs:
               waivedFiles: inspected.waivedFiles,
               providerFailedFiles: inspected.providerFailedFiles,
               providerRetryFailedRequests: inspected.providerRetryFailedRequests,
-              providerRateLimitedReviewInvocations: 0,
+              providerRateLimitedReviewInvocations: inspected.providerRateLimitedReviewInvocations,
               notSelectedFiles: inspected.notSelectedFiles,
+              selectionWarning: inspected.selectionWarning,
               filteredPaths: inspected.filteredPaths,
               failedDetails: inspected.failedDetails,
               errors: inspected.errors,
@@ -879,6 +880,14 @@ jobs:
               'post-review-comments.js'
             );
             const helper = require(helperPath);
+            // This script is a separate process from the review step; load the
+            // coverage contract from the trusted base checkout explicitly.
+            const coverageContract = require(path.join(
+              process.env.GITHUB_WORKSPACE,
+              '.github',
+              'scripts',
+              'opencode-review-coverage.cjs'
+            ));
             if (typeof helper.runPostReviewComments !== 'function') {
               throw new Error('Pinned OpenCodeReview publisher does not export runPostReviewComments.');
             }
@@ -960,6 +969,7 @@ jobs:
                       '; failed retry requests: ' + count(coverage.providerRetryFailedRequests) +
                       '; rate-limited review invocations without a result manifest: ' +
                       count(coverage.providerRateLimitedReviewInvocations) + '.',
+                    coverage.selectionWarning || '',
                     (Array.isArray(coverage.filteredPaths) && coverage.filteredPaths.length > 0)
                       ? 'Examples filtered/not selected: ' + coverage.filteredPaths.slice(0, 8).map((entry) => entry.path).join(', ')
                       : '',
