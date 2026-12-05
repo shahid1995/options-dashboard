@@ -678,7 +678,6 @@ jobs:
             try {
               result = JSON.parse(stdoutText);
             } catch (parseError) {
-              const stdoutBytes = Buffer.byteLength(stdoutText, 'utf8');
               // Keep bounded diagnostics, not raw provider output. Raw stdout may
               // contain model/provider content and is intentionally never uploaded.
               failures.push({ sha, reason: 'invalid_json' });
@@ -686,9 +685,7 @@ jobs:
                 sha,
                 status: 'failed',
                 reason: 'invalid_json',
-                stdoutBytes,
-                stdoutEmpty: stdoutText.length === 0,
-                stdoutParseError: parseError?.name || 'SyntaxError',
+                ...coverageContract.invalidJsonDiagnostics(stdoutText, parseError),
               });
               continue;
             }
