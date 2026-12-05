@@ -132,7 +132,8 @@ def test_init_db_uses_alembic(monkeypatch, temp_engine):
     # background_jobs and d48aa0000001 added historical_dataset_governance +
     # historical_ingestion_runs (schema drift already on the branch; unrelated
     # to Issue #145, which changes no schema).
-    assert len(tables) == 55
+    # Day 50 (PR #178) adds ingestion_checkpoint_history.
+    assert len(tables) == 56
 
 
 def test_init_db_creates_legacy_columns_via_baseline(monkeypatch, temp_engine):

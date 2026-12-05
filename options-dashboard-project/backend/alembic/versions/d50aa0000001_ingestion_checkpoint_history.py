@@ -22,6 +22,11 @@ depends_on = None
 
 
 def upgrade() -> None:
+    # ``Base.metadata.create_all()`` based harnesses already materialize every
+    # model table before stamping; a table that is present is by definition
+    # already at this revision's shape, so creating it again would only fail.
+    if sa.inspect(op.get_bind()).has_table("ingestion_checkpoint_history"):
+        return
     op.create_table(
         "ingestion_checkpoint_history",
         sa.Column("id", sa.Integer(), primary_key=True, nullable=False),

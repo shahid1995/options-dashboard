@@ -174,13 +174,17 @@ class TestEnvPyDelegatesToSharedResolver:
     def test_env_py_placeholder_ini_falls_through_to_migration_url(self):
         from app.config import Settings
 
+        # Offline (--sql) rendering is only supported for SQLite (a PostgreSQL
+        # DDL render must go through the ADR-017 lease), so this precedence
+        # proof uses the supported dialect; the refusal itself is covered by
+        # test_env_py_refuses_offline_postgres_rendering below.
         s = Settings(
             DATABASE_URL="postgresql://runtime:pw@h:26257/app",
-            STRIKENOVA_MIGRATION_DATABASE_URL="postgresql://migrator:pw@h:26257/app",
+            STRIKENOVA_MIGRATION_DATABASE_URL="sqlite:///C:/tmp/migrated_ver107.db",
         )
         cfg = _env_cfg("  driver://placeholder  ")  # placeholder -> unset
         url = _exec_env_py_offline(cfg, s)
-        if url != "postgresql+psycopg://migrator:pw@h:26257/app":
+        if url != "sqlite:///C:/tmp/migrated_ver107.db":
             raise AssertionError(
                 f"expected migration identity through env.py, got {url}"
             )
@@ -190,14 +194,26 @@ class TestEnvPyDelegatesToSharedResolver:
 
         s = Settings(
             DATABASE_URL="postgresql://runtime:pw@h:26257/app",
-            STRIKENOVA_MIGRATION_DATABASE_URL="postgresql://migrator:pw@h:26257/app",
+            STRIKENOVA_MIGRATION_DATABASE_URL="sqlite:///C:/tmp/migrated_ver107.db",
         )
-        cfg = _env_cfg("postgresql://explicit:pw@h:26257/app")
+        cfg = _env_cfg("sqlite:///C:/tmp/explicit_ver107.db")
         url = _exec_env_py_offline(cfg, s)
-        if url != "postgresql+psycopg://explicit:pw@h:26257/app":
+        if url != "sqlite:///C:/tmp/explicit_ver107.db":
             raise AssertionError(
                 f"expected explicit ini URL to win through env.py, got {url}"
             )
+
+    def test_env_py_refuses_offline_postgres_rendering(self):
+        """--sql against PostgreSQL must not emit DDL outside the lease."""
+        from app.config import Settings
+
+        s = Settings(
+            DATABASE_URL="postgresql://runtime:pw@h:26257/app",
+            STRIKENOVA_MIGRATION_DATABASE_URL="postgresql://migrator:pw@h:26257/app",
+        )
+        cfg = _env_cfg("  driver://placeholder  ")
+        with pytest.raises(RuntimeError, match="offline"):
+            _exec_env_py_offline(cfg, s)
 
 
 class _UnusedConnectable:

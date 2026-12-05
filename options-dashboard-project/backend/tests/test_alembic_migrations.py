@@ -504,7 +504,9 @@ def test_day49_migration_never_reexecutes_over_post_day49_rows(temp_db):
         ).scalar_one()
     engine.dispose()
 
-    assert revision == "d49aa0000001"
+    # Day 50 (PR #178) is the current head; d49's replay guard is what this
+    # test exercises, so the head only has to be at or after d49.
+    assert revision == "d50aa0000001"
     # Startup replay is a no-op: the canonical IST value is untouched
     # (no +5:30 double shift).
     assert str(stored).startswith("2026-09-30 10:00:00")
