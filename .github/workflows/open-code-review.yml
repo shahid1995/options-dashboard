@@ -247,6 +247,7 @@ jobs:
           NODE
 
       - name: Test OpenCodeReview coverage contract
+        id: coverage_contract_test
         if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
         run: node .github/scripts/test-opencode-review-coverage.cjs
       - name: Install pinned OpenCodeReview CLI
@@ -408,20 +409,6 @@ jobs:
             fs.writeFileSync(resultPath, JSON.stringify(result, null, 2) + '\n', { mode: 0o600 });
 
             const inspected = coverageContract.inspectReviewResult(result, sha, safeStderr);
-            if (inspected.kind === 'review') {
-              const coverageSummary = [
-                '## OpenCodeReview coverage',
-                '- Selected: ' + inspected.selectedFiles,
-                '- Completed: ' + inspected.completedFiles,
-                '- Reused: ' + inspected.reusedFiles,
-                '- Failed: ' + inspected.failedFiles,
-                '- Waived: ' + inspected.waivedFiles,
-                '- Changed files reported by OCR: ' + (inspected.changedFiles ?? 'unknown'),
-                '- Not selected by OCR filters: ' + (inspected.notSelectedFiles ?? 'unknown'),
-              ].join('\n');
-              result.summary = [String(result.summary || ''), coverageSummary].filter(Boolean).join('\n\n');
-              fs.writeFileSync(resultPath, JSON.stringify(result, null, 2) + '\n', { mode: 0o600 });
-            }
             if (inspected.kind === 'invalid') {
               const reason = inspected.errors.join(',') || 'invalid_review_result';
               failures.push({ sha, reason });
@@ -704,7 +691,7 @@ jobs:
           path: ${{ runner.temp }}/ocr-commit-reviews/*.json
           if-no-files-found: error
       - name: Fail if any commit remains incomplete
-        if: always() && (steps.resolve.outcome == 'failure' || steps.fetch_objects.outcome == 'failure' || (steps.review.outputs.failure_count != '' && steps.review.outputs.failure_count != '0') || (steps.publish.outputs.failure_count != '' && steps.publish.outputs.failure_count != '0') || steps.review.outcome == 'failure' || steps.publish.outcome == 'failure' || steps.evidence.outcome == 'failure' || steps.artifacts.outcome == 'failure')
+        if: always() && (steps.resolve.outcome == 'failure' || steps.fetch_objects.outcome == 'failure' || (steps.review.outputs.failure_count != '' && steps.review.outputs.failure_count != '0') || (steps.publish.outputs.failure_count != '' && steps.publish.outputs.failure_count != '0') || steps.review.outcome == 'failure' || steps.publish.outcome == 'failure' || steps.evidence.outcome == 'failure' || steps.artifacts.outcome == 'failure' || steps.coverage_contract_test.outcome == 'failure')
         shell: bash
         run: |
           echo "::error::One or more commit reviews did not complete and receive a completion marker. A later synchronize/manual run will retry unmarked commits."
