@@ -35,12 +35,26 @@ function validateCoverage(coverage) {
   const selectedSet = selected.seen;
   const outcomeIds = new Set();
 
+  const selectedById = new Map(
+    coverage.selected
+      .filter((item) => item && typeof item.item_id === 'string')
+      .map((item) => [item.item_id, item])
+  );
   for (const bucket of ['completed', 'reused', 'failed', 'waived']) {
     const parsed = itemIds(coverage[bucket], bucket, errors);
-    for (const id of parsed.ids) {
-      if (!selectedSet.has(id)) errors.push(bucket + '_item_not_selected');
-      if (outcomeIds.has(id)) errors.push('coverage_outcome_overlap');
-      outcomeIds.add(id);
+    for (const item of coverage[bucket]) {
+      if (!item || typeof item.item_id !== 'string') continue;
+      const selectedItem = selectedById.get(item.item_id);
+      if (!selectedSet.has(item.item_id)) {
+        errors.push(bucket + '_item_not_selected');
+      } else if (
+        selectedItem.path !== item.path ||
+        (selectedItem.fingerprint !== undefined && selectedItem.fingerprint !== item.fingerprint)
+      ) {
+        errors.push(bucket + '_item_identity_mismatch');
+      }
+      if (outcomeIds.has(item.item_id)) errors.push('coverage_outcome_overlap');
+      outcomeIds.add(item.item_id);
     }
   }
 
@@ -66,6 +80,7 @@ function validateCoverage(coverage) {
     error.endsWith('_item_invalid') ||
     error.endsWith('_duplicate_item') ||
     error.endsWith('_item_not_selected') ||
+    error.endsWith('_item_identity_mismatch') ||
     error === 'coverage_outcome_overlap' ||
     error === 'selected_items_not_fully_accounted' ||
     error === 'no_selected_items'
