@@ -1090,6 +1090,9 @@ jobs:
           path: ${{ runner.temp }}/ocr-commit-reviews/*.json
           if-no-files-found: warn
 
+      # The evidence step is conditional on review succeeding. If review fails or
+      # is skipped, steps.review.outcome is the authoritative failure signal below;
+      # this separate evidence check catches only a failure after review ran.
       - name: Fail if any commit remains incomplete
         if: always() && (steps.resolve.outcome == 'failure' || steps.fetch_objects.outcome == 'failure' || (steps.review.outputs.failure_count != '' && steps.review.outputs.failure_count != '0') || (steps.publish.outputs.failure_count != '' && steps.publish.outputs.failure_count != '0') || steps.review.outcome == 'failure' || steps.publish.outcome == 'failure' || steps.evidence.outcome == 'failure' || steps.artifacts.outcome == 'failure' || steps.coverage_contract_test.outcome == 'failure')
         shell: bash
