@@ -79,8 +79,9 @@ jobs:
               'Apply repository-owned publisher patch and verify patched digest',
           ]
           # Actions leaves the env values as written, so the step env read from the YAML
-          # can still hold the unexpanded `${{ ... }}` text. Build the token here instead
-          # of writing it literally: the run body itself is subject to expansion.
+          # can still hold the unexpanded action-expression text. Build the delimiter here
+          # instead of writing it literally: this run body is itself subject to expansion,
+          # and a literal expression in it would be rejected when the file is parsed.
           opener = '$' + '{{'
           replacements = {
               opener + ' github.workspace }}': os.environ['GITHUB_WORKSPACE'],

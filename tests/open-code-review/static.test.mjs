@@ -172,6 +172,20 @@ test('third-party actions are pinned to immutable commits', () => {
   );
 });
 
+test('the self-test run blocks contain no action expressions', () => {
+  // Actions expands the whole run body before bash sees it, so a literal expression in a
+  // comment or a python string is a parse error for the workflow file: the run ends with
+  // no jobs at all. Only env values may use the expression syntax.
+  const selfTest = readWorkflow('.github/workflows/open-code-review-selftest.yml');
+  for (const block of extractBlocks(selfTest)) {
+    assert.doesNotMatch(
+      block.text,
+      /\$\{\{/,
+      `the run block of "${block.stepName}" contains an action expression`,
+    );
+  }
+});
+
 test('CLI and publisher sources remain immutable and content-addressed', () => {
   assert.match(source, /OCR_VERSION:\s*'1\.12\.11'/);
   assert.match(source, /a758d9cbfb689937c7857ad64b2dd66adb58c0c2/, 'publisher source commit must stay pinned');
