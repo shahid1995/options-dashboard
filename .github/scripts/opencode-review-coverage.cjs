@@ -16,6 +16,8 @@ function itemIds(items, bucket, errors) {
       valid = false;
       continue;
     }
+    // Do not add duplicates to uniqueItems: one malformed duplicate must not
+    // also create a misleading cross-bucket overlap diagnostic.
     if (seen.has(item.item_id)) {
       errors.push(bucket + '_duplicate_item');
       valid = false;
@@ -28,10 +30,28 @@ function itemIds(items, bucket, errors) {
   return { ids, seen, uniqueItems, valid };
 }
 
+function invalidCoverage(errors) {
+  return {
+    shapeValid: false,
+    complete: false,
+    errors,
+    selectedFiles: null,
+    completedFiles: null,
+    reusedFiles: null,
+    failedFiles: null,
+    waivedFiles: null,
+    selectedPaths: null,
+    failedPaths: null,
+    waivedPaths: null,
+    failedDetails: null,
+    providerFailedFiles: null,
+  };
+}
+
 function validateCoverage(coverage) {
   const errors = [];
   if (!coverage || typeof coverage !== 'object' || Array.isArray(coverage)) {
-    return { shapeValid: false, complete: false, errors: ['coverage_missing'] };
+    return invalidCoverage(['coverage_missing']);
   }
 
   let shapeValid = true;
@@ -42,7 +62,7 @@ function validateCoverage(coverage) {
     }
   }
   if (!shapeValid) {
-    return { shapeValid: false, complete: false, errors };
+    return invalidCoverage(errors);
   }
 
   const parsedBuckets = new Map();
@@ -143,10 +163,13 @@ function selectionStats(stderr, selectedFiles) {
   }
   return {
     changedFiles,
-    notSelectedFiles: Number.isInteger(changedFiles)
+    notSelectedFiles: Number.isInteger(changedFiles) && Number.isInteger(selectedFiles)
       ? Math.max(0, changedFiles - selectedFiles)
       : null,
     filteredPaths,
+    selectionWarning: log.trim() && !header
+      ? 'OCR changed-file header was not found in stderr; changed/not-selected counts are unavailable.'
+      : null,
   };
 }
 
@@ -162,6 +185,7 @@ function inspectReviewResult(result, expectedSha, stderr) {
       reusedFiles: 0,
       failedFiles: 0,
       waivedFiles: 0,
+      providerRateLimitedReviewInvocations: 0,
       selectedPaths: [],
       failedPaths: [],
       waivedPaths: [],
@@ -189,7 +213,7 @@ function inspectReviewResult(result, expectedSha, stderr) {
   const coverage = validateCoverage(manifest.coverage);
   const errors = [...coverage.errors];
   if (terminalState !== 'complete') errors.push('terminal_state_' + terminalState);
-  const selection = selectionStats(stderr, coverage.selectedFiles || 0);
+  const selection = selectionStats(stderr, coverage.selectedFiles);
   const providerRetryFailedRequests = Number.isInteger(result?.retry_report?.failed_requests)
     ? result.retry_report.failed_requests
     : null;
@@ -200,17 +224,20 @@ function inspectReviewResult(result, expectedSha, stderr) {
     terminalState,
     errors,
     shapeValid: coverage.shapeValid,
-    selectedFiles: coverage.selectedFiles || 0,
-    completedFiles: coverage.completedFiles || 0,
-    reusedFiles: coverage.reusedFiles || 0,
-    failedFiles: coverage.failedFiles || 0,
-    waivedFiles: coverage.waivedFiles || 0,
-    selectedPaths: coverage.selectedPaths || [],
-    failedPaths: coverage.failedPaths || [],
-    waivedPaths: coverage.waivedPaths || [],
-    failedDetails: coverage.failedDetails || [],
-    providerFailedFiles: coverage.providerFailedFiles || 0,
+    selectedFiles: coverage.selectedFiles,
+    completedFiles: coverage.completedFiles,
+    reusedFiles: coverage.reusedFiles,
+    failedFiles: coverage.failedFiles,
+    waivedFiles: coverage.waivedFiles,
+    selectedPaths: coverage.selectedPaths,
+    failedPaths: coverage.failedPaths,
+    waivedPaths: coverage.waivedPaths,
+    failedDetails: coverage.failedDetails,
+    providerFailedFiles: coverage.providerFailedFiles,
     providerRetryFailedRequests,
+    // A readable result manifest proves this invocation produced a result;
+    // 429 invocations without a manifest are recorded on the failure path.
+    providerRateLimitedReviewInvocations: 0,
     ...selection,
   };
 }
@@ -246,6 +273,8 @@ function validateCoverageReport(report, expectedShas) {
   }
 
   const recorded = new Set();
+  const failedStatusShas = new Set();
+  const allowedStatuses = new Set(['complete', 'skipped', 'partial', 'failed', 'invalid']);
   for (const record of report.commits) {
     const sha = record?.sha;
     if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) {
@@ -255,15 +284,36 @@ function validateCoverageReport(report, expectedShas) {
     if (!expected.has(sha)) errors.push('coverage_record_sha_unexpected');
     if (recorded.has(sha)) errors.push('coverage_record_sha_duplicate');
     recorded.add(sha);
+
+    if (!allowedStatuses.has(record?.status)) {
+      errors.push('coverage_record_status_invalid');
+    } else if (['partial', 'failed', 'invalid'].includes(record.status)) {
+      failedStatusShas.add(sha);
+    }
   }
   for (const sha of expected) {
     if (!recorded.has(sha)) errors.push('coverage_record_sha_missing');
   }
 
+  const failureShas = new Set();
   if (Array.isArray(report.failures)) {
     for (const failure of report.failures) {
-      if (!failure || typeof failure.sha !== 'string' || !expected.has(failure.sha)) {
-        errors.push('coverage_failure_sha_unexpected');
+      const sha = failure?.sha;
+      if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) {
+        errors.push('coverage_failure_sha_invalid');
+        continue;
+      }
+      if (!expected.has(sha)) errors.push('coverage_failure_sha_unexpected');
+      if (failureShas.has(sha)) errors.push('coverage_failure_sha_duplicate');
+      failureShas.add(sha);
+    }
+
+    // The two structures are generated from the same per-commit outcomes.
+    // A failed/partial/invalid status must have one failure record, and a
+    // failure record must never accompany a complete or skipped status.
+    for (const sha of new Set([...failedStatusShas, ...failureShas])) {
+      if (failedStatusShas.has(sha) !== failureShas.has(sha)) {
+        errors.push('coverage_failure_status_mismatch');
       }
     }
   }
