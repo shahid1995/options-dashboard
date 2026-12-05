@@ -809,45 +809,37 @@ def _drop_scratch(url: str, dialect: str, scratch_db: str) -> None:
         engine.dispose()
 
 
-def _migration_matrix():
-    cases = []
-    if os.getenv("TEST_DATABASE_URL"):
-        cases.append(
-            pytest.param(
-                "postgresql", _scratch_url(_pg_url(), "strikenova_jobs_mig"), id="postgresql"
-            )
-        )
-    if os.getenv("TEST_COCKROACHDB_URL"):
-        cases.append(
-            pytest.param(
-                "cockroachdb",
-                _scratch_url(_crdb_url(), "jobs_migration_test"),
-                id="cockroachdb",
-            )
-        )
-    return cases
+@pytest.mark.skipif(
+    not os.getenv("ISSUE145_PG_ADMIN_URL"),
+    reason=(
+        "ISSUE145_PG_ADMIN_URL must point at a disposable PostgreSQL 16.16 "
+        "server so the ADR-017 migration lease can be provisioned"
+    ),
+)
+def test_alembic_chain_creates_working_background_jobs():
+    """The authoritative schema path, on a disposable LEASED database.
 
+    CodeRabbit #4799888626: this test used to create an empty database by hand
+    and call ``command.upgrade(cfg, "head")`` directly. ``alembic/env.py``
+    refuses a PostgreSQL connection that did not arrive through the ADR-017
+    lease, so the guard rejected the call before any schema assertion ran.
 
-@pytest.mark.parametrize("dialect,url", _migration_matrix())
-def test_alembic_chain_creates_working_background_jobs(dialect, url):
-    import os as _os
+    The schema is now built the only supported way:
+    ``tests/issue145_pg_support`` provisions a disposable database with
+    distinct owner, migrator and runtime roles (ADR-018) and applies the full
+    chain through ``python -m app.migrate upgrade head`` under the lease.
 
-    from alembic import command
-    from alembic.config import Config
+    The queue is then exercised as the RUNTIME identity — the identity a
+    worker uses in production — so this also proves the migrated table is
+    actually usable inside the runtime grant boundary, and that the runtime
+    identity still cannot create schema objects of its own. CockroachDB is not
+    parametrized here: it is a retired migration target (ADR-019) and the
+    guarded path refuses it by name.
+    """
+    from tests import issue145_pg_support as support
 
-    root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
-    cfg = Config(_os.path.join(root, "alembic.ini"))
-    cfg.set_main_option("script_location", _os.path.join(root, "alembic"))
-    cfg.set_main_option("sqlalchemy.url", url)
-
-    from urllib.parse import urlsplit
-
-    scratch_db = urlsplit(url).path.lstrip("/")
-    _create_scratch(url, dialect, scratch_db)
-
-    # Authoritative path: full chain from an EMPTY scratch database.
-    command.upgrade(cfg, "head")
-    engine = create_engine(url)
+    prov = support.provision_schema_ready(topology=support.TOPOLOGY_A)
+    engine = create_engine(normalize_database_url(prov.app_url), pool_pre_ping=True)
     try:
         with engine.connect() as conn:
             columns = {
@@ -886,7 +878,7 @@ def test_alembic_chain_creates_working_background_jobs(dialect, url):
         job, created = bj.enqueue(
             db,
             job_type="HISTORICAL_INGESTION",
-            idempotency_key=f"mig:{dialect}:1",
+            idempotency_key="mig:runtime:1",
         )
         assert created is True
         claimed = bj.claim_next(db, worker_id="migration-check")
@@ -899,7 +891,7 @@ def test_alembic_chain_creates_working_background_jobs(dialect, url):
         duplicate = BackgroundJob(
             id=str(uuid.uuid4()),
             job_type="HISTORICAL_INGESTION",
-            idempotency_key=f"mig:{dialect}:1",
+            idempotency_key="mig:runtime:1",
             payload="{}",
             status="PENDING",
             attempt_count=0,
@@ -913,7 +905,21 @@ def test_alembic_chain_creates_working_background_jobs(dialect, url):
         with pytest.raises(IntegrityError):
             db.commit()
         db.close()
+
+        # Negative path: the runtime identity that just used the migrated
+        # table must NOT be able to create schema objects. A fixture that ran
+        # this test as a superuser would hide exactly that boundary, so the
+        # refusal is asserted here rather than assumed.
+        from sqlalchemy.exc import ProgrammingError
+
+        with engine.connect() as conn:
+            trans = conn.begin()
+            with pytest.raises(ProgrammingError) as denied:
+                conn.execute(text("CREATE TABLE runtime_must_not_migrate (id int)"))
+            trans.rollback()
+        assert denied.value.orig.sqlstate == "42501", denied.value
     finally:
         engine.dispose()
-        # Tear the scratch database down completely for a clean next run.
-        _drop_scratch(url, dialect, scratch_db)
+        # The harness drops the disposable database and every role it created,
+        # so nothing survives this test (successful or failed).
+        support.drop(prov)
