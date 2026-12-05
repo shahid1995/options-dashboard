@@ -549,7 +549,7 @@ jobs:
 
       - name: Review each pending commit independently
         id: review
-        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0' && steps.fetch_objects.outcome == 'success' && steps.review_rules.outcome == 'success'
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0' && steps.fetch_objects.outcome == 'success' && steps.review_rules.outcome == 'success' && steps.coverage_contract_test.outcome == 'success'
         env:
           PENDING_COMMITS_JSON: ${{ steps.fetch_objects.outputs.available_commits }}
           ALL_PENDING_COMMITS_JSON: ${{ steps.resolve.outputs.pending_commits }}
