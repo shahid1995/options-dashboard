@@ -45,6 +45,25 @@ identityMismatch.completed[0] = { ...identityMismatch.completed[0], path: 'app/r
 assert.ok(validateCoverage(identityMismatch).errors.includes('completed_item_identity_mismatch'),
   'an outcome must preserve the selected item path and fingerprint');
 
+const providerFailureCoverage = structuredClone(completeCoverage);
+providerFailureCoverage.failed.push({
+  ...providerFailureCoverage.selected[0],
+  classification: 'provider',
+  reason: 'provider or subtask request failed',
+});
+providerFailureCoverage.completed.shift();
+const providerFailureResult = {
+  manifest: {
+    terminal_state: 'partial',
+    input: { resolved_head: 'd'.repeat(40) },
+    coverage: providerFailureCoverage,
+  },
+  retry_report: { failed_requests: 2 },
+};
+const providerInspection = inspectReviewResult(providerFailureResult, 'd'.repeat(40), '');
+assert.equal(providerInspection.providerFailedFiles, 1);
+assert.equal(providerInspection.providerRetryFailedRequests, 2);
+
 assert.ok(validateCoverage({ selected: [], completed: [], reused: [], failed: [], waived: [] })
   .errors.includes('no_selected_items'), 'zero selected items must be represented as an explicit skip');
 
@@ -87,4 +106,4 @@ const malformed = structuredClone(result);
 malformed.manifest.coverage.failed = null;
 assert.equal(inspectReviewResult(malformed, 'a'.repeat(40), '').complete, false);
 
-console.log('OpenCodeReview coverage contract: 17 assertions passed.');
+console.log('OpenCodeReview coverage contract: 19 assertions passed.');
