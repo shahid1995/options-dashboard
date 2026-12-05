@@ -26,7 +26,8 @@
     "**/.env.sample",
     "**/.env.template",
     "**/requirements*.txt",
-    "**/pyproject.toml"
+    "**/pyproject.toml",
+    ".github/scripts/**/*.cjs"
   ],
   "exclude": [
     "**/*.lock",
