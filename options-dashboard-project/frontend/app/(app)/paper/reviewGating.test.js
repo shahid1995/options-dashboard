@@ -189,6 +189,40 @@ describe("ambiguous queue failure keeps the ticket and its idempotency key", () 
   });
 });
 
+// A successful HTTP response with a missing/unknown status establishes neither
+// a fresh queue nor a replay. It must not announce success, and it must not
+// drop the idempotency key or the ticket, or the same-ticket retry would mint a
+// duplicate instead of replaying the original id.
+describe("an unconfirmed queue response keeps the ticket and its idempotency key", () => {
+  const queueAmo = region("const queueAmo = async () => {", "// Cancel is only offered for QUEUED");
+  const unconfirmed = region(
+    'if (queueOutcome.outcome === "unconfirmed") {',
+    "AMO queued in StrikeNova"
+  );
+
+  it("shows the unconfirmed notice on the same channel as a queued AMO", () => {
+    expect(unconfirmed).toContain("setAmoNotice(queueOutcome.notice);");
+    expect(unconfirmed).toContain('setBuilderTab("amo");');
+    expect(unconfirmed).toContain("await loadAmoOrders();");
+    // The list refresh is evidence, never a success announcement.
+    expect(unconfirmed).not.toContain("AMO queued in StrikeNova");
+  });
+
+  it("never drops the key, the ticket or the seeded limits", () => {
+    expect(unconfirmed).not.toContain("amoClientOrderIdRef.current");
+    expect(unconfirmed).not.toContain("resetBuilderState");
+    expect(unconfirmed).not.toContain("amoLimitIdentitiesRef");
+    expect(unconfirmed).not.toContain("commitAmoLimitPrices");
+    expect(unconfirmed).not.toContain("setOrderTiming");
+  });
+
+  it("resolves the idempotency key once, so a retry reuses the same id", () => {
+    expect(queueAmo.split("amoIdempotencyKey(").length - 1).toBe(1);
+    expect(queueAmo).toContain("amoClientOrderIdRef.current = amoKey;");
+    expect(queueAmo).toContain("clientOrderId: amoKey.id");
+  });
+});
+
 // Medium-severity finding: the confirm-time `invalidated` branch duplicated the
 // invalidation effect's cleanup but dropped `setOrderTiming("regular")` and the
 // frozen limit-price reset. After a confirm-time invalidation the selector kept

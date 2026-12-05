@@ -160,6 +160,29 @@ NSE_TRADING_HOLIDAYS: frozenset[date] = frozenset(
     }
 )
 
+# Years whose NSE F&O trading-holiday schedule is verified COMPLETE.
+#
+# This is an explicit declaration on purpose. The years present in
+# ``NSE_TRADING_HOLIDAYS`` say nothing about completeness: a single holiday
+# added for a future year is not evidence that the whole year's schedule is
+# known. Consumers (``app.services.amo_calendar``) grant calendar coverage
+# only for the years listed here, so adding one future holiday can never
+# authorize scheduling into that year.
+#
+# 2026 — verified complete against NSE circular NSE/FAOP/71777 (Circular
+#   Ref. 212/2025, dated 2025-12-12), which publishes the full-year F&O
+#   holiday schedule. Its final holiday is 2026-12-25; 2026-12-28..31 are
+#   normal trading sessions, so coverage runs through 2026-12-31.
+#
+# 2025 is deliberately NOT declared. NSE's official 2025 holiday master
+# (https://www.nseindia.in/api/holiday-master?type=trading&year=2025, FO
+# segment) does not include 2025-05-12, and the 2025-05-12 bhavcopy on
+# nsearchives proves the market traded that day, while the list below still
+# marks it "Buddha Purnima". The date is left untouched (no silent holiday
+# edits); until that discrepancy is reviewed, 2025 coverage stays withheld
+# and AMO scheduling for a 2025 date fails closed.
+NSE_CALENDAR_COVERED_YEARS: tuple[int, ...] = (2026,)
+
 # NSE F&O trading hours (IST) — the INDEX_DERIVATIVES continuous window.
 # Kept as module constants for compatibility; per-segment times come from
 # ``SESSION_DEFINITIONS``.

@@ -69,7 +69,7 @@ import {
   amoLimitsPresent,
   amoMarketVerifiedClosed,
   amoQueueErrorMessage,
-  amoQueueNotice,
+  amoQueueOutcome,
   amoStatusMessage,
   buildAmoRequest,
   buildBulkExitRequest,
@@ -1080,20 +1080,34 @@ export default function PaperTradingPage() {
         setAmoQueueError(amoQueueErrorMessage(e));
         return;
       }
-      // A replayed client order id returns that AMO in its CURRENT state; only a
-      // genuinely QUEUED record may be announced as queued.
-      const replayNotice = amoQueueNotice(row);
-      if (replayNotice) {
+      // A response only establishes a fresh queue with a valid QUEUED status
+      // AND the scheduled session; a recognised lifecycle state is a replay.
+      const queueOutcome = amoQueueOutcome(row);
+      // A replayed client order id returns that AMO in its CURRENT state.
+      if (queueOutcome.outcome === "replay") {
         // Nothing failed: the key replayed an existing AMO, so the explanation
         // is an informational notice. Use the same channel as a successful
         // queue — the AMO tab this switches to renders `amoNotice`, not
         // `amoQueueError`, so an error there would be dropped on the way over.
-        setAmoNotice(replayNotice);
+        setAmoNotice(queueOutcome.notice);
         setReviewOpen(false);
         setReviewTiming(null);
         // A new logical order needs a new id: drop the key so this ticket can be
         // submitted again as a fresh AMO. The ticket (legs, strategy) is kept.
         amoClientOrderIdRef.current = null;
+        setBuilderTab("amo");
+        await loadAmoOrders();
+        return;
+      }
+      if (queueOutcome.outcome === "unconfirmed") {
+        // The response established neither a fresh queue nor a known lifecycle
+        // state, so the AMO may or may not exist. Keep the idempotency key and
+        // the builder ticket: a retry of this same ticket must replay the
+        // original id, not mint a duplicate. The refreshed list is evidence to
+        // inspect, never proof that the queue succeeded.
+        setAmoNotice(queueOutcome.notice);
+        setReviewOpen(false);
+        setReviewTiming(null);
         setBuilderTab("amo");
         await loadAmoOrders();
         return;

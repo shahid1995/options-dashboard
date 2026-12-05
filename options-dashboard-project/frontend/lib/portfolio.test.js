@@ -8,6 +8,7 @@ import {
   amoMarketVerifiedClosed,
   amoQueueErrorMessage,
   amoQueueNotice,
+  amoQueueOutcome,
   amoRequestSignature,
   amoStatusMessage,
   buildAmoRequest,
@@ -419,27 +420,68 @@ describe("amoCardTiming", () => {
 
 // Issue #160: a replayed client_order_id returns the record's REAL state, so a
 // queue response must never describe a terminal order as freshly queued.
-describe("amoQueueNotice", () => {
-  it("uses the caller's queued copy only for a genuinely QUEUED record", () => {
+describe("amoQueueOutcome", () => {
+  it("is a fresh queue only for QUEUED with the scheduled session", () => {
+    expect(
+      amoQueueOutcome({ status: "QUEUED", session_date: "2026-09-07" })
+    ).toEqual({ outcome: "fresh", notice: null });
     expect(amoQueueNotice({ status: "QUEUED", session_date: "2026-09-07" })).toBeNull();
-    expect(amoQueueNotice(null)).toBeNull();
   });
 
-  it("reports the lifecycle state for every other status and asks for a new id", () => {
+  it("reports the lifecycle state for every recognised status and asks for a new id", () => {
     for (const status of ["PROCESSING", "FILLED", "REJECTED", "EXPIRED", "CANCELLED"]) {
-      const msg = amoQueueNotice({ status, session_date: "2026-09-07" });
-      expect(msg).toBeTruthy();
-      expect(msg.toLowerCase()).toContain(AMO_STATUS_LABELS[status].toLowerCase());
-      expect(msg.toLowerCase()).not.toContain("amo queued");
-      expect(msg.toLowerCase()).toContain("new client order id");
+      const result = amoQueueOutcome({ status, session_date: "2026-09-07" });
+      expect(result.outcome).toBe("replay");
+      expect(result.notice.toLowerCase()).toContain(AMO_STATUS_LABELS[status].toLowerCase());
+      expect(result.notice.toLowerCase()).not.toContain("amo queued");
+      expect(result.notice.toLowerCase()).toContain("new client order id");
     }
   });
 
   it("never calls a cancelled record queued, and never implies it can still fill", () => {
-    const msg = amoQueueNotice({ status: "CANCELLED", session_date: "2026-09-07" }).toLowerCase();
+    const msg = amoQueueOutcome({ status: "CANCELLED", session_date: "2026-09-07" })
+      .notice.toLowerCase();
     expect(msg).toContain("cancelled");
     expect(msg).not.toContain("will fill");
     expect(msg).toContain("nothing was queued now");
+  });
+
+  it("treats a missing, unknown or malformed status as unconfirmed", () => {
+    for (const row of [
+      undefined,
+      null,
+      {},
+      { status: "" },
+      { status: "WEIRD" },
+      { status: "queued" },
+      { status: 42 },
+    ]) {
+      const result = amoQueueOutcome(row);
+      expect(result.outcome).toBe("unconfirmed");
+      expect(result.notice.toLowerCase()).toContain(
+        "could not confirm whether the amo was queued"
+      );
+      expect(result.notice).toContain("Scheduled AMO");
+      // Never a success announcement, and never a claim that a new id is safe.
+      expect(result.notice.toLowerCase()).not.toContain("amo queued in strikenova");
+    }
+  });
+
+  it("treats QUEUED without the required session information as unconfirmed", () => {
+    for (const session of [undefined, null, "", "   ", 20260907]) {
+      const result = amoQueueOutcome({ status: "QUEUED", session_date: session });
+      expect(result.outcome).toBe("unconfirmed");
+      expect(result.notice.toLowerCase()).toContain(
+        "could not confirm whether the amo was queued"
+      );
+    }
+  });
+
+  it("keeps amoQueueNotice as the text view of the same classification", () => {
+    expect(amoQueueNotice({ status: "FILLED", session_date: "2026-09-07" })).toContain(
+      "Filled"
+    );
+    expect(amoQueueNotice(null)).toContain("could not confirm whether the AMO was queued");
   });
 });
 

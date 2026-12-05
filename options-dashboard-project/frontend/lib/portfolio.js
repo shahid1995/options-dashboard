@@ -508,16 +508,63 @@ export const AMO_STATUS_LABELS = {
   CANCELLED: "Cancelled",
 };
 
-// What a queue response means when the record is NOT freshly queued. A
-// replayed client_order_id returns the existing AMO in whatever lifecycle state
-// it has reached, so "AMO queued" would be a lie for PROCESSING/FILLED/
-// REJECTED/EXPIRED/CANCELLED. Returns null only for a record that really is
-// QUEUED now (the caller's own queued copy applies).
+// The three outcomes a queue response can establish. Only FRESH may be
+// announced as a successful queue; only REPLAY may reuse the client order id's
+// existing meaning. Everything the response fails to establish is UNCONFIRMED.
+export const AMO_QUEUE_OUTCOMES = {
+  FRESH: "fresh",
+  REPLAY: "replay",
+  UNCONFIRMED: "unconfirmed",
+};
+
+function amoUnconfirmedNotice(reason) {
+  return (
+    `StrikeNova could not confirm whether the AMO was queued: ${reason}.` +
+    AMO_QUEUE_RETRY_TAIL
+  );
+}
+
+// Classify a successful HTTP queue response by what it actually establishes.
+//
+// A fresh queue needs BOTH a valid QUEUED status and the session information
+// the success message displays: a QUEUED record without a session cannot be
+// announced as queued. A recognised lifecycle status is a replay of an
+// existing client_order_id, so "AMO queued" would be a lie for
+// PROCESSING/FILLED/REJECTED/EXPIRED/CANCELLED. A missing, unknown or
+// malformed status (including a non-object response) establishes nothing and
+// must never be treated as either success or a verified replay.
+export function amoQueueOutcome(order) {
+  const status = order?.status;
+  if (status === "QUEUED") {
+    const session =
+      typeof order.session_date === "string" ? order.session_date.trim() : "";
+    if (session) return { outcome: AMO_QUEUE_OUTCOMES.FRESH, notice: null };
+    return {
+      outcome: AMO_QUEUE_OUTCOMES.UNCONFIRMED,
+      notice: amoUnconfirmedNotice(
+        "the response did not name the scheduled session"
+      ),
+    };
+  }
+  if (
+    typeof status === "string" &&
+    Object.prototype.hasOwnProperty.call(AMO_STATUS_LABELS, status)
+  ) {
+    const label = AMO_STATUS_LABELS[status];
+    return {
+      outcome: AMO_QUEUE_OUTCOMES.REPLAY,
+      notice: `This client order id already identifies an AMO that is now ${label}. Nothing was queued now. ${amoStatusMessage(order)} A new paper AMO needs a new client order id.`,
+    };
+  }
+  return {
+    outcome: AMO_QUEUE_OUTCOMES.UNCONFIRMED,
+    notice: amoUnconfirmedNotice("the response did not establish the order's state"),
+  };
+}
+
+// Notice-only view for callers that render text; null means a fresh queue.
 export function amoQueueNotice(order) {
-  if (order?.status === "QUEUED") return null;
-  if (!order?.status) return null;
-  const label = AMO_STATUS_LABELS[order.status] ?? order.status;
-  return `This client order id already identifies an AMO that is now ${label}. Nothing was queued now. ${amoStatusMessage(order)} A new paper AMO needs a new client order id.`;
+  return amoQueueOutcome(order).notice;
 }
 
 // Shared explanation for the two ambiguous queue failures, where the client

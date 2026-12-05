@@ -41,7 +41,7 @@ from app.models import (
     Trade,
 )
 from app.schemas import AmoLegIn, AmoOrderIn, ExecutionRequestIn
-from app.services import amo_calendar, paper_amo
+from app.services import amo_calendar, market_status, paper_amo
 from app.services.amo_calendar import (
     CALENDAR_COVERAGE_END,
     CALENDAR_COVERAGE_YEARS,
@@ -300,7 +300,73 @@ class TestNextSession:
         assert excinfo.value.code == CALENDAR_UNAVAILABLE_CODE
         assert "2027-01-01" in str(excinfo.value)
         assert CALENDAR_COVERAGE_END == date(2026, 12, 31)
-        assert CALENDAR_COVERAGE_YEARS == (2025, 2026)
+        assert CALENDAR_COVERAGE_YEARS == (2026,)
+
+    def test_coverage_years_come_from_the_explicit_declaration(self):
+        """The holiday list may not be used as a proxy for full-year coverage."""
+        assert market_status.NSE_CALENDAR_COVERED_YEARS == (2026,)
+        assert CALENDAR_COVERAGE_YEARS == market_status.NSE_CALENDAR_COVERED_YEARS
+        assert CALENDAR_COVERAGE_YEARS == (2026,)
+        assert CALENDAR_COVERAGE_END == date(2026, 12, 31)
+        # 2025 has holiday entries in the static list but is NOT declared, so
+        # the presence of holidays does not make the year covered.
+        assert any(d.year == 2025 for d in market_status.NSE_TRADING_HOLIDAYS)
+        with pytest.raises(AmoCalendarUnavailable):
+            amo_calendar._require_coverage(date(2025, 12, 1))
+
+    def test_future_year_holiday_does_not_expand_coverage(self, monkeypatch):
+        """One new-year holiday must not authorize a whole undeclared year.
+
+        Reload the real module with a 2027 holiday injected: coverage still
+        follows the 2026 declaration and every 2027 date fails closed.
+        """
+        monkeypatch.setattr(
+            market_status,
+            "NSE_TRADING_HOLIDAYS",
+            frozenset(
+                {
+                    date(2026, 12, 25),
+                    date(2027, 1, 26),  # Republic Day
+                    date(2027, 3, 23),  # a later "added" holiday
+                }
+            ),
+        )
+        spec = importlib.util.spec_from_file_location(
+            "amo_calendar_with_future_holiday", amo_calendar.__file__
+        )
+        assert spec is not None and spec.loader is not None
+        calendar_with_future_holiday = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(
+            sys.modules, spec.name, calendar_with_future_holiday
+        )
+        spec.loader.exec_module(calendar_with_future_holiday)
+
+        assert calendar_with_future_holiday.CALENDAR_COVERAGE_YEARS == (2026,)
+        assert calendar_with_future_holiday.CALENDAR_COVERAGE_END == date(
+            2026, 12, 31
+        )
+        # A date after the declared boundary fails closed even though the
+        # holiday list now contains 2027 entries.
+        with pytest.raises(calendar_with_future_holiday.AmoCalendarUnavailable):
+            calendar_with_future_holiday._require_coverage(date(2027, 1, 4))
+        with pytest.raises(calendar_with_future_holiday.AmoCalendarUnavailable) as excinfo:
+            calendar_with_future_holiday.resolve_next_session(
+                datetime(2026, 12, 31, 18, 0, tzinfo=IST), INDEX_DERIVATIVES
+            )
+        assert "2027-01-01" in str(excinfo.value)
+
+    def test_2026_year_end_is_covered_through_december_31(self):
+        # NSE/FAOP/71777 lists 2026-12-25 as the final 2026 holiday; the last
+        # three weekdays of the year are normal sessions, not a boundary.
+        assert CALENDAR_COVERAGE_END == date(2026, 12, 31)
+        before_close = resolve_next_session(
+            datetime(2026, 12, 30, 18, 0, tzinfo=IST), INDEX_DERIVATIVES
+        )
+        assert before_close.session_date == "2026-12-31"
+        before_open = resolve_next_session(
+            datetime(2026, 12, 31, 9, 0, tzinfo=IST), INDEX_DERIVATIVES
+        )
+        assert before_open.session_date == "2026-12-31"
 
     def test_queue_fails_closed_outside_calendar_coverage(self, db_session):
         legs = _legs()
@@ -320,12 +386,12 @@ class TestNextSession:
             datetime(2026, 12, 4, 18, 0, tzinfo=IST)
         )
         assert info["session_date"] == "2026-12-07"
-        assert info["covered_years"] == [2025, 2026]
+        assert info["covered_years"] == [2026]
         assert info["covers_until"] == "2026-12-31"
 
     def test_calendar_coverage_reports_the_static_calendar(self):
         coverage = amo_calendar.calendar_coverage()
-        assert coverage["covered_years"] == [2025, 2026]
+        assert coverage["covered_years"] == [2026]
         assert coverage["covers_until"] == "2026-12-31"
         assert coverage["segment"] == INDEX_DERIVATIVES
 
@@ -336,19 +402,17 @@ class TestNextSession:
             amo_calendar._require_coverage(date(2027, 1, 1))
         assert "2027-01-01" in str(excinfo.value)
 
-    def test_import_derivation_survives_an_empty_holiday_list(self, monkeypatch):
-        """Import the module with NO holiday data and prove it still fails closed.
+    def test_import_survives_an_empty_coverage_declaration(self, monkeypatch):
+        """Import the module with NO declared coverage and prove it fails closed.
 
-        ``CALENDAR_COVERAGE_*`` are derived at import time. Executing the real
-        module file (not a mocked helper) with an empty holiday set exercises
+        ``CALENDAR_COVERAGE_*`` are resolved at import time. Executing the real
+        module file (not a mocked helper) with an empty declaration exercises
         that import path in isolation, so the live module used by the rest of
-        the suite keeps its normal 2025–2026 coverage.
+        the suite keeps its normal 2026 coverage.
         """
-        from app.services import market_status
-
-        monkeypatch.setattr(market_status, "NSE_TRADING_HOLIDAYS", frozenset())
+        monkeypatch.setattr(market_status, "NSE_CALENDAR_COVERED_YEARS", ())
         spec = importlib.util.spec_from_file_location(
-            "amo_calendar_without_holidays", amo_calendar.__file__
+            "amo_calendar_without_coverage", amo_calendar.__file__
         )
         assert spec is not None and spec.loader is not None
         calendar_without_data = importlib.util.module_from_spec(spec)
@@ -1738,7 +1802,7 @@ class TestHttpApi:
         assert body["session_date"] == SESSION_DATE
         assert body["segment"] == INDEX_DERIVATIVES
         assert body["timezone"] == "Asia/Kolkata"
-        assert body["covered_years"] == [2025, 2026]
+        assert body["covered_years"] == [2026]
         assert body["covers_until"] == "2026-12-31"
 
     def test_queue_then_list_then_cancel_and_stay_idempotent(
