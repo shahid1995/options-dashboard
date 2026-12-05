@@ -171,9 +171,8 @@ function isProviderRateLimited(stderr, stdout) {
   }
 
   const log = String(stderr || '');
-  return /(?:^|\\n)[^\\n]*(?:\\bHTTP(?:\\/\\d(?:\\.\\d)?)?\\s*[:=]?\\s*429\\b|\\bstatus(?:[_ -]?code)\\s*[:=]\\s*429\\b|\\b429\\s+too many requests\\b)[^\\n]*/i.test(log);
+  return /(?:^|\n)[^\n]*(?:\bHTTP(?:\/\d(?:\.\d)?)?\s*[:=]?\s*429\b|\bstatus(?:[_ -]?code)\s*[:=]\s*429\b|\b429\s+too many requests\b)[^\n]*/i.test(log);
 }
-
 function selectionStats(stderr, selectedFiles) {
   const log = String(stderr || '');
   const header = log.match(/\[ocr\]\s+(\d+)\s+file\(s\)\s+changed,\s+reviewing\s+\d+/i);
