@@ -51,15 +51,16 @@ export function extractBlocks(source) {
   return blocks;
 }
 
-// A step key line is one literal prefix followed by the rest of the line, so the match
-// has no nested quantifier that could backtrack. Whitespace and quoting are normalised
-// afterwards, which keeps the extracted name identical to the old pattern.
-const STEP_NAME_LINE = /^[ \t]*- name:[ \t]*(.*)$/;
+// A step key line is one literal prefix followed by the rest of the line. The value starts
+// on a non-blank character, so the leading and trailing whitespace quantifiers can never
+// overlap and the match stays linear. Whitespace and quoting are normalised afterwards,
+// which keeps the extracted name identical to the old pattern.
+const STEP_NAME_LINE = /^[ \t]*- name:[ \t]*(\S.*)?/;
 
 function precedingStepName(lines, index) {
   for (let i = index; i >= 0; i -= 1) {
     const match = STEP_NAME_LINE.exec(lines[i]);
-    if (match) return match[1].trim().replace(/^['"]|['"]$/g, '');
+    if (match) return (match[1] ?? '').trim().replace(/^['"]|['"]$/g, '');
   }
   return '';
 }
