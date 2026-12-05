@@ -1131,6 +1131,125 @@ class TestNotifications:
         )
 
 
+class TestTerminalNotificationPayload:
+    """OCR 4810827885 — a terminal notification must describe the transition it
+    committed, never the pre-transition PROCESSING snapshot.
+
+    ``_transition`` writes through an ORM-enabled ``Session.execute(update(...))``
+    whose default ``synchronize_session="auto"`` updates matching instances in
+    the identity map. These tests keep the claimed row loaded in the SAME
+    Session ``_finalize`` receives, so ``db.get`` returns that very object —
+    exactly the production path — and then assert the serialized notification
+    payload against the durable row rather than only counting events.
+    """
+
+    @pytest.mark.parametrize(
+        ("terminal", "event_type", "code"),
+        [
+            ("FILLED", "paper.amo.filled", None),
+            ("REJECTED", "paper.amo.rejected", "AMO_TEST_TERMINAL"),
+        ],
+    )
+    def test_terminal_notification_carries_the_committed_state(
+        self, db_session, terminal, event_type, code
+    ):
+        from app.identity import NotificationEvent
+
+        row, _ = _queue(db_session, "user-1", _legs(limit_price=200.0))
+        claimed = _claim(db_session)
+        assert claimed.status == "PROCESSING"
+        assert claimed.claim_token
+        # The identity-map instance `_finalize` both receives and re-reads.
+        assert db_session.get(PaperAmoOrder, row.id) is claimed
+        execution_id = f"amo-exec-{terminal.lower()}-0001"
+
+        assert paper_amo._finalize(
+            db_session,
+            order=claimed,
+            claim=claimed.claim_token,
+            status=terminal,
+            code=code,
+            reason=None if code is None else "synthetic terminal outcome",
+            now_utc=paper_amo.utc_naive(SESSION_NOW),
+            event_type=event_type,
+            severity="info",
+            summary=f"Paper AMO {terminal.lower()} for {claimed.symbol}.",
+            execution_id=execution_id,
+        )
+
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, row.id)
+        events = (
+            db_session.query(NotificationEvent)
+            .filter(NotificationEvent.event_type == event_type)
+            .all()
+        )
+        assert len(events) == 1
+        details = events[0].details
+        if isinstance(details, str):
+            details = json.loads(details)
+
+        # The notification describes the transition that was committed...
+        assert events[0].correlation_id == row.amo_id
+        assert details["status"] == terminal
+        assert details["execution_id"] == execution_id
+        # ...and matches the durable row exactly.
+        assert stored.status == terminal
+        assert stored.execution_id == execution_id
+        assert stored.failure_code == code
+        assert stored.claim_token is None
+        assert stored.claim_expires_at is None
+        assert stored.claimed_at is None
+
+    def test_lost_terminal_cas_publishes_nothing(self, db_session):
+        """The notification is transactional with the transition: a lost CAS
+        rolls back, so the transition and its event appear together or not at
+        all."""
+        from app.identity import NotificationEvent
+
+        leg_list = _legs(limit_price=200.0)
+        row, _ = _queue(db_session, "user-1", leg_list)
+        claimed = _claim(db_session)
+        token = claimed.claim_token
+        assert paper_amo._finalize(
+            db_session,
+            order=claimed,
+            claim=token,
+            status="FILLED",
+            code=None,
+            reason=None,
+            now_utc=paper_amo.utc_naive(SESSION_NOW),
+            event_type="paper.amo.filled",
+            severity="info",
+            summary="Paper AMO filled.",
+            execution_id="amo-exec-filled-0001",
+        )
+        # The same claim can never finalize twice (claim_token was released).
+        assert not paper_amo._finalize(
+            db_session,
+            order=claimed,
+            claim=token,
+            status="FILLED",
+            code=None,
+            reason=None,
+            now_utc=paper_amo.utc_naive(SESSION_NOW),
+            event_type="paper.amo.filled",
+            severity="info",
+            summary="Paper AMO filled.",
+            execution_id="amo-exec-filled-0002",
+        )
+        db_session.expire_all()
+        assert (
+            db_session.query(NotificationEvent)
+            .filter(NotificationEvent.event_type == "paper.amo.filled")
+            .count()
+            == 1
+        )
+        stored = db_session.get(PaperAmoOrder, row.id)
+        assert stored.status == "FILLED"
+        assert stored.execution_id == "amo-exec-filled-0001"
+
+
 # ---------------------------------------------------------------------------
 # 3d. Successful fill + crash replay + no broker order placement
 # ---------------------------------------------------------------------------
