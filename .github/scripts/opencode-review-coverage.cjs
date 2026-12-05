@@ -221,6 +221,7 @@ function validateCoverageReport(report, expectedShas) {
     return { complete: false, errors: ['expected_shas_not_array'] };
   }
   const expected = new Set();
+  if (expectedShas.length === 0) errors.push('expected_shas_empty');
   for (const sha of expectedShas) {
     if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) {
       errors.push('expected_sha_invalid');

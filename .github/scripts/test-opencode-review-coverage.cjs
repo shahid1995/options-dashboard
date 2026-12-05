@@ -105,6 +105,12 @@ const validCoverageReport = {
 };
 assert.equal(validateCoverageReport(validCoverageReport, [shaA, shaB]).complete, true,
   'each pending commit must have exactly one coverage record');
+assert.ok(validateCoverageReport({
+  schema_version: 'strikenova.opencodereview-coverage/v1',
+  commits: [],
+  failures: [],
+}, []).errors.includes('expected_shas_empty'),
+  'a non-empty pending review cannot be satisfied by an empty expected-SHA list');
 const missingCoverageReport = structuredClone(validCoverageReport);
 missingCoverageReport.commits.pop();
 assert.ok(validateCoverageReport(missingCoverageReport, [shaA, shaB]).errors.includes('coverage_record_sha_missing'));
