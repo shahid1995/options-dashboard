@@ -295,20 +295,24 @@ test('missing commit objects are reported individually while unexpected Git erro
   assert.match(fetchStep.text, /missing_commits=/);
 
   const review = blocksNamed(source, 'Review each pending commit independently')[0];
+  assert.ok(review, 'the per-commit review step must exist');
   assert.match(review.text, /MISSING_COMMITS_JSON/);
   assert.match(review.text, /commit_object_unavailable_after_pr_head_update/);
 });
 
 test('provider configuration fails closed and only a verified publisher source is executed', () => {
   const configure = blocksNamed(source, 'Configure OpenCodeReview')[0];
+  assert.ok(configure, 'configuration step must exist');
   assert.match(configure.text, /ocr config unset provider/);
-  assert.doesNotMatch(configure.text, /ocr config unset provider[^\n]*\|\| true/);
+  assert.doesNotMatch(configure.text, /ocr config unset provider[\s\S]{0,200}?\|\|\s*true/);
 
   const fetchSource = blocksNamed(source, 'Fetch pinned OpenCodeReview publisher source')[0];
+  assert.ok(fetchSource, 'pinned publisher-source step must exist');
   assert.match(fetchSource.text, /install -m 600/);
   assert.match(fetchSource.text, /OCR_PUBLISHER_SOURCE_PATH/);
 
   const patchStep = blocksNamed(source, 'Apply repository-owned publisher patch')[0];
+  assert.ok(patchStep, 'publisher patch step must exist');
   assert.match(patchStep.text, /sha256sum -c -/);
 
   const publish = blocksNamed(source, 'Publish one PR review and summary per commit')[0];

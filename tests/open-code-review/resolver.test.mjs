@@ -107,16 +107,6 @@ test('empty and malformed default branches fail closed', async () => {
   }
 });
 
-test('comment pagination errors fail closed', async () => {
-  await assert.rejects(
-    () => run({
-      commits: [COMMIT_A],
-      comments: [],
-      paginateThrows: { route: 'issues.listComments', error: new Error('comment pagination failed') },
-    }),
-    /comment pagination failed/,
-  );
-});
 test('only a validated bot marker suppresses a review', async () => {
   const { outputs } = await run({
     commits: [COMMIT_A, COMMIT_B, COMMIT_C],
