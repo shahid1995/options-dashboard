@@ -41,7 +41,7 @@ function validateCoverage(coverage) {
       .map((item) => [item.item_id, item])
   );
   for (const bucket of ['completed', 'reused', 'failed', 'waived']) {
-    const parsed = itemIds(coverage[bucket], bucket, errors);
+    itemIds(coverage[bucket], bucket, errors);
     for (const item of coverage[bucket]) {
       if (!item || typeof item.item_id !== 'string') continue;
       const selectedItem = selectedById.get(item.item_id);
@@ -61,6 +61,11 @@ function validateCoverage(coverage) {
   if (selected.ids.length === 0) errors.push('no_selected_items');
   if (outcomeIds.size !== selected.ids.length) errors.push('selected_items_not_fully_accounted');
 
+  const failedDetails = coverage.failed.map((item) => ({
+    path: item?.path,
+    classification: typeof item?.classification === 'string' ? item.classification : 'unknown',
+    reason: typeof item?.reason === 'string' ? item.reason : 'unspecified',
+  }));
   const counts = {
     selectedFiles: coverage.selected.length,
     completedFiles: coverage.completed.length,
@@ -70,6 +75,8 @@ function validateCoverage(coverage) {
     selectedPaths: coverage.selected.map((item) => item?.path).filter((p) => typeof p === 'string'),
     failedPaths: coverage.failed.map((item) => item?.path).filter((p) => typeof p === 'string'),
     waivedPaths: coverage.waived.map((item) => item?.path).filter((p) => typeof p === 'string'),
+    failedDetails,
+    providerFailedFiles: failedDetails.filter((item) => item.classification === 'provider').length,
   };
 
   if (counts.failedFiles > 0) errors.push('failed_items_present');
@@ -160,6 +167,9 @@ function inspectReviewResult(result, expectedSha, stderr) {
   const errors = [...coverage.errors];
   if (terminalState !== 'complete') errors.push('terminal_state_' + terminalState);
   const selection = selectionStats(stderr, coverage.selectedFiles || 0);
+  const providerRetryFailedRequests = Number.isInteger(result?.retry_report?.failed_requests)
+    ? result.retry_report.failed_requests
+    : null;
 
   return {
     kind: 'review',
@@ -175,6 +185,9 @@ function inspectReviewResult(result, expectedSha, stderr) {
     selectedPaths: coverage.selectedPaths || [],
     failedPaths: coverage.failedPaths || [],
     waivedPaths: coverage.waivedPaths || [],
+    failedDetails: coverage.failedDetails || [],
+    providerFailedFiles: coverage.providerFailedFiles || 0,
+    providerRetryFailedRequests,
     ...selection,
   };
 }
