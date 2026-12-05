@@ -14,6 +14,8 @@ const scriptPath = tempFile('gate.sh', gate.text);
 
 const SUCCESS = {
   RESOLVE_OUTCOME: 'success',
+  FETCH_OUTCOME: 'success',
+  RULES_OUTCOME: 'success',
   REVIEW_OUTCOME: 'success',
   PUBLISH_OUTCOME: 'success',
   PENDING_COUNT: '2',
@@ -58,6 +60,19 @@ test('the gate fails when publishing was skipped although commits were pending',
   const result = runGate({ PUBLISH_OUTCOME: 'skipped' });
   assert.equal(result.ok, false);
   assert.match(result.stderr + result.stdout, /Publication step did not succeed/);
+});
+
+
+test('the gate fails when PR commit objects could not be fetched', () => {
+  const result = runGate({ FETCH_OUTCOME: 'failure' });
+  assert.equal(result.ok, false);
+  assert.match(result.stderr + result.stdout, /PR commit-object fetch did not succeed/);
+});
+
+test('the gate fails when trusted review rules could not be materialized', () => {
+  const result = runGate({ RULES_OUTCOME: 'failure' });
+  assert.equal(result.ok, false);
+  assert.match(result.stderr + result.stdout, /Trusted default-branch review-rules materialization did not succeed/);
 });
 
 test('the gate fails when the review step did not succeed', () => {
