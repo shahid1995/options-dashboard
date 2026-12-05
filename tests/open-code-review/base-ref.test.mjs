@@ -74,9 +74,13 @@ for (const baseRef of ['main', 'release-1.0', 'feature/foo-bar', 'ci/opencode-re
     // Git really ran: the fetch fails on the bogus remote instead of the guard failing,
     // so the accepted branch name reached the refspec rather than being dropped earlier.
     assert.notEqual(result.status, 0);
+    // Git's own failure prefix rather than its exact wording: every fetch failure
+    // against the bogus remote starts a line with "fatal: ", and nothing else in this
+    // step prints that prefix, so a git build that rephrases the reason cannot make
+    // the assertion pass or fail spuriously.
     assert.match(
       result.stderr,
-      /does not appear to be a git repository|could not read from remote|not a git repository|repository .* not found/i,
+      /^fatal: /m,
       `accepted ref ${JSON.stringify(baseRef)} should reach git; stderr was: ${result.stderr.slice(0, 400)}`,
     );
   });

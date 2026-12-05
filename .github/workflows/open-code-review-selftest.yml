@@ -63,7 +63,9 @@ jobs:
           node --version
           python3 --version
           python3 -m venv "${VENV_DIR}"
-          "${VENV_DIR}/bin/python" -m pip install --quiet --disable-pip-version-check pyyaml
+          # Pinned like every other tool the harness executes with, so an upstream
+          # release cannot change this suite's behaviour without a repo change.
+          "${VENV_DIR}/bin/python" -m pip install --quiet --disable-pip-version-check 'pyyaml==6.0.4'
           "${VENV_DIR}/bin/python" -c 'import yaml; print("pyyaml", yaml.__version__)'
           echo "${VENV_DIR}/bin" >> "${GITHUB_PATH}"
 

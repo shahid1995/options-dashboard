@@ -690,6 +690,22 @@ jobs:
             if (!allowedRoots.some((root) => resolvedOutcomes.startsWith(root))) {
               throw new Error(`Outcomes path escapes the workspace and temp roots: ${resolvedOutcomes}`);
             }
+            // Only the outcomes file itself was root-checked above. The per-item paths
+            // it carries are handed to the publisher, which reads them, so they get the
+            // same confinement and a regular-file check before the publish loop runs.
+            const assertConfinedFile = (label, value, optional = false) => {
+              if (value === undefined && optional) return;
+              if (typeof value !== 'string' || !path.isAbsolute(value)) {
+                throw new Error(`${label} is not an absolute path.`);
+              }
+              const resolved = path.resolve(value);
+              if (!allowedRoots.some((root) => resolved.startsWith(root))) {
+                throw new Error(`${label} escapes the workspace and temp roots: ${resolved}`);
+              }
+              if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+                throw new Error(`${label} is missing or not a regular file: ${resolved}`);
+              }
+            };
             if (!fs.existsSync(resolvedOutcomes) || !fs.statSync(resolvedOutcomes).isFile()) {
               throw new Error(`Outcomes file is missing or not a regular file: ${resolvedOutcomes}`);
             }
@@ -761,6 +777,11 @@ jobs:
 
             for (const item of outcomes.published) {
               try {
+                // The outcomes entry is the trust boundary for these paths; refuse a
+                // crafted or stale one per item so one bad entry fails closed without
+                // blocking the remaining commits.
+                assertConfinedFile('Outcomes result path', item.resultPath);
+                assertConfinedFile('Outcomes stderr path', item.stderrPath, true);
                 if (!/^[0-9a-f]{40}$/.test(String(item.sha))) {
                   throw new Error('Reviewed commit SHA is malformed.');
                 }

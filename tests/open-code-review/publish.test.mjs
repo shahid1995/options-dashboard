@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { blocksNamed, jobEnv, makeCore, readWorkflow, runGithubScript } from './workflow.mjs';
+import { blocksNamed, jobEnv, makeCore, readWorkflow, runGithubScript, tempDirectory } from './workflow.mjs';
 
 const publishSource = blocksNamed(readWorkflow(), 'Publish one PR review and summary per commit')[0].text;
 const OWNER = 'shahid1995';
@@ -45,14 +45,16 @@ exports.runPostReviewComments = async (options) => {
 `;
 
 function makeWorkspace() {
-  const workspace = mkdtempSync(path.join(tmpdir(), 'ocr-publish-test-'));
+  // Under the suite's shared root, which is removed when the process exits, so a
+  // workspace per test does not leak a temp directory per case.
+  const workspace = mkdtempSync(path.join(tempDirectory(), 'ocr-publish-test-'));
   const helperDir = path.join(workspace, '.ci-tools', 'open-code-review-action-source', 'scripts', 'github-actions');
   mkdirSync(helperDir, { recursive: true });
   writeFileSync(path.join(helperDir, 'post-review-comments.js'), STUB_SOURCE);
-  const stderrPath = path.join(workspace, 'result.stderr.log');
-  writeFileSync(stderrPath, '');
+  // No shared stderr file: publish() writes a per-item `result-<n>.stderr.log` for
+  // each commit, so a single workspace-level file would only mislead.
   const outcomesPath = path.join(workspace, 'outcomes.json');
-  return { workspace, stderrPath, outcomesPath };
+  return { workspace, outcomesPath };
 }
 
 function makeGithub({ spec }) {
@@ -413,3 +415,40 @@ test('a malformed failure entry is refused', async () => {
     /failure entry 0 is malformed/,
   );
 });
+
+for (const [label, resultPath, message] of [
+  ['a result path outside the temp and workspace roots', '/etc/passwd', /escapes the workspace and temp roots/],
+  ['a missing result file inside the roots', '__MISSING__', /is missing or not a regular file/],
+]) {
+  test(`${label} fails that item closed and publishes nothing`, async () => {
+    const { workspace, outcomesPath } = makeWorkspace();
+    const crafted = resultPath === '__MISSING__' ? path.join(workspace, 'absent.json') : resultPath;
+    writeFileSync(outcomesPath, JSON.stringify({
+      published: [{ sha: SHA, resultPath: crafted, complete: true }],
+      failures: [],
+    }));
+    const previous = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
+    process.env.GITHUB_WORKSPACE = workspace;
+    process.env.GITHUB_WORKSPACE_DIR = workspace;
+    process.env.RUNNER_TEMP_DIR = workspace;
+    process.env.OUTCOMES_PATH = outcomesPath;
+    process.env.PR_NUMBER = String(PR);
+    process.env.OCR_SKIP_REASON = jobEnv('OCR_SKIP_REASON');
+    const core = makeCore();
+    const github = makeGithub({ spec: {} });
+    const context = { repo: { owner: OWNER, repo: REPO }, runId: 900, runAttempt: 1 };
+    try {
+      await runGithubScript(publishSource, { github, context, core });
+    } finally {
+      for (const key of ENV_KEYS) {
+        if (previous[key] === undefined) delete process.env[key];
+        else process.env[key] = previous[key];
+      }
+    }
+    // One item, refused before the publisher ran: no comment, no completion marker.
+    assert.equal(core.outputs.failure_count, '1');
+    assert.equal(core.outputs.completion_markers, '0');
+    assert.deepEqual(github.comments.size, 0);
+    assert.match(core.messages.error.join('\n'), message);
+  });
+}
