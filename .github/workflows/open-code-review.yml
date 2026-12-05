@@ -82,7 +82,13 @@ jobs:
               context.payload.pull_request?.number ?? context.payload.issue?.number
             );
             if (!Number.isSafeInteger(prNumber) || prNumber < 1) {
-              throw new Error('The triggering event does not identify a valid pull request.');
+              // Name the payload that failed and the events this job is wired to: a
+              // manual dispatch carries no PR number, and "invalid pull request" alone
+              // reads as a bug rather than as an unsupported trigger.
+              const subject = context.eventName ? `The ${context.eventName} event` : 'The triggering event';
+              throw new Error(
+                `${subject} does not identify a valid pull request; this workflow supports pull_request_target and issue_comment only.`
+              );
             }
 
             const owner = context.repo.owner;
@@ -533,7 +539,10 @@ jobs:
           if (!Array.isArray(pending)) throw new Error('Pending commit list is not an array.');
 
           const outputDir = path.join(process.env.RUNNER_TEMP, 'ocr-commit-reviews');
-          fs.mkdirSync(outputDir, { recursive: true });
+          // The files inside are written 0o600; create the directory itself
+          // owner-only so a run on a shared or self-hosted runner never has a
+          // world-readable window while the review output is being produced.
+          fs.mkdirSync(outputDir, { recursive: true, mode: 0o700 });
           const published = [];
           const failures = [];
 

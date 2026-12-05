@@ -276,3 +276,14 @@ test('an event without a pull request is refused', async () => {
     /does not identify a valid pull request/,
   );
 });
+
+test('an unsupported trigger names the event and the supported events', async () => {
+  // A manual dispatch has no PR number; the refusal must say so instead of reading
+  // as "the pull request is invalid".
+  const core = makeCore();
+  const context = { repo: { owner: OWNER, repo: REPO }, payload: {}, eventName: 'workflow_dispatch' };
+  await assert.rejects(
+    () => runGithubScript(resolverSource, { github: makeGithub({ commits: [], comments: [] }), context, core }),
+    /The workflow_dispatch event does not identify a valid pull request; this workflow supports pull_request_target and issue_comment only/,
+  );
+});
