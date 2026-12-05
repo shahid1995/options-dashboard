@@ -13,7 +13,13 @@ import test from 'node:test';
 import { blocksNamed, readWorkflow, runBash } from './workflow.mjs';
 
 const source = readWorkflow();
-const step = blocksNamed(source, 'Materialize trusted PR base tree')[0];
+const baseRefSteps = blocksNamed(source, 'Materialize trusted PR base tree');
+if (baseRefSteps.length !== 1) {
+  throw new Error(
+    `expected exactly one 'Materialize trusted PR base tree' step, found ${baseRefSteps.length}`,
+  );
+}
+const step = baseRefSteps[0];
 
 // A local path that cannot be a remote: reaching git at all proves the guard passed,
 // and the fetch then fails loudly instead of touching the network.
@@ -31,7 +37,6 @@ function runStep(baseRef) {
 }
 
 test('the base ref step is still the one these tests exercise', () => {
-  assert.ok(step, 'base tree step not found');
   assert.match(step.text, /git check-ref-format --branch/);
   // fetch accepts '--' before the refspec; checkout would read it as a pathspec and
   // fail on every valid branch, so the checkout line must not carry one.
@@ -62,8 +67,16 @@ for (const baseRef of [
 for (const baseRef of ['main', 'release-1.0', 'feature/foo-bar', 'ci/opencode-review-every-pr-head']) {
   test(`base ref ${JSON.stringify(baseRef)} passes the guard`, () => {
     const result = runStep(baseRef);
-    // The guard passes and git is reached; the fetch then fails on the bogus remote.
-    assert.notEqual(result.status, 0);
+    // The guard emits no ::error:: for an accepted ref.
     assert.doesNotMatch(result.stdout + result.stderr, /Resolved PR base ref/);
+    assert.doesNotMatch(result.stdout, /Checked out trusted base/);
+    // Git really ran: the fetch fails on the bogus remote instead of the guard failing,
+    // so the accepted branch name reached the refspec rather than being dropped earlier.
+    assert.notEqual(result.status, 0);
+    assert.match(
+      result.stderr,
+      /does not appear to be a git repository|could not read from remote|not a git repository|repository .* not found/i,
+      `accepted ref ${JSON.stringify(baseRef)} should reach git; stderr was: ${result.stderr.slice(0, 400)}`,
+    );
   });
 }

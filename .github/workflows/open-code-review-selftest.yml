@@ -9,6 +9,13 @@
 # upstream digest, repository-owned patch, verified patched digest), so CI runs the
 # same bytes the review job would, and a drift between the workflow and its tests
 # fails the run instead of hiding in an untested branch.
+#
+# Scope: the preparation steps are executed by name and only their `run:` bodies are
+# run. Their `if:` conditions are not evaluated here (a missing step name is a hard
+# error below, so a rename cannot be skipped silently), and only the two action
+# expressions the bodies need - the workspace and the runner temp directory - are
+# expanded. Any other expression left in a body is a hard error rather than something
+# that is handed to bash as literal text.
 name: OpenCodeReview workflow self-test
 
 on:
@@ -48,6 +55,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up the workflow test toolchain
+        shell: bash
         env:
           VENV_DIR: ${{ runner.temp }}/ocr-workflow-tests-venv
         run: |
@@ -62,6 +70,7 @@ jobs:
       - name: Build the patched publisher from the review workflow's own steps
         # The steps are executed from their committed YAML with their own env, so the
         # pinned source commit and both digests have exactly one definition.
+        shell: bash
         run: |
           set -euo pipefail
           python3 <<'PY'
@@ -78,6 +87,13 @@ jobs:
               'Fetch pinned OpenCodeReview publisher source',
               'Apply repository-owned publisher patch and verify patched digest',
           ]
+          # A renamed or removed preparation step must fail with the name that drifted,
+          # not with an unhelpful KeyError from the lookup below.
+          missing = [name for name in names if name not in steps]
+          if missing:
+              raise SystemExit(
+                  'preparation step drift: the review workflow no longer defines ' + ', '.join(missing)
+              )
           # Actions leaves the env values as written, so the step env read from the YAML
           # can still hold the unexpanded action-expression text. Build the delimiter here
           # instead of writing it literally: this run body is itself subject to expansion,
@@ -88,17 +104,24 @@ jobs:
               opener + ' runner.temp }}': os.environ['RUNNER_TEMP'],
           }
 
-          def expand(text):
+          def expand(label, text):
               for expression, replacement in replacements.items():
                   text = text.replace(expression, replacement)
+              # Only the two expressions above may reach the shell. Anything else would be
+              # passed to bash as literal text, so it fails here with the place it came from.
+              if opener in text:
+                  raise SystemExit(f'unhandled action expression in {label}: {text[:200]}')
               return text
 
           for name in names:
               step = steps[name]
-              env = {key: expand(str(value)) for key, value in (step.get('env') or {}).items()}
+              env = {
+                  key: expand(f'{name} env.{key}', str(value))
+                  for key, value in (step.get('env') or {}).items()
+              }
               print(f'::group::prepare: {name}')
               subprocess.run(
-                  ['bash', '-euo', 'pipefail', '-c', expand(step['run'])],
+                  ['bash', '-euo', 'pipefail', '-c', expand(f'{name} run', step['run'])],
                   env={**os.environ, **env},
                   check=True,
               )
@@ -106,6 +129,7 @@ jobs:
           PY
 
       - name: Run the focused workflow test suite
+        shell: bash
         env:
           OCR_PATCHED_PUBLISHER: ${{ github.workspace }}/.ci-tools/open-code-review-action-source/scripts/github-actions/post-review-comments.js
         run: |

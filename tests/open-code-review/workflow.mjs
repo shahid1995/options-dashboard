@@ -6,7 +6,15 @@
 // the bytes that actually run.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { accessSync, constants, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  constants,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -19,16 +27,18 @@ export function readWorkflow(relativePath = WORKFLOW_PATH) {
   return readFileSync(path.resolve(process.cwd(), relativePath), 'utf8');
 }
 
-// Returns [{ stepName, key, text }] for every `script: |` / `run: |` block, in
-// document order. Extracted text is dedented by the body's own indentation, which
-// must be exactly two columns deeper than the `script:`/`run:` key: anything else
-// would hand the checks a differently indented copy of the bytes that actually run.
+// Returns [{ stepName, key, text }] for every `script`/`run` block scalar, in
+// document order. Any YAML block scalar header is recognised (`|`, `|-`, `|+`, `>`, …)
+// so a reformatted workflow cannot silently stop being covered by the checks that read
+// these blocks. Extracted text is dedented by the body's own indentation, which only has
+// to be consistent and deeper than the key: an inconsistent body would hand the checks a
+// different copy of the bytes that actually run, which is the case that must fail.
 export function extractBlocks(source) {
   const lines = source.split('\n');
   const blocks = [];
   let index = 0;
   while (index < lines.length) {
-    const match = /^(\s*)(script|run):\s*\|\s*$/.exec(lines[index]);
+    const match = /^(\s*)(script|run):\s*[|>][-+0-9]*\s*$/.exec(lines[index]);
     if (!match) {
       index += 1;
       continue;
@@ -45,14 +55,7 @@ export function extractBlocks(source) {
       }
       const indentation = line.length - line.trimStart().length;
       if (indentation <= indent) break;
-      if (bodyIndent === null) {
-        bodyIndent = indentation;
-        if (bodyIndent !== indent + 2) {
-          throw new Error(
-            `block scalar at line ${index + 1} is indented by ${bodyIndent - indent} column(s) instead of 2`,
-          );
-        }
-      }
+      if (bodyIndent === null) bodyIndent = indentation;
       if (indentation < bodyIndent) {
         throw new Error(`block scalar at line ${index + 1} mixes indentation widths`);
       }
@@ -84,12 +87,15 @@ function precedingStepName(lines, index) {
 }
 
 // Reads a job-level `env:` value straight out of the workflow, so the tests use the
-// same single source of truth the scripts read through process.env.
+// same single source of truth the scripts read through process.env. Single-quoted,
+// double-quoted and bare scalars all resolve to the same value, which is what YAML
+// would hand the runner.
 export function jobEnv(name) {
-  const pattern = new RegExp(`^\\s+${name}:\\s*'([^']*)'\\s*$`, 'm');
+  const pattern = new RegExp(`^\\s+${name}:\\s*(?:'([^']*)'|"([^"]*)"|([^#\\s][^#]*?))\\s*$`, 'm');
   const match = pattern.exec(readWorkflow());
   if (!match) throw new Error(`job-level env ${name} is not defined in the workflow`);
-  return match[1];
+  const value = match[1] ?? match[2] ?? match[3].trim();
+  return value;
 }
 
 export function blocksNamed(source, fragment) {
@@ -97,8 +103,30 @@ export function blocksNamed(source, fragment) {
   return extractBlocks(source).filter((block) => block.stepName.toLowerCase().includes(wanted));
 }
 
+// Every temporary file of a test process lives under this one directory, which is
+// removed when the process exits, so a long suite does not leave a temp directory per
+// call behind.
+let tempRoot = null;
+
+function tempDirectory() {
+  if (tempRoot === null) {
+    tempRoot = mkdtempSync(path.join(tmpdir(), 'ocr-workflow-test-'));
+    process.once('exit', () => {
+      try {
+        rmSync(tempRoot, { recursive: true, force: true });
+      } catch {
+        // A leftover temp directory is not worth failing an otherwise passing test.
+      }
+    });
+  }
+  return tempRoot;
+}
+
+// Each file gets its own fresh directory under the shared root, so two calls with the
+// same file name never resolve to the same path: a module required through one path is
+// cached by Node, and a reused path would hand a later test the earlier test's code.
 export function tempFile(name, contents, mode = 0o600) {
-  const directory = mkdtempSync(path.join(tmpdir(), 'ocr-workflow-test-'));
+  const directory = mkdtempSync(path.join(tempDirectory(), 'case-'));
   const file = path.join(directory, name);
   writeFileSync(file, contents, { mode });
   return file;
@@ -148,6 +176,13 @@ export function runBash(source, { cwd = process.cwd(), env = {} } = {}) {
     env: { ...process.env, ...env },
     encoding: 'utf8',
   });
+  // A spawn failure or a killed process is not a script result: rethrow it instead of
+  // reporting it as a non-zero exit that the caller would read as "the step rejected"
+  // and accept.
+  if (result.error) throw result.error;
+  if (result.status === null) {
+    throw new Error(`bash did not exit normally (signal ${String(result.signal)})`);
+  }
   return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 }
 
@@ -156,8 +191,14 @@ export function runBash(source, { cwd = process.cwd(), env = {} } = {}) {
 // shape as a .cjs module instead of a module file that would reject require() or an
 // async function body that would reject top-level await.
 export function nodeSyntaxCheck(source) {
-  const wrapper = `module.exports = async function githubScript(github, context, core, require) {\n${source}\n};\n`;
-  execFileSync(NODE, ['--check', tempFile('step.cjs', wrapper)], { stdio: 'pipe' });
+  execFileSync(NODE, ['--check', tempFile('step.cjs', wrapAsGithubScript(source))], { stdio: 'pipe' });
+}
+
+// Wraps a body the way the runner does, in the one shape both the syntax check and the
+// execution share.
+function wrapAsGithubScript(source) {
+  const body = source.replace(/^/gm, '  ');
+  return `module.exports = async function githubScript(github, context, core, require) {\n${body}\n};\n`;
 }
 
 // Executes an actions/github-script body the way the runner does: the body becomes the
@@ -166,9 +207,7 @@ export function nodeSyntaxCheck(source) {
 // directory and loaded with `require`, so the checked-in bytes are parsed by Node's
 // module loader exactly once instead of being compiled in-process from a string.
 export function runGithubScript(source, { github, context, core, require: requireImpl = inlineRequire } = {}) {
-  const body = source.replace(/^/gm, '  ');
-  const wrapper = `module.exports = async function githubScript(github, context, core, require) {\n${body}\n};\n`;
-  const scriptPath = tempFile('github-script-body.cjs', wrapper);
+  const scriptPath = tempFile('github-script-body.cjs', wrapAsGithubScript(source));
   const githubScript = createRequire(scriptPath)(scriptPath);
   if (typeof githubScript !== 'function') {
     throw new TypeError('workflow github-script body did not produce an async function');
@@ -176,9 +215,12 @@ export function runGithubScript(source, { github, context, core, require: requir
   return githubScript(github, context, core, requireImpl);
 }
 
-export function makeCore() {
+// A recorded `@actions/core` double. `setFailed` is kept apart from `error` on purpose:
+// a test that asserted on the error bucket would otherwise also pass when the step
+// failed the job instead of reporting a recoverable problem.
+export function makeCore(overrides = {}) {
   const outputs = {};
-  const messages = { notice: [], warning: [], error: [], info: [] };
+  const messages = { notice: [], warning: [], error: [], info: [], failed: [] };
   return {
     outputs,
     messages,
@@ -189,6 +231,7 @@ export function makeCore() {
     warning: (message) => messages.warning.push(String(message)),
     error: (message) => messages.error.push(String(message)),
     info: (message) => messages.info.push(String(message)),
-    setFailed: (message) => messages.error.push(String(message)),
+    setFailed: (message) => messages.failed.push(String(message)),
+    ...overrides,
   };
 }

@@ -1,13 +1,26 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 
 import { blocksNamed, jobEnv, makeCore, readWorkflow, runGithubScript } from './workflow.mjs';
 
-const resolverSource = blocksNamed(readWorkflow(), 'Resolve PR and enumerate')[0].text;
+const resolverBlocks = blocksNamed(readWorkflow(), 'Resolve PR and enumerate');
+if (resolverBlocks.length !== 1) {
+  throw new Error(`expected exactly one resolver step, found ${resolverBlocks.length}`);
+}
+const resolverSource = resolverBlocks[0].text;
 const SKIP_REASON = jobEnv('OCR_SKIP_REASON');
 // The resolver reads the documented skip reason from the job environment, so the tests
-// supply the workflow's own value instead of a private copy of the string.
-process.env.OCR_SKIP_REASON = SKIP_REASON;
+// supply the workflow's own value instead of a private copy of the string. The value is
+// installed for this file's tests only and restored afterwards, so a test that removes
+// it cannot leak that state into another file's run in the same process.
+const previousSkipReason = process.env.OCR_SKIP_REASON;
+before(() => {
+  process.env.OCR_SKIP_REASON = SKIP_REASON;
+});
+after(() => {
+  if (previousSkipReason === undefined) delete process.env.OCR_SKIP_REASON;
+  else process.env.OCR_SKIP_REASON = previousSkipReason;
+});
 const OWNER = 'shahid1995';
 const REPO = 'options-dashboard';
 
@@ -239,7 +252,7 @@ test('closed PRs are refused', async () => {
   await assert.rejects(() => run({ commits: [COMMIT_A], comments: [], pr: { state: 'closed' } }), /Refusing to review closed PR/);
 });
 
-test('the skipped marker match uses the workflow\'s documented reason', async () => {
+test('the fixtures state the workflow\'s own documented skip reason', async () => {
   assert.equal(SKIP_REASON, 'No supported files changed.');
   const body = commentBody({ sha: SHA_A, state: 'skipped' });
   assert.ok(body.includes(SKIP_REASON), 'the fixture must state the documented reason');

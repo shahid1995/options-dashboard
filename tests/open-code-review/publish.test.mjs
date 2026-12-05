@@ -44,7 +44,7 @@ exports.runPostReviewComments = async (options) => {
 };
 `;
 
-function makeWorkspace(spec) {
+function makeWorkspace() {
   const workspace = mkdtempSync(path.join(tmpdir(), 'ocr-publish-test-'));
   const helperDir = path.join(workspace, '.ci-tools', 'open-code-review-action-source', 'scripts', 'github-actions');
   mkdirSync(helperDir, { recursive: true });
@@ -111,7 +111,7 @@ async function publish({
   outcomesOverride,
   outcomesPathOverride,
 }) {
-  const { workspace, stderrPath, outcomesPath } = makeWorkspace(spec);
+  const { workspace, stderrPath, outcomesPath } = makeWorkspace();
   // Each attempt reads its own result file, so a per-commit publisher outcome
   // (including a per-commit failure) can be modelled independently.
   const items = published.map((item, index) => {
@@ -328,7 +328,15 @@ test('an outcomes file outside the workspace and temp roots is refused', async (
 });
 
 test('malformed outcomes JSON fails closed instead of publishing nothing', async () => {
-  await assert.rejects(() => publish({ published: [], outcomesOverride: '{ not json' }));
+  await assert.rejects(
+    () => publish({ published: [], outcomesOverride: '{ not json' }),
+    (error) => {
+      // The JSON parser's own message is used on purpose: the point is that a parse
+      // failure reaches the caller as a hard error, not that a particular wording holds.
+      assert.ok(error instanceof SyntaxError, `expected a JSON SyntaxError, got ${error}`);
+      return true;
+    },
+  );
 });
 
 test('outcomes that are not an object are refused', async () => {
@@ -355,7 +363,9 @@ test('an item marked both complete and skipped is refused', async () => {
       publish({
         published: [],
         outcomesOverride: {
-          published: [{ sha: SHA, resultPath: '/tmp/result.json', complete: true, skipped: true }],
+          published: [
+            { sha: SHA, resultPath: path.join(tmpdir(), 'ocr-result.json'), complete: true, skipped: true },
+          ],
           failures: [],
         },
       }),
