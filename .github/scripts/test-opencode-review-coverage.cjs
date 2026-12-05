@@ -226,7 +226,7 @@ const retryAggregate = aggregateCoverage(aggregateRows, 'providerRetryFailedRequ
 assert.equal(retryAggregate.value, 2,
   'skipped commits must not contaminate retry-failure totals');
 const unknownAggregate = aggregateCoverage([
-  { sha: shaA, status: 'complete', changedFiles: 8 },
+  { sha: shaA, status: 'complete' },
 ], 'changedFiles', { excludeSkipped: true });
 assert.equal(unknownAggregate.value, null,
   'a real reviewed commit with an unavailable metric must keep the total unknown');
