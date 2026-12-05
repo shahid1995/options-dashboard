@@ -40,6 +40,11 @@ const unknownCoverage = structuredClone(completeCoverage);
 unknownCoverage.completed[0] = item('not-selected', 'app/other.py');
 assert.ok(validateCoverage(unknownCoverage).errors.includes('completed_item_not_selected'));
 
+const identityMismatch = structuredClone(completeCoverage);
+identityMismatch.completed[0] = { ...identityMismatch.completed[0], path: 'app/renamed.py' };
+assert.ok(validateCoverage(identityMismatch).errors.includes('completed_item_identity_mismatch'),
+  'an outcome must preserve the selected item path and fingerprint');
+
 assert.ok(validateCoverage({ selected: [], completed: [], reused: [], failed: [], waived: [] })
   .errors.includes('no_selected_items'), 'zero selected items must be represented as an explicit skip');
 
@@ -82,4 +87,4 @@ const malformed = structuredClone(result);
 malformed.manifest.coverage.failed = null;
 assert.equal(inspectReviewResult(malformed, 'a'.repeat(40), '').complete, false);
 
-console.log('OpenCodeReview coverage contract: 16 assertions passed.');
+console.log('OpenCodeReview coverage contract: 17 assertions passed.');
