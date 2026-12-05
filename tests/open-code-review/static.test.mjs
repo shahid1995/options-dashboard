@@ -137,6 +137,16 @@ test('jobEnv reads the job block, never a step-level duplicate', () => {
   assert.throws(() => jobEnv('OCR_SKIP_REASON.*'), /plain identifiers/);
 });
 
+test('jobEnv names the real cause when the workflow has no job-level env block', () => {
+  // Without a guard `Math.min(...[])` is `Infinity`, the scan matches nothing and the
+  // caller is told the key is undefined instead of that there is no env block at all.
+  const withoutEnv = 'jobs:\n  review:\n    steps:\n      - uses: actions/checkout@v4\n';
+  assert.throws(
+    () => jobEnv('OCR_SKIP_REASON', withoutEnv),
+    /defines no job-level env block/,
+  );
+});
+
 test('the documented skip reason has exactly one definition', () => {
   const reason = jobEnv('OCR_SKIP_REASON');
   assert.equal(reason, 'No supported files changed.');

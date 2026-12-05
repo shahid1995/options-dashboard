@@ -102,21 +102,23 @@ function precedingStepName(lines, index) {
 // that step alone, so it can neither stand in for nor shadow a job value. Single-quoted,
 // double-quoted and bare scalars all resolve to the same value, which is what YAML would
 // hand the runner.
-export function jobEnv(name) {
+export function jobEnv(name, source = readWorkflow()) {
   if (!/^\w+$/.test(name)) {
     throw new Error(`job-level env keys are plain identifiers, got ${JSON.stringify(name)}`);
   }
   const entry = new RegExp(`^(\\s+)${name}:\\s*(?:'([^']*)'|"([^"]*)"|([^#\\s][^#]*?))\\s*$`);
-  const lines = readWorkflow().split('\n');
+  const lines = source.split('\n');
   // Only the shallowest `env:` block is a job-level one. A step's own `env:` sits deeper
   // and applies to that step alone, so treating it as a source would let a step value stand
   // in for the job value the scripts actually inherit.
-  const jobEnvIndent = Math.min(
-    ...lines
-      .map((line) => /^(\s+)env:\s*$/.exec(line))
-      .filter(Boolean)
-      .map((header) => header[1].length),
-  );
+  const envHeaderIndents = lines
+    .map((line) => /^(\s+)env:\s*$/.exec(line))
+    .filter(Boolean)
+    .map((header) => header[1].length);
+  if (envHeaderIndents.length === 0) {
+    throw new Error('the workflow defines no job-level env block');
+  }
+  const jobEnvIndent = Math.min(...envHeaderIndents);
   for (let i = 0; i < lines.length; i += 1) {
     const header = /^(\s+)env:\s*$/.exec(lines[i]);
     if (!header || header[1].length !== jobEnvIndent) continue;
@@ -140,7 +142,7 @@ export function blocksNamed(source, fragment) {
 // call behind.
 let tempRoot = null;
 
-function tempDirectory() {
+export function tempDirectory() {
   if (tempRoot === null) {
     tempRoot = mkdtempSync(path.join(tmpdir(), 'ocr-workflow-test-'));
     process.once('exit', () => {
@@ -192,7 +194,7 @@ function resolveBash() {
   return candidate;
 }
 
-const BASH = resolveBash();
+export const BASH = resolveBash();
 const NODE = process.execPath;
 
 export function bashSyntaxCheck(source) {

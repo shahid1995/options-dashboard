@@ -6,11 +6,10 @@
 
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { blocksNamed, readWorkflow, runBash } from './workflow.mjs';
+import { blocksNamed, readWorkflow, runBash, tempDirectory } from './workflow.mjs';
 
 const source = readWorkflow();
 const baseRefSteps = blocksNamed(source, 'Materialize trusted PR base tree');
@@ -32,7 +31,9 @@ const ENV = {
 };
 
 function runStep(baseRef) {
-  const cwd = mkdtempSync(path.join(tmpdir(), 'ocr-base-ref-'));
+  // Under the suite's shared root, which is removed when the process exits, so the
+  // per-case working directory does not leak one temp directory per test.
+  const cwd = mkdtempSync(path.join(tempDirectory(), 'base-ref-'));
   return runBash(step.text, { cwd, env: { ...ENV, BASE_REF: baseRef } });
 }
 

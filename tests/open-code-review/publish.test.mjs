@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -111,7 +111,7 @@ async function publish({
   outcomesOverride,
   outcomesPathOverride,
 }) {
-  const { workspace, stderrPath, outcomesPath } = makeWorkspace();
+  const { workspace, outcomesPath } = makeWorkspace();
   // Each attempt reads its own result file, so a per-commit publisher outcome
   // (including a per-commit failure) can be modelled independently.
   const items = published.map((item, index) => {
@@ -120,7 +120,18 @@ async function publish({
       itemResultPath,
       JSON.stringify({ findings: [], stub: { ...spec, ...(item.spec || {}) } }),
     );
-    return { sha: SHA, stderrPath, complete: true, skipped: false, ...item, resultPath: itemResultPath };
+    // Each item gets its own stderr file too, mirroring the per-item result file: with a
+    // shared path a later item's log would clobber or read an earlier item's.
+    const itemStderrPath = path.join(workspace, `result-${index}.stderr.log`);
+    writeFileSync(itemStderrPath, '');
+    return {
+      sha: SHA,
+      stderrPath: itemStderrPath,
+      complete: true,
+      skipped: false,
+      ...item,
+      resultPath: itemResultPath,
+    };
   });
   const resolvedOutcomesPath = outcomesPathOverride ?? outcomesPath;
   const outcomes = outcomesOverride === undefined ? { published: items, failures: [] } : outcomesOverride;
@@ -333,8 +344,12 @@ test('a relative or missing outcomes path is refused', async () => {
   );
 });
 
-test('an outcomes file outside the workspace and temp roots is refused', async () => {
-  const outside = path.join(tmpdir(), `ocr-outside-${process.pid}.json`);
+test('an outcomes file outside the workspace and temp roots is refused', async (t) => {
+  // A directory of its own under the system temp root: outside both roots the publish
+  // step allows, and removed afterwards so the refusal test leaves nothing behind.
+  const outsideDirectory = mkdtempSync(path.join(tmpdir(), 'ocr-outside-'));
+  t.after(() => rmSync(outsideDirectory, { recursive: true, force: true }));
+  const outside = path.join(outsideDirectory, 'outcomes.json');
   writeFileSync(outside, JSON.stringify({ published: [], failures: [] }));
   await assert.rejects(
     () => publish({ published: [], outcomesPathOverride: outside }),

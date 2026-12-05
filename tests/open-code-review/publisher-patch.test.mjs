@@ -2,12 +2,11 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { blocksNamed, readWorkflow } from './workflow.mjs';
+import { BASH, blocksNamed, readWorkflow, tempDirectory } from './workflow.mjs';
 
 const workflow = readWorkflow();
 const patchStep = blocksNamed(workflow, 'Apply repository-owned publisher patch')[0];
@@ -44,13 +43,17 @@ const OPTIONS_ANCHOR = (() => {
 // Runs the real patch step against a fixture file; the assertions here check that the
 // step refuses to execute an unexpectedly unpatched or ambiguous publisher.
 function runPatchStep(fixtureSource) {
-  const directory = mkdtempSync(path.join(tmpdir(), 'ocr-patch-test-'));
+  // Under the suite's shared root, removed when the process exits: the fixture directory
+  // must not leak on every invocation of the patch step.
+  const directory = mkdtempSync(path.join(tempDirectory(), 'patch-'));
   const fixture = path.join(directory, 'post-review-comments.js');
   writeFileSync(fixture, fixtureSource);
   const script = path.join(directory, 'patch.sh');
   writeFileSync(script, patchStep.text);
   return () =>
-    execFileSync('bash', [script], {
+    // The fixed absolute bash, not whatever PATH resolves: the patch step is the one
+    // place a substituted interpreter would change the bytes under test.
+    execFileSync(BASH, [script], {
       stdio: 'pipe',
       env: { ...process.env, OCR_PUBLISHER_PATH: fixture, OCR_PUBLISHER_PATCHED_SHA256: patchDigest },
     });

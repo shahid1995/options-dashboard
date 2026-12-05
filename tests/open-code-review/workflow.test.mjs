@@ -3,7 +3,7 @@
 // and the github-script runner, independently of the assertions in static.test.mjs.
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -196,5 +196,8 @@ test('syntax checks ignore a poisoned PATH', () => {
     assert.doesNotThrow(() => nodeSyntaxCheck('const value = 1;\n'));
   } finally {
     process.env.PATH = originalPath;
+    // The poisoned directory is created outside the suite's shared root, so it is removed
+    // here rather than by the shared exit hook.
+    rmSync(directory, { recursive: true, force: true });
   }
 });
