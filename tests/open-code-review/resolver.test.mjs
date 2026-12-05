@@ -218,6 +218,23 @@ test('enumeration fails closed at the endpoint cap', async () => {
   await assert.rejects(() => run({ commits, comments: [] }), /endpoint limit prevents proving the list is complete/);
 });
 
+test('an exact 250-commit list is accepted when GitHub confirms the total', async () => {
+  const commits = Array.from({ length: 250 }, (_, index) => ({ sha: index.toString(16).padStart(40, '0') }));
+  const { outputs } = await run({ commits, comments: [], pr: { commits: 250 } });
+  assert.equal(outputs.pending_count, '250');
+  assert.equal(JSON.parse(outputs.pending_commits).length, 250);
+});
+
+test('a truncated 250-commit response is rejected when GitHub reports more', async () => {
+  const commits = Array.from({ length: 250 }, (_, index) => ({ sha: index.toString(16).padStart(40, '0') }));
+  await assert.rejects(() => run({ commits, comments: [], pr: { commits: 251 } }), /enumeration is incomplete or inconsistent/);
+});
+
+test('a 250-commit response without an authoritative total fails closed', async () => {
+  const commits = Array.from({ length: 250 }, (_, index) => ({ sha: index.toString(16).padStart(40, '0') }));
+  await assert.rejects(() => run({ commits, comments: [], pr: { commits: undefined } }), /trustworthy total/);
+});
+
 test('enumeration fails closed when GitHub reports more commits than were listed', async () => {
   await assert.rejects(
     () => run({ commits: [COMMIT_A, COMMIT_B], comments: [], pr: { commits: 3 } }),

@@ -9,9 +9,12 @@ import test from 'node:test';
 import { blocksNamed, readWorkflow, runBash } from './workflow.mjs';
 
 const gate = blocksNamed(readWorkflow(), 'Fail if any commit remains incomplete')[0];
+assert.ok(gate, 'the final failure-gate step must exist');
 
 const SUCCESS = {
   RESOLVE_OUTCOME: 'success',
+  FETCH_OUTCOME: 'success',
+  RULES_OUTCOME: 'success',
   REVIEW_OUTCOME: 'success',
   PUBLISH_OUTCOME: 'success',
   PENDING_COUNT: '2',
@@ -94,4 +97,20 @@ test('the gate fails when a publication was not confirmed', () => {
   const result = runGate({ PUBLISH_FAILURES: '3' });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr + result.stdout, /not confirmed published/);
+});
+
+test('the gate rejects skipped or cancelled required upstream steps', () => {
+  const requiredOutcomes = [
+    'RESOLVE_OUTCOME',
+    'FETCH_OUTCOME',
+    'RULES_OUTCOME',
+    'REVIEW_OUTCOME',
+    'PUBLISH_OUTCOME',
+  ];
+  for (const key of requiredOutcomes) {
+    for (const outcome of ['skipped', 'cancelled']) {
+      const result = runGate({ [key]: outcome });
+      assert.notEqual(result.status, 0, `${key}=${outcome} must fail closed`);
+    }
+  }
 });

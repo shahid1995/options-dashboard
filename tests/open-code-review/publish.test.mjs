@@ -46,13 +46,14 @@ exports.runPostReviewComments = async (options) => {
 
 function makeWorkspace() {
   const workspace = mkdtempSync(path.join(tmpdir(), 'ocr-publish-test-'));
-  const helperDir = path.join(workspace, '.ci-tools', 'open-code-review-action-source', 'scripts', 'github-actions');
+  const helperDir = path.join(workspace, '.ci-tools', 'verified-open-code-review-publisher');
   mkdirSync(helperDir, { recursive: true });
-  writeFileSync(path.join(helperDir, 'post-review-comments.js'), STUB_SOURCE);
+  const publisherPath = path.join(helperDir, 'post-review-comments.js');
+  writeFileSync(publisherPath, STUB_SOURCE);
   const stderrPath = path.join(workspace, 'result.stderr.log');
   writeFileSync(stderrPath, '');
   const outcomesPath = path.join(workspace, 'outcomes.json');
-  return { workspace, stderrPath, outcomesPath };
+  return { workspace, publisherPath, stderrPath, outcomesPath };
 }
 
 function makeGithub({ spec }) {
@@ -98,6 +99,7 @@ const ENV_KEYS = [
   'GITHUB_WORKSPACE_DIR',
   'RUNNER_TEMP_DIR',
   'OUTCOMES_PATH',
+  'OCR_PUBLISHER_PATH',
   'PR_NUMBER',
   'OCR_SKIP_REASON',
 ];
@@ -111,7 +113,7 @@ async function publish({
   outcomesOverride,
   outcomesPathOverride,
 }) {
-  const { workspace, stderrPath, outcomesPath } = makeWorkspace();
+  const { workspace, publisherPath, stderrPath, outcomesPath } = makeWorkspace();
   // Each attempt reads its own result file, so a per-commit publisher outcome
   // (including a per-commit failure) can be modelled independently.
   const items = published.map((item, index) => {
@@ -138,6 +140,7 @@ async function publish({
   process.env.GITHUB_WORKSPACE_DIR = workspace;
   process.env.RUNNER_TEMP_DIR = workspace;
   process.env.OUTCOMES_PATH = resolvedOutcomesPath;
+  process.env.OCR_PUBLISHER_PATH = publisherPath;
   process.env.PR_NUMBER = String(prNumber);
   process.env.OCR_SKIP_REASON = jobEnv('OCR_SKIP_REASON');
   const core = makeCore();
