@@ -120,20 +120,19 @@ jobs:
               per_page: 100,
             });
 
-            // GitHub's PR commits endpoint is capped at 250 items. Fail closed
-            // at the cap because a 250-item response cannot prove completeness.
-            if (commits.length >= 250) {
+            // The endpoint is capped at 250. Accept the boundary only when PR metadata
+            // confirms the complete total; any mismatch or unknown total at the cap fails.
+            if (Number.isSafeInteger(pr.commits)) {
+              if (commits.length !== pr.commits) {
+                throw new Error(
+                  `PR commit enumeration is incomplete or inconsistent: GitHub reports ${pr.commits} commit(s) but the paginated list returned ${commits.length}. No commits were marked reviewed.`
+                );
+              }
+            } else if (commits.length >= 250) {
               throw new Error(
-                `PR #${prNumber} has ${commits.length} listed commits; the endpoint limit prevents proving the list is complete. No commits were marked reviewed.`
+                `PR #${prNumber} has ${commits.length} listed commits at the endpoint cap and GitHub did not provide a trustworthy total. No commits were marked reviewed.`
               );
             }
-
-            if (Number.isSafeInteger(pr.commits) && commits.length < pr.commits) {
-              throw new Error(
-                `PR commit enumeration is incomplete: GitHub reports ${pr.commits} commit(s) but the paginated list returned ${commits.length}. No commits were marked reviewed.`
-              );
-            }
-
             if (commits.length > 0) {
               const listedHead = commits[commits.length - 1].sha;
               if (listedHead !== pr.head.sha) {

@@ -232,14 +232,10 @@ push event. That is acceptable here only because of two properties:
 
 ### Enumeration limits (documented, fail-closed)
 
-- The `pulls.listCommits` endpoint returns at most 250 commits. If the paginated list
-  reaches 250 the workflow aborts with a diagnostic instead of claiming the list is
-  complete.
-- If GitHub's `pr.commits` count exceeds the enumerated list length, the run aborts.
-- If the last enumerated commit is not the current `head.sha`, the run aborts (stale or
-  unordered list).
-- A pull request whose size exceeds these limits is **not reviewed**, loudly, rather
-  than partially reviewed silently.
+- The `pulls.listCommits` endpoint returns at most 250 commits. A 250-item list is
+  accepted only when PR metadata reports exactly 250; a larger reported count or a
+  missing/untrustworthy total at the cap fails closed. Below the cap, the paginated
+  list must also match the PR metadata count when it is available.
 
 ### Force-push coverage boundary
 
