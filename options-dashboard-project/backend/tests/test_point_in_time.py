@@ -1556,6 +1556,30 @@ class TestIntervalAliasConsistency:
             pit.historical_gex_observed_at(decision, ts, interval="day")
         ) == 1
 
+    def test_historical_gex_at_day_alias_matches_persisted_1day(self, db_session):
+        """``historical_gex_at`` must resolve the legacy alias in BOTH halves.
+
+        The cutoff used ``day`` while the row predicate compared the stored
+        ``1day``, so an aliased request matched nothing (review 4810123916).
+        """
+        ts = BASE_TS
+        db_session.add(_gex(ts, interval="1day"))
+        db_session.commit()
+
+        pit = PointInTimeDataset(db_session)
+        decision = ts + timedelta(days=1)
+        by_alias = pit.historical_gex_at(decision, interval="day")
+        by_canonical = pit.historical_gex_at(decision, interval="1day")
+        assert [r.id for r in by_alias] == [r.id for r in by_canonical]
+        assert [r.open_time for r in by_alias] == [ts]
+
+        # Negative: the alias must select only the canonical 1day rows, not
+        # every snapshot that happens to be eligible by cutoff.
+        db_session.add(_gex(ts, interval="3min"))
+        db_session.commit()
+        aliased = pit.historical_gex_at(decision, interval="day")
+        assert [r.interval for r in aliased] == ["1day"]
+
     def test_unsupported_interval_still_fails_loudly(self, db_session):
         pit = PointInTimeDataset(db_session)
         with pytest.raises(ValueError, match="Unsupported PIT candle interval"):

@@ -548,6 +548,65 @@ jobs:
           python scripts/pytest_gate.py \
             --suite "restart|issue145-restart.xml|issue145-restart.rc"
 
+      - name: Clean up leftover restart clusters
+        if: always()
+        # A failed or cancelled restart test can leave its own initdb cluster,
+        # postmaster and scratch directory behind (the module creates
+        # ``i145pg*`` temp roots). Cleanup is PATH-SCOPED: only processes whose
+        # command line references one of OUR scratch roots are signalled, so it
+        # cannot touch an unrelated process. It mirrors the shared
+        # ``drop_sn145_leftovers.py`` intent for the sibling job and can never
+        # fail the job (cleanup must not mask the test result).
+        run: |
+          set +e
+          python - <<'PY'
+          import os
+          import pathlib
+          import shutil
+          import signal
+          import tempfile
+          import time
+
+          roots = [
+              p
+              for p in pathlib.Path(tempfile.gettempdir()).glob("i145pg*")
+              if p.is_dir()
+          ]
+          if not roots:
+              print("no leftover restart scratch directories")
+              raise SystemExit(0)
+
+          markers = {str(p.resolve()) for p in roots}
+          killed = 0
+          for proc in pathlib.Path("/proc").iterdir():
+              if not proc.name.isdigit():
+                  continue
+              try:
+                  cmdline = (
+                      (proc / "cmdline")
+                      .read_bytes()
+                      .replace(b"\x00", b" ")
+                      .decode("utf-8", "replace")
+                  )
+              except OSError:
+                  continue
+              if not any(marker in cmdline for marker in markers):
+                  continue
+              try:
+                  os.kill(int(proc.name), signal.SIGKILL)
+                  killed += 1
+              except OSError:
+                  pass
+          if killed:
+              time.sleep(0.2)
+          for root in roots:
+              shutil.rmtree(root, ignore_errors=True)
+          print(
+              f"removed {len(roots)} scratch root(s); "
+              f"terminated {killed} leftover process(es)"
+          )
+          PY
+
       - name: Upload sanitized evidence
         if: always()
         uses: actions/upload-artifact@v4

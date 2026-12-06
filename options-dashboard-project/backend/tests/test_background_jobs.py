@@ -4204,3 +4204,180 @@ def test_dead_letter_failure_returns_to_the_caller_instead_of_spinning(
 
     assert bj.claim_next(db, worker_id="w1", max_attempts=1) is None
     assert calls["n"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 6c. One-shot drain: a claim failure is NOT an empty queue (review 4810262923)
+# ---------------------------------------------------------------------------
+
+
+class TestOnceDrainClaimFailures:
+    """``once=True`` may stop only when the queue is *genuinely* empty.
+
+    ``claim_next`` returns ``None`` for "nothing runnable" as well as for a
+    deferred dead-letter transition, and a claim may also raise. Before the
+    correction each of those outcomes ended the drain, so ``--once`` could
+    report success with claimable work left behind.
+    """
+
+    def test_once_with_empty_queue_exits_normally(self, session_factory):
+        summary = bj.run_worker(
+            session_factory=session_factory, once=True, poll_interval_seconds=0.001
+        )
+        assert summary["claimed"] == 0
+        assert summary["succeeded"] == 0
+        assert summary["dead_lettered"] == 0
+
+    def test_once_drains_runnable_work_then_exits(self, session_factory, monkeypatch):
+        db = session_factory()
+        for key in ("drain:1", "drain:2"):
+            _enqueue(db, key)
+        db.close()
+
+        monkeypatch.setattr(bj, "execute_job", lambda *a, **k: {"ok": True})
+        summary = bj.run_worker(
+            session_factory=session_factory, once=True, poll_interval_seconds=0.001
+        )
+        assert summary["claimed"] == 2
+        assert summary["succeeded"] == 2
+
+    def test_transient_claim_exception_does_not_end_the_drain(
+        self, session_factory, monkeypatch
+    ):
+        db = session_factory()
+        _enqueue(db, "retry:1")
+        db.close()
+        monkeypatch.setattr(bj, "execute_job", lambda *a, **k: {"ok": True})
+
+        real_claim = bj.claim_next
+        calls = {"n": 0}
+
+        def flaky_claim(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("simulated transient connection loss")
+            return real_claim(*args, **kwargs)
+
+        monkeypatch.setattr(bj, "claim_next", flaky_claim)
+        summary = bj.run_worker(
+            session_factory=session_factory, once=True, poll_interval_seconds=0.001
+        )
+        assert calls["n"] >= 2
+        assert summary["claimed"] == 1
+        assert summary["succeeded"] == 1
+
+    def test_deferred_claim_is_retried_then_drained(self, session_factory, monkeypatch):
+        db = session_factory()
+        _enqueue(db, "defer:1")
+        db.close()
+        monkeypatch.setattr(bj, "execute_job", lambda *a, **k: {"ok": True})
+
+        real_claim = bj.claim_next
+        calls = {"n": 0}
+
+        def deferring_claim(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise bj.ClaimDeferred("simulated dead-letter transition failure")
+            return real_claim(*args, **kwargs)
+
+        monkeypatch.setattr(bj, "claim_next", deferring_claim)
+        summary = bj.run_worker(
+            session_factory=session_factory, once=True, poll_interval_seconds=0.001
+        )
+        assert summary["claimed"] == 1
+        assert summary["succeeded"] == 1
+
+    def test_failed_dead_letter_transition_keeps_row_claimable(
+        self, session_factory, monkeypatch
+    ):
+        """The real defer path: an exhausted job whose dead-letter transition
+        fails once stays claimable and dead-letters on the retry."""
+        db = session_factory()
+        _enqueue(
+            db,
+            "exhausted:1",
+            payload={"policy": {"max_attempts": 1, "backoff_base_seconds": 0.0}},
+        )
+        db.close()
+
+        def failing_execution(*_a, **_k):
+            raise bj.JobExecutionError("transient", retryable=True)
+
+        monkeypatch.setattr(bj, "execute_job", failing_execution)
+
+        real_terminalize = bj.terminalize_manifests_for_job
+        failures = {"n": 0}
+
+        def flaky_terminalize(*args, **kwargs):
+            is_dead_letter = "abandoned attempt" in str(
+                kwargs.get("error_message", "")
+            )
+            if is_dead_letter:
+                failures["n"] += 1
+                if failures["n"] == 1:
+                    raise RuntimeError("simulated dead-letter write failure")
+            return real_terminalize(*args, **kwargs)
+
+        monkeypatch.setattr(bj, "terminalize_manifests_for_job", flaky_terminalize)
+
+        summary = bj.run_worker(
+            session_factory=session_factory, once=True, poll_interval_seconds=0.001
+        )
+        assert failures["n"] >= 2  # first attempt deferred, retry succeeded
+        # The dead-letter happens while CLAIMING, so the worker summary does
+        # not count it; the row is the authoritative evidence (as in the
+        # existing budget-exhaustion test), and the drain still completed.
+        assert summary["claimed"] == 1
+        db = session_factory()
+        row = db.scalar(select(BackgroundJob))
+        assert row.status == JobStatus.DEAD_LETTERED.value
+
+    def test_persistent_claim_failure_raises_instead_of_reporting_a_drain(
+        self, session_factory, monkeypatch
+    ):
+        db = session_factory()
+        _enqueue(db, "persist:1")
+        db.close()
+
+        attempts = {"n": 0}
+
+        def always_fails(*_a, **_k):
+            attempts["n"] += 1
+            raise RuntimeError("simulated database outage")
+
+        monkeypatch.setattr(bj, "claim_next", always_fails)
+        with pytest.raises(bj.WorkerClaimError):
+            bj.run_worker(
+                session_factory=session_factory,
+                once=True,
+                poll_interval_seconds=0.001,
+            )
+        # Bounded: the drain does not spin forever on an unknown queue state.
+        assert attempts["n"] >= bj._ONCE_CLAIM_RETRY_LIMIT
+
+    def test_polling_worker_keeps_retrying_without_raising(
+        self, session_factory, monkeypatch
+    ):
+        import threading
+
+        stop = threading.Event()
+        attempts = {"n": 0}
+
+        def failing_then_stop(*_a, **_k):
+            attempts["n"] += 1
+            if attempts["n"] >= 3:
+                stop.set()
+                return None
+            raise RuntimeError("simulated transient failure")
+
+        monkeypatch.setattr(bj, "claim_next", failing_then_stop)
+        summary = bj.run_worker(
+            session_factory=session_factory,
+            once=False,
+            poll_interval_seconds=0.001,
+            stop=stop,
+        )
+        # The long-lived worker keeps polling (its contract) and never raises.
+        assert attempts["n"] == 3
+        assert summary["claimed"] == 0

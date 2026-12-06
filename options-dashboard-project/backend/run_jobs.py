@@ -231,13 +231,20 @@ def _cmd_work(args) -> int:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
     )
-    summary = background_jobs.run_worker(
-        session_factory=SessionLocal,
-        poll_interval_seconds=args.poll_interval,
-        once=args.once,
-        job_type=args.job_type,
-        lease_seconds=args.lease_seconds,
-    )
+    try:
+        summary = background_jobs.run_worker(
+            session_factory=SessionLocal,
+            poll_interval_seconds=args.poll_interval,
+            once=args.once,
+            job_type=args.job_type,
+            lease_seconds=args.lease_seconds,
+        )
+    except background_jobs.WorkerClaimError as exc:
+        # A one-shot drain that could not confirm an empty queue is NOT a
+        # successful drain: report it and exit non-zero (Issue #178 review,
+        # 4810262923).
+        print(f"Worker failed: {exc}", file=sys.stderr)
+        return 1
     print(
         f"Worker done: claimed={summary['claimed']} "
         f"succeeded={summary['succeeded']} "

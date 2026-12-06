@@ -42,6 +42,7 @@ from app.services.rate_limiter import (
     GlobalRateLimiter,
     RateLimiterConfig,
     RateLimiterMetrics,
+    _CapacityGate,
 )
 from app.services.backfill_orchestrator import (
     BackfillOrchestrator,
@@ -1318,3 +1319,71 @@ class TestResizableGateLiveness:
         limiter.apply_run_ceiling(3)
         assert limiter.concurrency == 3
         assert limiter.gate_limit == 3
+
+
+# ---------------------------------------------------------------------------
+# Review 4810123924: cancellation after a slot has been transferred must not
+# leak capacity, and a queued (untransferred) cancellation must not consume it.
+# ---------------------------------------------------------------------------
+
+
+class TestCapacityGateCancellation:
+    """Deterministic proofs for the cancellation handoff of ``_CapacityGate``."""
+
+    @pytest.mark.asyncio
+    async def test_cancelled_after_slot_transfer_returns_the_slot(self):
+        gate = _CapacityGate(1)
+        await gate.acquire()  # the only slot is now held
+        assert gate.active == 1
+
+        waiter = asyncio.create_task(gate.acquire())
+        await asyncio.sleep(0)  # waiter is registered, still pending
+
+        # Transfer the slot to the waiter, then cancel it BEFORE it resumes.
+        gate.release()
+        assert gate.active == 1  # the slot now belongs to the waiter
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        # The transferred slot was handed back: capacity was not lost.
+        assert gate.active == 0
+        assert gate._waiters == []
+
+        # And the gate still admits a new acquirer.
+        await gate.acquire()
+        assert gate.active == 1
+
+    @pytest.mark.asyncio
+    async def test_cancelled_while_queued_does_not_consume_a_slot(self):
+        gate = _CapacityGate(1)
+        await gate.acquire()
+
+        waiter = asyncio.create_task(gate.acquire())
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        # The holder still owns its slot; the cancelled waiter took nothing.
+        assert gate.active == 1
+
+        gate.release()
+        assert gate.active == 0  # the cancelled waiter was never handed it
+
+    @pytest.mark.asyncio
+    async def test_resize_after_cancelled_waiter_admits_real_waiters(self):
+        gate = _CapacityGate(1)
+        await gate.acquire()
+
+        cancelled = asyncio.create_task(gate.acquire())
+        await asyncio.sleep(0)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+
+        gate.resize(3)
+        assert gate.active == 1  # resize never revived the cancelled waiter
+        await gate.acquire()
+        await gate.acquire()
+        assert gate.active == 3

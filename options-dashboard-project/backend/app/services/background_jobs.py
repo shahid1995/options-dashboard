@@ -104,6 +104,13 @@ MAX_LEASE_SECONDS = 86400
 # gets at least this long between renewal attempts instead of busy-looping.
 _MIN_HEARTBEAT_INTERVAL_SECONDS = 0.5
 
+# Consecutive claim failures a ONE-SHOT (``once=True``) drain tolerates before
+# it fails loudly. A transient claim error must not be mistaken for an empty
+# queue, and an unreachable database must not turn ``--once`` into an
+# unbounded silent loop: after this many consecutive failures the worker
+# raises ``WorkerClaimError`` so the CLI exits non-zero.
+_ONCE_CLAIM_RETRY_LIMIT = 3
+
 _TERMINAL_STATUSES = frozenset(
     {
         JobStatus.SUCCEEDED.value,
@@ -151,6 +158,25 @@ class JobExecutionError(RuntimeError):
     def __init__(self, message: str, *, retryable: bool):
         super().__init__(message)
         self.retryable = retryable
+
+
+class ClaimDeferred(RuntimeError):
+    """A claim could not be completed, but the queue is NOT known to be empty.
+
+    ``claim_next`` returns ``None`` both when nothing is runnable and when the
+    dead-letter transition of an exhausted job fails transiently (the row stays
+    claimable). A caller that must not confuse those two outcomes opts in with
+    ``claim_next(..., raise_on_defer=True)`` and receives this exception
+    instead of an ambiguous ``None``.
+    """
+
+
+class WorkerClaimError(RuntimeError):
+    """A one-shot worker ran out of bounded claim retries.
+
+    Raised instead of reporting a completed drain: the queue state is unknown,
+    so claiming success would be a false statement about the work left behind.
+    """
 
 
 @dataclass(frozen=True)
@@ -433,6 +459,7 @@ def claim_next(
     job_type: str | None = None,
     lease_seconds: int | None = None,
     max_attempts: int | None = None,
+    raise_on_defer: bool = False,
 ) -> BackgroundJob | None:
     """Atomically claim the next runnable job, or return ``None``.
 
@@ -548,7 +575,7 @@ def claim_next(
                     now=now,
                 )
                 db.commit()
-            except Exception:
+            except Exception as exc:
                 db.rollback()
                 logger.exception(
                     "could not dead-letter exhausted job %s atomically with its "
@@ -559,6 +586,14 @@ def claim_next(
                 # row: the row is still claimable, and the worker's poll loop
                 # (which owns the configured interval) retries it. Looping
                 # here would re-select it immediately on every failure.
+                #
+                # ``None`` here means "could not claim", NOT "queue empty"; a
+                # caller that must tell those apart opts in to the exception.
+                if raise_on_defer:
+                    raise ClaimDeferred(
+                        "dead-letter transition for job "
+                        f"{candidate.id} failed; the row remains claimable"
+                    ) from exc
                 return None
             logger.warning(
                 "job %s dead-lettered after exhausting %s attempts",
@@ -1483,6 +1518,14 @@ def run_worker(
     administrative runs). ``stop`` is an optional ``threading.Event``.
     Returns a summary of transitions performed (``stale`` counts outcomes
     discarded because the attempt's lease was lost).
+
+    Claim failure vs empty queue (Issue #178 review, `4810262923`): a claim
+    that raises, or that defers a dead-letter transition, is NOT an empty
+    queue. The loop retries after ``poll_interval_seconds``; a one-shot drain
+    tolerates ``_ONCE_CLAIM_RETRY_LIMIT`` consecutive failures and then raises
+    ``WorkerClaimError`` so the CLI exits non-zero instead of reporting a
+    drain that did not happen. The long-lived polling worker keeps retrying
+    (that is its contract) and logs every failure.
     """
     wid = worker_id or f"worker-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     summary = {
@@ -1511,6 +1554,9 @@ def run_worker(
             worker_id=wid,
             job_type=job_type,
             lease_seconds=lease_seconds,
+            # A deferred dead-letter transition must not be mistaken for an
+            # empty queue by the drain loop.
+            raise_on_defer=True,
         )
         if claimed is None:
             return None
@@ -1524,13 +1570,22 @@ def run_worker(
         )
         return claimed.id
 
+    consecutive_claim_failures = 0
+
     while stop is None or not stop.is_set():
         db = None
         job_id = None
+        claim_failed = False
         try:
             db = session_factory()
             job_id = retry_on_serialization(_claim_id, session_factory)
+        except ClaimDeferred as exc:
+            # The queue may still hold claimable work: never read this as
+            # "nothing left to do".
+            claim_failed = True
+            logger.warning("worker claim deferred: %s", exc)
         except Exception:  # pragma: no cover - defensive: never crash the loop
+            claim_failed = True
             logger.exception("worker claim failed")
         finally:
             try:
@@ -1542,6 +1597,26 @@ def run_worker(
                 )
 
         if job_id is None:
+            if claim_failed:
+                consecutive_claim_failures += 1
+                if once and consecutive_claim_failures >= _ONCE_CLAIM_RETRY_LIMIT:
+                    raise WorkerClaimError(
+                        "one-shot worker could not claim work after "
+                        f"{consecutive_claim_failures} consecutive claim "
+                        "failures; the queue state is unknown, so this is NOT "
+                        "a completed drain"
+                    )
+                # Honour the configured poll interval before retrying: a
+                # transient failure must not become a hot retry loop.
+                if stop is not None:
+                    stop.wait(poll_interval_seconds)
+                else:
+                    import time as _time
+
+                    _time.sleep(poll_interval_seconds)
+                continue
+            # No claim and no failure: the queue is genuinely empty.
+            consecutive_claim_failures = 0
             if once:
                 break
             if stop is not None:
@@ -1551,6 +1626,8 @@ def run_worker(
 
                 _time.sleep(poll_interval_seconds)
             continue
+
+        consecutive_claim_failures = 0
 
         summary["claimed"] += 1
         # Execute on a FRESH session with fully isolated failure semantics;

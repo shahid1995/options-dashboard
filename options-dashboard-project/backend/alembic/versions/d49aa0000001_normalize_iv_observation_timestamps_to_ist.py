@@ -20,6 +20,33 @@ Reversibility (CodeRabbit #2): the normalization is intentionally
 irreversible.  Rows written after this migration already carry canonical
 naive-IST values, so a blind reverse conversion would corrupt them; the
 downgrade therefore refuses explicitly instead of silently doing nothing.
+
+Source-data precondition (review 4810123879) — REQUIRED BEFORE PRODUCTION
+EXECUTION.  This upgrade assumes every row present when it runs was written
+by the PRE-candidate writer, i.e. ``observed_at`` is naive UTC: the
+production-base ``8833e2c6`` ``record_iv_observations`` stored the payload
+timestamp (or ``_utcnow()``) unmodified.  The candidate tree's writer now
+normalizes through ``to_ist_naive()`` *before* inserting, so a row written by
+THIS version is already canonical and this upgrade would shift it a second
+time.  The migration cannot tell the two apart — a naive datetime carries no
+provenance — so ordering is the only guarantee and it must be verified, not
+assumed.
+
+Supported sequence: the application applies the migration chain under the
+ADR-017 lease from ``init_db()`` during startup, before it serves requests
+(``app/db.py``), so a cold start of this candidate migrates first and only
+then writes IST rows.  NOT safe: a rolling deploy in which a
+PREVIOUS-version instance keeps serving and writing UTC IV rows while or
+after this upgrade commits — those rows are inserted after the rewrite and
+remain non-canonical.
+
+Required operator checks before applying it to a shared database:
+  (1) no instance running this candidate's writer has ever written to it
+      (``alembic_version`` is still below ``d49aa0000001``);
+  (2) the writing service is stopped for the migration (no overlapping
+      replicas), so sequencing is by construction rather than by hope;
+  (3) a pre-migration backup exists, because the downgrade is deliberately
+      unsupported.
 """
 
 from datetime import datetime, timedelta, timezone

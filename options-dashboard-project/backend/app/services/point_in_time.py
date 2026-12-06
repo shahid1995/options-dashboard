@@ -644,6 +644,11 @@ class PointInTimeDataset:
         scanned row and degrades linearly with history size on
         PostgreSQL and CockroachDB alike.
         """
+        # ``day`` is a legacy alias for the persisted ``1day``. Normalize once
+        # so the completed-bar cutoff and the SQL row predicate agree: before
+        # this, the cutoff used the alias while the predicate compared it to
+        # the stored ``1day`` and matched nothing.
+        interval = _normalize_interval(interval)
         cutoff = _require_cutoff(decision_timestamp)
         target = _completed_bar_open_time(cutoff, interval)
 
