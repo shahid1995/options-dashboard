@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.brokers.domain.enums import BROKER_ID_UPSTOX
-from app.brokers.domain.errors import BrokerError
+from app.brokers.domain.errors import BrokerError, BrokerErrorCode
 from app.brokers.gateway import gateway
 from app.routers.deps import AuthenticatedUser, CurrentUser
 from app.schemas import (
@@ -41,7 +41,14 @@ from app.services.journal import (
     handlePaperOrderFill,
 )
 from app.services.capital import get_capital_summary
+from app.services.market_data_authorization import (
+    ANALYTICS_SOURCE,
+    LEGACY_SESSION_SOURCE,
+    MarketDataCredential,
+    resolve_market_data_token,
+)
 from app.services.market_status import get_market_status
+from app.services.platform_session import is_platform_session_token
 from app.services.performance import get_analytics
 from app.services.paper_execution import (
     PaperExecutionError,
@@ -60,30 +67,181 @@ router = APIRouter()
 
 MARKET_CLOSED_MSG = "Market is closed. Paper order was not executed."
 MARKET_UNKNOWN_MSG = "Unable to verify market status. Order was not executed."
+MARKET_DATA_NOT_CONNECTED_MSG = (
+    "Market data is not connected. Save your Upstox Analytics Token in the "
+    "broker connection settings (or log in with Upstox) to load paper-trading "
+    "market data."
+)
 
 
-def require_session(user: AuthenticatedUser) -> tuple[str, str]:
-    """Validates the Upstox session and returns (user.id, access token).
+def require_session(user: AuthenticatedUser) -> tuple[str, str | None]:
+    """Establish canonical identity and expose the optional legacy token.
 
-    Phase 10.2A: user_id is now the canonical ``users.id`` (UUID), not the
-    session_id.  Session IDs are transport-only and never used for data
-    isolation."""
+    Returns ``(user_id, session_token)``. ``user_id`` is the canonical
+    ``users.id`` (UUID) and the only identity used for ownership checks; the
+    session value is transport-only and never used for data isolation.
+
+    The second element is the RAW session value: ``None`` for platform
+    sessions (email/Google/account), which prove WHO the user is but carry no
+    broker credential, and ``None`` for any session without a stored token.
+
+    Callers that need READ-ONLY MARKET DATA MUST NOT send this value to the
+    broker: they must resolve the user's own stored Analytics Token through
+    :func:`require_paper_market_data` (or
+    :func:`optional_market_data_credential` for read-only best-effort
+    endpoints). Only the broker ACCOUNT diagnostics/profile paths may keep
+    using the raw session value.
+    """
     return user.user_id, user.access_token
 
 
-async def require_market_open(access_token: str) -> None:
+def _market_data_not_connected() -> HTTPException:
+    """403 for a valid platform session with no market-data credential.
+
+    A platform-only session proves WHO the user is but is not a broker
+    credential. Paper market data needs the saved Analytics Token (preferred)
+    or an authorized OAuth credential; neither is present here, so the request
+    fails closed instead of sending a platform session identifier to Upstox.
+    """
+    exc = HTTPException(status_code=403, detail=MARKET_DATA_NOT_CONNECTED_MSG)
+    exc.error_code = "MARKET_DATA_NOT_CONNECTED"
+    return exc
+
+
+def optional_market_data_credential(
+    db: Session, user: AuthenticatedUser
+) -> MarketDataCredential | None:
+    """Resolve the user-scoped READ-ONLY Upstox market-data credential.
+
+    Priority (identity still comes from the platform session):
+
+      1. The user's stored Upstox Analytics Token — the preferred read-only
+         market-data credential, resolved through the canonical
+         ``resolve_market_data_token`` path (encrypted at rest, decrypted in
+         memory only, ``user_id``-scoped, requires an authorized
+         ``connected`` + ``data_status == 'active'`` connection).
+      2. The user's default OAuth ``BrokerAuthorization`` — the intentionally
+         supported market-data fallback when no Analytics Token exists.
+      3. The legacy session-scoped broker token (pre-architecture sessions
+         only; recognized platform prefixes are never treated as one).
+
+    Returns ``None`` when the caller has no market-data credential at all.
+    Callers that need broker data must use
+    :func:`require_market_data_credential` and fail closed.
+
+    The returned token is server-side only: it is never logged, returned by an
+    endpoint, or attached to an error, and it is never sent to an
+    order-placement endpoint — the paper adapter does not wire one.
+    """
+    credential = resolve_market_data_token(db, user.user_id, BROKER_ID_UPSTOX.value)
+    if credential is not None:
+        return credential
+
+    session_token = user.access_token
+    if session_token and not is_platform_session_token(session_token):
+        # KNOWN LIMITATION (legacy compatibility): this is a NEGATIVE check.
+        # The data model has no positive marker for a pre-architecture legacy
+        # broker token, so an opaque non-platform value keeps being accepted to
+        # avoid breaking existing sessions. The recognized platform prefixes in
+        # ``app.services.platform_session`` are the only discriminator.
+        return MarketDataCredential(
+            token=session_token,
+            source=LEGACY_SESSION_SOURCE,
+            connection_id=None,
+            broker=BROKER_ID_UPSTOX.value,
+        )
+    return None
+
+
+def require_market_data_credential(
+    db: Session, user: AuthenticatedUser
+) -> MarketDataCredential:
+    """Fail closed when no market-data credential is available (403)."""
+    credential = optional_market_data_credential(db, user)
+    if credential is None:
+        raise _market_data_not_connected()
+    return credential
+
+
+def require_paper_market_data(
+    db: Session, user: AuthenticatedUser
+) -> tuple[str, MarketDataCredential]:
+    """Resolve (user_id, market-data credential) for an authenticated paper request."""
+    return user.user_id, require_market_data_credential(db, user)
+
+
+def _market_data_error(
+    exc: BrokerError, context: str, source: str | None
+) -> PaperExecutionError:
+    """Map a broker market-data failure to a paper execution error.
+
+    An explicitly configured Analytics Token that Upstox rejects produces a
+    dedicated, actionable diagnostic: the failure is NOT concealed by silently
+    retrying with another credential. Neither branch includes token material —
+    only the credential's provenance is named.
+    """
+    if exc.code in BrokerErrorCode.SESSION_CODES and source == ANALYTICS_SOURCE:
+        return PaperExecutionError(
+            "MARKET_DATA_UNAUTHORIZED",
+            f"{context}: Upstox rejected your saved Analytics Token (it may be "
+            "revoked or expired, or not authorized for this data). Save a new "
+            "Analytics Token in the broker connection settings. No OAuth "
+            "credential was substituted.",
+        )
+    return PaperExecutionError("EXECUTION_FAILED", f"{context}: {exc.message}")
+
+
+async def require_market_open(
+    access_token: str | None, *, surface_auth_rejection: bool = False
+) -> None:
     """Centralized market-hours execution gate.
 
     Every paper order — manual BUY/SELL, strategy-generated, or automated —
     must pass through here before anything is executed, and the check runs at
     the exact moment of execution. A closed or unverifiable market rejects the
     order; an unknown status is never treated as open.
+
+    ``surface_auth_rejection`` forwards to :func:`get_market_status` so a
+    caller that pinned an explicit Analytics Token reports the rejected token
+    instead of a calendar-derived "market closed". The gate stays fail-closed
+    either way.
     """
-    status = await get_market_status(access_token)
+    status = await get_market_status(
+        access_token, surface_auth_rejection=surface_auth_rejection
+    )
     if status.status == "open":
         return
     detail = MARKET_UNKNOWN_MSG if status.status == "unknown" else MARKET_CLOSED_MSG
     raise HTTPException(status_code=409, detail=detail)
+
+
+async def require_paper_market_open(credential: MarketDataCredential) -> None:
+    """Credential-aware market-hours gate for every paper execution/mutation.
+
+    The caller has already resolved the READ-ONLY market-data credential
+    through :func:`require_paper_market_data`; this gate delegates the
+    market-hours decision to the centralized :func:`require_market_open`.
+
+    Only an explicitly pinned Analytics Token opts into authentication-rejection
+    propagation: if Upstox rejects that token (401/403), the local-calendar
+    fallback must not disguise the rejection as "market closed". The
+    propagated :class:`BrokerError` is mapped to ``MARKET_DATA_UNAUTHORIZED``
+    before anything can execute or mutate. OAuth and legacy credentials keep
+    the historical fallback, and a non-authentication failure (network,
+    timeout, maintenance) still falls back to the calendar. The gate stays
+    fail-closed: closed/unknown statuses raise 409 as before.
+
+    Never includes token material — only the credential's provenance.
+    """
+    try:
+        await require_market_open(
+            credential.token,
+            surface_auth_rejection=credential.source == ANALYTICS_SOURCE,
+        )
+    except BrokerError as exc:
+        raise _paper_error(
+            _market_data_error(exc, "Could not verify market status", credential.source)
+        ) from exc
 
 
 @router.get("/broker/profile", response_model=BrokerProfileOut)
@@ -112,6 +270,7 @@ async def broker_profile(
 @router.get("/market-status", response_model=MarketStatusOut)
 async def market_status(
     user: AuthenticatedUser = Depends(CurrentUser()),
+    db: Session = Depends(get_db),
     segment: str = "INDEX_DERIVATIVES",
 ):
     """Current market status for the paper-trading UI badge (segment-aware).
@@ -120,10 +279,16 @@ async def market_status(
     INDEX_DERIVATIVES — the product's NIFTY index-options segment), so a
     cash-segment closing auction can never be mistaken for index-options
     trading. The badge is informational; the execution gate re-resolves the
-    same segment at the exact moment of execution.
+    same segment at the exact moment of execution. The badge is informational,
+    so it does not require a credential: without one it resolves from the local
+    calendar, the same fallback ``get_market_status`` applies when Upstox is
+    unreachable.
     """
-    _, access_token = require_session(user)
-    status = await get_market_status(access_token, segment=segment)
+    require_session(user)
+    market_data = optional_market_data_credential(db, user)
+    status = await get_market_status(
+        market_data.token if market_data else None, segment=segment
+    )
     return MarketStatusOut(
         status=status.status,
         source=status.source,
@@ -184,8 +349,15 @@ async def submit_leg_close(
 # ---- Phase 5.0: server-authoritative paper trading -------------------------
 
 
-async def resolve_market_prices(access_token: str, symbol: str, legs) -> dict:
+async def resolve_market_prices(
+    access_token: str, symbol: str, legs, *, source: str | None = None
+) -> dict:
     """Resolve the authoritative fill price for every leg from market data.
+
+    ``access_token`` is the READ-ONLY market-data credential resolved by
+    :func:`require_market_data_credential` (Analytics Token first, OAuth
+    fallback); ``source`` names its provenance so a rejected Analytics Token is
+    reported as such instead of being masked as a generic failure.
 
     Fetches each required expiry's chain ONCE and maps each leg to the LTP of
     its own strike/side (Phase 2.1 rule: every expiry uses its own chain; a
@@ -221,14 +393,19 @@ async def resolve_market_prices(access_token: str, symbol: str, legs) -> dict:
                 # crosses the fill boundary tick-aligned.
                 prices[(expiry, leg.strike_price, leg.option_type)] = round_option_price(ltp)
     except BrokerError as exc:
-        raise PaperExecutionError(
-            "EXECUTION_FAILED", f"Could not load market data for {symbol}: {exc.message}"
+        raise _market_data_error(
+            exc, f"Could not load market data for {symbol}", source
         ) from exc
     return prices
 
 
-async def resolve_bulk_market_prices(access_token: str, positions) -> dict:
+async def resolve_bulk_market_prices(
+    access_token: str, positions, *, source: str | None = None
+) -> dict:
     """Resolve the authoritative fill price for every open position (bulk).
+
+    ``access_token`` is the same READ-ONLY market-data credential the caller
+    resolved for the market-hours gate, and ``source`` its provenance.
 
     Fetches each required (symbol, expiry) chain ONCE and maps every position
     to the LTP of its OWN strike/side (Phase 2.1 rule: every expiry uses its
@@ -264,9 +441,7 @@ async def resolve_bulk_market_prices(access_token: str, positions) -> dict:
                 # the single-position exit boundary exactly.
                 prices[(symbol, p.expiry, p.strike, p.option_type)] = round_option_price(ltp)
     except BrokerError as exc:
-        raise PaperExecutionError(
-            "EXECUTION_FAILED", f"Could not load market data: {exc.message}"
-        ) from exc
+        raise _market_data_error(exc, "Could not load market data", source) from exc
     return prices
 
 
@@ -333,6 +508,9 @@ def _paper_error(
         "INSUFFICIENT_POSITION": 400,
         "INVALID_STATE_TRANSITION": 400,
         "EXECUTION_FAILED": 502,
+        # An explicitly configured Analytics Token was rejected by Upstox for
+        # read-only market data (no silent credential switch).
+        "MARKET_DATA_UNAUTHORIZED": 502,
         # Day 34: centralized-risk enforcement rejections.
         "STRATEGY_CANDIDATE_REQUIRED": 409,
         "CANDIDATE_NOT_ELIGIBLE": 409,
@@ -358,10 +536,12 @@ async def submit_execution(
     orders + positions + ledger + journal record. Replays of the same
     ``client_order_id`` return the original execution without new writes.
     """
-    user_id, access_token = require_session(user)
-    await require_market_open(access_token)
+    user_id, market_data = require_paper_market_data(db, user)
+    await require_paper_market_open(market_data)
     try:
-        prices = await resolve_market_prices(access_token, request.symbol, request.legs)
+        prices = await resolve_market_prices(
+            market_data.token, request.symbol, request.legs, source=market_data.source
+        )
         return execute_strategy(user_id, request, db, prices)
     except PaperExecutionError as exc:
         raise _paper_error(exc, db=db, user_id=user_id) from exc
@@ -382,8 +562,8 @@ async def submit_position_exit(
     open-position check, required chain data, current market price, then an
     atomic position/order/ledger/journal update.
     """
-    user_id, access_token = require_session(user)
-    await require_market_open(access_token)
+    user_id, market_data = require_paper_market_data(db, user)
+    await require_paper_market_open(market_data)
     try:
         from app.models import Position as PositionModel
 
@@ -406,7 +586,9 @@ async def submit_position_exit(
                 "option_type": position.option_type,
             },
         )
-        prices = await resolve_market_prices(access_token, position.symbol, [pseudo_leg])
+        prices = await resolve_market_prices(
+            market_data.token, position.symbol, [pseudo_leg], source=market_data.source
+        )
         fill_price = prices[(position.expiry, position.strike, position.option_type)]
         return exit_position(user_id, position_id, request, db, fill_price)
     except PaperExecutionError as exc:
@@ -431,8 +613,8 @@ async def submit_execution_exit_all(
     from app.models import Position as PositionModel
     from app.models import StrategyExecution as StrategyExecutionModel
 
-    user_id, access_token = require_session(user)
-    await require_market_open(access_token)
+    user_id, market_data = require_paper_market_data(db, user)
+    await require_paper_market_open(market_data)
     execution = db.scalar(
         select(StrategyExecutionModel).where(
             StrategyExecutionModel.user_id == user_id,
@@ -451,7 +633,9 @@ async def submit_execution_exit_all(
         .order_by(PositionModel.id.asc())
     ).all()
     try:
-        prices = await resolve_bulk_market_prices(access_token, positions)
+        prices = await resolve_bulk_market_prices(
+            market_data.token, positions, source=market_data.source
+        )
         return bulk_exit(user_id, "STRATEGY", strategy_execution_id, request, db, prices)
     except PaperExecutionError as exc:
         raise _paper_error(exc, db=db, user_id=user_id) from exc
@@ -473,15 +657,17 @@ async def submit_exit_all(
     """
     from app.models import Position as PositionModel
 
-    user_id, access_token = require_session(user)
-    await require_market_open(access_token)
+    user_id, market_data = require_paper_market_data(db, user)
+    await require_paper_market_open(market_data)
     positions = db.scalars(
         select(PositionModel)
         .where(PositionModel.user_id == user_id, PositionModel.status == "open")
         .order_by(PositionModel.id.asc())
     ).all()
     try:
-        prices = await resolve_bulk_market_prices(access_token, positions)
+        prices = await resolve_bulk_market_prices(
+            market_data.token, positions, source=market_data.source
+        )
         return bulk_exit(user_id, "ACCOUNT", None, request, db, prices)
     except PaperExecutionError as exc:
         raise _paper_error(exc, db=db, user_id=user_id) from exc
@@ -755,8 +941,8 @@ async def submit_exit_intent(
         ExecutionStatus,
     )
 
-    user_id, access_token = require_session(user)
-    await require_market_open(access_token)
+    user_id, market_data = require_paper_market_data(db, user)
+    await require_paper_market_open(market_data)
 
     try:
         # 1. Server-side resolution against authoritative DB state
@@ -809,7 +995,9 @@ async def submit_exit_intent(
                     position_objects.append(pos)
                     seen_positions.add(t.position_id)
 
-        prices = await resolve_bulk_market_prices(access_token, position_objects)
+        prices = await resolve_bulk_market_prices(
+            market_data.token, position_objects, source=market_data.source
+        )
     except PaperExecutionError as exc:
         return ExitIntentOut(
             status="FAILED",
@@ -853,7 +1041,7 @@ async def submit_exit_intent(
 
     # 5. Execute through the ExecutionRouter
     router = ExecutionRouter(db=db)
-    result = await router.execute_intent(intent, access_token=access_token)
+    result = await router.execute_intent(intent, access_token=market_data.token)
 
     # 6. Build response
     target_outs = []
@@ -908,8 +1096,14 @@ async def positions_valuation(
     """
     from app.services.valuation import resolve_live_valuation
 
-    user_id, access_token = require_session(user)
-    positions, summary = await resolve_live_valuation(db, user_id, access_token)
+    # Read-only best effort: valuation still renders positions with no
+    # market-data credential (prices are then explicitly unavailable), so it
+    # never sends a platform session identifier to the broker.
+    user_id, _session_token = require_session(user)
+    valuation_data = optional_market_data_credential(db, user)
+    positions, summary = await resolve_live_valuation(
+        db, user_id, valuation_data.token if valuation_data else None
+    )
 
     from app.services.valuation import (
         LegValuation,

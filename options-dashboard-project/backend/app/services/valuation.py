@@ -35,6 +35,7 @@ P&L percentage (position-level):
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 
@@ -45,6 +46,11 @@ from app.models import PaperOrder, Position, StrategyExecution, StrategyLegExpos
 from app.brokers.domain.enums import BROKER_ID_UPSTOX
 from app.brokers.gateway import gateway
 from app.services.paper_execution import unrealized_pnl
+
+# Credential-free diagnostics only: symbol/expiry plus the exception CLASS name.
+# Raw exception text is never stored, returned or logged, because a lower-level
+# broker error can embed the request (and therefore the token).
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Stale-price threshold
@@ -222,7 +228,7 @@ def _resolve_entry_prices(
 async def resolve_live_valuation(
     db: Session,
     user_id: str,
-    access_token: str,
+    access_token: str | None,
     *,
     positions: list[Position] | None = None,
 ) -> tuple[list[PositionValuation], ValuationSummary]:
@@ -233,6 +239,11 @@ async def resolve_live_valuation(
     3. Compute per-position P&L, market value, P&L %.
     4. Aggregate strategy-level and leg-level P&L from StrategyLegExposure
        using authoritative per-leg entry prices (PaperOrder.fill_price).
+
+    ``access_token`` is OPTIONAL: it must be a resolved READ-ONLY market-data
+    credential (never a platform session identifier). When it is ``None`` the
+    broker is not called at all and every live price is reported as
+    unavailable, so the positions and realized P&L still render gracefully.
 
     Returns (position_valuations, summary).
     """
@@ -266,39 +277,64 @@ async def resolve_live_valuation(
     for p in positions:
         by_chain.setdefault((p.symbol.upper(), p.expiry), []).append(p)
 
-    # Resolve LTP + quote_timestamp via the existing broker adapter.
-    adapter = gateway.create(BROKER_ID_UPSTOX, access_token=access_token)
     # (sym, exp, strike, type) → (LTP, quote_timestamp | None)
     price_data: dict[tuple[str, str, float, str], tuple[float | None, str | None]] = {}
     chain_errors: list[str] = []
 
-    try:
-        for (symbol, expiry), pos_list in by_chain.items():
-            try:
-                chain_resp = await adapter.get_option_chain(symbol, expiry)
-                chain = chain_resp.get("chain", [])
-                by_strike = {row["strike"]: row for row in chain}
-                for p in pos_list:
-                    row = by_strike.get(p.strike)
-                    side = row.get(p.option_type) if row else None
-                    ltp = side.get("ltp") if side else None
-                    qts = side.get("quote_timestamp") if side else None
-                    key = (p.symbol.upper(), p.expiry, p.strike, p.option_type)
-                    price_data[key] = (ltp if ltp is not None and ltp > 0 else None, qts)
-                    if ltp is None or ltp <= 0:
-                        chain_errors.append(
-                            f"{p.symbol} {p.strike:g} {p.option_type.upper()} ({p.expiry})"
-                        )
-            except Exception as exc:
-                for p in pos_list:
-                    key = (p.symbol.upper(), p.expiry, p.strike, p.option_type)
-                    price_data[key] = (None, None)
-                chain_errors.append(f"Chain fetch failed for {symbol} {expiry}: {exc}")
-    except Exception:
+    if not access_token:
+        # No read-only market-data credential (platform-only session): never
+        # attempt an authenticated broker request. Prices stay explicitly
+        # unavailable; positions and realized P&L are still returned.
         for p in positions:
             key = (p.symbol.upper(), p.expiry, p.strike, p.option_type)
             price_data[key] = (None, None)
-        chain_errors.append("Broker unavailable — all market data unavailable")
+    else:
+        # Resolve LTP + quote_timestamp via the existing broker adapter.
+        adapter = gateway.create(BROKER_ID_UPSTOX, access_token=access_token)
+        try:
+            for (symbol, expiry), pos_list in by_chain.items():
+                try:
+                    chain_resp = await adapter.get_option_chain(symbol, expiry)
+                    chain = chain_resp.get("chain", [])
+                    by_strike = {row["strike"]: row for row in chain}
+                    for p in pos_list:
+                        row = by_strike.get(p.strike)
+                        side = row.get(p.option_type) if row else None
+                        ltp = side.get("ltp") if side else None
+                        qts = side.get("quote_timestamp") if side else None
+                        key = (p.symbol.upper(), p.expiry, p.strike, p.option_type)
+                        price_data[key] = (
+                            ltp if ltp is not None and ltp > 0 else None,
+                            qts,
+                        )
+                        if ltp is None or ltp <= 0:
+                            chain_errors.append(
+                                f"{p.symbol} {p.strike:g} "
+                                f"{p.option_type.upper()} ({p.expiry})"
+                            )
+                except Exception as exc:
+                    for p in pos_list:
+                        key = (p.symbol.upper(), p.expiry, p.strike, p.option_type)
+                        price_data[key] = (None, None)
+                    # Credential-free diagnostics only: symbol/expiry plus the
+                    # exception CLASS name. Raw broker error text can embed the
+                    # request (and therefore the token), so it is never stored
+                    # or returned.
+                    logger.warning(
+                        "paper_valuation_chain_fetch_failed symbol=%s expiry=%s "
+                        "error_type=%s",
+                        symbol,
+                        expiry,
+                        type(exc).__name__,
+                    )
+        except Exception as exc:
+            for p in positions:
+                key = (p.symbol.upper(), p.expiry, p.strike, p.option_type)
+                price_data[key] = (None, None)
+            logger.warning(
+                "paper_valuation_broker_unavailable error_type=%s",
+                type(exc).__name__,
+            )
 
     # Fetch strategy tags in batch.
     exec_ids = {p.strategy_execution_id for p in positions if p.strategy_execution_id}

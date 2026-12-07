@@ -1,0 +1,873 @@
+"""Paper execution must use the saved Upstox Analytics Token for market data.
+
+Staging regression for the reported journey: the saved Upstox Analytics Token
+shows CONNECTED and Option Chain works, the OAuth broker connection is NOT
+CONNECTED, but placing a paper order fails with
+
+    Could not load market data for NIFTY: Upstox session expired or unauthorized.
+
+Root cause: the paper mutation routes took ``user.access_token`` from
+``require_session`` -- the PLATFORM session value -- and handed it to the Upstox
+adapter for both the market-hours gate and the option-chain price lookup. The
+read-only path never consulted the saved Analytics Token, so every market-data
+call authenticated with a credential Upstox does not accept. ``/chains`` already
+resolved through ``resolve_market_data_token``; :mod:`app.routers.paper` did not.
+
+These tests exercise real route/service integration: the credential Upstox
+actually receives is captured at the adapter boundary, and the resulting
+persisted records are asserted in the database. All broker traffic is mocked;
+no live credential is used and no real order is ever placed.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.brokers.domain.errors import BrokerError, BrokerErrorCode
+from app.crypto import encrypt
+from app.db import Base, get_db
+from app.identity import (
+    BrokerAuthorization,
+    BrokerConnection,
+    User,
+    create_session_record,
+    store_analytics_token,
+)
+from app.main import app
+from app.models import (
+    Leg,
+    PaperAccount,
+    PaperOrder,
+    PaperTransaction,
+    Position,
+    StrategyExecution,
+    Trade,
+)
+from app.routers import paper as paper_router
+from app.routers.deps import AuthenticatedUser
+from app.services import token_store
+from app.services import upstox as upstox_service
+from app.services.market_data_authorization import (
+    ANALYTICS_SOURCE,
+    LEGACY_SESSION_SOURCE,
+    OAUTH_SOURCE,
+)
+from tests.test_helpers import create_test_identity
+
+# Paper entries run through the genuine Day-28 -> Day-33 chain, so no strategy
+# candidate or risk decision is fabricated here (same sanctioned seeding the
+# existing test_paper_execution module uses).
+from tests.day34_seeding import day34_gated_seeding  # noqa: F401  (autouse)
+
+EXPIRY = "2026-08-27"
+OTHER_EXPIRY = "2026-09-24"
+LOT = 65
+STRIKE = 24350
+OTHER_STRIKE = 24500
+LTP = 125.25
+
+# Distinct, obviously-fake markers so a leaked credential is unmistakable in an
+# assertion failure message.
+ANALYTICS_TOKEN = "analytics-token-marker-AAAA"
+OAUTH_BROKER_TOKEN = "oauth-broker-token-marker-BBBB"
+SESSION_TOKEN = "legacy-session-token-marker-CCCC"
+PLATFORM_TOKEN = "email:platform-user:00000000"
+
+
+def chain_payload(expiry: str, strikes: dict[float, dict] | None = None) -> dict:
+    """One option chain in Upstox response shape."""
+    quotes = strikes or {STRIKE: {"call": LTP, "put": 90.0}}
+    data = []
+    for strike, sides in quotes.items():
+        item = {"strike_price": strike, "underlying_spot_price": 24000.0}
+        item["call_options"] = {"market_data": {"ltp": sides["call"]}, "option_greeks": {}}
+        item["put_options"] = {"market_data": {"ltp": sides["put"]}, "option_greeks": {}}
+        data.append(item)
+    return {"data": data}
+
+
+def market_status_obj(status_value: str = "open") -> SimpleNamespace:
+    return SimpleNamespace(
+        status=status_value,
+        source="test",
+        trade_date="2026-08-14",
+        checked_at="2026-08-14T10:00:00+05:30",
+        message=f"test market status: {status_value}",
+        error=None,
+        segment="INDEX_DERIVATIVES",
+        session_state="OPEN" if status_value == "open" else "CLOSED",
+        timezone="Asia/Kolkata",
+        trading_allowed=status_value == "open",
+    )
+
+
+class UpstoxProbe:
+    """Capture the credential Upstox actually received, per endpoint."""
+
+    def __init__(self) -> None:
+        self.chain_token: list[str] = []
+        self.status_token: list[str | None] = []
+        self.quote_token: list[str] = []
+        self.status_error: BrokerError | None = None
+        self.chain_error: BrokerError | None = None
+        self.chain_override: dict | None = None
+
+
+@pytest.fixture()
+def upstox(monkeypatch):
+    """Deterministic Upstox adapter double.
+
+    Both the market-hours gate and the price resolver build their adapter via
+    ``gateway.create(...)``, so patching the adapter CLASS intercepts exactly
+    the calls the paper routes make, while the real gateway/wiring stays in
+    place. Each double records the credential it was handed: a leak is then
+    observable as a value, not as a mocked assertion.
+    """
+    probe = UpstoxProbe()
+
+    class RecordingAdapter:
+        def __init__(self, access_token=None, **kwargs):
+            self._access_token = access_token
+
+        async def get_market_status(self, exchange="NSE_FO"):
+            probe.status_token.append(self._access_token)
+            if probe.status_error is not None:
+                raise probe.status_error
+            return {"data": {"status": "NORMAL_OPEN", "trade_date": "2026-08-14"}}
+
+        async def get_option_chain(self, symbol, expiry_date):
+            probe.chain_token.append(self._access_token)
+            if probe.chain_error is not None:
+                raise probe.chain_error
+            return {"chain": self._to_chain(probe.chain_override or chain_payload(expiry_date))}
+
+        @staticmethod
+        def _to_chain(payload):
+            """Upstox raw payload -> normalised chain rows the resolver reads."""
+            rows = []
+            for item in payload.get("data", []):
+                row = {"strike": item["strike_price"]}
+                for side in ("call", "put"):
+                    md = item.get(f"{side}_options", {}).get("market_data") or {}
+                    row[side] = {"ltp": md.get("ltp")}
+                rows.append(row)
+            return rows
+
+    from app.brokers.registry import BROKER_REGISTRY
+
+    # Every market-data call in scope goes through gateway.create() ->
+    # BROKER_REGISTRY.create(), which resolves the factory at call time.
+    monkeypatch.setitem(BROKER_REGISTRY._factories, "UPSTOX", RecordingAdapter)
+    yield probe
+
+
+@pytest.fixture()
+def db_session():
+    """Isolated in-memory SQLite database (project convention)."""
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, autocommit=False, autoflush=False)()
+    try:
+        yield session
+    finally:
+        session.close()
+        Base.metadata.drop_all(engine)
+
+
+@pytest.fixture()
+def client(db_session):
+    def override_get_db():
+        yield db_session
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        yield TestClient(app)
+    finally:
+        app.dependency_overrides.clear()
+        token_store.clear_token()
+
+
+def make_connection(
+    db,
+    user_id: str,
+    *,
+    analytics_token: str | None = None,
+    oauth_token: str | None = None,
+    status: str = "connected",
+    data_status: str | None = None,
+    broker: str = "UPSTOX",
+    is_default: bool = True,
+) -> BrokerConnection:
+    now = datetime.now(timezone.utc)
+    conn = BrokerConnection(
+        id=str(uuid4()),
+        user_id=user_id,
+        broker=broker,
+        broker_account_id=f"acct-{uuid4().hex[:8]}",
+        status=status,
+        is_default=is_default,
+        connected_at=now,
+        data_status=data_status or ("active" if analytics_token else "inactive"),
+        data_source="analytics_token" if analytics_token else None,
+        broker_analytics_token_encrypted=(
+            encrypt(analytics_token) if analytics_token else None
+        ),
+    )
+    db.add(conn)
+    db.flush()
+    if oauth_token:
+        db.add(
+            BrokerAuthorization(
+                id=str(uuid4()),
+                connection_id=conn.id,
+                access_token_encrypted=encrypt(oauth_token),
+                access_token_expires_at=now + timedelta(days=1),
+                status="active",
+                method="oauth_callback",
+                issued_at=now,
+            )
+        )
+        db.flush()
+    return conn
+
+
+def seed_user(
+    db, *, platform_session: bool = False, analytics_token: str | None = ANALYTICS_TOKEN
+) -> tuple[str, str]:
+    """Return ``(session_id, user_id)`` for a user with a saved Analytics Token.
+
+    ``platform_session=True`` mirrors the founder: an email login whose session
+    carries NO broker credential at all (so ``user.access_token`` is the
+    platform identifier, exactly the value that used to reach Upstox).
+    """
+    if platform_session:
+        user_id = str(uuid4())
+        db.add(
+            User(
+                id=user_id,
+                status="active",
+                identity_source="email",
+                broker_provider=None,
+            )
+        )
+        db.flush()
+        session_id = token_store.set_token(PLATFORM_TOKEN)
+        create_session_record(db, user_id, session_id)
+    else:
+        session_id, user_id = create_test_identity(db, SESSION_TOKEN)
+
+    if analytics_token is not None:
+        make_connection(db, user_id, analytics_token=analytics_token)
+        store_analytics_token(db, user_id, "UPSTOX", analytics_token)
+        db.flush()
+    db.commit()
+    return session_id, user_id
+
+
+def exec_payload(client_order_id: str = "exec-staging-at-1", **overrides) -> dict:
+    payload = {
+        "client_order_id": client_order_id,
+        "symbol": "NIFTY",
+        "strategy_tag": "Long Call",
+        "starting_capital": 500000,
+        "legs": [
+            {
+                "symbol": "NIFTY",
+                "expiration_date": EXPIRY,
+                "strike_price": STRIKE,
+                "option_type": "call",
+                "action": "buy",
+                "quantity": 1,
+                "lot_size": LOT,
+            }
+        ],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def execute(client, session_id, payload=None):
+    return client.post(
+        "/paper/executions",
+        headers={"X-Session-Id": session_id},
+        json=payload or exec_payload(),
+    )
+
+
+def financial_records(db) -> dict[str, int]:
+    """Count every record a paper fill may write (side-effect detector)."""
+    return {
+        name: len(db.scalars(select(model)).all())
+        for name, model in (
+            ("executions", StrategyExecution),
+            ("orders", PaperOrder),
+            ("positions", Position),
+            ("transactions", PaperTransaction),
+            ("journal_trades", Trade),
+            ("journal_legs", Leg),
+            ("accounts", PaperAccount),
+        )
+    }
+
+
+def authenticate(db, user_id: str) -> AuthenticatedUser:
+    return AuthenticatedUser(user_id=user_id, access_token=PLATFORM_TOKEN)
+
+
+# ---- 1-4: credential resolution --------------------------------------------
+
+
+def test_saved_analytics_token_resolves_without_any_oauth_connection(db_session):
+    """Valid saved Analytics Token + OAuth NOT CONNECTED (the reported state)."""
+    _sid, user_id = seed_user(db_session, analytics_token=ANALYTICS_TOKEN)
+
+    # No OAuth authorization exists anywhere for this user.
+    assert db_session.scalars(select(BrokerAuthorization)).all() == []
+    connection = db_session.scalars(select(BrokerConnection)).one()
+    assert connection.status == "connected"
+    assert connection.data_status == "active"
+
+    credential = paper_router.require_market_data_credential(
+        db_session, authenticate(db_session, user_id)
+    )
+    assert credential.source == ANALYTICS_SOURCE
+    assert credential.token == ANALYTICS_TOKEN
+    assert credential.broker == "UPSTOX"
+    assert credential.connection_id == connection.id
+
+
+def test_analytics_token_is_preferred_when_oauth_also_exists(db_session):
+    """Both credentials on ONE default connection: Analytics Token wins."""
+    _sid, user_id = create_test_identity(db_session, SESSION_TOKEN)
+    make_connection(db_session, user_id, oauth_token=OAUTH_BROKER_TOKEN)
+    store_analytics_token(db_session, user_id, "UPSTOX", ANALYTICS_TOKEN)
+    db_session.commit()
+
+    credential = paper_router.require_market_data_credential(
+        db_session, authenticate(db_session, user_id)
+    )
+    assert credential.source == ANALYTICS_SOURCE
+    assert credential.token == ANALYTICS_TOKEN
+    assert credential.token != OAUTH_BROKER_TOKEN
+
+
+def test_oauth_is_the_fallback_only_without_an_analytics_token(db_session):
+    _sid, user_id = create_test_identity(db_session, SESSION_TOKEN)
+    make_connection(db_session, user_id, oauth_token=OAUTH_BROKER_TOKEN)
+    db_session.commit()
+
+    credential = paper_router.require_market_data_credential(
+        db_session, authenticate(db_session, user_id)
+    )
+    assert credential.source == OAUTH_SOURCE
+    assert credential.token == OAUTH_BROKER_TOKEN
+
+
+def test_another_users_analytics_token_is_never_resolved(db_session):
+    """Ownership: a second user can never borrow the first user's token."""
+    owner_session, owner_id = create_test_identity(db_session, "token-owner")
+    _other_session, other_id = create_test_identity(db_session, "token-other")
+    assert owner_session != _other_session
+    make_connection(db_session, owner_id, analytics_token=ANALYTICS_TOKEN)
+    store_analytics_token(db_session, owner_id, "UPSTOX", ANALYTICS_TOKEN)
+    db_session.commit()
+
+    # The owner does resolve their own token.
+    owned = paper_router.require_market_data_credential(
+        db_session, authenticate(db_session, owner_id)
+    )
+    assert owned.token == ANALYTICS_TOKEN
+    assert owned.source == ANALYTICS_SOURCE
+
+    # A different user never sees it: their opaque session value is the only
+    # remaining legacy candidate, and the stored token is not among them.
+    # The resolver returns None; the legacy session fallback is a separate
+    # endpoint-level step. Either way the owner's token is never surfaced.
+    other = paper_router.optional_market_data_credential(
+        db_session, authenticate(db_session, other_id)
+    )
+    assert other is None
+
+
+def test_non_upstox_authorization_is_never_resolved(db_session):
+    """A non-Upstox connection must never be handed to the Upstox adapter."""
+    _sid, user_id = create_test_identity(db_session, SESSION_TOKEN)
+    make_connection(
+        db_session,
+        user_id,
+        oauth_token=OAUTH_BROKER_TOKEN,
+        broker="ZERODHA",
+    )
+    db_session.commit()
+
+    credential = paper_router.optional_market_data_credential(
+        db_session, authenticate(db_session, user_id)
+    )
+    assert credential is None, "a non-Upstox authorization must never reach Upstox"
+
+
+def test_unauthorized_analytics_connection_is_not_used(db_session):
+    """Only connected + active data status authorizes the token."""
+    _sid, user_id = create_test_identity(db_session, SESSION_TOKEN)
+    make_connection(
+        db_session,
+        user_id,
+        analytics_token=ANALYTICS_TOKEN,
+        status="disconnected",
+        data_status="expired",
+    )
+    db_session.commit()
+
+    credential = paper_router.optional_market_data_credential(
+        db_session, authenticate(db_session, user_id)
+    )
+    assert credential is None, "an unauthorized Analytics Token must not resolve"
+
+
+def test_platform_session_without_market_data_fails_closed(
+    client, db_session, upstox
+):
+    """Platform-only session with no credential must not reach the broker."""
+    session_id, _uid = seed_user(db_session, platform_session=True, analytics_token=None)
+
+    resp = execute(client, session_id)
+
+    assert resp.status_code == 403, resp.text
+    assert "Market data is not connected" in resp.text
+    assert upstox.status_token == []
+    assert upstox.chain_token == []
+
+
+# ---- 9-11: market-status and price resolution share the credential ---------
+
+
+def test_market_status_and_price_resolution_use_the_same_analytics_token(
+    client, db_session, upstox
+):
+    """Both stages receive the resolved Analytics Token; never the session id."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+
+    resp = execute(client, session_id)
+
+    assert resp.status_code == 200, resp.text
+    assert upstox.status_token == [ANALYTICS_TOKEN]
+    assert upstox.chain_token, "option chain was never requested"
+    assert set(upstox.chain_token) == {ANALYTICS_TOKEN}
+    # The platform session identifier is never presented as a broker credential.
+    assert PLATFORM_TOKEN not in upstox.status_token
+    assert PLATFORM_TOKEN not in upstox.chain_token
+
+
+def test_market_status_badge_uses_the_resolved_credential(client, db_session, upstox):
+    session_id, _uid = seed_user(db_session, platform_session=True)
+
+    resp = client.get("/paper/market-status", headers={"X-Session-Id": session_id})
+
+    assert resp.status_code == 200, resp.text
+    assert upstox.status_token == [ANALYTICS_TOKEN]
+
+
+# ---- 5-8: rejection handling, no fallback, no leakage ---------------------
+
+
+def test_rejected_analytics_token_surfaces_market_data_unauthorized(
+    client, db_session, upstox
+):
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    upstox.chain_error = BrokerError(
+        BrokerErrorCode.TOKEN_EXPIRED,
+        "Upstox session expired or unauthorized.",
+        status_code=401,
+    )
+    before = financial_records(db_session)
+
+    resp = execute(client, session_id)
+
+    assert resp.status_code == 502, resp.text
+    assert "MARKET_DATA_UNAUTHORIZED" in resp.text
+    assert "rejected your saved Analytics Token" in resp.text
+    # No silent credential substitution after an explicit rejection.
+    assert set(upstox.chain_token) == {ANALYTICS_TOKEN}
+    assert financial_records(db_session) == before
+
+
+def test_rejected_analytics_token_on_the_status_gate_is_not_market_closed(
+    client, db_session, upstox
+):
+    """A rejected token must not be disguised as a calendar "market closed"."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    upstox.status_error = BrokerError(
+        BrokerErrorCode.AUTH_REQUIRED, "unauthorized", status_code=401
+    )
+    before = financial_records(db_session)
+
+    resp = execute(client, session_id)
+
+    assert resp.status_code == 502, resp.text
+    assert "MARKET_DATA_UNAUTHORIZED" in resp.text
+    assert upstox.chain_token == []
+    assert financial_records(db_session) == before
+
+
+def test_token_material_never_appears_in_an_error_response(
+    client, db_session, upstox
+):
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    upstox.chain_error = BrokerError(
+        BrokerErrorCode.TOKEN_EXPIRED, "expired", status_code=401
+    )
+
+    resp = execute(client, session_id)
+
+    assert ANALYTICS_TOKEN not in resp.text
+    assert PLATFORM_TOKEN not in resp.text
+
+
+def test_no_token_material_in_logs(client, db_session, upstox, caplog):
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    upstox.status_error = BrokerError(
+        BrokerErrorCode.NETWORK_ERROR, "boom", status_code=503
+    )
+
+    with caplog.at_level("DEBUG"):
+        client.get("/paper/positions/valuation", headers={"X-Session-Id": session_id})
+        execute(client, session_id)
+
+    for record in caplog.records:
+        assert ANALYTICS_TOKEN not in record.getMessage()
+        assert PLATFORM_TOKEN not in record.getMessage()
+
+
+# ---- 12-14: fail-closed gates and missing market data ----------------------
+
+
+@pytest.mark.parametrize("status_value", ["closed", "unknown"])
+def test_closed_or_unknown_market_blocks_execution(
+    client, db_session, upstox, status_value
+):
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    before = financial_records(db_session)
+
+    with patch(
+        "app.routers.paper.get_market_status",
+        new=AsyncMock(return_value=market_status_obj(status_value)),
+    ):
+        resp = execute(client, session_id)
+
+    assert resp.status_code == 409, resp.text
+    assert upstox.chain_token == []
+    assert financial_records(db_session) == before
+
+
+def test_non_auth_market_status_failure_keeps_the_calendar_fallback(
+    client, db_session, upstox
+):
+    """Network/timeout failures must keep the historical fallback policy."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    upstox.status_error = BrokerError(
+        BrokerErrorCode.NETWORK_ERROR, "timeout", status_code=503
+    )
+
+    resp = execute(client, session_id)
+
+    # No MARKET_DATA_UNAUTHORIZED: the calendar decided instead.
+    assert resp.status_code != 502 or "MARKET_DATA_UNAUTHORIZED" not in resp.text
+
+
+def test_missing_strike_blocks_execution(client, db_session, upstox):
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    upstox.chain_override = chain_payload(EXPIRY, {OTHER_STRIKE: {"call": LTP, "put": 90.0}})
+    before = financial_records(db_session)
+
+    resp = execute(client, session_id)
+
+    # Fail closed: no price for this strike means no execution.
+    assert resp.status_code == 409, resp.text
+    assert "CHAIN_DATA_MISSING" in resp.text
+    assert financial_records(db_session) == before
+
+
+def test_invalid_ltp_blocks_execution(client, db_session, upstox):
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    upstox.chain_override = chain_payload(EXPIRY, {STRIKE: {"call": 0.0, "put": 90.0}})
+    before = financial_records(db_session)
+
+    resp = execute(client, session_id)
+
+    # A non-positive LTP is "no price", never a free fill.
+    assert resp.status_code == 409, resp.text
+    assert "CHAIN_DATA_MISSING" in resp.text
+    assert financial_records(db_session) == before
+
+
+def test_missing_option_chain_blocks_execution(client, db_session, upstox):
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    upstox.chain_error = BrokerError(
+        BrokerErrorCode.UPSTREAM_ERROR, "no chain", status_code=500
+    )
+    before = financial_records(db_session)
+
+    resp = execute(client, session_id)
+
+    assert resp.status_code == 502, resp.text
+    assert financial_records(db_session) == before
+
+
+# ---- 15-17: the simulated execution really happens and persists -----------
+
+
+def test_paper_order_executes_through_the_simulation_engine(
+    client, db_session, upstox
+):
+    """End to end: status gate -> price resolution -> execute_strategy -> DB."""
+    session_id, user_id = seed_user(db_session, platform_session=True)
+
+    with patch("app.routers.paper.execute_strategy", wraps=paper_router.execute_strategy) as spy:
+        resp = execute(client, session_id)
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["execution_id"]
+    assert body["status"] == "FILLED"
+    assert spy.called, "the simulation engine was never reached"
+
+    execution = db_session.scalar(
+        select(StrategyExecution).where(
+            StrategyExecution.user_id == user_id,
+            StrategyExecution.client_order_id == "exec-staging-at-1",
+        )
+    )
+    assert execution is not None
+    assert execution.status == "FILLED"
+    assert execution.symbol == "NIFTY"
+
+
+def test_option_identity_and_price_mapping_are_correct(client, db_session, upstox):
+    session_id, _uid = seed_user(db_session, platform_session=True)
+
+    resp = execute(client, session_id)
+    assert resp.status_code == 200, resp.text
+    execution_id = resp.json()["execution_id"]
+
+    orders = db_session.scalars(
+        select(PaperOrder).where(PaperOrder.execution_id == execution_id)
+    ).all()
+    assert len(orders) == 1
+    order = orders[0]
+    assert order.symbol == "NIFTY"
+    assert order.strike == STRIKE, "wrong strike mapped"
+    assert order.option_type == "call", "wrong side mapped"
+    assert order.expiry == EXPIRY, "wrong expiry mapped"
+    assert order.status == "FILLED"
+    # The fill price is the quoted NIFTY call LTP, not a default or stale value.
+    assert order.fill_price == pytest.approx(LTP)
+
+
+def test_persisted_records_are_consistent(client, db_session, upstox):
+    session_id, user_id = seed_user(db_session, platform_session=True)
+
+    resp = execute(client, session_id)
+    assert resp.status_code == 200, resp.text
+    execution_id = resp.json()["execution_id"]
+
+    position = db_session.scalar(
+        select(Position).where(
+            Position.user_id == user_id, Position.strategy_execution_id == execution_id
+        )
+    )
+    assert position is not None
+    assert position.strike == STRIKE
+    assert position.expiry == EXPIRY
+    assert position.option_type == "call"
+    # net_quantity is signed LOTS, not contracts: 1 lot of 65.
+    assert position.net_quantity == 1
+    assert position.lot_size == LOT
+    assert position.average_entry_price == pytest.approx(LTP)
+
+    transactions = db_session.scalars(
+        select(PaperTransaction).where(PaperTransaction.execution_id == execution_id)
+    ).all()
+    assert transactions, "no ledger record was written"
+
+    # The journal is the trades/legs log written by handlePaperOrderFill.
+    trade = db_session.scalar(
+        select(Trade).where(Trade.user_id == position.user_id, Trade.status == "open")
+    )
+    assert trade is not None, "no journal trade was written"
+    legs = db_session.scalars(
+        select(Leg).where(Leg.trade_id == trade.id)
+    ).all()
+    assert legs, "no journal leg was written"
+    assert legs[0].strike_price == STRIKE
+
+
+# ---- 19: idempotency -----------------------------------------------------
+
+
+def test_idempotent_replay_returns_the_original_execution(client, db_session, upstox):
+    session_id, _uid = seed_user(db_session, platform_session=True)
+
+    first = execute(client, session_id)
+    assert first.status_code == 200, first.text
+    counts = financial_records(db_session)
+
+    replay = execute(client, session_id)
+
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["execution_id"] == first.json()["execution_id"]
+    assert financial_records(db_session) == counts
+
+
+# ---- 21: no real broker order --------------------------------------------
+
+
+def test_real_broker_order_placement_is_never_invoked(client, db_session, upstox):
+    """The Analytics Token is a read-only market-data credential."""
+    from app.brokers.adapters.upstox.adapter import UpstoxAdapter
+    from app.routers import paper as paper_module
+
+    # The paper router must never touch an order-placement entry point: the
+    # adapter does expose them (live trading), so this is the boundary that
+    # actually keeps the Analytics Token read-only during paper execution.
+    source = open(paper_module.__file__, encoding="utf-8").read()
+    for name in ("place_order", "place_orders", "modify_order", "cancel_order"):
+        assert name not in source, f"paper.py must not reference {name}"
+
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    with patch(
+        "app.services.upstox._request", new=AsyncMock(side_effect=AssertionError("no HTTP"))
+    ):
+        resp = execute(client, session_id)
+    assert resp.status_code == 200, resp.text
+
+
+# ---- market_status.surface_auth_rejection --------------------------------
+
+
+def test_auth_rejection_classification_is_credential_agnostic():
+    from app.services.market_status import _is_auth_rejection
+
+    assert _is_auth_rejection(
+        BrokerError(BrokerErrorCode.TOKEN_EXPIRED, "x", status_code=401)
+    )
+    assert _is_auth_rejection(
+        BrokerError(BrokerErrorCode.AUTH_REQUIRED, "x", status_code=403)
+    )
+    # Non-authentication failures keep the fallback policy.
+    assert not _is_auth_rejection(
+        BrokerError(BrokerErrorCode.NETWORK_ERROR, "x", status_code=503)
+    )
+    assert not _is_auth_rejection(
+        BrokerError(BrokerErrorCode.MAINTENANCE, "x", status_code=500)
+    )
+    assert not _is_auth_rejection(RuntimeError("boom"))
+
+
+async def test_market_status_default_call_keeps_the_calendar_fallback():
+    """The badge's existing callers are unaffected by the opt-in flag."""
+    from app.services.market_status import get_market_status
+
+    async def rejected(self, exchange="NSE_FO"):
+        raise BrokerError(BrokerErrorCode.TOKEN_EXPIRED, "expired", status_code=401)
+
+
+    from app.brokers.adapters.upstox.adapter import UpstoxAdapter
+
+    with patch.object(UpstoxAdapter, "get_market_status", new=rejected):
+        status = await get_market_status(ANALYTICS_TOKEN)
+        assert status.status in {"open", "closed", "unknown"}
+
+        with pytest.raises(BrokerError):
+            await get_market_status(ANALYTICS_TOKEN, surface_auth_rejection=True)
+
+
+# ---- valuation with and without a credential -----------------------------
+
+
+def test_valuation_renders_with_a_valid_credential(client, db_session, upstox):
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    execute(client, session_id)
+
+    resp = client.get("/paper/positions/valuation", headers={"X-Session-Id": session_id})
+
+    assert resp.status_code == 200, resp.text
+    assert set(upstox.chain_token) <= {ANALYTICS_TOKEN}
+
+
+def test_valuation_does_not_call_the_broker_without_a_credential(
+    client, db_session, upstox
+):
+    session_id, _uid = seed_user(db_session, platform_session=True, analytics_token=None)
+
+    resp = client.get("/paper/positions/valuation", headers={"X-Session-Id": session_id})
+
+    assert resp.status_code == 200, resp.text
+    assert upstox.chain_token == [], "no credential must mean no broker request"
+    assert upstox.quote_token == []
+
+
+# ---- platform_session classification (account: prefix) -------------------
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "email:user-id:abc",
+        "google:user-id:abc",
+        "account:user-id:abc",
+    ],
+)
+def test_platform_session_prefixes_are_recognised(token):
+    from app.services.platform_session import is_platform_session_token
+
+    assert is_platform_session_token(token) is True
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "eyJhbGciOiJIUzI1NiJ9.opaque-broker-token",
+        "analytics-token-marker-AAAA",
+        "accounting:user-id:abc",
+        "account",
+        "",
+        None,
+    ],
+)
+def test_non_platform_tokens_are_not_platform_sessions(token):
+    from app.services.platform_session import is_platform_session_token
+
+    assert is_platform_session_token(token) is False
+
+
+def test_account_login_issues_a_recognised_platform_session(client, db_session):
+    """The account-login session id is classified as a platform session."""
+    from app.services.platform_session import is_platform_session_token
+
+    user_id = str(uuid4())
+    db_session.add(
+        User(id=user_id, status="active", identity_source="email", broker_provider=None)
+    )
+    db_session.flush()
+
+    from app.services.account_security import issue_account_session
+
+    session_id, _record = issue_account_session(db_session, db_session.get(User, user_id))
+    db_session.commit()
+
+    token = token_store.get_token(session_id)
+    assert token.startswith("account:")
+    assert is_platform_session_token(token) is True
