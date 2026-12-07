@@ -484,6 +484,46 @@ describe("amoQueueOutcome", () => {
     }
   });
 
+  it("accepts the lower boundary of the supported four-digit year domain", () => {
+    // `Date.UTC` remaps years 0-99 to 1900-1999, so a Date round-trip would
+    // reject these otherwise valid Gregorian dates. 0001-01-01 is the lowest
+    // supported session date and 0099-12-31 is the last date below the remap.
+    for (const session of [
+      "0001-01-01",
+      "0001-02-28",
+      "0001-12-31",
+      "0099-12-31",
+      "0400-02-29", // century that IS a Gregorian leap year
+      "2000-02-29",
+    ]) {
+      expect(amoQueueOutcome({ status: "QUEUED", session_date: session })).toEqual({
+        outcome: "fresh",
+        notice: null,
+      });
+    }
+  });
+
+  it("rejects year 0000 and impossible days at the year-domain boundaries", () => {
+    for (const session of [
+      "0000-01-01", // year zero is outside the supported domain
+      "0000-02-29",
+      "0001-02-29", // year 1 is not a leap year
+      "0099-04-31",
+      "0099-13-01",
+      "0100-02-29", // century that is NOT a Gregorian leap year
+      "1900-02-29",
+      "2100-02-29",
+      "0001-00-10",
+      "0001-01-00",
+    ]) {
+      const result = amoQueueOutcome({ status: "QUEUED", session_date: session });
+      expect(result.outcome).toBe("unconfirmed");
+      expect(result.notice.toLowerCase()).toContain(
+        "could not confirm whether the amo was queued"
+      );
+    }
+  });
+
   it("rejects any QUEUED session that is not a real canonical date", () => {
     const invalid = [
       "not-a-date",

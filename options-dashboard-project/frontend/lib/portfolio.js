@@ -527,23 +527,46 @@ function amoUnconfirmedNotice(reason) {
 // A session date is only trustworthy when it is the canonical `YYYY-MM-DD`
 // spelling of a real calendar day. A ten-character shape check alone accepts
 // 2026-02-30 and 2026-13-01, and trimming to it would accept padded strings and
-// timestamps, so both the shape and the calendar are verified. The calendar
-// check is a UTC round-trip: no locale, no local timezone, no normalization of
-// an impossible day into the next month.
-const CANONICAL_SESSION_DATE = /^\d{4}-\d{2}-\d{2}$/;
+// timestamps, so both the shape and the calendar are verified.
+//
+// The calendar check is explicit Gregorian month-length arithmetic, not a
+// `Date` round-trip: `Date.UTC` remaps years 0-99 to 1900-1999, so a round-trip
+// would reject the otherwise valid four-digit dates 0001-01-01 through
+// 0099-12-31. Doing the arithmetic directly also keeps the answer independent
+// of locale, local timezone and any normalization of an impossible day into
+// the next month.
+//
+// Supported year domain: the four-digit Gregorian years 0001-9999. Year 0000
+// is deliberately not supported, because `YYYY-MM-DD` here labels a real
+// paper-trading session and the Gregorian calendar has no year zero, so there
+// is no session date to name. Leap years follow the Gregorian rule (a year
+// divisible by 4, except centuries not divisible by 400), which keeps
+// 2000-02-29 valid and 1900-02-29 invalid.
+const CANONICAL_SESSION_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+const GREGORIAN_MONTH_LENGTHS = [
+  31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31,
+];
+
+function isGregorianLeapYear(year) {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+}
+
+function gregorianMonthLength(year, month) {
+  return month === 2 && isGregorianLeapYear(year)
+    ? 29
+    : GREGORIAN_MONTH_LENGTHS[month - 1];
+}
 
 function isCanonicalSessionDate(value) {
-  if (typeof value !== "string" || !CANONICAL_SESSION_DATE.test(value)) {
-    return false;
-  }
-  const [year, month, day] = value.split("-").map(Number);
-  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
-  const utc = new Date(Date.UTC(year, month - 1, day));
-  return (
-    utc.getUTCFullYear() === year &&
-    utc.getUTCMonth() === month - 1 &&
-    utc.getUTCDate() === day
-  );
+  if (typeof value !== "string") return false;
+  const match = CANONICAL_SESSION_DATE.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1 || month < 1 || month > 12 || day < 1) return false;
+  return day <= gregorianMonthLength(year, month);
 }
 
 // Classify a successful HTTP queue response by what it actually establishes.
