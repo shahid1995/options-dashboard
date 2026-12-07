@@ -3658,7 +3658,11 @@ class TestGovernanceManifestTerminalization:
         """
         real_refresh = hdg.refresh_ingestion_run_metrics
 
-        def refresh_then_fail_next_commit(db, run_id):
+        def refresh_then_fail_next_commit(db, run_id, *, commit=True):
+            # Deliberately commits here (the pre-hardening behaviour) so the
+            # "metrics durable, manifest still RUNNING" window really exists;
+            # this test exercises the FALLBACK after a poisoned terminal
+            # write, not the fenced single-transaction path.
             run = real_refresh(db, run_id)  # REAL metrics, committed
 
             # Snapshot the DURABLE state via an independent session: this
@@ -3713,10 +3717,23 @@ class TestGovernanceManifestTerminalization:
         fallback_calls = []
         observed["fallback_calls"] = fallback_calls
 
-        def recording_force(db, run_id, *, status, error_message=None):
+        def recording_force(
+            db,
+            run_id,
+            *,
+            status,
+            error_message=None,
+            owner_job_id=None,
+            owner_worker_id=None,
+        ):
             fallback_calls.append(status)
             return real_force(
-                db, run_id, status=status, error_message=error_message
+                db,
+                run_id,
+                status=status,
+                error_message=error_message,
+                owner_job_id=owner_job_id,
+                owner_worker_id=owner_worker_id,
             )
 
         monkeypatch.setattr(bj, "force_terminal_ingestion_run", recording_force)
@@ -4249,7 +4266,7 @@ class TestOnceDrainClaimFailures:
         db.close()
         monkeypatch.setattr(bj, "execute_job", lambda *a, **k: {"ok": True})
 
-        real_claim = bj.claim_next
+        real_claim = bj.claim_next_detailed
         calls = {"n": 0}
 
         def flaky_claim(*args, **kwargs):
@@ -4258,7 +4275,7 @@ class TestOnceDrainClaimFailures:
                 raise RuntimeError("simulated transient connection loss")
             return real_claim(*args, **kwargs)
 
-        monkeypatch.setattr(bj, "claim_next", flaky_claim)
+        monkeypatch.setattr(bj, "claim_next_detailed", flaky_claim)
         summary = bj.run_worker(
             session_factory=session_factory, once=True, poll_interval_seconds=0.001
         )
@@ -4272,7 +4289,7 @@ class TestOnceDrainClaimFailures:
         db.close()
         monkeypatch.setattr(bj, "execute_job", lambda *a, **k: {"ok": True})
 
-        real_claim = bj.claim_next
+        real_claim = bj.claim_next_detailed
         calls = {"n": 0}
 
         def deferring_claim(*args, **kwargs):
@@ -4281,7 +4298,7 @@ class TestOnceDrainClaimFailures:
                 raise bj.ClaimDeferred("simulated dead-letter transition failure")
             return real_claim(*args, **kwargs)
 
-        monkeypatch.setattr(bj, "claim_next", deferring_claim)
+        monkeypatch.setattr(bj, "claim_next_detailed", deferring_claim)
         summary = bj.run_worker(
             session_factory=session_factory, once=True, poll_interval_seconds=0.001
         )
@@ -4325,9 +4342,9 @@ class TestOnceDrainClaimFailures:
             session_factory=session_factory, once=True, poll_interval_seconds=0.001
         )
         assert failures["n"] >= 2  # first attempt deferred, retry succeeded
-        # The dead-letter happens while CLAIMING, so the worker summary does
-        # not count it; the row is the authoritative evidence (as in the
-        # existing budget-exhaustion test), and the drain still completed.
+        # The dead-letter happens while CLAIMING; the retry that finally
+        # succeeds performs it, so the summary counts exactly one transition
+        # and the row is the authoritative evidence that it happened.
         assert summary["claimed"] == 1
         db = session_factory()
         row = db.scalar(select(BackgroundJob))
@@ -4346,7 +4363,7 @@ class TestOnceDrainClaimFailures:
             attempts["n"] += 1
             raise RuntimeError("simulated database outage")
 
-        monkeypatch.setattr(bj, "claim_next", always_fails)
+        monkeypatch.setattr(bj, "claim_next_detailed", always_fails)
         with pytest.raises(bj.WorkerClaimError):
             bj.run_worker(
                 session_factory=session_factory,
@@ -4371,7 +4388,7 @@ class TestOnceDrainClaimFailures:
                 return None
             raise RuntimeError("simulated transient failure")
 
-        monkeypatch.setattr(bj, "claim_next", failing_then_stop)
+        monkeypatch.setattr(bj, "claim_next_detailed", failing_then_stop)
         summary = bj.run_worker(
             session_factory=session_factory,
             once=False,
@@ -4381,3 +4398,350 @@ class TestOnceDrainClaimFailures:
         # The long-lived worker keeps polling (its contract) and never raises.
         assert attempts["n"] == 3
         assert summary["claimed"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Review remediation P1 — finalization ownership boundary
+# ---------------------------------------------------------------------------
+
+from sqlalchemy import update as _sa_update  # noqa: E402
+
+from app.services import historical_data_governance as hdg  # noqa: E402
+from app.services.historical_data_governance import (  # noqa: E402
+    RUN_FAILED,
+    RUN_PARTIAL,
+    RUN_RUNNING,
+    RUN_SUCCEEDED,
+)
+
+
+class TestFinalizationOwnershipBoundary:
+    """The manifest terminal write is fenced by the queue-row claim.
+
+    Reproduces the reported race deterministically: worker A owns the job and
+    reaches the finalization boundary, worker B reclaims the job between A's
+    ownership decision and A's manifest write, and A must NOT record SUCCESS.
+    """
+
+    @staticmethod
+    def _owned_job_with_manifest(
+        session_factory, key="fin", worker="worker-A", lease=60
+    ):
+        db = session_factory()
+        bj.enqueue(db, job_type="HISTORICAL_INGESTION", idempotency_key=key)
+        job = bj.claim_next(db, worker_id=worker, lease_seconds=lease)
+        assert job is not None
+        job_id = job.id
+        run_id = f"run-{key}"
+        db.add(
+            HistoricalIngestionRun(
+                run_id=run_id, background_job_id=job_id, status=RUN_RUNNING
+            )
+        )
+        db.commit()
+        db.close()
+        return job_id, run_id
+
+    @staticmethod
+    def _run_row(session_factory, run_id):
+        db = session_factory()
+        row = db.scalar(
+            select(HistoricalIngestionRun).where(
+                HistoricalIngestionRun.run_id == run_id
+            )
+        )
+        db.close()
+        return row
+
+    def test_takeover_between_check_and_write_cannot_record_success(
+        self, session_factory, monkeypatch
+    ):
+        """THE reported race: reclaim lands after the ownership check."""
+        job_id, run_id = self._owned_job_with_manifest(session_factory, "race:1")
+        real_refresh = hdg.refresh_ingestion_run_metrics
+        observed = {}
+
+        def takeover_then_refresh(db, run, *, commit=True):
+            # Worker B reclaims the claim AFTER A has passed the ownership
+            # check and while A's finalization transaction is open.
+            s = session_factory()
+            s.execute(
+                _sa_update(BackgroundJob)
+                .where(BackgroundJob.id == job_id)
+                .values(lease_expires_at=_utcnow() - timedelta(seconds=1))
+            )
+            s.commit()
+            s.close()
+            b = session_factory()
+            claimed = bj.claim_next(b, worker_id="worker-B")
+            observed["b_claimed"] = claimed is not None
+            b.close()
+            return real_refresh(db, run, commit=commit)
+
+        monkeypatch.setattr(hdg, "refresh_ingestion_run_metrics", takeover_then_refresh)
+
+        db = session_factory()
+        with pytest.raises(hdg.IngestionRunLost):
+            hdg.finish_ingestion_run(
+                db,
+                run_id,
+                status=RUN_SUCCEEDED,
+                owner_job_id=job_id,
+                owner_worker_id="worker-A",
+            )
+        db.close()
+
+        assert observed["b_claimed"] is True
+        run = self._run_row(session_factory, run_id)
+        assert run.status != RUN_SUCCEEDED, "a stale worker recorded success"
+        db = session_factory()
+        job = db.get(BackgroundJob, job_id)
+        assert job.lease_owner == "worker-B"
+        assert job.attempt_count == 2
+        db.close()
+
+    def test_unfenced_finalization_reproduces_the_reported_race(
+        self, session_factory, monkeypatch
+    ):
+        """Counterfactual proof the fence is what closes the race.
+
+        The same takeover sequence WITHOUT owner identity (the pre-fix call
+        shape) does record SUCCESS after the claim was reclaimed, which is
+        exactly the reported defect. Keeping this next to the fenced test
+        makes the fence, not the test scaffolding, the thing that blocks it.
+        """
+        job_id, run_id = self._owned_job_with_manifest(session_factory, "race:0")
+        real_refresh = hdg.refresh_ingestion_run_metrics
+
+        def takeover_then_refresh(db, run, *, commit=True):
+            s = session_factory()
+            s.execute(
+                _sa_update(BackgroundJob)
+                .where(BackgroundJob.id == job_id)
+                .values(lease_expires_at=_utcnow() - timedelta(seconds=1))
+            )
+            s.commit()
+            s.close()
+            b = session_factory()
+            assert bj.claim_next(b, worker_id="worker-B") is not None
+            b.close()
+            return real_refresh(db, run, commit=commit)
+
+        monkeypatch.setattr(hdg, "refresh_ingestion_run_metrics", takeover_then_refresh)
+        db = session_factory()
+        run = hdg.finish_ingestion_run(db, run_id, status=RUN_SUCCEEDED)
+        db.close()
+        assert run.status == RUN_SUCCEEDED, (
+            "the counterfactual no longer reproduces the stale-success race"
+        )
+
+    def test_current_owner_finalizes_successfully(self, session_factory):
+        job_id, run_id = self._owned_job_with_manifest(session_factory, "own:1")
+        db = session_factory()
+        run = hdg.finish_ingestion_run(
+            db,
+            run_id,
+            status=RUN_SUCCEEDED,
+            owner_job_id=job_id,
+            owner_worker_id="worker-A",
+        )
+        assert run.status == RUN_SUCCEEDED
+        db.close()
+        assert self._run_row(session_factory, run_id).status == RUN_SUCCEEDED
+
+    def test_expired_lease_records_its_own_manifest_failed(self, session_factory):
+        job_id, run_id = self._owned_job_with_manifest(
+            session_factory, "exp:1", lease=1
+        )
+        db = session_factory()
+        db.execute(
+            _sa_update(BackgroundJob)
+            .where(BackgroundJob.id == job_id)
+            .values(lease_expires_at=_utcnow() - timedelta(seconds=1))
+        )
+        db.commit()
+        run = hdg.finish_ingestion_run(
+            db,
+            run_id,
+            status=RUN_SUCCEEDED,
+            owner_job_id=job_id,
+            owner_worker_id="worker-A",
+        )
+        assert run.status == RUN_FAILED
+        assert "ownership lost" in (run.error_message or "")
+        db.close()
+
+    def test_terminal_manifest_is_not_overwritten(self, session_factory):
+        job_id, run_id = self._owned_job_with_manifest(session_factory, "term:1")
+        db = session_factory()
+        db.execute(
+            _sa_update(HistoricalIngestionRun)
+            .where(HistoricalIngestionRun.run_id == run_id)
+            .values(status=RUN_FAILED, error_message="abandoned")
+        )
+        db.commit()
+        db.close()
+
+        db = session_factory()
+        with pytest.raises(hdg.IngestionRunLost):
+            hdg.finish_ingestion_run(
+                db,
+                run_id,
+                status=RUN_SUCCEEDED,
+                owner_job_id=job_id,
+                owner_worker_id="worker-A",
+            )
+        db.close()
+        run = self._run_row(session_factory, run_id)
+        assert run.status == RUN_FAILED
+        assert run.error_message == "abandoned"
+
+    def test_replacement_attempt_manifest_is_untouched(self, session_factory):
+        job_id, run_a = self._owned_job_with_manifest(session_factory, "repl:1")
+        # B reclaims and creates its own manifest for the same job.
+        db = session_factory()
+        db.execute(
+            _sa_update(BackgroundJob)
+            .where(BackgroundJob.id == job_id)
+            .values(lease_expires_at=_utcnow() - timedelta(seconds=1))
+        )
+        db.commit()
+        db.close()
+        b = session_factory()
+        assert bj.claim_next(b, worker_id="worker-B") is not None
+        b.add(
+            HistoricalIngestionRun(
+                run_id="run-B-repl:1", background_job_id=job_id, status=RUN_RUNNING
+            )
+        )
+        b.commit()
+        b.close()
+
+        a = session_factory()
+        stale = hdg.finish_ingestion_run(
+            a,
+            run_a,
+            status=RUN_SUCCEEDED,
+            owner_job_id=job_id,
+            owner_worker_id="worker-A",
+        )
+        a.close()
+
+        assert stale.status == RUN_FAILED
+        assert self._run_row(session_factory, "run-B-repl:1").status == RUN_RUNNING
+
+    def test_finalization_releases_the_ownership_lock(self, session_factory):
+        """No row lock or session may survive a successful finalization."""
+        job_id, run_id = self._owned_job_with_manifest(
+            session_factory, "lock:1", lease=1
+        )
+        db = session_factory()
+        hdg.finish_ingestion_run(
+            db,
+            run_id,
+            status=RUN_SUCCEEDED,
+            owner_job_id=job_id,
+            owner_worker_id="worker-A",
+        )
+        db.close()
+
+        b = session_factory()
+        b.execute(
+            _sa_update(BackgroundJob)
+            .where(BackgroundJob.id == job_id)
+            .values(lease_expires_at=_utcnow() - timedelta(seconds=1))
+        )
+        b.commit()
+        assert bj.claim_next(b, worker_id="worker-B") is not None
+        b.close()
+
+    def test_failure_path_still_terminalizes_the_manifest(self, session_factory):
+        job_id, run_id = self._owned_job_with_manifest(session_factory, "fail:1")
+        db = session_factory()
+        run = hdg.finish_ingestion_run(
+            db,
+            run_id,
+            status=RUN_FAILED,
+            error_message="stage exploded",
+            owner_job_id=job_id,
+            owner_worker_id="worker-A",
+        )
+        assert run.status == RUN_FAILED
+        assert run.error_message == "stage exploded"
+        db.close()
+
+
+class TestClaimTimeDeadLetterAccounting:
+    """A dead-letter performed by ``claim_next`` must reach the worker summary."""
+
+    @staticmethod
+    def _exhausted_job(session_factory, key, attempts=3):
+        db = session_factory()
+        job, _ = bj.enqueue(
+            db, job_type="HISTORICAL_INGESTION", idempotency_key=key
+        )
+        job.attempt_count = attempts
+        job.last_error = "previous failure"
+        db.commit()
+        job_id = job.id
+        db.close()
+        return job_id
+
+    def test_claim_reports_the_transition_it_performed(self, session_factory):
+        job_id = self._exhausted_job(session_factory, "dl:claim")
+        db = session_factory()
+        result = bj.claim_next_detailed(db, worker_id="worker-A")
+        db.close()
+        assert result.job is None
+        assert result.dead_lettered_job_ids == (job_id,)
+
+    def test_public_claim_next_contract_is_unchanged(self, session_factory):
+        self._exhausted_job(session_factory, "dl:public")
+        db = session_factory()
+        assert bj.claim_next(db, worker_id="worker-A") is None
+        db.close()
+
+    def test_worker_summary_counts_a_claim_time_dead_letter(self, session_factory):
+        self._exhausted_job(session_factory, "dl:summary")
+        summary = bj.run_worker(
+            session_factory=session_factory, once=True, worker_id="worker-A"
+        )
+        assert summary["claimed"] == 0
+        assert summary["dead_lettered"] == 1
+
+    def test_empty_queue_does_not_count_a_dead_letter(self, session_factory):
+        summary = bj.run_worker(
+            session_factory=session_factory, once=True, worker_id="worker-A"
+        )
+        assert summary["claimed"] == 0
+        assert summary["dead_lettered"] == 0
+
+    def test_another_workers_terminal_row_is_not_counted(self, session_factory):
+        db = session_factory()
+        job, _ = bj.enqueue(
+            db, job_type="HISTORICAL_INGESTION", idempotency_key="dl:other"
+        )
+        job.status = JobStatus.DEAD_LETTERED.value
+        job.dead_letter_reason = "someone else's transition"
+        db.commit()
+        db.close()
+
+        summary = bj.run_worker(
+            session_factory=session_factory, once=True, worker_id="worker-A"
+        )
+        assert summary["dead_lettered"] == 0
+
+    def test_execution_dead_letter_is_still_counted(self, session_factory, monkeypatch):
+        db = session_factory()
+        bj.enqueue(db, job_type="HISTORICAL_INGESTION", idempotency_key="dl:exec")
+        db.close()
+
+        def boom(db, job, **kwargs):
+            raise bj.JobExecutionError("permanent", retryable=False)
+
+        monkeypatch.setattr(bj, "execute_job", boom)
+        summary = bj.run_worker(
+            session_factory=session_factory, once=True, worker_id="worker-A"
+        )
+        assert summary["claimed"] == 1
+        assert summary["dead_lettered"] == 1

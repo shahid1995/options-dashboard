@@ -576,6 +576,86 @@ def claim_is_owned(
     )
 
 
+def _claim_owned_predicate(
+    background_job_id: str,
+    worker_id: str,
+    now: datetime,
+):
+    """SQL predicate: this worker still owns a live claim on the job.
+
+    Used INSIDE the manifest terminal ``UPDATE`` so the ownership decision and
+    the terminal write are ONE atomic statement. That matters on engines where
+    ``SELECT ... FOR UPDATE`` is a no-op (SQLite): even without a row lock, a
+    claim taken over between the check and the write makes the UPDATE match
+    zero rows instead of recording a stale attempt's outcome.
+    """
+    from app.models import BackgroundJob, JobStatus
+
+    return (
+        select(BackgroundJob.id)
+        .where(
+            BackgroundJob.id == background_job_id,
+            BackgroundJob.status == JobStatus.RUNNING.value,
+            BackgroundJob.lease_owner == worker_id,
+            BackgroundJob.lease_expires_at.isnot(None),
+            BackgroundJob.lease_expires_at > now,
+        )
+        .exists()
+    )
+
+
+def _lock_owned_claim(
+    db: Session,
+    background_job_id: str | None,
+    worker_id: str | None,
+) -> bool:
+    """Lock the queue row and re-verify the claim, in the caller's transaction.
+
+    ``SELECT ... FOR UPDATE`` takes a row-level write lock on the job and this
+    function deliberately does NOT commit, so the lock survives for as long as
+    the caller's transaction does. On PostgreSQL that means no other worker can
+    claim the job (and no heartbeat can move it to another owner) between this
+    decision and the manifest commit.
+
+    The lease deadline is compared against a clock read AFTER the lock is
+    granted, so a claim that expired while this statement waited for the lock
+    is rejected rather than accepted on a stale timestamp.
+
+    Returns False when the caller does not own a live claim (or when no owner
+    identity was supplied); callers must treat that as ownership loss.
+    """
+    if not background_job_id or not worker_id:
+        return False
+
+    from app.models import BackgroundJob, JobStatus
+
+    still_mine = db.scalar(
+        select(BackgroundJob.id)
+        .where(
+            BackgroundJob.id == background_job_id,
+            BackgroundJob.status == JobStatus.RUNNING.value,
+            BackgroundJob.lease_owner == worker_id,
+        )
+        .with_for_update()
+    )
+    if still_mine is None:
+        return False
+
+    fresh_now = _utcnow_naive()
+    return (
+        db.scalar(
+            select(BackgroundJob.id).where(
+                BackgroundJob.id == background_job_id,
+                BackgroundJob.status == JobStatus.RUNNING.value,
+                BackgroundJob.lease_owner == worker_id,
+                BackgroundJob.lease_expires_at.isnot(None),
+                BackgroundJob.lease_expires_at > fresh_now,
+            )
+        )
+        is not None
+    )
+
+
 def terminalize_manifests_for_job(
     db: Session,
     background_job_id: str,
@@ -784,8 +864,16 @@ def _run_dataset_keys(run: HistoricalIngestionRun) -> list[str]:
 def refresh_ingestion_run_metrics(
     db: Session,
     run_id: str,
+    *,
+    commit: bool = True,
 ) -> HistoricalIngestionRun:
     """Derive manifest metrics from evidence this run produced.
+
+    ``commit=False`` leaves the metric writes in the CALLER's transaction, so a
+    finalizer can hold the queue-row lock across the metrics aggregation, the
+    terminal manifest write and the commit. Committing here would release that
+    lock in the middle of finalization and reopen exactly the takeover window
+    the lock exists to close.
 
     Every count below is scoped to ``run_id``. ``DataCompleteness`` is
     deliberately NOT consulted: it is a cumulative table keyed on
@@ -1003,8 +1091,9 @@ def refresh_ingestion_run_metrics(
     run.checkpoints_total = checkpoint_total
     run.checkpoints_completed = checkpoint_completed
     run.completeness_status = completeness_status
-    db.commit()
-    db.refresh(run)
+    if commit:
+        db.commit()
+        db.refresh(run)
     return run
 
 
@@ -1028,17 +1117,56 @@ def finish_ingestion_run(
     *,
     status: str,
     error_message: str | None = None,
+    owner_job_id: str | None = None,
+    owner_worker_id: str | None = None,
 ) -> HistoricalIngestionRun:
+    """Terminalize a manifest, optionally fenced by queue-row ownership.
+
+    When ``owner_job_id``/``owner_worker_id`` are supplied the whole
+    finalization is ONE transaction that starts by locking the queue row:
+
+    1. ``SELECT ... FOR UPDATE`` on the job plus an ownership re-verification
+       against a clock read after the lock was granted (:func:`_lock_owned_claim`);
+    2. the metric refresh, WITHOUT its own commit (``commit=False``);
+    3. the terminal manifest UPDATE, which additionally requires the claim to
+       still be live (:func:`_claim_owned_predicate`) so the ownership decision
+       and the terminal write cannot be separated even on engines without row
+       locks;
+    4. a single commit, which releases the row lock only once the manifest is
+       terminal.
+
+    A caller that has lost ownership does not get to record the outcome it
+    computed: its OWN manifest is recorded FAILED with an ownership-loss note.
+    It can never touch a replacement attempt's manifest, because that attempt
+    creates its own ``run_id`` and this write is keyed on ``run_id`` alone.
+
+    Non-worker callers (no owner identity) keep the previous two-commit
+    behaviour unchanged.
+    """
     if status not in {RUN_SUCCEEDED, RUN_FAILED, RUN_PARTIAL}:
         raise HistoricalDataGovernanceError(f"invalid ingestion-run status: {status}")
-    run = refresh_ingestion_run_metrics(db, run_id)
+
+    fenced = owner_job_id is not None and owner_worker_id is not None
+    owned = True
+    if fenced and not _lock_owned_claim(db, owner_job_id, owner_worker_id):
+        owned = False
+        status = RUN_FAILED
+        lost_note = (
+            "ownership lost before finalization; this attempt's manifest is "
+            "recorded FAILED"
+        )
+        error_message = (
+            f"{error_message}; {lost_note}" if error_message else lost_note
+        )
+
+    run = refresh_ingestion_run_metrics(db, run_id, commit=not fenced)
     effective = _effective_terminal_status(status, run.completeness_status)
     # Fence the terminal write itself, not just the read that preceded it: the
     # UPDATE only matches a manifest still RUNNING. A stale worker whose claim
     # was reclaimed can therefore never overwrite the FAILED/ABANDONED state a
     # newer owner already recorded (a zero-row update is reported as lost
     # ownership, never as success).
-    result = db.execute(
+    statement = (
         update(HistoricalIngestionRun)
         .where(HistoricalIngestionRun.run_id == run_id)
         .where(HistoricalIngestionRun.status == RUN_RUNNING)
@@ -1048,6 +1176,13 @@ def finish_ingestion_run(
             completed_at=_utcnow_naive(),
         )
     )
+    if fenced and owned:
+        # The row lock (PostgreSQL) already makes this redundant; the predicate
+        # is what makes the same guarantee hold where FOR UPDATE is a no-op.
+        statement = statement.where(
+            _claim_owned_predicate(owner_job_id, owner_worker_id, _utcnow_naive())
+        )
+    result = db.execute(statement)
     db.commit()
     if (result.rowcount or 0) != 1:
         raise IngestionRunLost(
@@ -1064,6 +1199,8 @@ def force_terminal_ingestion_run(
     *,
     status: str,
     error_message: str | None = None,
+    owner_job_id: str | None = None,
+    owner_worker_id: str | None = None,
 ) -> HistoricalIngestionRun:
     """Record a terminal state without refreshing metrics.
 
@@ -1076,10 +1213,29 @@ def force_terminal_ingestion_run(
     already committed, so a run whose persisted evidence says PARTIAL is not
     recorded as a clean SUCCEEDED here: the fallback and the normal finalizer
     agree on the same derived terminal status.
+
+    When owner identity is supplied the same ownership fence as the normal
+    finalizer applies: the queue row is locked and re-verified in this
+    transaction, the terminal write additionally requires a live claim, and a
+    caller that has lost ownership may only record its OWN manifest as FAILED.
     """
     if status not in {RUN_SUCCEEDED, RUN_FAILED, RUN_PARTIAL}:
         raise HistoricalDataGovernanceError(f"invalid ingestion-run status: {status}")
     db.rollback()
+
+    fenced = owner_job_id is not None and owner_worker_id is not None
+    owned = True
+    if fenced and not _lock_owned_claim(db, owner_job_id, owner_worker_id):
+        owned = False
+        status = RUN_FAILED
+        lost_note = (
+            "ownership lost before finalization; this attempt's manifest is "
+            "recorded FAILED"
+        )
+        error_message = (
+            f"{error_message}; {lost_note}" if error_message else lost_note
+        )
+
     run = db.scalar(
         select(HistoricalIngestionRun).where(HistoricalIngestionRun.run_id == run_id)
     )
@@ -1089,7 +1245,7 @@ def force_terminal_ingestion_run(
     # Same ownership fence as the normal finalizer: only a still-RUNNING
     # manifest can be terminalized, so the last-resort write can never clobber
     # a state another owner already established.
-    result = db.execute(
+    statement = (
         update(HistoricalIngestionRun)
         .where(HistoricalIngestionRun.run_id == run_id)
         .where(HistoricalIngestionRun.status == RUN_RUNNING)
@@ -1099,6 +1255,11 @@ def force_terminal_ingestion_run(
             completed_at=_utcnow_naive(),
         )
     )
+    if fenced and owned:
+        statement = statement.where(
+            _claim_owned_predicate(owner_job_id, owner_worker_id, _utcnow_naive())
+        )
+    result = db.execute(statement)
     db.commit()
     if (result.rowcount or 0) != 1:
         raise IngestionRunLost(

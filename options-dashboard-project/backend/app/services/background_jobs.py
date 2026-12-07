@@ -181,6 +181,21 @@ class JobPolicy:
     lease_seconds: int = DEFAULT_LEASE_SECONDS
 
 
+@dataclass(frozen=True)
+class ClaimResult:
+    """Outcome of ONE claim attempt, including transitions it performed.
+
+    ``dead_lettered_job_ids`` names exactly the attempt-budget dead-letter
+    transitions THIS call committed while looking for runnable work. The
+    worker loop accounts those in its summary from here rather than from a
+    global row count, which another worker may have changed for unrelated
+    rows.
+    """
+
+    job: BackgroundJob | None = None
+    dead_lettered_job_ids: tuple[str, ...] = ()
+
+
 def _utcnow() -> datetime:
     """Naive UTC timestamp.
 
@@ -444,7 +459,7 @@ def _rearm(
 # --------------------------------------------------------------------------
 
 
-def claim_next(
+def claim_next_detailed(
     db: Session,
     *,
     worker_id: str,
@@ -452,8 +467,8 @@ def claim_next(
     lease_seconds: int | None = None,
     max_attempts: int | None = None,
     raise_on_defer: bool = False,
-) -> BackgroundJob | None:
-    """Atomically claim the next runnable job, or return ``None``.
+) -> ClaimResult:
+    """Atomically claim the next runnable job, reporting what the claim did.
 
     A single conditional ``UPDATE`` transfers ownership, so concurrent
     workers can never own the same attempt: losers see ``rowcount == 0``
@@ -465,6 +480,11 @@ def claim_next(
     1. explicit ``lease_seconds`` argument (worker/CLI override)
     2. the job payload's ``policy.lease_seconds`` (per-job override)
     3. ``DEFAULT_LEASE_SECONDS``
+
+    The returned :class:`ClaimResult` carries the claimed row (or ``None``)
+    plus the ids of any jobs THIS call dead-lettered for exhausting their
+    attempt budget, so the worker summary can account for a terminal
+    transition that happens before execution starts.
     """
     def _runnable(now):
         """Claimable-now conditions: due queued work, or an expired lease."""
@@ -480,6 +500,8 @@ def claim_next(
             BackgroundJob.lease_expires_at <= now,
         )
         return or_(and_(*due), and_(*expired))
+
+    dead_lettered: list[str] = []
 
     while True:
         # Re-read the clock on EVERY pass. A `now` captured once before the
@@ -503,7 +525,7 @@ def claim_next(
         )
         if candidate is None:
             db.commit()
-            return None
+            return ClaimResult(dead_lettered_job_ids=tuple(dead_lettered))
 
         stored = policy_from_payload(candidate.payload)
         explicit_lease = (
@@ -586,12 +608,13 @@ def claim_next(
                         "dead-letter transition for job "
                         f"{candidate.id} failed; the row remains claimable"
                     ) from exc
-                return None
+                return ClaimResult(dead_lettered_job_ids=tuple(dead_lettered))
             logger.warning(
                 "job %s dead-lettered after exhausting %s attempts",
                 candidate.id,
                 policy.max_attempts,
             )
+            dead_lettered.append(candidate.id)
             continue
 
         result = db.execute(
@@ -608,10 +631,37 @@ def claim_next(
         )
         db.commit()
         if (result.rowcount or 0) == 1:
-            return candidate  # attribute access refreshes post-commit state
+            # attribute access refreshes post-commit state
+            return ClaimResult(
+                job=candidate, dead_lettered_job_ids=tuple(dead_lettered)
+            )
         # Lost the race: another worker claimed this row between our SELECT
         # and UPDATE. Loop; the PENDING/RUNNING population only shrinks, so
         # this terminates.
+
+
+def claim_next(
+    db: Session,
+    *,
+    worker_id: str,
+    job_type: str | None = None,
+    lease_seconds: int | None = None,
+    max_attempts: int | None = None,
+    raise_on_defer: bool = False,
+) -> BackgroundJob | None:
+    """Claim the next runnable job, or return ``None``.
+
+    Backward-compatible wrapper over :func:`claim_next_detailed` for callers
+    that only need the row (the public contract is unchanged).
+    """
+    return claim_next_detailed(
+        db,
+        worker_id=worker_id,
+        job_type=job_type,
+        lease_seconds=lease_seconds,
+        max_attempts=max_attempts,
+        raise_on_defer=raise_on_defer,
+    ).job
 
 
 def complete_job(db: Session, job: BackgroundJob, *, worker_id: str) -> bool:
@@ -1150,63 +1200,18 @@ def execute_historical_ingestion(
         terminal_error = (str(exc).strip() or type(exc).__name__)[:2000]
         raise
     finally:
-        # Day 48 Finding 2 ownership boundary at finalization time: a worker
-        # that no longer owns the job must not record a success for a manifest
-        # whose job has been reclaimed by a replacement attempt. When
-        # ``worker_id`` is available and the job is still owned by this worker,
-        # finalize normally; otherwise force the manifest FAILED so an abandoned
-        # manifest is never recorded as SUCCEEDED/COMPLETE.
-        if (
-            worker_id is not None
-            and governance_run is not None
-            and governance_run.background_job_id is not None
-        ):
-            now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
-
-            def _still_owned() -> bool:
-                return (
-                    db.scalar(
-                        select(BackgroundJob.id).where(
-                            BackgroundJob.id == governance_run.background_job_id,
-                            BackgroundJob.status == JobStatus.RUNNING.value,
-                            BackgroundJob.lease_owner == worker_id,
-                            BackgroundJob.lease_expires_at.isnot(None),
-                            BackgroundJob.lease_expires_at > now_naive,
-                        )
-                    )
-                    is not None
-                )
-
-            try:
-                still_owned = _still_owned()
-            except Exception:
-                # The execution session may need a rollback after a failed
-                # flush/commit. A broken session must never bypass cleanup: roll
-                # back and retry the ownership check on a known-usable
-                # transaction. If it still cannot be verified, fail CLOSED
-                # (treat as lost) so the manifest is never recorded as success.
-                logger.exception(
-                    "ownership check for job %s failed before finalization; "
-                    "rolling back and retrying",
-                    governance_run.background_job_id,
-                )
-                try:
-                    db.rollback()
-                    still_owned = _still_owned()
-                except Exception:
-                    logger.exception(
-                        "ownership could not be verified for job %s; "
-                        "terminalizing the manifest as failed",
-                        governance_run.background_job_id,
-                    )
-                    still_owned = False
-            if not still_owned:
-                terminal_status = RUN_FAILED
-                terminal_error = (
-                    (terminal_error or "")
-                    + "ownership lost before finalization; abandoned manifest terminalized"
-                ).strip()
-
+        # Ownership boundary AT the manifest write (Day 48 Finding 2, hardened):
+        # the ownership decision and the terminal manifest write are ONE
+        # transaction. ``finish_ingestion_run`` locks the queue row with
+        # ``SELECT ... FOR UPDATE``, re-reads the clock, refreshes metrics
+        # WITHOUT an intermediate commit, and only then writes the terminal
+        # state — plus an atomic claim predicate inside the UPDATE itself for
+        # engines where FOR UPDATE is a no-op. A worker whose lease expired, or
+        # whose job a replacement attempt has reclaimed, therefore cannot
+        # record SUCCESS for a manifest it no longer owns: it can only record
+        # its OWN manifest FAILED. The replacement attempt keeps its own
+        # manifest, which has a distinct run_id.
+        #
         # Invariant: once committed as RUNNING, a governance manifest is
         # finalized on EVERY exit path — success, failure, cancellation or
         # shutdown — and the `or RUN_FAILED` fallback keeps that guarantee
@@ -1216,6 +1221,12 @@ def execute_historical_ingestion(
             governance_run_id,
             status=terminal_status or RUN_FAILED,
             error_message=terminal_error,
+            owner_job_id=(
+                governance_run.background_job_id
+                if governance_run is not None
+                else None
+            ),
+            owner_worker_id=worker_id,
         )
         if not finalized:
             finalization_failed = True
@@ -1241,6 +1252,8 @@ def _finalize_governance_run(
     *,
     status: str,
     error_message: str | None,
+    owner_job_id: str | None = None,
+    owner_worker_id: str | None = None,
 ) -> bool:
     """Leave a manifest terminal even when the metric refresh itself fails.
 
@@ -1251,7 +1264,14 @@ def _finalize_governance_run(
     attempts failed, which the caller must treat as an unresolved outcome.
     """
     try:
-        finish_ingestion_run(db, run_id, status=status, error_message=error_message)
+        finish_ingestion_run(
+            db,
+            run_id,
+            status=status,
+            error_message=error_message,
+            owner_job_id=owner_job_id,
+            owner_worker_id=owner_worker_id,
+        )
         return True
     except IngestionRunLost:
         logger.warning(
@@ -1267,7 +1287,12 @@ def _finalize_governance_run(
         )
     try:
         force_terminal_ingestion_run(
-            db, run_id, status=status, error_message=error_message
+            db,
+            run_id,
+            status=status,
+            error_message=error_message,
+            owner_job_id=owner_job_id,
+            owner_worker_id=owner_worker_id,
         )
         return True
     except IngestionRunLost:
@@ -1539,7 +1564,7 @@ def run_worker(
     def _claim_id(db: Session) -> str | None:
         # Read the id while the claim session is still open: ORM instances
         # expire on commit and cannot be refreshed after the session closes.
-        claimed = claim_next(
+        result = claim_next_detailed(
             db,
             worker_id=wid,
             job_type=job_type,
@@ -1548,6 +1573,12 @@ def run_worker(
             # empty queue by the drain loop.
             raise_on_defer=True,
         )
+        # Account for terminal transitions THIS claim performed. A job
+        # dead-lettered for exhausting its attempt budget is transitioned
+        # before ``_execute_one`` ever sees it, so counting only execution
+        # outcomes would report zero dead letters for a claim that produced one.
+        effective_lease_box["dead_lettered"] = len(result.dead_lettered_job_ids)
+        claimed = result.job
         if claimed is None:
             return None
         # F3: remember the effective lease claim_next applied (explicit
@@ -1585,6 +1616,10 @@ def run_worker(
                 logger.warning(
                     "worker claim session failed to close cleanly", exc_info=True
                 )
+
+        claim_dead_letters = effective_lease_box.pop("dead_lettered", 0)
+        if claim_dead_letters:
+            summary["dead_lettered"] += claim_dead_letters
 
         if job_id is None:
             if claim_failed:
