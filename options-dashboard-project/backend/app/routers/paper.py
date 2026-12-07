@@ -612,14 +612,19 @@ async def submit_position_exit(
 ):
     """Exit a paper position (full or partial) at the authoritative market price.
 
-    Order of guards: session, market OPEN re-checked at execution time,
-    idempotent replay (a retried ``client_order_id`` returns the ORIGINAL
-    result even after the position closed, without needing market data),
-    open-position check, required chain data, current market price, then an
-    atomic position/order/ledger/journal update.
+    Order of guards: session, ownership, idempotent replay (a retried
+    ``client_order_id`` returns the ORIGINAL result even after the position
+    closed, without needing market data), THEN the market-data credential and
+    the market OPEN re-check, open-position check, required chain data,
+    current market price, then an atomic position/order/ledger/journal update.
+
+    Replay is resolved before the credential/market guards on purpose: an exit
+    that committed while its response was lost must stay retrievable by the
+    same ``client_order_id`` even if the user has since revoked the saved
+    Analytics Token or the market has closed. Ownership is still verified
+    first, so no other user can read the result this way.
     """
-    user_id, market_data = require_paper_market_data(db, user)
-    await require_paper_market_open(market_data)
+    user_id, _session_token = require_session(user)
     try:
         from app.models import Position as PositionModel
 
@@ -629,6 +634,12 @@ async def submit_position_exit(
         replay = find_exit_replay(user_id, position, request.client_order_id, db)
         if replay is not None:
             return replay
+    except PaperExecutionError as exc:
+        raise _paper_error(exc, db=db, user_id=user_id) from exc
+
+    market_data = require_market_data_credential(db, user)
+    await require_paper_market_open(market_data)
+    try:
         if position.status != "open" or position.net_quantity == 0:
             raise PaperExecutionError(
                 "INSUFFICIENT_POSITION", "Position is closed — no quantity available to exit."
@@ -660,17 +671,17 @@ async def submit_execution_exit_all(
 ):
     """EXIT STRATEGY — close every open position of ONE strategy execution.
 
-    Guards, in order: session, market OPEN re-checked at execution time,
-    the strategy execution exists + belongs to the user, then all required
-    chain data is resolved BEFORE any mutation. Every position exits through
-    the same trusted position-exit path in ONE transaction; the whole
-    operation is idempotent via ``client_order_id``.
+    Guards, in order: session, the strategy execution exists + belongs to the
+    user, THEN the market-data credential and the market OPEN re-check at
+    execution time, then all required chain data is resolved BEFORE any
+    mutation. Every position exits through the same trusted position-exit path
+    in ONE transaction; the whole operation is idempotent via
+    ``client_order_id`` (replayed by the service before it needs any data).
     """
     from app.models import Position as PositionModel
     from app.models import StrategyExecution as StrategyExecutionModel
 
-    user_id, market_data = require_paper_market_data(db, user)
-    await require_paper_market_open(market_data)
+    user_id, _session_token = require_session(user)
     execution = db.scalar(
         select(StrategyExecutionModel).where(
             StrategyExecutionModel.user_id == user_id,
@@ -679,6 +690,8 @@ async def submit_execution_exit_all(
     )
     if execution is None:
         raise HTTPException(status_code=404, detail="Strategy execution not found.")
+    market_data = require_market_data_credential(db, user)
+    await require_paper_market_open(market_data)
     positions = db.scalars(
         select(PositionModel)
         .where(
@@ -709,11 +722,13 @@ async def submit_exit_all(
     positions): session, market OPEN re-checked at execution time, then all
     required chain data is resolved BEFORE any mutation, then every position
     exits through the same trusted position-exit path in ONE transaction.
-    The whole operation is idempotent via ``client_order_id``.
+    The whole operation is idempotent via ``client_order_id`` (replayed by the
+    service before it needs any data).
     """
     from app.models import Position as PositionModel
 
-    user_id, market_data = require_paper_market_data(db, user)
+    user_id, _session_token = require_session(user)
+    market_data = require_market_data_credential(db, user)
     await require_paper_market_open(market_data)
     positions = db.scalars(
         select(PositionModel)
@@ -958,6 +973,11 @@ def preview_exit_intent(
     )
 
 
+#: Exit-intent error codes that must surface as an HTTP error rather than a
+#: 200 structured FAILED payload — an upstream credential rejection.
+_EXIT_INTENT_ERROR_STATUS = frozenset({"MARKET_DATA_UNAUTHORIZED"})
+
+
 @router.post("/exit-intent", response_model=ExitIntentOut)
 async def submit_exit_intent(
     request: ExitIntentRequestIn,
@@ -1039,6 +1059,7 @@ async def submit_exit_intent(
     # 3. Resolve market prices for all target positions
     try:
         # Build pseudo-legs for the existing market-price resolver
+        from app.models import Position as PositionModel
         from app.routers.paper import resolve_bulk_market_prices
 
         # Collect unique positions
@@ -1046,7 +1067,7 @@ async def submit_exit_intent(
         position_objects: list = []
         for t in targets:
             if t.position_id not in seen_positions:
-                pos = db.get(Position, t.position_id)
+                pos = db.get(PositionModel, t.position_id)
                 if pos is not None:
                     position_objects.append(pos)
                     seen_positions.add(t.position_id)
@@ -1055,6 +1076,13 @@ async def submit_exit_intent(
             market_data.token, position_objects, source=market_data.source
         )
     except PaperExecutionError as exc:
+        if exc.code in _EXIT_INTENT_ERROR_STATUS:
+            # The explicit Analytics Token was rejected: that is an upstream
+            # authorization failure, not a selector outcome. It must surface as
+            # an HTTP error (502) exactly like every other paper market-data
+            # rejection, instead of a well-formed 200 "FAILED" payload that a
+            # client could mistake for a normal, retryable result.
+            raise _paper_error(exc, db=db, user_id=user_id) from exc
         return ExitIntentOut(
             status="FAILED",
             intent_id=intent.intent_id,

@@ -1174,3 +1174,121 @@ def test_rejected_analytics_token_is_not_replaced_by_an_active_oauth_authorizati
 
     # No execution, order, position, transaction, journal or account effects.
     assert financial_records(db_session) == before
+
+
+# ---- review findings: replay ordering and exit-intent error status --------
+
+
+def exit_payload(client_order_id: str = "exit-staging-at-1") -> dict:
+    return {"client_order_id": client_order_id}
+
+
+def test_exit_replay_still_returns_the_result_after_the_token_is_revoked(
+    client, db_session, upstox
+):
+    """An exit that already committed stays replayable without credentials.
+
+    Review finding: the market-data credential was resolved BEFORE the
+    idempotent replay lookup, so revoking the Analytics Token between the
+    original exit and a retried request turned a committed exit into a 502 and
+    made the stored result unreachable.
+    """
+    session_id, user_id = seed_user(db_session, platform_session=True)
+    buy = execute(client, session_id, exec_payload("exec-exit-replay-1"))
+    assert buy.status_code == 200, buy.text
+    position_id = buy.json()["position_id"] if "position_id" in buy.json() else None
+    if position_id is None:
+        position = db_session.scalars(
+            select(Position).where(Position.user_id == user_id)
+        ).one()
+        position_id = position.id
+
+    first = client.post(
+        f"/paper/positions/{position_id}/exit",
+        headers={"X-Session-Id": session_id},
+        json=exit_payload("exit-replay-key-1"),
+    )
+    assert first.status_code == 200, first.text
+
+    # The user now revokes the saved Analytics Token and no OAuth exists.
+    for conn in db_session.scalars(select(BrokerConnection)).all():
+        conn.status = "disconnected"
+        conn.data_status = "inactive"
+        conn.broker_analytics_token_encrypted = None
+    db_session.commit()
+
+    replay = client.post(
+        f"/paper/positions/{position_id}/exit",
+        headers={"X-Session-Id": session_id},
+        json=exit_payload("exit-replay-key-1"),
+    )
+
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["duplicated"] is True
+    assert replay.json()["order"]["client_order_id"] == "exit-replay-key-1"
+
+
+def test_exit_replay_does_not_leak_another_users_result(client, db_session, upstox):
+    """Ownership is still checked BEFORE the replay lookup."""
+    owner_session, _owner = seed_user(db_session, platform_session=True)
+    buy = execute(client, owner_session, exec_payload("exec-exit-replay-2"))
+    assert buy.status_code == 200, buy.text
+    position = db_session.scalars(
+        select(Position).where(Position.user_id == _owner)
+    ).one()
+    first = client.post(
+        f"/paper/positions/{position.id}/exit",
+        headers={"X-Session-Id": owner_session},
+        json=exit_payload("exit-replay-key-2"),
+    )
+    assert first.status_code == 200, first.text
+
+    other_session, _other = create_test_identity(db_session, "intruder-token")
+    make_connection(db_session, _other, analytics_token="intruder-analytics")
+    store_analytics_token(db_session, _other, "UPSTOX", "intruder-analytics")
+    db_session.commit()
+
+    resp = client.post(
+        f"/paper/positions/{position.id}/exit",
+        headers={"X-Session-Id": other_session},
+        json=exit_payload("exit-replay-key-2"),
+    )
+
+    assert resp.status_code == 404, resp.text
+
+
+def test_exit_intent_rejected_analytics_token_returns_http_502(
+    client, db_session, upstox
+):
+    """A rejected Analytics Token is an HTTP error, not a 200 FAILED payload.
+
+    Review finding: the exit-intent handler converted every
+    ``PaperExecutionError`` into a structured 200 response, so an upstream
+    credential rejection was indistinguishable from an ordinary selector
+    outcome.
+    """
+    session_id, user_id = seed_user(db_session, platform_session=True)
+    buy = execute(client, session_id, exec_payload("exec-exit-intent-1"))
+    assert buy.status_code == 200, buy.text
+    position = db_session.scalars(
+        select(Position).where(Position.user_id == user_id)
+    ).one()
+
+    upstox.chain_error = BrokerError(
+        BrokerErrorCode.TOKEN_EXPIRED, "expired", status_code=401
+    )
+    before = financial_records(db_session)
+
+    resp = client.post(
+        "/paper/exit-intent",
+        headers={"X-Session-Id": session_id},
+        json={
+            "client_order_id": "exit-intent-key-1",
+            "scope": "POSITION",
+            "position_id": position.id,
+        },
+    )
+
+    assert resp.status_code == 502, resp.text
+    assert "MARKET_DATA_UNAUTHORIZED" in resp.text
+    assert financial_records(db_session) == before
