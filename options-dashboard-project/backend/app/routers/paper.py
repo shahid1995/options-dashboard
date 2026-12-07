@@ -303,6 +303,51 @@ async def market_status(
     )
 
 
+async def _require_journal_market_open(db: Session, user: AuthenticatedUser) -> None:
+    """Market-hours gate for the LEGACY journal routes (`/fills`, leg close).
+
+    These endpoints predate the server-authoritative execution flow: they
+    record journal entries from CLIENT-SUPPLIED prices and must keep that
+    journal semantics. What they must share with the execution path is only
+    the CREDENTIAL rule — a platform session identifier is never presented to
+    Upstox as a broker credential.
+
+    Resolution (the canonical resolver; no second implementation):
+
+    * A saved Analytics Token / default OAuth / legacy session credential,
+      when present, verifies market status upstream.
+    * With NO market-data credential the gate is called with ``None``, so
+      :func:`get_market_status` never constructs an Upstox adapter and the
+      local exchange calendar decides — the long-standing legacy fallback,
+      unchanged.
+
+    Error policy: an explicitly saved Analytics Token that Upstox rejects is
+    reported as ``MARKET_DATA_UNAUTHORIZED`` and is never silently replaced by
+    another credential — the same rule the execution path enforces. Every
+    other failure (OAuth/legacy credential rejected, network, timeout,
+    maintenance) keeps the historical calendar fallback.
+
+    The gate stays fail-closed: a closed or unknown status raises 409 before
+    any journal write.
+    """
+    credential = optional_market_data_credential(db, user)
+    try:
+        await require_market_open(
+            credential.token if credential is not None else None,
+            surface_auth_rejection=(
+                credential is not None and credential.source == ANALYTICS_SOURCE
+            ),
+        )
+    except BrokerError as exc:
+        raise _paper_error(
+            _market_data_error(
+                exc,
+                "Could not verify market status",
+                credential.source if credential is not None else None,
+            )
+        ) from exc
+
+
 @router.post("/fills", status_code=201, response_model=TradeOut)
 async def submit_fill(
     order: OrderFillIn,
@@ -315,9 +360,16 @@ async def submit_fill(
     server-authoritative execution layer). This endpoint is retained for
     backward compatibility with existing clients and tests; it writes only
     the journal tables, never the authoritative orders/positions/ledger.
+
+    Market hours are verified with the user's READ-ONLY market-data
+    credential (the same canonical resolver the execution path uses), never
+    with the platform session identifier. With no credential at all the gate
+    falls back to the local exchange calendar without constructing an Upstox
+    adapter. The caller-supplied fill values are journal semantics and are
+    preserved: this route does not become a server-authoritative fill.
     """
-    user_id, access_token = require_session(user)
-    await require_market_open(access_token)
+    user_id, _session_token = require_session(user)
+    await _require_journal_market_open(db, user)
     trade = handlePaperOrderFill(user_id, order, db)
     return trade
 
@@ -332,9 +384,13 @@ async def submit_leg_close(
 ):
     """LEGACY journal path: records a leg's exit; closes the trade once every
     leg has exited. Phase 5.0 positions exit via ``POST /paper/positions/{id}/exit``.
+
+    Uses the same read-only market-data credential resolution as
+    :func:`submit_fill`; the caller-supplied ``exit_price`` is journal data
+    and is preserved unchanged.
     """
-    user_id, access_token = require_session(user)
-    await require_market_open(access_token)
+    user_id, _session_token = require_session(user)
+    await _require_journal_market_open(db, user)
     try:
         trade = close_leg(user_id, trade_id, leg_id, body.exit_price, db)
     except TradeNotFoundError:

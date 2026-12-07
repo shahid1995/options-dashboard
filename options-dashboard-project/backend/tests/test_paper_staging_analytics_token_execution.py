@@ -33,7 +33,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.brokers.domain.errors import BrokerError, BrokerErrorCode
-from app.crypto import encrypt
+from app.crypto import decrypt, encrypt
 from app.db import Base, get_db
 from app.identity import (
     BrokerAuthorization,
@@ -871,3 +871,306 @@ def test_account_login_issues_a_recognised_platform_session(client, db_session):
     token = token_store.get_token(session_id)
     assert token.startswith("account:")
     assert is_platform_session_token(token) is True
+
+
+# ---- legacy journal routes: /fills and leg close ---------------------------
+#
+# These endpoints predate the server-authoritative execution flow. They must
+# share exactly ONE rule with it: a platform session identifier is never
+# presented to Upstox as a broker credential. Everything else about them
+# (client-supplied fill/exit prices, journal-only writes) is preserved.
+
+
+def fill_payload(premium: float = 100.0, **overrides) -> dict:
+    payload = {
+        "symbol": "NIFTY",
+        "strategy_tag": "Long Call",
+        "starting_capital": 500000,
+        "legs": [
+            {
+                "symbol": "NIFTY",
+                "expiration_date": EXPIRY,
+                "strike_price": STRIKE,
+                "option_type": "call",
+                "action": "buy",
+                "premium": premium,
+                "quantity": 1,
+                "lot_size": LOT,
+            }
+        ],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def post_fill(client, session_id, payload=None):
+    return client.post(
+        "/paper/fills",
+        headers={"X-Session-Id": session_id},
+        json=payload or fill_payload(),
+    )
+
+
+def post_leg_close(client, session_id, trade_id, leg_id, exit_price):
+    return client.post(
+        f"/paper/trades/{trade_id}/legs/{leg_id}/close",
+        headers={"X-Session-Id": session_id},
+        json={"exit_price": exit_price},
+    )
+
+
+def journal_records(db) -> dict[str, int]:
+    """Journal-only write detector for the legacy routes."""
+    return {
+        name: len(db.scalars(select(model)).all())
+        for name, model in (
+            ("trades", Trade),
+            ("legs", Leg),
+            ("accounts", PaperAccount),
+            # The legacy routes must never write the authoritative tables.
+            ("orders", PaperOrder),
+            ("positions", Position),
+            ("transactions", PaperTransaction),
+        )
+    }
+
+
+def open_calendar():
+    """An OPEN session reported by the LOCAL calendar (source="calendar")."""
+    return market_status_obj("open")
+
+
+def test_legacy_fill_without_any_credential_uses_the_local_calendar(
+    client, db_session, upstox
+):
+    """Platform session, no Analytics Token, no OAuth: the calendar decides.
+
+    The adapter must never be constructed, so no platform session identifier
+    can reach Upstox.
+    """
+    session_id, _uid = seed_user(
+        db_session, platform_session=True, analytics_token=None
+    )
+
+    with patch(
+        "app.services.market_status.calendar_status", return_value=open_calendar()
+    ):
+        resp = post_fill(client, session_id)
+
+    assert resp.status_code == 201, resp.text
+    assert upstox.status_token == [], "no credential must mean no adapter call"
+    assert upstox.chain_token == []
+    counts = journal_records(db_session)
+    assert counts["trades"] == 1
+    assert counts["legs"] == 1
+    # Journal-only: the authoritative tables stay untouched.
+    assert counts["orders"] == 0
+    assert counts["positions"] == 0
+    assert counts["transactions"] == 0
+
+
+def test_legacy_fill_uses_the_resolved_analytics_token(client, db_session, upstox):
+    """A saved Analytics Token verifies market status upstream."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+
+    resp = post_fill(client, session_id)
+
+    assert resp.status_code == 201, resp.text
+    assert upstox.status_token == [ANALYTICS_TOKEN]
+    assert PLATFORM_TOKEN not in upstox.status_token
+
+
+def test_legacy_fill_preserves_client_supplied_premium(client, db_session, upstox):
+    """Journal semantics: the client premium is recorded, not re-priced."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+
+    resp = post_fill(client, session_id, fill_payload(premium=42.75))
+
+    assert resp.status_code == 201, resp.text
+    leg = db_session.scalars(select(Leg)).one()
+    assert leg.premium == pytest.approx(42.75)
+    assert leg.strike_price == STRIKE
+    # No chain fetch: the legacy route is not the authoritative fill path.
+    assert upstox.chain_token == []
+
+
+def test_legacy_fill_rejected_analytics_token_is_not_disguised_as_closed(
+    client, db_session, upstox
+):
+    """An explicitly saved token that Upstox rejects is reported as such."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    upstox.status_error = BrokerError(
+        BrokerErrorCode.TOKEN_EXPIRED, "expired", status_code=401
+    )
+    before = journal_records(db_session)
+
+    resp = post_fill(client, session_id)
+
+    assert resp.status_code == 502, resp.text
+    assert "MARKET_DATA_UNAUTHORIZED" in resp.text
+    # No credential substitution and no journal write.
+    assert upstox.status_token == [ANALYTICS_TOKEN]
+    assert journal_records(db_session) == before
+
+
+def test_legacy_fill_fails_closed_when_the_calendar_is_closed(
+    client, db_session, upstox
+):
+    session_id, _uid = seed_user(
+        db_session, platform_session=True, analytics_token=None
+    )
+    before = journal_records(db_session)
+
+    with patch(
+        "app.services.market_status.calendar_status",
+        return_value=market_status_obj("closed"),
+    ):
+        resp = post_fill(client, session_id)
+
+    assert resp.status_code == 409, resp.text
+    assert journal_records(db_session) == before
+    assert upstox.status_token == []
+
+
+def test_legacy_fill_calendar_fallback_on_non_auth_failure(
+    client, db_session, upstox
+):
+    """A network failure keeps the historical calendar fallback."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    upstox.status_error = BrokerError(
+        BrokerErrorCode.NETWORK_ERROR, "timeout", status_code=503
+    )
+
+    with patch(
+        "app.services.market_status.calendar_status", return_value=open_calendar()
+    ):
+        resp = post_fill(client, session_id)
+
+    assert resp.status_code == 201, resp.text
+    assert journal_records(db_session)["trades"] == 1
+
+
+def test_legacy_leg_close_without_credential_uses_the_local_calendar(
+    client, db_session, upstox
+):
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    created = post_fill(client, session_id)
+    assert created.status_code == 201, created.text
+    trade_id = created.json()["id"]
+    leg_id = created.json()["legs"][0]["id"]
+
+    # Drop the market-data credential so only the platform session remains.
+    for conn in db_session.scalars(select(BrokerConnection)).all():
+        conn.status = "disconnected"
+        conn.data_status = "inactive"
+    db_session.commit()
+    upstox.status_token.clear()
+
+    with patch(
+        "app.services.market_status.calendar_status", return_value=open_calendar()
+    ):
+        resp = post_leg_close(client, session_id, trade_id, leg_id, exit_price=150.0)
+
+    assert resp.status_code == 200, resp.text
+    assert upstox.status_token == [], "platform session must not reach Upstox"
+    leg = db_session.get(Leg, leg_id)
+    assert leg.exit_price == pytest.approx(150.0)
+
+
+def test_legacy_leg_close_uses_the_resolved_analytics_token(
+    client, db_session, upstox
+):
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    created = post_fill(client, session_id)
+    assert created.status_code == 201, created.text
+    trade_id = created.json()["id"]
+    leg_id = created.json()["legs"][0]["id"]
+    upstox.status_token.clear()
+
+    resp = post_leg_close(client, session_id, trade_id, leg_id, exit_price=150.0)
+
+    assert resp.status_code == 200, resp.text
+    assert upstox.status_token == [ANALYTICS_TOKEN]
+
+
+def test_legacy_journal_ownership_is_enforced(client, db_session, upstox):
+    """A second user cannot close another user's journal leg."""
+    owner_session, _owner = seed_user(db_session, platform_session=True)
+    created = post_fill(client, owner_session)
+    assert created.status_code == 201, created.text
+    trade_id = created.json()["id"]
+    leg_id = created.json()["legs"][0]["id"]
+
+    other_session, other_id = create_test_identity(db_session, "other-session-token")
+    make_connection(db_session, other_id, analytics_token="other-analytics-token")
+    store_analytics_token(db_session, other_id, "UPSTOX", "other-analytics-token")
+    db_session.commit()
+
+    resp = post_leg_close(client, other_session, trade_id, leg_id, exit_price=150.0)
+
+    assert resp.status_code == 404, resp.text
+    leg = db_session.get(Leg, leg_id)
+    assert leg.exit_price is None
+
+
+def test_rejected_analytics_token_is_not_replaced_by_an_active_oauth_authorization(
+    client, db_session, upstox
+):
+    """BOTH credentials present, Analytics Token rejected: no OAuth fallback.
+
+    Strengthens the single-credential case above. The user has a valid,
+    connected, active saved Analytics Token AND a valid active OAuth
+    authorization on the same Upstox connection. The Analytics Token is
+    chosen (documented priority) and Upstox rejects it as unauthenticated.
+
+    The rejection must be reported as MARKET_DATA_UNAUTHORIZED -- it must NOT
+    be silently retried with the OAuth token, which the user did not intend as
+    the market-data credential for this request. The OAuth value must never
+    reach the adapter, and nothing may be persisted.
+    """
+    session_id, user_id = create_test_identity(db_session, SESSION_TOKEN)
+    connection = make_connection(db_session, user_id, oauth_token=OAUTH_BROKER_TOKEN)
+    store_analytics_token(db_session, user_id, "UPSTOX", ANALYTICS_TOKEN)
+    db_session.commit()
+
+    # Both credentials are genuinely available and valid at the DB level.
+    connection = db_session.get(BrokerConnection, connection.id)
+    assert connection.status == "connected"
+    assert connection.data_status == "active"
+    assert connection.broker_analytics_token_encrypted is not None
+    assert connection.is_default is True
+    authorization = db_session.scalars(select(BrokerAuthorization)).one()
+    assert authorization.connection_id == connection.id
+    assert authorization.status == "active"
+    assert authorization.access_token_encrypted is not None
+    # Both are still decryptable: a real fallback WOULD have succeeded.
+    assert decrypt(connection.broker_analytics_token_encrypted) == ANALYTICS_TOKEN
+    assert decrypt(authorization.access_token_encrypted) == OAUTH_BROKER_TOKEN
+
+    upstox.chain_error = BrokerError(
+        BrokerErrorCode.TOKEN_EXPIRED,
+        "Upstox session expired or unauthorized.",
+        status_code=401,
+    )
+    before = financial_records(db_session)
+
+    resp = execute(client, session_id)
+
+    assert resp.status_code == 502, resp.text
+    assert "MARKET_DATA_UNAUTHORIZED" in resp.text
+    assert "rejected your saved Analytics Token" in resp.text
+
+    # Exactly one credential was presented, and it was the Analytics Token.
+    assert upstox.chain_token == [ANALYTICS_TOKEN]
+    assert ANALYTICS_TOKEN in upstox.chain_token
+    # The OAuth token was NEVER presented -- no silent substitution.
+    assert OAUTH_BROKER_TOKEN not in upstox.chain_token
+    assert OAUTH_BROKER_TOKEN not in upstox.status_token
+    assert SESSION_TOKEN not in upstox.chain_token
+    assert SESSION_TOKEN not in upstox.status_token
+    # The rejected token never leaks into any response body.
+    assert ANALYTICS_TOKEN not in resp.text
+    assert OAUTH_BROKER_TOKEN not in resp.text
+
+    # No execution, order, position, transaction, journal or account effects.
+    assert financial_records(db_session) == before
