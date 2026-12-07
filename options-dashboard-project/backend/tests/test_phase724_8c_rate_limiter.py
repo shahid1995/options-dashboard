@@ -1260,6 +1260,9 @@ class TestResizableGateLiveness:
             max_concurrency=4,
             reduce_concurrency_threshold=1,
             initial_interval=0.0,
+            min_interval=0.0,
+            cooldown_base=0.2,
+            cooldown_max=5.0,
         )
         limiter = GlobalRateLimiter(config=cfg)
         await limiter.acquire()
@@ -1279,8 +1282,13 @@ class TestResizableGateLiveness:
         # fix, the waiter was left on a replaced semaphore and never finished.
         limiter.release()
         assert not waiter.done()
+        released_at = time.monotonic()
         limiter.release()
-        await asyncio.wait_for(waiter, timeout=1.0)
+        await asyncio.wait_for(waiter, timeout=3.0)
+        # The waiter is admitted -- never stranded -- but it must honour the
+        # cooldown the 429 established while it was queued, instead of being
+        # admitted the instant capacity arrived.
+        assert time.monotonic() - released_at >= 0.15
         limiter.release()
 
         assert limiter.gate_limit == 1
@@ -1387,3 +1395,149 @@ class TestCapacityGateCancellation:
         await gate.acquire()
         await gate.acquire()
         assert gate.active == 3
+
+
+class TestAdmissionContract:
+    """Capacity AND current pacing/cooldown are required before admission."""
+
+    @staticmethod
+    def _cfg(**overrides):
+        base = dict(
+            initial_concurrency=1,
+            min_concurrency=1,
+            max_concurrency=4,
+            initial_interval=0.0,
+            min_interval=0.0,
+            max_interval=5.0,
+            cooldown_base=0.2,
+            cooldown_max=5.0,
+            reduce_concurrency_threshold=1,
+        )
+        base.update(overrides)
+        return RateLimiterConfig(**base)
+
+    @pytest.mark.asyncio
+    async def test_waiter_cannot_bypass_a_cooldown_set_while_it_waited(self):
+        limiter = GlobalRateLimiter(config=self._cfg())
+        await limiter.acquire()  # the only slot, held while a waiter queues
+        waiter = asyncio.create_task(limiter.acquire())
+        await asyncio.sleep(0)
+        assert not waiter.done()
+
+        await limiter.on_429(retry_after=0.3)  # cooldown while it is queued
+        started = time.monotonic()
+        limiter.release()
+        await asyncio.wait_for(waiter, timeout=3.0)
+        assert time.monotonic() - started >= 0.25
+        limiter.release()
+
+    @pytest.mark.asyncio
+    async def test_admitted_requests_respect_the_configured_interval(self):
+        limiter = GlobalRateLimiter(
+            config=self._cfg(
+                initial_concurrency=4, initial_interval=0.1, min_interval=0.1
+            )
+        )
+        stamps = []
+        for _ in range(3):
+            await limiter.acquire()
+            stamps.append(time.monotonic())
+            limiter.release()
+        gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+        assert all(gap >= 0.09 for gap in gaps), gaps
+
+    @pytest.mark.asyncio
+    async def test_saturated_gate_does_not_burst_after_release(self):
+        limiter = GlobalRateLimiter(
+            config=self._cfg(
+                initial_concurrency=1, initial_interval=0.1, min_interval=0.1
+            )
+        )
+        await limiter.acquire()
+        stamps = []
+
+        async def worker():
+            await limiter.acquire()
+            stamps.append(time.monotonic())
+            limiter.release()
+
+        tasks = [asyncio.create_task(worker()) for _ in range(3)]
+        await asyncio.sleep(0)
+        limiter.release()  # capacity returns while three tasks are queued
+        await asyncio.gather(*tasks)
+
+        gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+        assert len(gaps) == 2
+        assert all(gap >= 0.09 for gap in gaps), gaps
+
+    @pytest.mark.asyncio
+    async def test_reduction_does_not_strand_queued_waiters(self):
+        limiter = GlobalRateLimiter(config=self._cfg(initial_concurrency=2))
+        await limiter.acquire()
+        await limiter.acquire()
+
+        async def worker():
+            await limiter.acquire()
+            limiter.release()
+
+        tasks = [asyncio.create_task(worker()) for _ in range(3)]
+        await asyncio.sleep(0)
+        await limiter.on_429(retry_after=0.05)  # reduces concurrency to 1
+        limiter.release()
+        limiter.release()
+        await asyncio.gather(*[asyncio.wait_for(t, 5.0) for t in tasks])
+        assert limiter.gate_limit == limiter.concurrency
+        assert limiter.concurrency >= limiter.config.min_concurrency
+
+    @pytest.mark.asyncio
+    async def test_cancellation_while_waiting_for_capacity_leaks_nothing(self):
+        limiter = GlobalRateLimiter(config=self._cfg())
+        await limiter.acquire()
+        task = asyncio.create_task(limiter.acquire())
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        limiter.release()
+        assert limiter._gate.active == 0
+        await asyncio.wait_for(limiter.acquire(), 2.0)
+        limiter.release()
+
+    @pytest.mark.asyncio
+    async def test_cancellation_after_capacity_transfer_returns_the_slot(self):
+        gate = _CapacityGate(1)
+        await gate.acquire()
+        task = asyncio.create_task(gate.acquire())
+        await asyncio.sleep(0)
+        gate.release()  # the slot is transferred to the waiter
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert gate.active == 0  # returned, not lost
+
+    @pytest.mark.asyncio
+    async def test_concurrency_never_exceeds_the_gate_limit(self):
+        limiter = GlobalRateLimiter(config=self._cfg(initial_concurrency=2))
+        state = {"active": 0, "peak": 0}
+
+        async def worker():
+            await limiter.acquire()
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+            await asyncio.sleep(0.01)
+            state["active"] -= 1
+            limiter.release()
+
+        await asyncio.gather(*[worker() for _ in range(6)])
+        assert state["peak"] <= limiter.gate_limit
+
+    @pytest.mark.asyncio
+    async def test_adaptive_recovery_never_exceeds_the_run_ceiling(self):
+        limiter = GlobalRateLimiter(
+            config=self._cfg(initial_concurrency=4, max_concurrency=6)
+        )
+        limiter.apply_run_ceiling(2)
+        for _ in range(10):
+            await limiter.on_success()
+        assert limiter.concurrency <= 2
+        assert limiter.gate_limit <= 2

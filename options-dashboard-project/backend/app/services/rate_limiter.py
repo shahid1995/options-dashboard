@@ -410,7 +410,33 @@ class GlobalRateLimiter:
     # -- worker lifecycle ---------------------------------------------------------
 
     async def acquire(self) -> None:
-        """Acquire a worker slot after global pacing and cooldown.
+        """Acquire capacity AND admission to start one upstream request.
+
+        Admission contract (both conditions must hold at the SAME moment):
+
+        1. **Capacity** — a slot from the one shared :class:`_CapacityGate`.
+        2. **Pacing/cooldown** — the current global cooldown has elapsed AND
+           the configured minimum interval since the last ADMITTED request
+           has elapsed.
+
+        The order matters. Capacity is taken FIRST and the pacing/cooldown
+        decision is made afterwards, under the pacing lock, and re-decided on
+        every wake-up. A task therefore never reserves a request-start time
+        while it is still queued behind an occupied slot: a 429 (or a widened
+        interval) recorded while it waits is seen by the decision that
+        actually admits it. Deciding pacing first and waiting for capacity
+        afterwards let tasks pass the pacing check at different times, queue
+        up, and then start their requests together — and let a cooldown
+        established during that queueing pass them by.
+
+        Waiting is bounded by the pacing interval (or the remaining cooldown)
+        on each iteration, so this is a sleep loop, never a busy loop. The
+        pacing lock is held only to decide a deadline, never while sleeping.
+
+        Cancellation never leaks a slot: a coroutine cancelled inside
+        :meth:`_CapacityGate.acquire` is handled by the gate (it returns a
+        slot already transferred to it), and a coroutine cancelled while
+        waiting for pacing releases the slot it already holds.
 
         ``run_worker`` preserves this limiter across jobs, while each
         historical-ingestion job currently runs inside a fresh
@@ -422,17 +448,38 @@ class GlobalRateLimiter:
         if self._lock_loop is not loop:
             self._lock = _asyncio.Lock()
             self._lock_loop = loop
-        async with self._lock:
-            remaining = self._cooldown_until - time.monotonic()
-            if remaining > 0:
-                await _asyncio.sleep(remaining)
-            if self._last_request is not None:
-                gap = self._interval - (time.monotonic() - self._last_request)
-                if gap > 0:
-                    await _asyncio.sleep(gap)
-            self._last_request = time.monotonic()
-            self._total_requests += 1
         await self._gate.acquire()
+        try:
+            await self._await_admission()
+        except BaseException:
+            # Cancelled or interrupted after capacity was granted but before
+            # a request was admitted: give the slot back.
+            self.release()
+            raise
+
+    async def _await_admission(self) -> None:
+        """Wait until pacing and cooldown both permit a request, then admit.
+
+        Must be called while holding a capacity slot. Each pass reads the
+        CURRENT interval and cooldown deadline under the pacing lock; when the
+        earliest permitted instant has arrived the request is admitted (and
+        the admitted-at time recorded), otherwise the coroutine sleeps until
+        that instant and re-validates — so a cooldown set during the sleep is
+        honoured rather than bypassed.
+        """
+        while True:
+            async with self._lock:
+                now = time.monotonic()
+                ready_at = now
+                if self._last_request is not None:
+                    ready_at = max(ready_at, self._last_request + self._interval)
+                ready_at = max(ready_at, self._cooldown_until)
+                if ready_at <= now:
+                    self._last_request = now
+                    self._total_requests += 1
+                    return
+                delay = ready_at - now
+            await _asyncio.sleep(delay)
 
     def release(self) -> None:
         # Never raises: releasing without a matching acquire must not turn a
