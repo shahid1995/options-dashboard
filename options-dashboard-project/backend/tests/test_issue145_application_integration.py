@@ -4662,18 +4662,22 @@ def _claimed_job_with_manifest(prov, worker: str = "worker-A"):
 def test_finalization_holds_the_queue_row_until_the_manifest_commits(pg_ready):
     """PG 16.16: SELECT ... FOR UPDATE closes the reclaim window.
 
-    While worker A is inside the manifest finalization transaction, worker B's
-    claim of the same row must block on A's row lock instead of taking the job
-    over between A's ownership check and A's terminal write. Only after A's
-    commit (manifest terminal) may B run its claim, and by then the claim is no
-    longer runnable, so B gets nothing.
+    While worker A is inside the manifest finalization transaction, a takeover
+    write against the same queue row (the UPDATE a reclaiming worker issues)
+    must BLOCK on A's row lock rather than land between A's ownership check and
+    A's terminal manifest write. Only after A's commit — manifest terminal — may
+    it proceed.
+
+    The takeover is issued as an explicit write, not through ``claim_next``:
+    ``claim_next`` first selects a runnable candidate WITHOUT a lock, and A's
+    lease is still valid here, so it would correctly find nothing to do and
+    never touch the locked row. The write is what the lock has to stop.
     """
     import threading
 
-    from sqlalchemy import select
+    from sqlalchemy import select, text
 
     from app.models import BackgroundJob, HistoricalIngestionRun
-    from app.services import background_jobs as bj
     from app.services import historical_data_governance as hdg
 
     engine, Session, job_id, run_id = _claimed_job_with_manifest(pg_ready)
@@ -4682,7 +4686,7 @@ def test_finalization_holds_the_queue_row_until_the_manifest_commits(pg_ready):
     release = threading.Event()
     real_refresh = hdg.refresh_ingestion_run_metrics
     outcome = {}
-    claim = {}
+    takeover = {}
 
     def gated_refresh(db, run, *, commit=True):
         locked.set()
@@ -4703,13 +4707,19 @@ def test_finalization_holds_the_queue_row_until_the_manifest_commits(pg_ready):
         finally:
             db.close()
 
-    def reclaim():
+    def steal():
         db = Session()
         try:
-            claim["job"] = bj.claim_next(db, worker_id="worker-B")
+            db.execute(
+                text(
+                    "UPDATE background_jobs SET lease_owner = :owner WHERE id = :jid"
+                ),
+                {"owner": "worker-B", "jid": job_id},
+            )
+            db.commit()
+            takeover["done"] = True
         finally:
             db.close()
-            claim["done"] = True
 
     hdg.refresh_ingestion_run_metrics = gated_refresh
     try:
@@ -4717,23 +4727,22 @@ def test_finalization_holds_the_queue_row_until_the_manifest_commits(pg_ready):
         finisher.start()
         assert locked.wait(60), "finalization never reached the manifest write"
 
-        reclaimer = threading.Thread(target=reclaim, daemon=True)
-        reclaimer.start()
-        reclaimer.join(timeout=1.0)
-        assert reclaimer.is_alive(), (
-            "worker B took the queue row over while worker A was finalizing: "
-            "the ownership lock is not holding"
+        thief = threading.Thread(target=steal, daemon=True)
+        thief.start()
+        thief.join(timeout=2.0)
+        assert thief.is_alive(), (
+            "a takeover write landed while worker A was finalizing: the "
+            "ownership row lock is not holding"
         )
 
         release.set()
         finisher.join(timeout=60)
-        reclaimer.join(timeout=60)
+        thief.join(timeout=60)
     finally:
         hdg.refresh_ingestion_run_metrics = real_refresh
 
     assert outcome["run"].status == "SUCCEEDED"
-    assert claim.get("done") is True
-    assert claim.get("job") is None  # A's live lease made it unrunnable for B
+    assert takeover.get("done") is True
 
     check = Session()
     try:
@@ -4744,8 +4753,8 @@ def test_finalization_holds_the_queue_row_until_the_manifest_commits(pg_ready):
         )
         job = check.get(BackgroundJob, job_id)
         assert manifest.status == "SUCCEEDED"
-        assert job.attempt_count == 1
-        assert job.lease_owner == "worker-A"
+        assert job.lease_owner == "worker-B"  # took over only AFTER the commit
+        assert job.attempt_count == 1  # A's attempt was never re-issued
     finally:
         check.close()
         engine.dispose()
