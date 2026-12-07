@@ -4615,3 +4615,210 @@ def test_cleanup_forces_the_drop_of_a_connected_disposable_database():
         raise AssertionError(f"{name} survived the forced cleanup")
     if f"database {name}" in result.remaining:
         raise AssertionError(f"cleanup reported {name} as still present")
+
+
+# ---------------------------------------------------------------------------
+# Review remediation P1 on real PostgreSQL 16.16: the finalization boundary
+# ---------------------------------------------------------------------------
+
+def _session_factory_for(prov):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    engine = create_engine(db_module.normalize_database_url(prov.app_url))
+    return engine, sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+
+def _claimed_job_with_manifest(prov, worker: str = "worker-A"):
+    """A claimed queue job plus this attempt's RUNNING governance manifest."""
+    import uuid
+
+    from app.models import HistoricalIngestionRun
+    from app.services import background_jobs as bj
+
+    engine, Session = _session_factory_for(prov)
+    db = Session()
+    try:
+        job, _ = bj.enqueue(
+            db,
+            job_type="HISTORICAL_INGESTION",
+            idempotency_key=f"pg-finalize-{uuid.uuid4().hex}",
+        )
+        claimed = bj.claim_next(db, worker_id=worker, lease_seconds=300)
+        assert claimed is not None
+        job_id = claimed.id
+        run_id = f"pgrun{uuid.uuid4().hex[:24]}"
+        db.add(
+            HistoricalIngestionRun(
+                run_id=run_id, background_job_id=job_id, status="RUNNING"
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+    return engine, Session, job_id, run_id
+
+
+def test_finalization_holds_the_queue_row_until_the_manifest_commits(pg_ready):
+    """PG 16.16: SELECT ... FOR UPDATE closes the reclaim window.
+
+    While worker A is inside the manifest finalization transaction, worker B's
+    claim of the same row must block on A's row lock instead of taking the job
+    over between A's ownership check and A's terminal write. Only after A's
+    commit (manifest terminal) may B run its claim, and by then the claim is no
+    longer runnable, so B gets nothing.
+    """
+    import threading
+
+    from sqlalchemy import select
+
+    from app.models import BackgroundJob, HistoricalIngestionRun
+    from app.services import background_jobs as bj
+    from app.services import historical_data_governance as hdg
+
+    engine, Session, job_id, run_id = _claimed_job_with_manifest(pg_ready)
+
+    locked = threading.Event()
+    release = threading.Event()
+    real_refresh = hdg.refresh_ingestion_run_metrics
+    outcome = {}
+    claim = {}
+
+    def gated_refresh(db, run, *, commit=True):
+        locked.set()
+        if not release.wait(60):  # pragma: no cover - deadlock guard
+            raise AssertionError("test did not release the finalization gate")
+        return real_refresh(db, run, commit=commit)
+
+    def finalize():
+        db = Session()
+        try:
+            outcome["run"] = hdg.finish_ingestion_run(
+                db,
+                run_id,
+                status="SUCCEEDED",
+                owner_job_id=job_id,
+                owner_worker_id="worker-A",
+            )
+        finally:
+            db.close()
+
+    def reclaim():
+        db = Session()
+        try:
+            claim["job"] = bj.claim_next(db, worker_id="worker-B")
+        finally:
+            db.close()
+            claim["done"] = True
+
+    hdg.refresh_ingestion_run_metrics = gated_refresh
+    try:
+        finisher = threading.Thread(target=finalize, daemon=True)
+        finisher.start()
+        assert locked.wait(60), "finalization never reached the manifest write"
+
+        reclaimer = threading.Thread(target=reclaim, daemon=True)
+        reclaimer.start()
+        reclaimer.join(timeout=1.0)
+        assert reclaimer.is_alive(), (
+            "worker B took the queue row over while worker A was finalizing: "
+            "the ownership lock is not holding"
+        )
+
+        release.set()
+        finisher.join(timeout=60)
+        reclaimer.join(timeout=60)
+    finally:
+        hdg.refresh_ingestion_run_metrics = real_refresh
+
+    assert outcome["run"].status == "SUCCEEDED"
+    assert claim.get("done") is True
+    assert claim.get("job") is None  # A's live lease made it unrunnable for B
+
+    check = Session()
+    try:
+        manifest = check.scalar(
+            select(HistoricalIngestionRun).where(
+                HistoricalIngestionRun.run_id == run_id
+            )
+        )
+        job = check.get(BackgroundJob, job_id)
+        assert manifest.status == "SUCCEEDED"
+        assert job.attempt_count == 1
+        assert job.lease_owner == "worker-A"
+    finally:
+        check.close()
+        engine.dispose()
+
+
+def test_a_reclaimed_claim_cannot_record_success(pg_ready):
+    """PG 16.16: after a real takeover, A's finalization cannot write SUCCESS.
+
+    The takeover happens BEFORE finalization, so A arrives with an expired
+    claim: it may record its OWN manifest FAILED, while B's replacement manifest
+    stays untouched (still RUNNING).
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import select, update
+
+    from app.models import BackgroundJob, HistoricalIngestionRun
+    from app.services import background_jobs as bj
+    from app.services import historical_data_governance as hdg
+
+    engine, Session, job_id, run_a = _claimed_job_with_manifest(pg_ready)
+
+    db = Session()
+    try:
+        db.execute(
+            update(BackgroundJob)
+            .where(BackgroundJob.id == job_id)
+            .values(
+                lease_expires_at=datetime.now(timezone.utc).replace(tzinfo=None)
+                - timedelta(seconds=1)
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    db = Session()
+    try:
+        claimed_b = bj.claim_next(db, worker_id="worker-B")
+        assert claimed_b is not None and claimed_b.attempt_count == 2
+        run_b = "pgrunreplacement" + run_a[-8:]
+        db.add(
+            HistoricalIngestionRun(
+                run_id=run_b, background_job_id=job_id, status="RUNNING"
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    db = Session()
+    try:
+        stale = hdg.finish_ingestion_run(
+            db,
+            run_a,
+            status="SUCCEEDED",
+            owner_job_id=job_id,
+            owner_worker_id="worker-A",
+        )
+    finally:
+        db.close()
+
+    assert stale.status == "FAILED"
+    assert "ownership lost" in (stale.error_message or "")
+
+    check = Session()
+    try:
+        replacement = check.scalar(
+            select(HistoricalIngestionRun).where(
+                HistoricalIngestionRun.run_id == run_b
+            )
+        )
+        assert replacement.status == "RUNNING"
+    finally:
+        check.close()
+        engine.dispose()

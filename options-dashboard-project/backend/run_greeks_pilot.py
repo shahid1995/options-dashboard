@@ -26,6 +26,23 @@ import sys
 import time
 from datetime import datetime, timezone
 
+# ---------------------------------------------------------------------------
+# Supported-target status — tracked defects, NOT a working SQLite CLI
+# ---------------------------------------------------------------------------
+# ``main()`` refuses any PostgreSQL target via
+# ``app.db.refuse_unsupported_standalone_target``. That refusal is correct and
+# deliberate; it is NOT evidence that the SQLite path works. It does not work at
+# this commit:
+#   * ``sqlite3`` is used in ``cmd_backup``/``_check_integrity``/``cmd_verify``
+#     but never imported (``NameError`` at runtime);
+#   * ``raw_conn()`` returns a SQLAlchemy 2 ``Connection`` while the call sites
+#     pass raw SQL strings, ``sqlite3``-style ``?`` parameter tuples and
+#     ``.fetchone()[0]`` indexing, which SQLAlchemy 2 does not accept.
+# Repair (or retirement) is tracked in the linked issue below. Do not claim this
+# tool is operational on the strength of the target guard alone.
+SQLITE_WORKFLOW_STATUS = "TRACKED_DEFECTS"
+TRACKED_DEFECTS_ISSUE = "https://github.com/shahid1995/options-dashboard/issues/181"
+
 # Ensure we can import app modules
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 

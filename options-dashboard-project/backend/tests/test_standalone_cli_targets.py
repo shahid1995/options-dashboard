@@ -96,3 +96,23 @@ def test_clis_do_not_refuse_the_supported_sqlite_target(module, monkeypatch):
 
     with contextlib.suppress(SystemExit):
         call()
+
+
+def test_greeks_pilot_records_its_sqlite_path_as_unverified():
+    """Finding 4: the target guard is not proof the SQLite commands work.
+
+    The CLI's SQLite execution path is broken at this commit (undeclared
+    ``sqlite3`` use; ``sqlite3``-style calls against a SQLAlchemy 2 connection).
+    The module must say so explicitly instead of letting a passing PostgreSQL
+    refusal imply the tool is operational, and the repair must be tracked.
+    """
+    import run_greeks_pilot as cli
+
+    assert cli.SQLITE_WORKFLOW_STATUS == "TRACKED_DEFECTS"
+    assert cli.TRACKED_DEFECTS_ISSUE.startswith(
+        "https://github.com/shahid1995/options-dashboard/issues/"
+    )
+    # The disposition must be recorded in the module itself, next to main().
+    source = open(cli.__file__, encoding="utf-8").read()
+    assert "TRACKED_DEFECTS" in source
+    assert "refuse_unsupported_standalone_target" in source
