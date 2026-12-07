@@ -55,8 +55,14 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-pgcompat
           POSTGRES_DB: strikenova_test
+        # Loopback-only publication (review 4810262911). A bare ``5432:5432``
+        # binds the service on 0.0.0.0 of the runner, so it is reachable from
+        # any other container/process on that interface for the life of the
+        # job. Every step connects over 127.0.0.1, and the health check runs
+        # ``pg_isready`` inside the container, so binding the host side to the
+        # loopback address removes the exposure without changing behaviour.
         ports:
-          - 5432:5432
+          - 127.0.0.1:5432:5432
         options: >-
           --health-cmd "pg_isready -U postgres -d strikenova_test"
           --health-interval 5s

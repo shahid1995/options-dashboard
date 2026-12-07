@@ -87,8 +87,12 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_DB: postgres
           POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-issue145
+        # Loopback-only publication (review 4810262908). A bare ``5432:5432``
+        # binds the service on every runner interface; all steps connect over
+        # 127.0.0.1 and the health check runs inside the container, so the host
+        # side is bound to the loopback address instead.
         ports:
-          - 5432:5432
+          - 127.0.0.1:5432:5432
         options: >-
           --health-cmd "pg_isready -U postgres -d postgres"
           --health-interval 5s
@@ -381,6 +385,8 @@ jobs:
               tests/test_pytest_gate.py \
               tests/test_workflow_sn145_cleanup.py \
               tests/test_wait_for_postgres.py \
+              tests/test_workflow_service_ports.py \
+              tests/test_standalone_cli_targets.py \
               --junitxml=issue145-support.xml > issue145-support.log 2>&1
           rc=$?
           echo "$rc" > issue145-support.rc
