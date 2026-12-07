@@ -861,14 +861,26 @@ def bulk_exit(
     key = request.client_order_id
 
     # 1. Idempotent replay — return the ORIGINAL result, never re-run.
-    record = db.scalar(
+    #    The lookup also matches SCOPE IDENTITY: if this ``client_order_id``
+    #    was already used for a DIFFERENT scope/strategy, the stored result is
+    #    not a valid replay for this request. That is a client error, not a
+    #    replay — returning the incompatible record would hand the caller
+    #    another operation's outcome, and re-running would violate the
+    #    ``(user_id, client_order_id)`` uniqueness of ``BulkExitRecord``.
+    stored = db.scalar(
         select(BulkExitRecord).where(
             BulkExitRecord.user_id == user_id,
             BulkExitRecord.client_order_id == key,
         )
     )
-    if record is not None:
-        return _bulk_exit_replay(record)
+    if stored is not None:
+        replay = find_bulk_exit_replay(user_id, scope, strategy_execution_id, key, db)
+        if replay is not None:
+            return replay
+        raise PaperExecutionError(
+            "BULK_EXIT_IDEMPOTENCY_CONFLICT",
+            f"client_order_id {key!r} was already used for a different bulk-exit scope.",
+        )
 
     # 2. Collect the target open positions (server-authoritative).
     if scope == "STRATEGY":
@@ -1103,6 +1115,48 @@ def _record_bulk_exit(
         )
     )
     db.commit()
+
+
+def find_bulk_exit_replay(
+    user_id: str,
+    scope: str,
+    strategy_execution_id: str | None,
+    client_order_id: str,
+    db: Session,
+) -> BulkExitOut | None:
+    """Look up an already-committed bulk exit for ``client_order_id``.
+
+    Runs BEFORE any market-data credential or market-hours check so a bulk
+    exit that committed while its response was lost stays retrievable even
+    after the user revokes the saved Analytics Token or the market closes.
+
+    The lookup is scoped to the AUTHENTICATED user and matched on the stored
+    SCOPE IDENTITY, so a reused ``client_order_id`` can never surface an
+    incompatible result:
+
+    * ``ACCOUNT`` replays only an ``ACCOUNT`` record (a whole-account result
+      must not be returned for a single-strategy request).
+    * ``STRATEGY`` replays only a ``STRATEGY`` record for the SAME
+      ``strategy_execution_id`` (two strategies owned by one user are
+      distinct operations and may legitimately reuse an id).
+
+    Returns ``None`` when no compatible record exists, so the caller proceeds
+    with a real operation. ``bulk_exit`` keeps its own replay lookup as
+    defence in depth.
+    """
+    record = db.scalar(
+        select(BulkExitRecord).where(
+            BulkExitRecord.user_id == user_id,
+            BulkExitRecord.client_order_id == client_order_id,
+        )
+    )
+    if record is None:
+        return None
+    if record.scope != scope:
+        return None
+    if scope == "STRATEGY" and record.strategy_execution_id != strategy_execution_id:
+        return None
+    return _bulk_exit_replay(record)
 
 
 def _bulk_exit_replay(record: BulkExitRecord) -> BulkExitOut:

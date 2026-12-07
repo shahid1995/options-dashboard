@@ -55,6 +55,7 @@ from app.services.paper_execution import (
     bulk_exit,
     execute_strategy,
     exit_position,
+    find_bulk_exit_replay,
     find_exit_replay,
     get_open_positions,
     get_order_history,
@@ -559,6 +560,9 @@ def _paper_error(
     status = {
         "CHAIN_DATA_MISSING": 409,
         "BULK_EXIT_CHAIN_DATA_MISSING": 409,
+        # The same client_order_id was already used for a DIFFERENT bulk-exit
+        # scope/strategy: a reuse conflict, never a replay of another result.
+        "BULK_EXIT_IDEMPOTENCY_CONFLICT": 409,
         "INVALID_QUANTITY": 400,
         "POSITION_NOT_FOUND": 404,
         "INSUFFICIENT_POSITION": 400,
@@ -672,11 +676,18 @@ async def submit_execution_exit_all(
     """EXIT STRATEGY — close every open position of ONE strategy execution.
 
     Guards, in order: session, the strategy execution exists + belongs to the
-    user, THEN the market-data credential and the market OPEN re-check at
-    execution time, then all required chain data is resolved BEFORE any
-    mutation. Every position exits through the same trusted position-exit path
-    in ONE transaction; the whole operation is idempotent via
-    ``client_order_id`` (replayed by the service before it needs any data).
+    user, idempotent replay (a retried ``client_order_id`` returns the
+    ORIGINAL result without touching market data), THEN the market-data
+    credential and the market OPEN re-check at execution time, then all
+    required chain data is resolved BEFORE any mutation. Every position exits
+    through the same trusted position-exit path in ONE transaction.
+
+    Replay deliberately precedes the credential/market guards: a bulk exit
+    that committed while its response was lost must stay retrievable after
+    the saved Analytics Token is revoked or the market closes. The ownership
+    check above still runs first, so no other user can read the result, and
+    the replay is matched on scope + strategy execution so an id reused for a
+    different operation cannot surface an incompatible result.
     """
     from app.models import Position as PositionModel
     from app.models import StrategyExecution as StrategyExecutionModel
@@ -690,6 +701,11 @@ async def submit_execution_exit_all(
     )
     if execution is None:
         raise HTTPException(status_code=404, detail="Strategy execution not found.")
+    replay = find_bulk_exit_replay(
+        user_id, "STRATEGY", strategy_execution_id, request.client_order_id, db
+    )
+    if replay is not None:
+        return replay
     market_data = require_market_data_credential(db, user)
     await require_paper_market_open(market_data)
     positions = db.scalars(
@@ -719,15 +735,25 @@ async def submit_exit_all(
     """EXIT ALL — close every open paper position of the authenticated user.
 
     The backend owns the bulk operation (the frontend never loops over
-    positions): session, market OPEN re-checked at execution time, then all
-    required chain data is resolved BEFORE any mutation, then every position
-    exits through the same trusted position-exit path in ONE transaction.
-    The whole operation is idempotent via ``client_order_id`` (replayed by the
-    service before it needs any data).
+    positions): session, idempotent replay (a retried ``client_order_id``
+    returns the ORIGINAL result without touching market data), THEN the
+    market OPEN re-check at execution time, then all required chain data is
+    resolved BEFORE any mutation, then every position exits through the same
+    trusted position-exit path in ONE transaction.
+
+    Replay deliberately precedes the credential/market guards so a committed
+    bulk exit stays retrievable after the saved Analytics Token is revoked or
+    the market closes. The lookup is scoped to the authenticated user and to
+    the ACCOUNT scope only.
     """
     from app.models import Position as PositionModel
 
     user_id, _session_token = require_session(user)
+    replay = find_bulk_exit_replay(
+        user_id, "ACCOUNT", None, request.client_order_id, db
+    )
+    if replay is not None:
+        return replay
     market_data = require_market_data_credential(db, user)
     await require_paper_market_open(market_data)
     positions = db.scalars(
