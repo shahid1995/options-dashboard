@@ -307,3 +307,34 @@ describe("both AMO-review invalidation paths run one complete cleanup", () => {
     }
   });
 });
+
+describe("a stale queue error never survives a fresh review", () => {
+  const openReview = region("const openReview = () => {", "const cancelReview");
+  const gate = region(
+    'if (orderTiming === "amo" && !amoMarketVerifiedClosed(',
+    "setShowAddLeg(false);"
+  );
+
+  it("clears the previous queue error only after every gate passed", () => {
+    expect(openReview).toContain("setAmoQueueError(null);");
+    const clear = openReview.indexOf("setAmoQueueError(null);");
+    const lastGate = openReview.indexOf("amoMarketVerifiedClosed(");
+    expect(lastGate).toBeGreaterThan(-1);
+    expect(openReview.indexOf("if (!validation.valid) return;")).toBeLessThan(clear);
+    expect(lastGate).toBeLessThan(clear);
+    // ... and the review is still frozen/opened from that same clean state.
+    expect(clear).toBeLessThan(openReview.indexOf("setReviewTiming("));
+    expect(clear).toBeLessThan(openReview.indexOf("setReviewOpen(true);"));
+  });
+
+  it("keeps the refusal's own message when the open itself fails", () => {
+    // The gate writes its explanation and returns BEFORE the clear, so a
+    // refused open (unverifiable market state) never wipes its own error.
+    expect(gate).toContain("setAmoQueueError(");
+    expect(gate).not.toContain("setAmoQueueError(null)");
+    expect(gate).toContain("return;");
+    const refusedReturn = openReview.indexOf("return;", openReview.indexOf("amoMarketVerifiedClosed("));
+    expect(refusedReturn).toBeGreaterThan(-1);
+    expect(refusedReturn).toBeLessThan(openReview.indexOf("setAmoQueueError(null);"));
+  });
+});

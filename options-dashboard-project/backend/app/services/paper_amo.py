@@ -960,6 +960,7 @@ def _requeue(
     db: Session,
     order: PaperAmoOrder,
     *,
+    claim: str | None,
     code: str,
     reason: str,
     now_utc: datetime,
@@ -972,21 +973,34 @@ def _requeue(
     upstream failure spends it purely as a diagnostic. Neither kind of requeue
     is terminal: DAY validity is the only bound, so a transient outage stays
     retryable until the scheduled session close, which expires the order.
+
+    ``claim`` is THIS worker's original lease token, captured when the row was
+    claimed and never re-read: a lapsed claim may already have been recovered
+    and re-claimed by another worker, and the CAS below must lose to that newer
+    owner instead of releasing its live claim.
     """
-    # Drop cached state first: another worker may have requeued this row (and
-    # spent error budget) since this Session last read it, and a stale
-    # ``error_count`` would wrongly reset or skip the retry cap.
-    db.expire_all()
-    fresh = db.get(PaperAmoOrder, order.id)
-    if fresh is None or fresh.status != PROCESSING:
+    if not claim:
+        # Fail closed: without a recorded lease token this worker cannot prove
+        # it owns the row, so it must not write to it at all.
+        logger.warning(
+            "Paper AMO %s requeue has no claim token; leaving the row untouched",
+            order.amo_id,
+        )
         db.rollback()
         return
+    order_id = order.id
+    amo_id = order.amo_id
+    # Drop cached state first: another worker may have requeued, expired,
+    # cancelled or re-claimed this row since this Session last read it. The CAS
+    # below re-checks that state in the WHERE clause, so no cached value (and
+    # in particular no freshly read claim token) is trusted as ownership.
+    db.expire_all()
     result = db.execute(
         update(PaperAmoOrder)
         .where(
-            PaperAmoOrder.id == fresh.id,
+            PaperAmoOrder.id == order_id,
             PaperAmoOrder.status == PROCESSING,
-            PaperAmoOrder.claim_token == fresh.claim_token,
+            PaperAmoOrder.claim_token == claim,
         )
         .values(
             status=QUEUED,
@@ -1005,7 +1019,7 @@ def _requeue(
         logger.warning(
             "Paper AMO %s lost its claim while requeuing (status/claim CAS "
             "matched no row); leaving it to the current owner",
-            order.amo_id,
+            amo_id,
         )
         db.rollback()
 
@@ -1129,6 +1143,7 @@ async def process_claimed_order(
         _requeue(
             db,
             order,
+            claim=claim,
             code="AMO_MARKET_DATA_CREDENTIAL_PENDING",
             reason=(
                 "No read-only Upstox market-data credential is available yet; "
@@ -1145,6 +1160,11 @@ async def process_claimed_order(
             credential.token, surface_auth_rejection=analytics
         )
     except BrokerError as exc:
+        # The awaited status call above can take seconds, so neither branch may
+        # be stamped with the pre-await clock: read it once, here, before either
+        # transition. Production (``now is None``) reads the wall clock now;
+        # tests pin ``now`` so both branches stay deterministic.
+        now_utc = utc_naive(now)
         if exc.code in BrokerErrorCode.SESSION_CODES and analytics:
             _finalize(
                 db,
@@ -1169,6 +1189,7 @@ async def process_claimed_order(
         _requeue(
             db,
             order,
+            claim=claim,
             code="AMO_MARKET_STATUS_UNAVAILABLE",
             reason=f"Market status could not be verified: {exc.message}",
             now_utc=now_utc,
@@ -1187,6 +1208,7 @@ async def process_claimed_order(
         _requeue(
             db,
             order,
+            claim=claim,
             code="AMO_MARKET_CLOSED",
             reason=(
                 f"The {order.session_date} session is not open yet "
@@ -1214,6 +1236,7 @@ async def process_claimed_order(
             _requeue(
                 db,
                 order,
+                claim=claim,
                 code=exc.code,
                 reason=exc.message,
                 now_utc=now_utc,
@@ -1242,6 +1265,7 @@ async def process_claimed_order(
         _requeue(
             db,
             order,
+            claim=claim,
             code="AMO_LIMIT_NOT_MET",
             reason=why or "Limit condition not met.",
             now_utc=now_utc,
@@ -1309,6 +1333,7 @@ async def process_claimed_order(
             _requeue(
                 db,
                 order,
+                claim=claim,
                 code=exc.code,
                 reason=exc.message,
                 now_utc=now_utc,
@@ -1337,6 +1362,7 @@ async def process_claimed_order(
         _requeue(
             db,
             order,
+            claim=claim,
             code="AMO_EXECUTION_FAILED",
             reason=f"Unexpected execution failure: {type(exc).__name__}",
             now_utc=now_utc,

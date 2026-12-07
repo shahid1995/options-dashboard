@@ -1187,6 +1187,11 @@ export default function PaperTradingPage() {
       return;
     }
     setShowAddLeg(false);
+    // Every gate above passed, so this is a fresh review: a queue error left
+    // over from an earlier ticket no longer describes it. Cleared here — AFTER
+    // the gates — so a refused open (e.g. an unverifiable market state) keeps
+    // its own explanation on screen instead of wiping it.
+    setAmoQueueError(null);
     // Freeze the reviewed timing: confirmation is dispatched from THIS value,
     // never from the still-mutable `orderTiming` selection. The AMO idempotency
     // key is (re)derived in `queueAmo` from the reviewed request's signature, so
@@ -3560,6 +3565,9 @@ function fmtIst(iso) {
     day: "2-digit",
     month: "short",
     hour: "2-digit",
+    // Pinned: an explicit 24-hour cycle keeps "09:15" from rendering as
+    // "9:15 am" (or "am"/"pm" at all) under a locale default that changes.
+    hour12: false,
     minute: "2-digit",
   });
 }

@@ -2168,3 +2168,286 @@ class TestFreshPriceResolution:
             with pytest.raises(PaperExecutionError) as exc:
                 await paper_amo.resolve_amo_market_prices("readonly-token", NIFTY, legs)
         assert exc.value.code == "CHAIN_DATA_MISSING"
+
+
+# ---------------------------------------------------------------------------
+# 12. Requeue is fenced on THIS worker's original claim (review 4811091448)
+# ---------------------------------------------------------------------------
+
+
+class TestRequeueClaimOwnership:
+    """A worker whose lease lapsed must never release its successor's claim."""
+
+    @pytest.fixture
+    def workers(self, tmp_path):
+        engine = create_engine(
+            f"sqlite:///{tmp_path / 'amo-race.db'}",
+            connect_args={"check_same_thread": False},
+        )
+        Base.metadata.create_all(engine)
+        factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+        worker_a, worker_b = factory(), factory()
+        try:
+            yield worker_a, worker_b
+        finally:
+            worker_a.close()
+            worker_b.close()
+            engine.dispose()
+
+    def test_stale_worker_requeue_cannot_release_a_reclaimed_lease(self, workers):
+        from app.identity import NotificationEvent
+
+        worker_a, worker_b = workers
+        row, _ = _queue(worker_a, "user-1", _legs())
+        stale = _claim(worker_a)
+        assert stale is not None
+        original_claim = stale.claim_token
+        assert original_claim
+
+        # Worker A stalls past its 120 s lease: recovery requeues the row and
+        # worker B claims it with a DIFFERENT token.
+        lapsed = SESSION_NOW + timedelta(minutes=10)
+        assert paper_amo.recover_stale_claims(worker_b, now=lapsed) == {
+            "recovered": 1,
+            "expired": 0,
+        }
+        live = _claim(worker_b, now=lapsed)
+        assert live is not None and live.id == row.id
+        assert live.claim_token and live.claim_token != original_claim
+        live_claim, live_lease = live.claim_token, live.claim_expires_at
+        live_code, live_reason = live.failure_code, live.failure_reason
+        live_processed_at = live.processed_at
+        published = worker_b.query(NotificationEvent).count()
+
+        # Worker A resumes holding ONLY the token it captured at claim time.
+        with _fill_seams(credential=None):
+            asyncio.run(paper_amo.process_claimed_order(worker_a, stale, now=lapsed))
+
+        worker_b.expire_all()
+        stored = worker_b.get(PaperAmoOrder, row.id)
+        assert stored.status == "PROCESSING"
+        assert stored.claim_token == live_claim
+        assert stored.claim_expires_at == live_lease
+        assert stored.claimed_at is not None
+        # A's requeue wrote nothing: B's recovery diagnostic is not overwritten.
+        assert stored.failure_code == live_code
+        assert stored.failure_reason == live_reason
+        assert stored.error_count == 0
+        assert stored.processed_at == live_processed_at
+        assert stored.attempt_count == 2
+        # ... and it published no transition it did not perform.
+        assert worker_b.query(NotificationEvent).count() == published
+
+    def test_requeue_without_a_claim_token_fails_closed(self, workers):
+        worker_a, _ = workers
+        row, _ = _queue(worker_a, "user-1", _legs())
+        claimed = _claim(worker_a)
+        original_claim = claimed.claim_token
+
+        paper_amo._requeue(
+            worker_a,
+            claimed,
+            claim=None,
+            code="AMO_MARKET_CLOSED",
+            reason="must never be written",
+            now_utc=paper_amo.utc_naive(SESSION_NOW),
+            count_error=True,
+        )
+
+        worker_a.expire_all()
+        stored = worker_a.get(PaperAmoOrder, row.id)
+        assert stored.status == "PROCESSING"
+        assert stored.claim_token == original_claim
+        assert stored.failure_code is None and stored.failure_reason is None
+        assert stored.error_count == 0
+
+
+# ---------------------------------------------------------------------------
+# 13. BrokerError transitions use the post-await clock (reviews 4811091465/72)
+# ---------------------------------------------------------------------------
+
+
+class TestPostAwaitTimestamp:
+    """The status call is awaited, so both branches read the clock afterwards."""
+
+    @staticmethod
+    def _staged_clock(monkeypatch, *, start):
+        events: list = []
+        clock = {"now": start}
+
+        def _fake_utc_naive(value=None):
+            events.append(("read", value))
+            return clock["now"]
+
+        monkeypatch.setattr(paper_amo, "utc_naive", _fake_utc_naive)
+        return clock, events
+
+    def test_transient_status_failure_requeues_on_the_post_await_clock(
+        self, db_session, monkeypatch
+    ):
+        from app.brokers.domain.errors import BrokerError, BrokerErrorCode
+
+        row, _ = _queue(db_session, "user-1", _legs())
+        claimed = _claim(db_session)
+        start = paper_amo.utc_naive(SESSION_NOW)
+        advanced = start + timedelta(minutes=4)
+        clock, events = self._staged_clock(monkeypatch, start=start)
+
+        async def _slow_status(*args, **kwargs):
+            events.append(("status", None))
+            clock["now"] = advanced  # time passes during the awaited call
+            raise BrokerError(BrokerErrorCode.NETWORK_ERROR, "status timed out")
+
+        with patch.object(
+            paper_amo, "_resolve_amo_market_data", return_value=_credential()
+        ), patch.object(paper_amo, "get_market_status", new=AsyncMock(side_effect=_slow_status)):
+            asyncio.run(paper_amo.process_claimed_order(db_session, claimed, now=None))
+
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, row.id)
+        assert stored.status == "QUEUED"
+        assert stored.failure_code == "AMO_MARKET_STATUS_UNAVAILABLE"
+        assert stored.updated_at == advanced
+        assert stored.error_count == 1
+        # Production (now=None) reads the clock after the await, not before it.
+        assert events == [("read", None), ("status", None), ("read", None)]
+
+    def test_rejected_analytics_token_is_stamped_after_the_await(
+        self, db_session, monkeypatch
+    ):
+        from app.brokers.domain.errors import BrokerError, BrokerErrorCode
+
+        row, _ = _queue(db_session, "user-1", _legs())
+        claimed = _claim(db_session)
+        start = paper_amo.utc_naive(SESSION_NOW)
+        advanced = start + timedelta(minutes=4)
+        clock, events = self._staged_clock(monkeypatch, start=start)
+
+        async def _slow_status(*args, **kwargs):
+            events.append(("status", None))
+            clock["now"] = advanced
+            raise BrokerError(BrokerErrorCode.TOKEN_EXPIRED, "rejected")
+
+        credential = _credential(source=ANALYTICS_SOURCE)
+        with patch.object(
+            paper_amo, "_resolve_amo_market_data", return_value=credential
+        ), patch.object(paper_amo, "get_market_status", new=AsyncMock(side_effect=_slow_status)):
+            asyncio.run(paper_amo.process_claimed_order(db_session, claimed, now=None))
+
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, row.id)
+        assert stored.status == "REJECTED"
+        assert stored.failure_code == "AMO_MARKET_DATA_UNAUTHORIZED"
+        assert stored.updated_at == advanced
+        assert stored.processed_at == advanced
+        assert events == [("read", None), ("status", None), ("read", None)]
+
+    def test_pinned_clock_stamps_a_transient_requeue(self, db_session):
+        """With an explicit ``now`` the requeue stays deterministic."""
+        from app.brokers.domain.errors import BrokerError, BrokerErrorCode
+
+        pinned = paper_amo.utc_naive(SESSION_NOW)
+        transient, _ = _queue(db_session, "user-1", _legs())
+        claimed = _claim(db_session)
+        with patch.object(
+            paper_amo, "_resolve_amo_market_data", return_value=_credential()
+        ), patch.object(
+            paper_amo,
+            "get_market_status",
+            new=AsyncMock(
+                side_effect=BrokerError(BrokerErrorCode.NETWORK_ERROR, "timed out")
+            ),
+        ):
+            asyncio.run(
+                paper_amo.process_claimed_order(db_session, claimed, now=SESSION_NOW)
+            )
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, transient.id)
+        assert stored.status == "QUEUED" and stored.updated_at == pinned
+
+    def test_pinned_clock_stamps_an_analytics_rejection(self, db_session):
+        """With an explicit ``now`` the rejection stays deterministic."""
+        from app.brokers.domain.errors import BrokerError, BrokerErrorCode
+
+        pinned = paper_amo.utc_naive(SESSION_NOW)
+        rejected, _ = _queue(db_session, "user-1", _legs())
+        claimed = _claim(db_session)
+        with patch.object(
+            paper_amo,
+            "_resolve_amo_market_data",
+            return_value=_credential(source=ANALYTICS_SOURCE),
+        ), patch.object(
+            paper_amo,
+            "get_market_status",
+            new=AsyncMock(
+                side_effect=BrokerError(BrokerErrorCode.TOKEN_EXPIRED, "rejected")
+            ),
+        ):
+            asyncio.run(
+                paper_amo.process_claimed_order(db_session, claimed, now=SESSION_NOW)
+            )
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, rejected.id)
+        assert stored.status == "REJECTED"
+        assert stored.updated_at == pinned and stored.processed_at == pinned
+
+
+# ---------------------------------------------------------------------------
+# 14. Broker selection for the read-only market-data credential (4811091447)
+# ---------------------------------------------------------------------------
+
+
+class TestMarketDataAuthorizationSelection:
+    def test_non_upstox_default_never_lends_its_token_to_the_upstox_adapter(
+        self, db_session
+    ):
+        """No cross-provider token handoff, even with a non-default Upstox link.
+
+        The default connection belongs to another provider, so the canonical
+        resolver's broker guard drops it for UPSTOX instead of handing that
+        provider's credential to the Upstox adapter. This also pins the current
+        (documented) fallback contract: the resolver does not reach for a
+        NON-default Upstox connection, so the AMO simply stays credential-
+        pending rather than borrowing anything.
+        """
+        from app.services.market_data_authorization import resolve_market_data_token
+
+        other_token = "ZERODHA-DEFAULT-TOKEN"
+        upstox_token = "UPSTOX-NON-DEFAULT-TOKEN"
+        _seed_oauth_connection(
+            db_session, "user-1", broker="ZERODHA", token=other_token, is_default=True
+        )
+        _seed_oauth_connection(
+            db_session, "user-1", broker="UPSTOX", token=upstox_token, is_default=False
+        )
+
+        # Each token resolves only for its own provider.
+        assert (
+            resolve_market_data_token(db_session, "user-1", "ZERODHA").token
+            == other_token
+        )
+        # The Upstox request gets NOTHING: neither the other provider's token
+        # nor the non-default Upstox connection.
+        assert resolve_market_data_token(db_session, "user-1", "UPSTOX") is None
+        assert paper_amo._resolve_amo_market_data(db_session, "user-1") is None
+
+        row, _ = _queue(db_session, "user-1", _legs())
+        claimed = _claim(db_session)
+        with patch.object(
+            paper_amo.gateway,
+            "create",
+            side_effect=AssertionError("upstox adapter must not be constructed"),
+        ):
+            out = asyncio.run(
+                paper_amo.process_claimed_order(db_session, claimed, now=SESSION_NOW)
+            )
+        assert out.status == "QUEUED"
+        assert out.failure_code == "AMO_MARKET_DATA_CREDENTIAL_PENDING"
+        assert out.error_count == 0
+        assert all(v == 0 for v in _counts(db_session).values())
+        db_session.expire_all()
+        stored = db_session.get(PaperAmoOrder, row.id)
+        serialized = json.dumps(paper_amo.serialize_amo(stored), default=str)
+        for token in (other_token, upstox_token):
+            assert token not in serialized
+            assert token not in (stored.failure_reason or "")
