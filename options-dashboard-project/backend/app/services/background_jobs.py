@@ -813,6 +813,13 @@ def _heartbeat_loop(
 FAIL_RETRIED = "retry"          # rescheduled with backoff by the owning worker
 FAIL_DEAD_LETTERED = "dead"     # permanently failed by the owning worker
 FAIL_STALE = "stale"            # ownership lost; the row was left untouched
+# The terminal transition was WITHHELD because the governance manifest this
+# attempt left RUNNING could not be terminalized with it. The row keeps its
+# live lease, so lease expiry re-delivers it to a claim that recovers the
+# manifest before doing new work. Failing closed is the only safe option: a
+# committed dead letter would strand the manifest with no worker able to
+# finalize it.
+FAIL_DEFERRED = "defer"
 
 
 def fail_job(
@@ -837,14 +844,27 @@ def fail_job(
     itself). Retryable failures are rescheduled (``FAILED_RETRYABLE`` with
     a future ``available_at``); non-retryable failures become
     ``DEAD_LETTERED`` with the reason and last error preserved.
+
+    The dead-letter and the terminalization of any governance manifest this
+    attempt left RUNNING are ONE transaction (P1 review, ``discussion_r4822700210``).
+    A dead-lettered row is never claimed again, so a manifest left RUNNING by
+    it would have no finalizer: the claim-time terminalization only runs for
+    attempt-budget exhaustion, never for this path. The manifest write is
+    therefore part of the dead letter — if it fails, the dead letter is rolled
+    back with it and ``FAIL_DEFERRED`` tells the caller the terminal transition
+    did not happen (the live lease makes the row recoverable).
     """
     policy = policy_from_payload(job.payload)
     message = str(exc)[:2000]
     counted = attempt_count if attempt_count is not None else job.attempt_count
     now = _utcnow()
+    # Read identity while the session is known-good: after a rollback the ORM
+    # instance is expired, and re-reading an attribute would itself hit the
+    # failing database.
+    job_id = job.id
 
     _owned = (
-        BackgroundJob.id == job.id,
+        BackgroundJob.id == job_id,
         BackgroundJob.status == JobStatus.RUNNING.value,
         BackgroundJob.lease_owner == worker_id,
         BackgroundJob.lease_expires_at.isnot(None),
@@ -854,23 +874,55 @@ def fail_job(
     if not is_retryable_failure(
         exc if isinstance(exc, BaseException) else JobExecutionError(exc, retryable=False)
     ):
-        result = db.execute(
-            update(BackgroundJob)
-            .where(*_owned)
-            .values(
-                status=JobStatus.DEAD_LETTERED.value,
-                completed_at=now,
-                lease_owner=None,
-                lease_expires_at=None,
-                last_error=message,
-                dead_letter_reason=f"non-retryable failure: {type(exc).__name__}",
+        # Invariant (P1): a job must never be DEAD_LETTERED while a governance
+        # manifest it owns is still RUNNING. Terminalize that manifest in the
+        # SAME transaction as the queue transition, so the two terminal states
+        # commit together or not at all. The ownership predicate on the queue
+        # UPDATE runs first: a stale worker (rowcount 0) returns FAIL_STALE
+        # without touching any manifest, so it can never terminalize a
+        # replacement attempt's manifest.
+        try:
+            result = db.execute(
+                update(BackgroundJob)
+                .where(*_owned)
+                .values(
+                    status=JobStatus.DEAD_LETTERED.value,
+                    completed_at=now,
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    last_error=message,
+                    dead_letter_reason=(
+                        f"non-retryable failure: {type(exc).__name__}"
+                    ),
+                )
             )
-        )
-        db.commit()
-        if (result.rowcount or 0) == 1:
-            logger.warning("job %s dead-lettered: non-retryable failure", job.id)
-            return FAIL_DEAD_LETTERED
-        return FAIL_STALE
+            if (result.rowcount or 0) != 1:
+                db.rollback()
+                return FAIL_STALE
+            terminalize_manifests_for_job(
+                db,
+                job_id,
+                error_message=(
+                    "queue job dead-lettered after a non-retryable failure: "
+                    f"{message}"
+                )[:2000],
+                now=now,
+            )
+            db.commit()
+        except Exception:
+            # Fail closed: neither transition is recorded. The row is still
+            # RUNNING under this worker's (unexpired) lease, so a later claim
+            # recovers the manifest instead of inheriting an unrecoverable one.
+            db.rollback()
+            logger.exception(
+                "could not dead-letter job %s atomically with its governance "
+                "manifest; withholding the terminal transition so lease expiry "
+                "re-delivers the attempt for recovery",
+                job_id,
+            )
+            return FAIL_DEFERRED
+        logger.warning("job %s dead-lettered: non-retryable failure", job_id)
+        return FAIL_DEAD_LETTERED
 
     delay = backoff_delay_seconds(policy, counted)
     result = db.execute(
@@ -888,7 +940,7 @@ def fail_job(
     if (result.rowcount or 0) == 1:
         logger.info(
             "job %s failed (attempt %s); retrying in %.1fs",
-            job.id,
+            job_id,
             counted,
             delay,
         )
@@ -1352,9 +1404,12 @@ def _execute_one(
 
     Failure-isolated: no database problem during lookup, execution, or
     transition may escape to the worker loop. Returns one of
-    ``"succeeded"``, ``"retried"``, ``"dead_lettered"``, ``"stale"``
-    (ownership lost before completion) or ``"lost"`` (claimed row could
-    not be safely re-loaded; its lease expires and recovery reclaims it).
+    ``"succeeded"``, ``"retried"``, ``"deferred"`` (a non-retryable dead
+    letter was withheld because the attempt's manifest could not be
+    terminalized with it; the lease expires and recovery reclaims the
+    attempt), ``"dead_lettered"``, ``"stale"`` (ownership lost before
+    completion) or ``"lost"`` (claimed row could not be safely re-loaded;
+    its lease expires and recovery reclaims it).
 
     ``lease_seconds`` is the effective lease claim_next applied for this
     claim (explicit override > payload policy > default); the heartbeat
@@ -1458,6 +1513,8 @@ def _execute_one(
                 return "dead_lettered"
             if verdict == FAIL_STALE:
                 return "stale"
+            if verdict == FAIL_DEFERRED:
+                return "deferred"
             return "retried"
         finally:
             # The heartbeat stops before this function returns on every
@@ -1671,7 +1728,12 @@ def run_worker(
 
         if outcome == "succeeded":
             summary["succeeded"] += 1
-        elif outcome == "retried":
+        elif outcome in ("retried", "deferred"):
+            # "deferred" is a failure transition that could NOT be persisted
+            # (the dead letter and the manifest terminalization rolled back
+            # together). It is not a success and not a dead letter: the row
+            # keeps its live lease and is re-delivered after lease expiry, so
+            # it is accounted as a failed attempt.
             summary["failed"] += 1
         elif outcome == "dead_lettered":
             summary["dead_lettered"] += 1

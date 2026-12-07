@@ -4831,3 +4831,114 @@ def test_a_reclaimed_claim_cannot_record_success(pg_ready):
     finally:
         check.close()
         engine.dispose()
+
+
+def test_the_dead_letter_holds_the_queue_row_until_its_manifest_is_terminal(
+    pg_ready,
+):
+    """PG 16.16: the dead letter and its manifest write are ONE transaction.
+
+    P1 ``discussion_r4822700210``: a non-retryable failure used to dead-letter
+    the queue row on its own, leaving the attempt's manifest RUNNING with no
+    worker able to finalize it. The fix performs both writes in one
+    transaction, and the queue row's ``UPDATE`` lock covers the manifest write:
+    a takeover write against the same row must BLOCK until the manifest is
+    terminal, so the two terminal states cannot be separated.
+    """
+    import threading
+
+    from sqlalchemy import select, text
+
+    from app.models import BackgroundJob, HistoricalIngestionRun
+    from app.services import background_jobs as bj
+
+    engine, Session, job_id, run_id = _claimed_job_with_manifest(pg_ready)
+
+    locked = threading.Event()
+    release = threading.Event()
+    real_terminalize = bj.terminalize_manifests_for_job
+    outcome = {}
+    takeover = {}
+
+    def gated_terminalize(db, background_job_id, *, error_message, now=None):
+        locked.set()
+        if not release.wait(60):  # pragma: no cover - deadlock guard
+            raise AssertionError("test did not release the dead-letter gate")
+        return real_terminalize(
+            db, background_job_id, error_message=error_message, now=now
+        )
+
+    def dead_letter() -> None:
+        db = Session()
+        try:
+            row = db.get(BackgroundJob, job_id)
+            outcome["verdict"] = bj.fail_job(
+                db,
+                row,
+                bj.JobExecutionError(
+                    "historical ingestion ended with status FAILED: AUTH_EXPIRED",
+                    retryable=False,
+                ),
+                worker_id="worker-A",
+            )
+        finally:
+            db.close()
+
+    def steal() -> None:
+        db = Session()
+        try:
+            db.execute(
+                text(
+                    "UPDATE background_jobs SET lease_owner = :owner WHERE id = :jid"
+                ),
+                {"owner": "worker-B", "jid": job_id},
+            )
+            db.commit()
+            takeover["done"] = True
+        finally:
+            db.close()
+
+    bj.terminalize_manifests_for_job = gated_terminalize
+    try:
+        dead_letterer = threading.Thread(target=dead_letter, daemon=True)
+        dead_letterer.start()
+        assert locked.wait(60), "the dead letter never reached its manifest write"
+
+        thief = threading.Thread(target=steal, daemon=True)
+        thief.start()
+        thief.join(timeout=2.0)
+        assert thief.is_alive(), (
+            "a takeover write landed between the dead letter and its manifest "
+            "terminalization: the queue row lock is not holding"
+        )
+
+        release.set()
+        dead_letterer.join(timeout=60)
+        thief.join(timeout=60)
+    finally:
+        bj.terminalize_manifests_for_job = real_terminalize
+
+    assert outcome["verdict"] == bj.FAIL_DEAD_LETTERED
+    assert takeover.get("done") is True
+
+    check = Session()
+    try:
+        job = check.get(BackgroundJob, job_id)
+        manifest = check.scalar(
+            select(HistoricalIngestionRun).where(
+                HistoricalIngestionRun.run_id == run_id
+            )
+        )
+        assert job.status == "DEAD_LETTERED"
+        assert job.completed_at is not None
+        # The manifest reached its terminal state with the queue row, and the
+        # dead letter's own evidence is on it.
+        assert manifest.status == "FAILED"
+        assert manifest.completed_at is not None
+        assert "AUTH_EXPIRED" in (manifest.error_message or "")
+        assert "dead-lettered after a non-retryable failure" in (
+            manifest.error_message or ""
+        )
+    finally:
+        check.close()
+        engine.dispose()

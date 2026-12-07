@@ -4745,3 +4745,334 @@ class TestClaimTimeDeadLetterAccounting:
         )
         assert summary["claimed"] == 1
         assert summary["dead_lettered"] == 1
+
+
+# ---------------------------------------------------------------------------
+# P1 review (discussion_r4822700210) — a dead letter must never strand a
+# RUNNING governance manifest
+# ---------------------------------------------------------------------------
+
+
+class TestNonRetryableDeadLetterManifestInvariant:
+    """A queue job must never be DEAD_LETTERED with an unresolved manifest.
+
+    The defect: ``execute_historical_ingestion`` surfaces a non-retryable
+    ``AUTH_EXPIRED`` failure and, when BOTH finalization attempts fail, the
+    manifest stays RUNNING. ``fail_job`` then dead-lettered the queue row
+    directly, and a DEAD_LETTERED row is never claimed again — so neither
+    ``recover_abandoned_manifest`` (replacement claim) nor
+    ``terminalize_manifests_for_job`` (attempt-budget exhaustion) could ever
+    run for it. The manifest was stranded with no recovery path.
+
+    These tests drive the REAL worker chain (``run_worker`` ->
+    ``_execute_one`` -> ``fail_job``) and assert persisted rows read back
+    through independent sessions.
+    """
+
+    class _AuthFailureResult:
+        operation = "backfill_all"
+        status = "FAILED"
+        api_calls = 1
+        rows_fetched = 0
+        rows_inserted = 0
+        rows_skipped = 0
+        errors = ["AUTH_EXPIRED: the broker rejected the access token"]
+        metadata = {}
+
+    class _SuccessResult:
+        operation = "backfill_all"
+        status = "SUCCESS"
+        api_calls = 1
+        rows_fetched = 0
+        rows_inserted = 0
+        rows_skipped = 0
+        errors = []
+        metadata = {}
+
+    @staticmethod
+    def _orchestrator(result):
+        class _Orch:
+            def __init__(self, db, client, *, force=False, rate_limiter=None):
+                self.run_id = None
+
+            async def run_all(
+                self, *, stages=None, nifty_start_date=None, options_concurrency=None
+            ):
+                return result
+
+        return _Orch
+
+    @staticmethod
+    def _enqueue_job(session_factory, key):
+        db = session_factory()
+        job, _ = _enqueue(db, key, payload={"stages": ["contracts"]})
+        job_id = job.id
+        db.close()
+        return job_id
+
+    @staticmethod
+    def _snapshot(session_factory, job_id):
+        """Persisted queue + manifest state, read through a fresh session."""
+        db = session_factory()
+        try:
+            job_row = db.scalar(
+                select(BackgroundJob).where(BackgroundJob.id == job_id)
+            )
+            runs = db.scalars(
+                select(HistoricalIngestionRun).where(
+                    HistoricalIngestionRun.background_job_id == job_id
+                )
+            ).all()
+            return {
+                "status": job_row.status,
+                "last_error": job_row.last_error,
+                "lease_owner": job_row.lease_owner,
+                "completed_at": job_row.completed_at,
+                "attempt_count": job_row.attempt_count,
+                "runs": [
+                    {
+                        "run_id": r.run_id,
+                        "status": r.status,
+                        "error_message": r.error_message,
+                        "completed_at": r.completed_at,
+                    }
+                    for r in runs
+                ],
+            }
+        finally:
+            db.close()
+
+    @staticmethod
+    def _break_both_finalizers(monkeypatch):
+        def _boom(*_a, **_kw):
+            raise RuntimeError("manifest store unavailable")
+
+        monkeypatch.setattr(bj, "finish_ingestion_run", _boom)
+        monkeypatch.setattr(bj, "force_terminal_ingestion_run", _boom)
+
+    def test_auth_failure_dead_letter_terminalizes_the_manifest(
+        self, session_factory, monkeypatch
+    ):
+        """Test A: AUTH_EXPIRED + both finalization failures, via run_worker."""
+        from app.services import historical_data_governance as hdg
+
+        TestLeaseRecoveryManifestTerminalization._stub(
+            monkeypatch, self._orchestrator(self._AuthFailureResult())
+        )
+        self._break_both_finalizers(monkeypatch)
+        job_id = self._enqueue_job(session_factory, "p1:auth-double-fail")
+
+        summary = bj.run_worker(
+            session_factory=session_factory, once=True, worker_id="worker-A"
+        )
+        assert summary["claimed"] == 1
+        assert summary["dead_lettered"] == 1
+
+        snap = self._snapshot(session_factory, job_id)
+        assert snap["status"] == JobStatus.DEAD_LETTERED.value
+        assert "AUTH_EXPIRED" in (snap["last_error"] or "")
+        # Exactly one manifest, and it is NOT RUNNING: the dead letter carried
+        # its terminalization with it.
+        assert len(snap["runs"]) == 1
+        manifest = snap["runs"][0]
+        assert manifest["status"] == hdg.RUN_FAILED
+        assert manifest["completed_at"] is not None
+        assert "AUTH_EXPIRED" in (manifest["error_message"] or "")
+        assert "dead-lettered after a non-retryable failure" in (
+            manifest["error_message"] or ""
+        )
+
+    def test_unterminalizable_manifest_withholds_the_dead_letter(
+        self, session_factory, monkeypatch
+    ):
+        """Test C: if the manifest write fails, the dead letter rolls back too."""
+        from app.services import historical_data_governance as hdg
+
+        TestLeaseRecoveryManifestTerminalization._stub(
+            monkeypatch, self._orchestrator(self._AuthFailureResult())
+        )
+        self._break_both_finalizers(monkeypatch)
+
+        def _refuse(*_a, **_kw):
+            raise RuntimeError("manifest write unavailable")
+
+        monkeypatch.setattr(bj, "terminalize_manifests_for_job", _refuse)
+        job_id = self._enqueue_job(session_factory, "p1:deferred-dead-letter")
+
+        summary = bj.run_worker(
+            session_factory=session_factory, once=True, worker_id="worker-A"
+        )
+        assert summary["claimed"] == 1
+        # Nothing terminal was recorded: not a dead letter, not a success.
+        assert summary["dead_lettered"] == 0
+        assert summary["succeeded"] == 0
+        assert summary["failed"] == 1
+
+        snap = self._snapshot(session_factory, job_id)
+        assert snap["status"] == JobStatus.RUNNING.value, (
+            "the dead letter committed even though its manifest terminalization "
+            "failed"
+        )
+        assert snap["completed_at"] is None
+        # The failure evidence was not written anywhere it could be mistaken
+        # for a recorded outcome; the row is still owned and therefore
+        # recoverable by lease expiry.
+        assert snap["lease_owner"] == "worker-A"
+        assert snap["last_error"] is None
+        assert len(snap["runs"]) == 1
+        assert snap["runs"][0]["status"] == hdg.RUN_RUNNING
+        assert snap["runs"][0]["completed_at"] is None
+
+    def test_the_deferred_dead_letter_is_recovered_on_the_next_claim(
+        self, session_factory, monkeypatch
+    ):
+        """Test B: the next claim recovers the manifest before new work."""
+        from app.services import historical_data_governance as hdg
+
+        # Phase 1 — the failure transition is deferred (manifest DB failure).
+        TestLeaseRecoveryManifestTerminalization._stub(
+            monkeypatch, self._orchestrator(self._AuthFailureResult())
+        )
+        self._break_both_finalizers(monkeypatch)
+
+        def _refuse(*_a, **_kw):
+            raise RuntimeError("manifest write unavailable")
+
+        monkeypatch.setattr(bj, "terminalize_manifests_for_job", _refuse)
+        job_id = self._enqueue_job(session_factory, "p1:deferred-recovery")
+        bj.run_worker(
+            session_factory=session_factory, once=True, worker_id="worker-A"
+        )
+
+        deferred = self._snapshot(session_factory, job_id)
+        assert deferred["status"] == JobStatus.RUNNING.value
+        assert len(deferred["runs"]) == 1
+        old_run_id = deferred["runs"][0]["run_id"]
+        assert deferred["runs"][0]["status"] == hdg.RUN_RUNNING
+
+        # Phase 2 — the transient manifest failure clears and the deferred
+        # attempt's lease expires (the worker stopped renewing).
+        monkeypatch.undo()
+        db = session_factory()
+        db.execute(
+            _sa_update(BackgroundJob)
+            .where(BackgroundJob.id == job_id)
+            .values(lease_expires_at=_utcnow() - timedelta(seconds=1))
+        )
+        db.commit()
+        db.close()
+
+        TestLeaseRecoveryManifestTerminalization._stub(
+            monkeypatch, self._orchestrator(self._SuccessResult())
+        )
+        summary = bj.run_worker(
+            session_factory=session_factory, once=True, worker_id="worker-B"
+        )
+        assert summary["claimed"] == 1
+        assert summary["succeeded"] == 1
+
+        recovered = self._snapshot(session_factory, job_id)
+        assert recovered["status"] == JobStatus.SUCCEEDED.value
+        assert recovered["attempt_count"] == 2
+        by_id = {r["run_id"]: r for r in recovered["runs"]}
+        assert len(by_id) == 2, "the replacement attempt reused the earlier manifest"
+
+        # The earlier attempt's manifest was recovered and terminalized, and
+        # its evidence is preserved rather than overwritten.
+        old = by_id[old_run_id]
+        assert old["status"] == hdg.RUN_FAILED
+        assert "abandoned by worker recovery" in (old["error_message"] or "")
+
+        # The replacement has its own distinct manifest identity and a clean
+        # record that does not carry the earlier attempt's failure.
+        new_id = (set(by_id) - {old_run_id}).pop()
+        assert new_id != old_run_id
+        assert by_id[new_id]["status"] == hdg.RUN_SUCCEEDED
+        assert "AUTH_EXPIRED" not in (by_id[new_id]["error_message"] or "")
+        assert all(r["status"] != hdg.RUN_RUNNING for r in recovered["runs"])
+
+    def test_a_stale_worker_cannot_terminalize_the_replacement_manifest(
+        self, session_factory
+    ):
+        """The dead letter's manifest write stays behind the ownership fence."""
+        from app.services import historical_data_governance as hdg
+
+        db = session_factory()
+        _enqueue(db, "p1:stale-manifest", payload={"stages": ["contracts"]})
+        claimed = bj.claim_next(db, worker_id="worker-A", lease_seconds=900)
+        assert claimed is not None
+        job_id = claimed.id
+        run_a = hdg.start_ingestion_run(
+            db,
+            dataset_keys=["UPSTOX_CONTRACT_SPECS"],
+            background_job_id=job_id,
+        )
+        run_a_id = run_a.run_id
+
+        # Worker B takes the claim over and opens its OWN manifest.
+        db.execute(
+            _sa_update(BackgroundJob)
+            .where(BackgroundJob.id == job_id)
+            .values(lease_expires_at=_utcnow() - timedelta(seconds=1))
+        )
+        db.commit()
+        assert bj.claim_next(db, worker_id="worker-B") is not None
+        run_b = hdg.start_ingestion_run(
+            db,
+            dataset_keys=["UPSTOX_CONTRACT_SPECS"],
+            background_job_id=job_id,
+        )
+        run_b_id = run_b.run_id
+        db.close()
+
+        # A now fails non-retryably, believing it still owns the attempt.
+        stale = session_factory()
+        stale_row = stale.get(BackgroundJob, job_id)
+        verdict = bj.fail_job(
+            stale,
+            stale_row,
+            bj.JobExecutionError("AUTH_EXPIRED", retryable=False),
+            worker_id="worker-A",
+        )
+        stale.close()
+
+        assert verdict == bj.FAIL_STALE
+        snap = self._snapshot(session_factory, job_id)
+        assert snap["status"] == JobStatus.RUNNING.value
+        assert snap["lease_owner"] == "worker-B"
+        by_id = {r["run_id"]: r["status"] for r in snap["runs"]}
+        assert by_id[run_b_id] == hdg.RUN_RUNNING, (
+            "a stale worker terminalized the replacement attempt's manifest"
+        )
+        assert by_id[run_a_id] == hdg.RUN_RUNNING
+
+    def test_a_normal_auth_failure_still_dead_letters_with_terminal_manifest(
+        self, session_factory, monkeypatch
+    ):
+        """Test E: successful finalization keeps the existing non-retry policy."""
+        from app.services import historical_data_governance as hdg
+
+        TestLeaseRecoveryManifestTerminalization._stub(
+            monkeypatch, self._orchestrator(self._AuthFailureResult())
+        )
+        job_id = self._enqueue_job(session_factory, "p1:auth-normal")
+
+        summary = bj.run_worker(
+            session_factory=session_factory, once=True, worker_id="worker-A"
+        )
+        assert summary["claimed"] == 1
+        assert summary["dead_lettered"] == 1
+        assert summary["succeeded"] == 0
+
+        snap = self._snapshot(session_factory, job_id)
+        assert snap["status"] == JobStatus.DEAD_LETTERED.value
+        assert "AUTH_EXPIRED" in (snap["last_error"] or "")
+        assert len(snap["runs"]) == 1
+        manifest = snap["runs"][0]
+        assert manifest["status"] == hdg.RUN_FAILED
+        assert "AUTH_EXPIRED" in (manifest["error_message"] or "")
+        # The manifest was already terminal, so the atomic terminalization was
+        # a no-op and did not overwrite the finalizer's own evidence.
+        assert "dead-lettered after a non-retryable failure" not in (
+            manifest["error_message"] or ""
+        )
