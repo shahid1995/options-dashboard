@@ -8,23 +8,26 @@ on:
 
 jobs:
   open-code-review:
-    name: OpenCodeReview Analysis
+    name: OpenCodeReview Per-Commit Analysis
     runs-on: ubuntu-latest
+    # Justification: the review step runs the CLI once per pending commit with a
+    # 15-minute per-review timeout. A 60-minute job bound allows a handful of
+    # genuinely slow reviews while guaranteeing a stuck CLI or runaway latency
+    # fails the job early and loudly instead of being killed by GitHub's 6-hour
+    # default after an unbounded wall-clock spend. Each run is serialized per PR,
+    # so a stuck job would otherwise block every later review of that PR.
+    timeout-minutes: 60
     env:
-      # Disable the CLI's background updater so it cannot replace the pinned executable mid-job.
+      # Prevent the pinned CLI from replacing itself during a long per-commit run.
       OCR_NO_UPDATE: '1'
+      # Single source of truth for the workflow's documented no-op skip message.
+      # The resolver (terminal-marker check) and the publisher (post-publication
+      # verification) read this one value, and the review step still compares it on
+      # the legacy manifest-less result path, so the checks can never drift apart.
+      OCR_SKIP_REASON: 'No supported files changed.'
 
-    # SECURITY: Gate automatic PR reviews to prevent abuse of the OpenRouter credential.
-    #
-    # Automatic reviews run only when:
-    # 1. PR is internal (not from a fork), OR
-    # 2. PR is from a fork but the author is a trusted repository member
-    #    (OWNER, MEMBER, or COLLABORATOR)
-    # 3. issue_comment events pass the trusted-author and trigger-phrase checks
-    #    and are attached to a pull request
-    #
-    # Untrusted external fork PRs do NOT trigger automatic reviews, but a trusted
-    # user can manually trigger /open-code-review on any PR.
+    # Preserve the original trust boundary. No PR-controlled code is checked out
+    # or executed; only Git objects are fetched for read-only diff analysis.
     if: |
       (
         github.event_name == 'pull_request_target' &&
@@ -56,79 +59,972 @@ jobs:
       contents: read
       pull-requests: write
 
-    # Each PR head SHA gets an independent concurrency group. A later push must
-    # not cancel a review already running for an earlier commit. Manual requests
-    # use their unique comment ID so they also remain independent. The run ID is a
-    # last-resort fallback so the group suffix can never be empty, even for an
-    # unsupported or edge-case event payload.
+    # Serialize by PR, not event SHA. Each run enumerates the current complete
+    # PR commit list and skips only commits with a bot-authored completion marker,
+    # so a queued run still covers every commit it finds pending. GitHub keeps at
+    # most one pending run per group and cancels an older pending one, which is
+    # acceptable precisely because of that re-enumeration; a running review is
+    # never cancelled (cancel-in-progress: false). The run-id fallback keeps the
+    # group non-empty for an event that exposes neither number, so such a run can
+    # never serialize against unrelated PRs.
     concurrency:
-      group: open-code-review-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event.pull_request.head.sha || github.event.comment.id || github.run_id }}
+      group: open-code-review-pr-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}
       cancel-in-progress: false
 
     steps:
-      # For issue_comment events, resolve the commented PR's metadata.
-      # This step uses the GitHub API (not PR code checkout) to obtain:
-      # - PR number
-      # - base branch ref
-      # - current head SHA
-      # These are passed to the OpenCodeReview action for the manual review path.
-      # This step does NOT checkout or execute PR-controlled code.
-      - name: Resolve PR refs for manual trigger
-        if: github.event_name == 'issue_comment'
-        id: resolve-pr
+      - name: Resolve PR and enumerate unreviewed commits
+        id: resolve
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           github-token: ${{ github.token }}
           script: |
-            const prNumber = context.issue.number;
+            const prNumber = Number(
+              context.payload.pull_request?.number ?? context.payload.issue?.number
+            );
+            if (!Number.isSafeInteger(prNumber) || prNumber < 1) {
+              // Name the payload that failed and the events this job is wired to: a
+              // manual dispatch carries no PR number, and "invalid pull request" alone
+              // reads as a bug rather than as an unsupported trigger.
+              const subject = context.eventName ? `The ${context.eventName} event` : 'The triggering event';
+              throw new Error(
+                `${subject} does not identify a valid pull request; this workflow supports pull_request_target and issue_comment only.`
+              );
+            }
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
             const { data: pr } = await github.rest.pulls.get({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
+              owner,
+              repo,
               pull_number: prNumber,
             });
-            core.setOutput('pr_number', prNumber);
+            if (pr.state !== 'open') {
+              throw new Error(`Refusing to review closed PR #${prNumber}.`);
+            }
+
+            const commits = await github.paginate(github.rest.pulls.listCommits, {
+              owner,
+              repo,
+              pull_number: prNumber,
+              per_page: 100,
+            });
+
+            // GitHub's PR commits endpoint is capped at 250 items. Fail closed
+            // at the cap because a 250-item response cannot prove completeness.
+            if (commits.length >= 250) {
+              throw new Error(
+                `PR #${prNumber} has ${commits.length} listed commits; the endpoint limit prevents proving the list is complete. No commits were marked reviewed.`
+              );
+            }
+
+            if (Number.isSafeInteger(pr.commits) && commits.length < pr.commits) {
+              throw new Error(
+                `PR commit enumeration is incomplete: GitHub reports ${pr.commits} commit(s) but the paginated list returned ${commits.length}. No commits were marked reviewed.`
+              );
+            }
+
+            if (commits.length > 0) {
+              const listedHead = commits[commits.length - 1].sha;
+              if (listedHead !== pr.head.sha) {
+                throw new Error(
+                  `PR commit list is stale or unordered: last listed SHA ${listedHead} does not match current head ${pr.head.sha}.`
+                );
+              }
+            } else if (pr.head.sha !== pr.base.sha) {
+              throw new Error(
+                `PR #${prNumber} returned no commits although head ${pr.head.sha} differs from base ${pr.base.sha}.`
+              );
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: prNumber,
+              per_page: 100,
+            });
+            // NOTE: `pr.comments` deliberately does not gate this scan. GitHub counts
+            // both issue comments and review (diff) comments there, while
+            // issues.listComments returns issue comments only, so a PR with many
+            // review comments legitimately yields a shorter list and the comparison
+            // would fail a complete scan. github.paginate follows every page and
+            // throws on a failed request, so an incomplete scan cannot be read as
+            // "this SHA has no marker".
+            const skipReason = process.env.OCR_SKIP_REASON;
+            if (typeof skipReason !== 'string' || skipReason === '') {
+              throw new Error('OCR_SKIP_REASON is not configured; refusing to classify skipped markers.');
+            }
+
+            // Completion marker contract (v3):
+            //   <!-- opencode-review-commit:v3:<sha>:<complete|skipped|pending>:<run-id>:<run-attempt> -->
+            // A terminal marker counts only when ALL of these hold:
+            //   * the author is the Actions bot (never a human or another app),
+            //   * the comment URL is this repository's PR, anchored at this PR,
+            //   * the body carries exactly ONE v3 marker, for a listed SHA,
+            //   * the body links to that exact commit in this repository,
+            //   * a `skipped` summary states the documented policy reason.
+            const prCommentUrl = `https://github.com/${owner}/${repo}/pull/${prNumber}#issuecomment-`;
+            const commitUrl = `https://github.com/${owner}/${repo}/commit/`;
+            const v3Marker =
+              /<!-- opencode-review-commit:v3:([0-9a-f]{40}):(complete|skipped|pending):([1-9][0-9]*):([1-9][0-9]*) -->/g;
+
+            const completed = new Set();
+            const skipped = new Set();
+            for (const comment of comments) {
+              if (!comment || typeof comment.body !== 'string') continue;
+              if (comment.user?.type !== 'Bot' || comment.user?.login !== 'github-actions[bot]') continue;
+              if (typeof comment.id !== 'number') continue;
+              if (comment.html_url !== `${prCommentUrl}${comment.id}`) continue;
+              const markers = [...comment.body.matchAll(v3Marker)];
+              if (markers.length !== 1) continue;
+              const markerSha = markers[0][1];
+              const state = markers[0][2];
+              if (!comment.body.includes(`${commitUrl}${markerSha}`)) continue;
+              if (state === 'complete') completed.add(markerSha);
+              if (state === 'skipped' && comment.body.includes(skipReason)) {
+                // `skipped` is policy-terminal only for the documented reason: the
+                // reviewed commit's own diff contained no files the reviewer
+                // supports, and a commit SHA's diff cannot change. A skipped
+                // summary that does not state that reason is not terminal.
+                skipped.add(markerSha);
+              }
+            }
+
+            const listed = new Set(commits.map((commit) => commit.sha));
+            for (const sha of completed) if (!listed.has(sha)) completed.delete(sha);
+            for (const sha of skipped) if (!listed.has(sha)) skipped.delete(sha);
+
+            const pending = commits
+              .map((commit) => commit.sha)
+              .filter((sha) => !completed.has(sha) && !skipped.has(sha));
+
+            for (const sha of pending) {
+              if (!/^[0-9a-f]{40}$/.test(sha)) {
+                throw new Error(`GitHub returned a malformed commit SHA: ${sha}`);
+              }
+            }
+
+            core.setOutput('pr_number', String(prNumber));
             core.setOutput('base_ref', pr.base.ref);
             core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('pending_commits', JSON.stringify(pending));
+            core.setOutput('pending_count', String(pending.length));
+            core.setOutput('completed_count', String(completed.size));
+            core.setOutput('skipped_count', String(skipped.size));
+            core.notice(
+              `PR #${prNumber}: ${commits.length} commit(s) listed, ${completed.size} complete, ${skipped.size} skipped, ${pending.length} pending.`
+            );
 
-      - name: Run OpenCodeReview
-        uses: alibaba/open-code-review@a758d9cbfb689937c7857ad64b2dd66adb58c0c2 # v1.12.11
+      # SonarCloud S7631: this job runs in a privileged pull_request_target
+      # context, so the trusted base tree is materialized by git directly instead
+      # of actions/checkout. actions/checkout persists the job's GITHUB_TOKEN in
+      # .git/config, which would leave a pull-requests:write credential inside the
+      # workspace while PR-controlled git objects are fetched and while third-party
+      # code (the OCR CLI and the pinned publisher helper) executes. This repository
+      # is public, so the base fetch is anonymous and no repository credential
+      # exists in the workspace at all. Behaviour is unchanged: the same trusted
+      # base commit is checked out before any PR object is fetched. If this
+      # repository is ever made private, add an authenticated fetch scoped to
+      # contents:read rather than reintroducing a credential in the shared
+      # workspace.
+      - name: Materialize trusted PR base tree without repository credentials
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        env:
+          BASE_REF: ${{ steps.resolve.outputs.base_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Defense in depth on top of git's own ref grammar: the value is event
+          # data, so reject a missing/whitespace value, control characters, a
+          # leading '-' (option injection), '..' (invalid/ambiguous refspec) and
+          # anything outside the characters a branch name may use.
+          case "${BASE_REF}" in
+            ''|*[!A-Za-z0-9._/-]*|*[[:space:]]*|-*|*..*)
+              echo "::error::Resolved PR base ref is empty or malformed: '${BASE_REF}'"
+              exit 1
+              ;;
+            # `pull_request.base.ref` is a short name; a fully qualified ref would be
+            # spliced back into one ('refs/heads/refs/heads/main').
+            refs/*)
+              echo "::error::Resolved PR base ref is not a plain branch name: '${BASE_REF}'"
+              exit 1
+              ;;
+          esac
+          # Authoritative grammar check (rejects e.g. '@{', trailing '.', '.lock').
+          if ! git check-ref-format --branch "${BASE_REF}" >/dev/null 2>&1; then
+            echo "::error::Resolved PR base ref is not a valid branch name: '${BASE_REF}'"
+            exit 1
+          fi
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          # '--' terminates option parsing; the refspec is fully qualified and quoted.
+          git fetch --no-tags origin -- "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          # No '--' here: checkout treats everything after it as a pathspec, and the
+          # fully qualified ref cannot be mistaken for an option.
+          git -c advice.detachedHead=false checkout --force --detach "refs/remotes/origin/${BASE_REF}"
+          git --no-pager log -1 --format='Checked out trusted base %H (%s)'
+
+      # SonarCloud S7631: no actions/checkout of a foreign repository inside the
+      # privileged job. The pinned OpenCodeReview commit is fetched from its
+      # immutable source archive instead, and the helper that is later executed is
+      # verified against a pinned SHA-256 digest, so the executed publisher code is
+      # content-addressed rather than only path-pinned.
+      - name: Fetch pinned OpenCodeReview publisher source
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        env:
+          OCR_SOURCE_SHA: a758d9cbfb689937c7857ad64b2dd66adb58c0c2
+          OCR_PUBLISHER_SCRIPT_SHA256: 1d5decf90627353f1e7a2cad291d4ee4ec0a661d9724b93b2d7d5246f33462e2
+          OCR_SOURCE_DIR: ${{ github.workspace }}/.ci-tools/open-code-review-action-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/open-code-review-${OCR_SOURCE_SHA}.tar.gz"
+          rm -rf "${OCR_SOURCE_DIR}"
+          mkdir -p "${OCR_SOURCE_DIR}"
+          # SonarCloud S6506: pin both the request and any redirect it follows to
+          # HTTPS so the source archive cannot be fetched over an insecure hop.
+          curl -fsSL --proto '=https' --proto-redir '=https' \
+            --retry 3 --retry-delay 2 \
+            -o "${archive}" \
+            "https://codeload.github.com/alibaba/open-code-review/tar.gz/${OCR_SOURCE_SHA}"
+          tar -xzf "${archive}" -C "${OCR_SOURCE_DIR}" --strip-components=1
+          printf '%s  %s\n' "${OCR_PUBLISHER_SCRIPT_SHA256}" \
+            "${OCR_SOURCE_DIR}/scripts/github-actions/post-review-comments.js" \
+            | sha256sum -c -
+
+      # Supply chain: the upstream publisher verified above is NOT executed as-is.
+      # This repository applies a small, reviewed patch (inline below) and then
+      # verifies the patched bytes against OCR_PUBLISHER_PATCHED_SHA256 before any
+      # execution. The patched digest is a repository-owned artefact; it must never
+      # be described as, or substituted for, the upstream digest above.
+      #
+      # The patch adds exactly three things, each required by the per-commit model:
+      #   1. a deterministic per-commit run tag (replacing a synthetic run attempt
+      #      while the real run id/attempt stay untouched);
+      #   2. a completion marker written inside the summary comment's own create or
+      #      update request, so a marker can never exist without its summary, and a
+      #      `complete` marker is never written when a comment write failed;
+      #   3. fail-closed pagination in readAllPages (a truncated scan throws instead
+      #      of silently reporting "not found").
+      - name: Apply repository-owned publisher patch and verify patched digest
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        shell: bash
+        env:
+          OCR_PUBLISHER_PATCHED_SHA256: b74f687fea60b13f6e831f1731f4e65da38a42c45858f9cf6e7204700a7f2ab2
+          OCR_PUBLISHER_PATH: ${{ github.workspace }}/.ci-tools/open-code-review-action-source/scripts/github-actions/post-review-comments.js
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const file = process.env.OCR_PUBLISHER_PATH;
+          let source = fs.readFileSync(file, 'utf8');
+
+          // Every patch is anchored on exact upstream text and must match exactly
+          // once: a silent no-op or an ambiguous anchor fails the job instead of
+          // executing an unexpectedly unpatched publisher.
+          const apply = (name, from, to) => {
+            const first = source.indexOf(from);
+            if (first < 0) throw new Error(`publisher patch anchor not found: ${name}`);
+            if (source.indexOf(from, first + from.length) >= 0) {
+              throw new Error(`publisher patch anchor is not unique: ${name}`);
+            }
+            source = source.slice(0, first) + to + source.slice(first + from.length);
+          };
+          const join = (...lines) => lines.join('\n');
+
+          // 1. Repository-owned inputs. Defaults are empty, so the file stays
+          //    behaviourally identical when called exactly as upstream intends.
+          apply(
+            'options',
+            join('  resolveOutdated = "",', '}) {'),
+            join(
+              '  resolveOutdated = "",',
+              '  // Repository-owned patch inputs (per-commit publication).',
+              '  runTagOverride = "",',
+              '  summaryMarkerFinal = "",',
+              '  summaryMarkerPending = "",',
+              '  commitAttribution = "",',
+              '}) {'
+            )
+          );
+
+          // 2. Deterministic per-commit tag. The real run id/attempt are untouched;
+          //    only the idempotency tag becomes SHA-scoped, so a retry in a later
+          //    run reuses this commit's summary comment instead of creating one.
+          apply(
+            'tags',
+            '  const { RUN_TAG, REVIEW_TAG, SUMMARY_TAG } = buildRunTags(context.runId, context.runAttempt);',
+            join(
+              '  let { RUN_TAG, REVIEW_TAG, SUMMARY_TAG } = buildRunTags(context.runId, context.runAttempt);',
+              '  if (typeof runTagOverride === "string" && runTagOverride !== "") {',
+              '    RUN_TAG = runTagOverride;',
+              '    REVIEW_TAG = "<!-- ocr-review-run:" + RUN_TAG + " -->";',
+              '    SUMMARY_TAG = "<!-- ocr-summary-run:" + RUN_TAG + " -->";',
+              '  }'
+            )
+          );
+
+          // 3. The marker travels inside the summary body. `final` is honoured only
+          //    when no comment write failed, so a terminal marker can never attest
+          //    to a partial publication.
+          apply(
+            'wrapSummary',
+            '  const wrapSummary = (content) => `${SUMMARY_MARKER}\\n${SUMMARY_TAG}\\n${content}`;',
+            join(
+              '  const summaryMarker = (final) => (final && stats.failed === 0 ? summaryMarkerFinal : summaryMarkerPending);',
+              '  const wrapSummary = (content, final = false) => {',
+              '    const marker = summaryMarker(final);',
+              '    const head = marker ? marker + "\\n" : "";',
+              '    const attribution = commitAttribution ? commitAttribution + "\\n" : "";',
+              '    return `${SUMMARY_MARKER}\\n${SUMMARY_TAG}\\n${head}${attribution}${content}`;',
+              '  };'
+            )
+          );
+
+          // 4. The parse-error body carries the pending marker (never a terminal one):
+          //    a review that could not even be parsed stays eligible for retry.
+          apply(
+            'parse-error-body',
+            '        `${SUMMARY_MARKER}\\n⚠️ **OpenCodeReview** encountered an error:\\n${fencedBlock(stderr)}`,',
+            join(
+              '        `${SUMMARY_MARKER}\\n${summaryMarkerPending ? summaryMarkerPending + "\\n" : ""}⚠️ **OpenCodeReview** encountered an error:\\n${fencedBlock(stderr)}`,'
+            )
+          );
+
+          // 5. The zero-finding body carries the configured marker in the same body.
+          apply(
+            'zero-comment-body',
+            '    const body = appendCheckpoint(`${SUMMARY_MARKER}\\n✅ **OpenCodeReview**: ${message}${rangeNote}`, result.manifest);',
+            join(
+              '    const terminal = summaryMarkerFinal || summaryMarkerPending;',
+              '    const body = appendCheckpoint(',
+              '      `${SUMMARY_MARKER}\\n${terminal ? terminal + "\\n" : ""}${commitAttribution ? commitAttribution + "\\n" : ""}✅ **OpenCodeReview**: ${message}${rangeNote}`,',
+              '      result.manifest',
+              '    );'
+            )
+          );
+
+          // 6. The finalized summary requests the terminal marker explicitly.
+          apply(
+            'finalize-body',
+            '    body: wrapSummary(appendCheckpoint(summaryBody, result.manifest)),',
+            '    body: wrapSummary(appendCheckpoint(summaryBody, result.manifest), true),'
+          );
+
+          // 7. Fail-closed pagination: an incomplete scan must never be read as
+          //    "this SHA has no marker".
+          apply(
+            'pagination',
+            join(
+              '  if (page > maxPages) {',
+              '    log(`[${tag}] reached max page limit (${maxPages}); results may be incomplete.`);',
+              '  }',
+              '  return all;'
+            ),
+            join(
+              '  if (page > maxPages) {',
+              '    throw new Error(',
+              '      `[${tag}] pagination limit reached (${maxPages} page(s) of ${PER_PAGE}); refusing to interpret a truncated scan as complete.`',
+              '    );',
+              '  }',
+              '  return all;'
+            )
+          );
+
+          fs.writeFileSync(file, source);
+          process.stdout.write('Applied repository-owned publisher patch.\n');
+          NODE
+          printf '%s  %s\n' "${OCR_PUBLISHER_PATCHED_SHA256}" "${OCR_PUBLISHER_PATH}" | sha256sum -c -
+          node --check "${OCR_PUBLISHER_PATH}"
+
+      - name: Fetch PR Git objects without checking out PR code
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        env:
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          PENDING_COMMITS_JSON: ${{ steps.resolve.outputs.pending_commits }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "pull/${PR_NUMBER}/head"
+          node <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const pending = JSON.parse(process.env.PENDING_COMMITS_JSON);
+          if (!Array.isArray(pending)) throw new Error('Pending commit list is not an array.');
+          // A missing object (e.g. the PR head moved between resolution and this
+          // fetch) is reported but does not abort the whole pass: the review step
+          // re-verifies every SHA and records a per-commit failure, so one
+          // unreachable object cannot mask the reviews of the other commits and
+          // the final gate still fails closed for the missing one.
+          const missing = [];
+          for (const sha of pending) {
+            if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`Invalid commit SHA: ${sha}`);
+            try {
+              execFileSync('git', ['cat-file', '-e', `${sha}^{commit}`], { stdio: 'ignore' });
+            } catch {
+              missing.push(sha);
+            }
+          }
+          if (missing.length > 0) {
+            process.stdout.write(`::warning::Commit object(s) not reachable after fetch: ${missing.join(', ')}\n`);
+          }
+          process.stdout.write(
+            `Fetched ${pending.length} pending commit object(s); ${missing.length} unreachable.\n`
+          );
+          NODE
+
+      - name: Install pinned OpenCodeReview CLI
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        shell: bash
+        env:
+          OCR_VERSION: '1.12.11'
+        run: |
+          set -euo pipefail
+          # SonarCloud S6505: the published CLI has no required install lifecycle
+          # scripts, so skipping them keeps an unexpected or compromised install
+          # hook from executing in the privileged job.
+          npm install -g --ignore-scripts "@alibaba-group/open-code-review@${OCR_VERSION}"
+          if ! OCR_VERSION_OUTPUT="$(ocr version 2>&1)"; then
+            echo "::error::'ocr version' failed: ${OCR_VERSION_OUTPUT}"
+            exit 1
+          fi
+          printf '%s\n' "${OCR_VERSION_OUTPUT}"
+          # Anchored on whole version tokens so a bump (1.12.110, 11.12.11x) fails
+          # instead of silently matching as a substring.
+          OCR_VERSION_ESCAPED="${OCR_VERSION//./\\.}"
+          if ! printf '%s\n' "${OCR_VERSION_OUTPUT}" \
+            | grep -Eq "(^|[^0-9])${OCR_VERSION_ESCAPED}([^0-9]|$)"; then
+            echo "::error::Expected OpenCodeReview CLI ${OCR_VERSION}, got: ${OCR_VERSION_OUTPUT}"
+            exit 1
+          fi
+
+      - name: Configure OpenCodeReview
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        shell: bash
+        env:
+          OCR_LLM_URL: ${{ secrets.OCR_LLM_URL }}
+          OCR_LLM_MODEL: ${{ vars.OCR_LLM_MODEL }}
+        run: |
+          set -euo pipefail
+          # Match the existing workflow's explicit OpenAI-compatible protocol.
+          ocr config unset provider
+          ocr config set llm.auth_token ""
+          ocr config set llm.extra_headers ""
+          ocr config set llm.retry_codes ""
+          ocr config set llm.url "$OCR_LLM_URL"
+          ocr config set llm.model "$OCR_LLM_MODEL"
+          ocr config set llm.use_anthropic "false"
+          ocr config set llm.protocol "openai"
+          ocr config set llm.auth_header ""
+          # Keep the token in the process environment; never persist it in config.
+          ocr config set llm.auth_token_cmd 'printf "%s" "$OCR_LLM_TOKEN"'
+          ocr config set llm.extra_body '{"thinking":{"type":"disabled"}}'
+          ocr config set language "English"
+
+      - name: Review each pending commit independently
+        id: review
+        if: steps.resolve.outcome == 'success' && steps.resolve.outputs.pending_count != '0'
+        env:
+          PENDING_COMMITS_JSON: ${{ steps.resolve.outputs.pending_commits }}
+          OCR_LLM_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
+          OCR_LLM_TIMEOUT: '300'
+          RUNNER_TEMP: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { spawnSync, execFileSync } = require('node:child_process');
+
+          const pending = JSON.parse(process.env.PENDING_COMMITS_JSON);
+          if (!Array.isArray(pending)) throw new Error('Pending commit list is not an array.');
+
+          const outputDir = path.join(process.env.RUNNER_TEMP, 'ocr-commit-reviews');
+          // The files inside are written 0o600; create the directory itself
+          // owner-only so a run on a shared or self-hosted runner never has a
+          // world-readable window while the review output is being produced.
+          fs.mkdirSync(outputDir, { recursive: true, mode: 0o700 });
+          const published = [];
+          const failures = [];
+
+          for (const sha of pending) {
+            if (!/^[0-9a-f]{40}$/.test(sha)) {
+              failures.push({ sha: String(sha), reason: 'malformed_sha' });
+              continue;
+            }
+
+            const resultPath = path.join(outputDir, `${sha}.json`);
+            const stderrPath = path.join(outputDir, `${sha}.stderr.log`);
+            let actualSha = '';
+            try {
+              actualSha = execFileSync(
+                'git',
+                ['rev-parse', '--verify', `${sha}^{commit}`],
+                { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+              ).trim();
+            } catch {
+              // Recorded, not thrown: one unreachable object must not abort the
+              // remaining commits' reviews.
+              failures.push({ sha, reason: 'commit_object_unreachable' });
+              continue;
+            }
+            if (actualSha !== sha) {
+              failures.push({ sha, reason: 'git_sha_mismatch' });
+              continue;
+            }
+            const args = [
+              'review',
+              '--commit', sha,
+              '--format', 'json',
+              '--timeout', '15',
+              '--concurrency', '5',
+              '--effort', 'high',
+              '--rule', '.github/open-code-review-rules.json',
+            ];
+
+            process.stdout.write(`Starting single-commit review: ${sha}\n`);
+            // The CLI's --timeout bounds each concurrent task, not the whole run, so
+            // a stalled review would otherwise sit until the job's 60-minute limit and
+            // starve the commits after it. This outer bound fails the commit instead
+            // of the job, leaving budget for the remaining commits and publishing.
+            const run = spawnSync('ocr', args, {
+              encoding: 'utf8',
+              maxBuffer: 64 * 1024 * 1024,
+              env: process.env,
+              timeout: 25 * 60 * 1000,
+              killSignal: 'SIGKILL',
+            });
+            fs.writeFileSync(resultPath, run.stdout || '', { mode: 0o600 });
+            fs.writeFileSync(stderrPath, run.stderr || '', { mode: 0o600 });
+
+            if (run.error || run.status !== 0) {
+              failures.push({
+                sha,
+                reason: run.error
+                  ? (run.error.code === 'ETIMEDOUT' ? 'timeout' : 'process_error')
+                  : `exit_${run.status}`,
+              });
+              continue;
+            }
+
+            let result;
+            try {
+              result = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+            } catch {
+              failures.push({ sha, reason: 'invalid_json' });
+              continue;
+            }
+
+            const skipReason = process.env.OCR_SKIP_REASON;
+            if (typeof skipReason !== 'string' || skipReason === '') {
+              throw new Error('OCR_SKIP_REASON is not configured; refusing to classify skipped results.');
+            }
+
+            // A review that selects no items is a policy skip, not a failure. On that
+            // older output path the pinned CLI omits the manifest property entirely, so
+            // the legacy shape requires genuine property absence (`Object.hasOwn`) plus
+            // its exact wording: status "skipped", the job's OCR_SKIP_REASON message and
+            // no comments. An explicit null/false/""/0 manifest is a malformed run, not
+            // an absence, and must not borrow the skip path.
+            const isResultObject =
+              result !== null && typeof result === 'object' && !Array.isArray(result);
+            const hasManifest = isResultObject && Object.hasOwn(result, 'manifest');
+            const emptyComments = Array.isArray(result?.comments) && result.comments.length === 0;
+            const legacySkip =
+              isResultObject &&
+              !hasManifest &&
+              result.status === 'skipped' &&
+              result.message === skipReason &&
+              emptyComments;
+
+            if (legacySkip) {
+              published.push({ sha, resultPath, stderrPath, complete: false, skipped: true });
+              continue;
+            }
+
+            // A manifest-backed result is trusted only once its contract holds, so an
+            // unrecognised, malformed or contradictory manifest fails the commit instead
+            // of being read as a skip or a completion. The commit stays retryable.
+            if (hasManifest) {
+              const manifest = result.manifest;
+              if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) {
+                failures.push({ sha, reason: 'manifest_invalid' });
+                continue;
+              }
+              const schemaVersion = manifest.schema_version;
+              if (typeof schemaVersion !== 'string' || schemaVersion === '') {
+                failures.push({ sha, reason: 'manifest_schema_missing' });
+                continue;
+              }
+              if (schemaVersion !== 'ocr.run-manifest/v1') {
+                failures.push({ sha, reason: 'manifest_schema_unsupported' });
+                continue;
+              }
+              const resolvedHead = manifest?.input?.resolved_head;
+              if (resolvedHead !== sha) {
+                failures.push({
+                  sha,
+                  reason: resolvedHead ? 'manifest_sha_mismatch' : 'missing_manifest_sha',
+                });
+                continue;
+              }
+              const terminalState = manifest?.terminal_state;
+              if (typeof terminalState !== 'string' || terminalState === '') {
+                failures.push({ sha, reason: 'terminal_state_missing' });
+                continue;
+              }
+              // The CLI derives status from terminal_state, so a disagreement means one
+              // of the two was altered; neither value can then be trusted.
+              if (result?.status !== terminalState) {
+                failures.push({ sha, reason: 'status_manifest_mismatch' });
+                continue;
+              }
+              if (terminalState === 'skipped') {
+                // The skip path is the only one that trusts a result without publishing
+                // it, so a skipped run that carries findings must fail here rather than
+                // hide review output.
+                if (emptyComments) {
+                  published.push({ sha, resultPath, stderrPath, complete: false, skipped: true });
+                } else {
+                  failures.push({ sha, reason: 'terminal_state_skipped' });
+                }
+                continue;
+              }
+              if (!['complete', 'partial'].includes(terminalState)) {
+                failures.push({ sha, reason: `terminal_state_${terminalState}` });
+                continue;
+              }
+              published.push({
+                sha,
+                resultPath,
+                stderrPath,
+                complete: terminalState === 'complete',
+              });
+              if (terminalState !== 'complete') {
+                failures.push({ sha, reason: `terminal_state_${terminalState}` });
+              }
+              continue;
+            }
+
+            // No own manifest and not the legacy skip shape: nothing here can be
+            // trusted. The commit fails and stays eligible for a retry.
+            failures.push({ sha, reason: 'missing_manifest_sha' });
+          }
+
+          const outcomesPath = path.join(process.env.RUNNER_TEMP, 'ocr-commit-review-outcomes.json');
+          fs.writeFileSync(
+            outcomesPath,
+            JSON.stringify({ published, failures }, null, 2),
+            { mode: 0o600 }
+          );
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `outcomes_path=${outcomesPath}\n`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `failure_count=${failures.length}\n`);
+          process.stdout.write(
+            `Commit review pass finished: ${published.length} result(s) ready to publish; ${failures.length} failure(s) require retry.\n`
+          );
+          NODE
+
+      - name: Publish one PR review and summary per commit
+        id: publish
+        if: always() && steps.resolve.outcome == 'success' && steps.review.outcome == 'success'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          OUTCOMES_PATH: ${{ steps.review.outputs.outcomes_path }}
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
+          GITHUB_WORKSPACE_DIR: ${{ github.workspace }}
         with:
-          # Pin OCR CLI version for reproducibility
-          ocr_version: '1.12.11'
+          github-token: ${{ github.token }}
+          script: |
+            const fs = require('fs');
+            const path = require('path');
 
-          # OpenRouter LLM configuration (secrets/variables configured in repo settings)
-          llm_url: ${{ secrets.OCR_LLM_URL }}
-          llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
-          llm_model: ${{ vars.OCR_LLM_MODEL }}
-          llm_use_anthropic: ${{ vars.OCR_LLM_USE_ANTHROPIC }}
-          llm_protocol: openai
+            // Fail closed on a missing, malformed or unexpectedly shaped outcomes
+            // artifact: an unreadable export must never be read as "nothing to do".
+            const outcomesPath = process.env.OUTCOMES_PATH || '';
+            if (outcomesPath === '' || !path.isAbsolute(outcomesPath)) {
+              throw new Error('Review step produced no absolute outcomes path; refusing to publish.');
+            }
+            const resolvedOutcomes = path.resolve(outcomesPath);
+            const allowedRoots = [process.env.RUNNER_TEMP_DIR, process.env.GITHUB_WORKSPACE_DIR]
+              .filter((root) => typeof root === 'string' && root !== '')
+              .map((root) => path.resolve(root) + path.sep);
+            if (!allowedRoots.some((root) => resolvedOutcomes.startsWith(root))) {
+              throw new Error(`Outcomes path escapes the workspace and temp roots: ${resolvedOutcomes}`);
+            }
+            // Only the outcomes file itself was root-checked above. The per-item paths
+            // it carries are handed to the publisher, which reads them, so they get the
+            // same confinement and a regular-file check before the publish loop runs.
+            const assertConfinedFile = (label, value, optional = false) => {
+              if (value === undefined && optional) return;
+              if (typeof value !== 'string' || !path.isAbsolute(value)) {
+                throw new Error(`${label} is not an absolute path.`);
+              }
+              const resolved = path.resolve(value);
+              if (!allowedRoots.some((root) => resolved.startsWith(root))) {
+                throw new Error(`${label} escapes the workspace and temp roots: ${resolved}`);
+              }
+              if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+                throw new Error(`${label} is missing or not a regular file: ${resolved}`);
+              }
+            };
+            if (!fs.existsSync(resolvedOutcomes) || !fs.statSync(resolvedOutcomes).isFile()) {
+              throw new Error(`Outcomes file is missing or not a regular file: ${resolvedOutcomes}`);
+            }
+            const outcomes = JSON.parse(fs.readFileSync(resolvedOutcomes, 'utf8'));
+            if (!outcomes || typeof outcomes !== 'object' || Array.isArray(outcomes)) {
+              throw new Error('Outcomes JSON is not an object.');
+            }
+            if (!Array.isArray(outcomes.published) || !Array.isArray(outcomes.failures)) {
+              throw new Error('Outcomes JSON must carry published and failures arrays.');
+            }
+            for (const [index, item] of outcomes.published.entries()) {
+              if (!item || typeof item !== 'object' || typeof item.sha !== 'string' || typeof item.resultPath !== 'string') {
+                throw new Error(`Outcomes item ${index} is malformed; refusing to publish.`);
+              }
+              if (item.complete === true && item.skipped === true) {
+                throw new Error(`Outcomes item ${index} is both complete and skipped.`);
+              }
+            }
+            for (const [index, failure] of outcomes.failures.entries()) {
+              if (!failure || typeof failure !== 'object' || typeof failure.sha !== 'string' || typeof failure.reason !== 'string') {
+                throw new Error(`Outcomes failure entry ${index} is malformed.`);
+              }
+            }
+            const helperPath = path.join(
+              process.env.GITHUB_WORKSPACE,
+              '.ci-tools',
+              'open-code-review-action-source',
+              'scripts',
+              'github-actions',
+              'post-review-comments.js'
+            );
+            const helper = require(helperPath);
+            if (typeof helper.runPostReviewComments !== 'function') {
+              throw new Error('Verified publisher module does not export runPostReviewComments.');
+            }
+            const { runPostReviewComments } = helper;
+            const skipReason = process.env.OCR_SKIP_REASON;
+            if (typeof skipReason !== 'string' || skipReason === '') {
+              throw new Error('OCR_SKIP_REASON is not configured; refusing to publish without the policy reason.');
+            }
+            const prNumber = Number(process.env.PR_NUMBER);
+            if (!Number.isSafeInteger(prNumber) || prNumber < 1) {
+              throw new Error('Resolved PR number is invalid during publication.');
+            }
 
-          # For issue_comment events, use the resolved PR metadata from the previous step.
-          # For pull_request_target events, these are empty strings and the action uses
-          # its own defaults from the event payload.
-          pr_number: ${{ steps.resolve-pr.outputs.pr_number }}
-          base_ref: ${{ steps.resolve-pr.outputs.base_ref }}
-          head_sha: ${{ steps.resolve-pr.outputs.head_sha }}
+            let publicationFailures = 0;
+            let completionMarkers = 0;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
 
-          # Review quality
-          effort: high
-          review_concurrency: 5
+            // The real GitHub run identity is preserved verbatim; nothing here
+            // fabricates a run attempt. Per-commit identity is the deterministic
+            // SHA-scoped run tag below, so a later run that retries a commit
+            // updates the same summary comment instead of creating a new one.
+            const runId = Number(context.runId);
+            const runAttempt = Number(context.runAttempt);
+            if (!Number.isSafeInteger(runId) || runId < 1) {
+              throw new Error('GitHub run id is not available; refusing to publish unidentifiable reviews.');
+            }
+            if (!Number.isSafeInteger(runAttempt) || runAttempt < 1) {
+              throw new Error('GitHub run attempt is not available; refusing to publish unidentifiable reviews.');
+            }
+            const prCommentUrl = `https://github.com/${owner}/${repo}/pull/${prNumber}#issuecomment-`;
+            const commitUrl = `https://github.com/${owner}/${repo}/commit/`;
+            const markerFor = (sha, state) =>
+              `<!-- opencode-review-commit:v3:${sha}:${state}:${runId}:${runAttempt} -->`;
+            const v3Marker =
+              /<!-- opencode-review-commit:v3:([0-9a-f]{40}):(complete|skipped|pending):([1-9][0-9]*):([1-9][0-9]*) -->/g;
 
-          # Non-destructive incremental review
-          sticky_summary: 'true'
-          incremental: 'true'
-          incremental_overlap_threshold: '0.6'
+            for (const item of outcomes.published) {
+              try {
+                // The outcomes entry is the trust boundary for these paths; refuse a
+                // crafted or stale one per item so one bad entry fails closed without
+                // blocking the remaining commits.
+                assertConfinedFile('Outcomes result path', item.resultPath);
+                assertConfinedFile('Outcomes stderr path', item.stderrPath, true);
+                if (!/^[0-9a-f]{40}$/.test(String(item.sha))) {
+                  throw new Error('Reviewed commit SHA is malformed.');
+                }
+                const terminalState = item.complete ? 'complete' : item.skipped ? 'skipped' : '';
+                // Only a commit whose review step reported a terminal result gets a
+                // terminal marker; a partial review keeps a `pending` marker so it
+                // stays eligible for a later retry.
+                const summaryMarkerFinal = terminalState ? markerFor(item.sha, terminalState) : '';
+                const summaryMarkerPending = markerFor(item.sha, 'pending');
 
-          # Progress and artifacts
-          stream_progress: 'true'
-          upload_artifacts: 'true'
+                const helperOutputs = {};
+                const helperCore = {
+                  info: core.info.bind(core),
+                  warning: core.warning.bind(core),
+                  error: core.error.bind(core),
+                  setOutput: (name, value) => {
+                    helperOutputs[name] = String(value);
+                  },
+                };
 
-          # Custom rules for StrikeNova
-          rule: .github/open-code-review-rules.json
+                await runPostReviewComments({
+                  github,
+                  context,
+                  core: helperCore,
+                  fs,
+                  prNumber,
+                  resultPath: item.resultPath,
+                  stderrPath: item.stderrPath,
+                  stickySummary: false,
+                  incremental: true,
+                  incrementalOverlapThreshold: 0.6,
+                  reviewCommentBatchSize: 50,
+                  routeSeverityBelow: '',
+                  routeCategories: '',
+                  checkpointEnabled: false,
+                  resolveOutdated: 'false',
+                  // Repository-owned patch inputs (see the patch step): a
+                  // deterministic per-SHA tag plus the markers written inside the
+                  // summary comment's own create/update request.
+                  runTagOverride: `pr${prNumber}-commit-${item.sha}`,
+                  summaryMarkerFinal,
+                  summaryMarkerPending,
+                  // Attribution: every summary names and links its own commit, so a
+                  // historical commit review can never be read as the current head.
+                  commitAttribution: `Reviewed commit: [\`${item.sha}\`](${commitUrl}${item.sha}) — run ${runId}, attempt ${runAttempt}`,
+                });
 
-          # GitHub token for posting comments
-          github_token: ${{ github.token }}
+                // The publisher's own failure counter must be zero: a summary
+                // written while required comment writes failed must never be
+                // attested as complete.
+                if (helperOutputs.comments_failed !== '0') {
+                  throw new Error(
+                    `OpenCodeReview reported ${helperOutputs.comments_failed ?? 'unknown'} failed comment write(s); refusing to claim completion.`
+                  );
+                }
 
-          # Timeouts
-          llm_timeout: '300'
-          review_task_timeout: '15'
+                const summaryUrl = helperOutputs.summary_comment_url || '';
+                if (!summaryUrl.startsWith(prCommentUrl)) {
+                  throw new Error(
+                    `OpenCodeReview summary URL was not confirmed on this PR (${summaryUrl || 'missing'}).`
+                  );
+                }
+                const commentId = Number(summaryUrl.slice(prCommentUrl.length));
+                if (!Number.isSafeInteger(commentId) || commentId < 1) {
+                  throw new Error('OpenCodeReview summary URL does not carry a comment id.');
+                }
+
+                // Re-read the comment that was just written and validate the
+                // marker that travelled inside it: same author, same anchor,
+                // exactly one marker, matching SHA and matching state.
+                const { data: published } = await github.rest.issues.getComment({
+                  owner,
+                  repo,
+                  comment_id: commentId,
+                });
+                if (published.html_url !== summaryUrl) {
+                  throw new Error('Published summary URL does not match the re-read comment.');
+                }
+                if (published.user?.type !== 'Bot' || published.user?.login !== 'github-actions[bot]') {
+                  throw new Error('Published summary was not authored by the Actions bot.');
+                }
+                const publishedBody = String(published.body || '');
+                const markers = [...publishedBody.matchAll(v3Marker)];
+                if (markers.length !== 1) {
+                  throw new Error(
+                    `Published summary carries ${markers.length} completion marker(s); expected exactly one.`
+                  );
+                }
+                if (markers[0][1] !== item.sha) {
+                  throw new Error('Published summary marker references a different commit.');
+                }
+                if (!publishedBody.includes(`${commitUrl}${item.sha}`)) {
+                  throw new Error('Published summary does not link to the reviewed commit.');
+                }
+                const expectedState = terminalState || 'pending';
+                if (markers[0][2] !== expectedState) {
+                  throw new Error(
+                    `Published summary marker state ${markers[0][2]} does not match the expected ${expectedState}.`
+                  );
+                }
+                if (Number(markers[0][3]) !== runId || Number(markers[0][4]) !== runAttempt) {
+                  throw new Error('Published summary marker does not carry this run identity.');
+                }
+
+                if (terminalState) {
+                  if (terminalState === 'skipped' && !publishedBody.includes(skipReason)) {
+                    throw new Error(
+                      'Skipped summary does not state the policy reason and would not count as terminal.'
+                    );
+                  }
+                  completionMarkers += 1;
+                } else {
+                  publicationFailures += 1;
+                  core.warning(
+                    `Commit ${item.sha} produced a partial review; findings were published but it remains eligible for retry.`
+                  );
+                }
+              } catch (error) {
+                publicationFailures += 1;
+                core.error(`Could not publish/mark commit ${item.sha}: ${error.message}`);
+              }
+            }
+
+            core.setOutput('failure_count', String(publicationFailures));
+            core.setOutput('completion_markers', String(completionMarkers));
+
+      - name: Upload per-commit review artifacts
+        if: always() && steps.resolve.outputs.pending_count != '0'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ocr-per-commit-reviews-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ocr-commit-reviews/
+          if-no-files-found: warn
+
+      # Enforceable failure gate. It verifies the required upstream outcomes
+      # explicitly instead of inferring success from absent or default values:
+      # resolution must have succeeded, and every commit the resolver counted as
+      # pending must have produced exactly one terminal completion marker with a
+      # zero review- and publish-failure count. A skipped commit counts as a
+      # terminal marker, so `completion_markers == pending_count` is the precise
+      # statement of "nothing is left to retry".
+      - name: Fail if any commit remains incomplete
+        if: always()
+        env:
+          RESOLVE_OUTCOME: ${{ steps.resolve.outcome }}
+          REVIEW_OUTCOME: ${{ steps.review.outcome }}
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+          PENDING_COUNT: ${{ steps.resolve.outputs.pending_count }}
+          REVIEW_FAILURES: ${{ steps.review.outputs.failure_count }}
+          PUBLISH_FAILURES: ${{ steps.publish.outputs.failure_count }}
+          COMPLETION_MARKERS: ${{ steps.publish.outputs.completion_markers }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          if [ "${RESOLVE_OUTCOME}" != 'success' ]; then
+            fail "Commit resolution did not succeed (outcome: '${RESOLVE_OUTCOME}'), so no commit can be confirmed reviewed."
+          fi
+
+          case "${PENDING_COUNT}" in
+            ''|*[!0-9]*)
+              fail "Resolved pending commit count is missing or malformed ('${PENDING_COUNT}'); refusing to infer success."
+              ;;
+            0)
+              echo "No commits were pending; nothing to review or publish."
+              exit 0
+              ;;
+          esac
+
+          [ "${REVIEW_OUTCOME}" = 'success' ] \
+            || fail "Per-commit review step did not succeed (outcome: '${REVIEW_OUTCOME}') for ${PENDING_COUNT} pending commit(s)."
+          [ "${PUBLISH_OUTCOME}" = 'success' ] \
+            || fail "Publication step did not succeed (outcome: '${PUBLISH_OUTCOME}') for ${PENDING_COUNT} pending commit(s)."
+          [ "${REVIEW_FAILURES}" = '0' ] \
+            || fail "${REVIEW_FAILURES} commit review(s) failed and remain unreviewed."
+          [ "${PUBLISH_FAILURES}" = '0' ] \
+            || fail "${PUBLISH_FAILURES} commit review(s) were not confirmed published with a terminal marker."
+          [ "${COMPLETION_MARKERS}" = "${PENDING_COUNT}" ] \
+            || fail "Only ${COMPLETION_MARKERS} of ${PENDING_COUNT} pending commit(s) received a terminal completion marker."
+
+          echo "All ${PENDING_COUNT} pending commit(s) are reviewed and carry a terminal completion marker."
