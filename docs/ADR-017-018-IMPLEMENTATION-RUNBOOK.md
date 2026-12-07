@@ -577,6 +577,40 @@ migration. This is recorded as a known limitation in §10.
 | Bootstrap half-finished | `bootstrap_state <> 'ready'` → `45005`; re-run bootstrap in a known-empty state |
 | `alembic downgrade` below `d49aa0000001` | Refused by design (`NotImplementedError`): the UTC→IST correction is irreversible. Restore a pre-migration backup instead of downgrading (§10) |
 
+### 5.6 Forward-only data migrations (`d49aa0000001`, IV timestamp normalization)
+
+`iv_observations.observed_at` was written as naive UTC before Day 49 and is
+written as naive IST afterwards. `d49aa0000001` rewrites the historical rows
+once. A naive datetime carries no provenance, so the migration cannot tell a
+pre-candidate UTC row from a candidate-written IST row: running it twice, or
+running it while an older writer is still inserting, silently shifts timestamps
+by 5h30m. The migration is therefore **forward-only** and its correctness rests
+on ordering, which is an operator check rather than a code guarantee.
+
+Downgrade is refused (`NotImplementedError`), and that refusal is the accepted
+policy, not a gap: inverting the rewrite would corrupt every row written after
+the upgrade, and it still could not distinguish those rows. Recovery is
+backup-restore (§5.5, §10), never `alembic downgrade`.
+
+Pre-flight, all of which must hold before this revision is applied to a shared
+database (a docstring or this section cannot enforce any of them):
+
+1. `alembic_version` is below `d49aa0000001`, and no instance running this
+   candidate's writer has ever written to the database.
+2. Every writer is stopped for the migration — no overlapping old replicas, no
+   rolling deploy in which a previous version keeps inserting UTC rows.
+3. A pre-migration backup exists and has been verified restorable in a separate
+   database; the restore path is the only recovery.
+4. The migration runs through the ADR-017 lease path (`init_db()` / `upgrade
+   head`), not an ad-hoc `psql` statement, so the migrator identity and the
+   barrier apply.
+5. After the upgrade, the new writer is the only writer; there is no supported
+   way to run old and new writers concurrently against one database.
+
+On a fresh, lease-bootstrapped database these conditions hold trivially (there
+is nothing to rewrite). They matter only for an existing installation, which is
+why in-place adoption of a pre-lease database remains refused.
+
 ## 6. SQLSTATE contract (as implemented)
 
 | SQLSTATE | Meaning | Retryable by the lease client |
