@@ -20,10 +20,10 @@ jobs:
     env:
       # Prevent the pinned CLI from replacing itself during a long per-commit run.
       OCR_NO_UPDATE: '1'
-      # Single source of truth for the CLI's documented no-op skip message. The
-      # resolver (terminal-marker check), the review step (result predicate) and
-      # the publisher (post-publication verification) all read this one value, so
-      # the three checks can never drift apart.
+      # Single source of truth for the workflow's documented no-op skip message.
+      # The resolver (terminal-marker check) and the publisher (post-publication
+      # verification) read this one value, and the review step still compares it on
+      # the legacy manifest-less result path, so the checks can never drift apart.
       OCR_SKIP_REASON: 'No supported files changed.'
 
     # Preserve the original trust boundary. No PR-controlled code is checked out
@@ -582,10 +582,16 @@ jobs:
             ];
 
             process.stdout.write(`Starting single-commit review: ${sha}\n`);
+            // The CLI's --timeout bounds each concurrent task, not the whole run, so
+            // a stalled review would otherwise sit until the job's 60-minute limit and
+            // starve the commits after it. This outer bound fails the commit instead
+            // of the job, leaving budget for the remaining commits and publishing.
             const run = spawnSync('ocr', args, {
               encoding: 'utf8',
               maxBuffer: 64 * 1024 * 1024,
               env: process.env,
+              timeout: 25 * 60 * 1000,
+              killSignal: 'SIGKILL',
             });
             fs.writeFileSync(resultPath, run.stdout || '', { mode: 0o600 });
             fs.writeFileSync(stderrPath, run.stderr || '', { mode: 0o600 });
@@ -593,7 +599,9 @@ jobs:
             if (run.error || run.status !== 0) {
               failures.push({
                 sha,
-                reason: run.error ? 'process_error' : `exit_${run.status}`,
+                reason: run.error
+                  ? (run.error.code === 'ETIMEDOUT' ? 'timeout' : 'process_error')
+                  : `exit_${run.status}`,
               });
               continue;
             }
@@ -611,42 +619,95 @@ jobs:
               throw new Error('OCR_SKIP_REASON is not configured; refusing to classify skipped results.');
             }
 
-            const noSupportedFiles =
-              !result?.manifest &&
-              result?.status === 'skipped' &&
-              result?.message === skipReason &&
-              Array.isArray(result?.comments) &&
-              result.comments.length === 0;
+            // A review that selects no items is a policy skip, not a failure. On that
+            // older output path the pinned CLI omits the manifest property entirely, so
+            // the legacy shape requires genuine property absence (`Object.hasOwn`) plus
+            // its exact wording: status "skipped", the job's OCR_SKIP_REASON message and
+            // no comments. An explicit null/false/""/0 manifest is a malformed run, not
+            // an absence, and must not borrow the skip path.
+            const isResultObject =
+              result !== null && typeof result === 'object' && !Array.isArray(result);
+            const hasManifest = isResultObject && Object.hasOwn(result, 'manifest');
+            const emptyComments = Array.isArray(result?.comments) && result.comments.length === 0;
+            const legacySkip =
+              isResultObject &&
+              !hasManifest &&
+              result.status === 'skipped' &&
+              result.message === skipReason &&
+              emptyComments;
 
-            if (noSupportedFiles) {
+            if (legacySkip) {
               published.push({ sha, resultPath, stderrPath, complete: false, skipped: true });
               continue;
             }
 
-            const resolvedHead = result?.manifest?.input?.resolved_head;
-            if (resolvedHead !== sha) {
-              failures.push({
+            // A manifest-backed result is trusted only once its contract holds, so an
+            // unrecognised, malformed or contradictory manifest fails the commit instead
+            // of being read as a skip or a completion. The commit stays retryable.
+            if (hasManifest) {
+              const manifest = result.manifest;
+              if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) {
+                failures.push({ sha, reason: 'manifest_invalid' });
+                continue;
+              }
+              const schemaVersion = manifest.schema_version;
+              if (typeof schemaVersion !== 'string' || schemaVersion === '') {
+                failures.push({ sha, reason: 'manifest_schema_missing' });
+                continue;
+              }
+              if (schemaVersion !== 'ocr.run-manifest/v1') {
+                failures.push({ sha, reason: 'manifest_schema_unsupported' });
+                continue;
+              }
+              const resolvedHead = manifest?.input?.resolved_head;
+              if (resolvedHead !== sha) {
+                failures.push({
+                  sha,
+                  reason: resolvedHead ? 'manifest_sha_mismatch' : 'missing_manifest_sha',
+                });
+                continue;
+              }
+              const terminalState = manifest?.terminal_state;
+              if (typeof terminalState !== 'string' || terminalState === '') {
+                failures.push({ sha, reason: 'terminal_state_missing' });
+                continue;
+              }
+              // The CLI derives status from terminal_state, so a disagreement means one
+              // of the two was altered; neither value can then be trusted.
+              if (result?.status !== terminalState) {
+                failures.push({ sha, reason: 'status_manifest_mismatch' });
+                continue;
+              }
+              if (terminalState === 'skipped') {
+                // The skip path is the only one that trusts a result without publishing
+                // it, so a skipped run that carries findings must fail here rather than
+                // hide review output.
+                if (emptyComments) {
+                  published.push({ sha, resultPath, stderrPath, complete: false, skipped: true });
+                } else {
+                  failures.push({ sha, reason: 'terminal_state_skipped' });
+                }
+                continue;
+              }
+              if (!['complete', 'partial'].includes(terminalState)) {
+                failures.push({ sha, reason: `terminal_state_${terminalState}` });
+                continue;
+              }
+              published.push({
                 sha,
-                reason: resolvedHead ? 'manifest_sha_mismatch' : 'missing_manifest_sha',
+                resultPath,
+                stderrPath,
+                complete: terminalState === 'complete',
               });
+              if (terminalState !== 'complete') {
+                failures.push({ sha, reason: `terminal_state_${terminalState}` });
+              }
               continue;
             }
 
-            const terminalState = result?.manifest?.terminal_state;
-            if (!['complete', 'partial'].includes(terminalState)) {
-              failures.push({ sha, reason: `terminal_state_${terminalState || 'missing'}` });
-              continue;
-            }
-
-            published.push({
-              sha,
-              resultPath,
-              stderrPath,
-              complete: terminalState === 'complete',
-            });
-            if (terminalState !== 'complete') {
-              failures.push({ sha, reason: `terminal_state_${terminalState}` });
-            }
+            // No own manifest and not the legacy skip shape: nothing here can be
+            // trusted. The commit fails and stays eligible for a retry.
+            failures.push({ sha, reason: 'missing_manifest_sha' });
           }
 
           const outcomesPath = path.join(process.env.RUNNER_TEMP, 'ocr-commit-review-outcomes.json');
