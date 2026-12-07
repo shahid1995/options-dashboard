@@ -17,7 +17,6 @@ import pathlib
 import secrets
 import subprocess
 import sys
-import textwrap
 from collections import Counter
 from urllib.parse import quote, unquote
 

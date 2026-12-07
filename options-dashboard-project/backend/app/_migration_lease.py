@@ -664,10 +664,6 @@ def _exec_sql(conn: Connection, sql: str):
         cur.close()
 
 
-def _scalar(conn: Connection, sql: str, **params):
-    return conn.execute(text(sql), params).scalar()
-
-
 def _role_oid(conn: Connection, role: str) -> int | None:
     return conn.execute(
         text("SELECT oid FROM pg_roles WHERE rolname = :role"), {"role": role}
@@ -2071,9 +2067,6 @@ class MigrationLease:
     @property
     def fingerprint(self) -> str:
         return fingerprint(self._token)
-
-    def _token_for_sql(self) -> str:  # pragma: no cover - trivial indirection
-        return self._token
 
     # -- admission -------------------------------------------------------
     def acquire(self) -> LeaseState:

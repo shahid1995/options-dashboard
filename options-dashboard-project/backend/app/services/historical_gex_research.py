@@ -72,9 +72,6 @@ from app.models import (
 logger = logging.getLogger(__name__)
 
 
-MALFORMED_EXPIRY = object()
-
-
 def _parse_expiry(raw_expiry: object) -> tuple[date | None, bool]:
     """Return ``(expiry, malformed)`` for stored contract expiry metadata.
 

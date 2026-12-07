@@ -49,15 +49,12 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
-import logging
 import secrets
 from collections import OrderedDict
 
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-
-logger = logging.getLogger(__name__)
 
 # Module-level cache for the legacy Fernet instance (expensive to derive).
 _fernet_instance: Fernet | None = None

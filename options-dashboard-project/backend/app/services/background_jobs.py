@@ -119,14 +119,6 @@ _TERMINAL_STATUSES = frozenset(
     }
 )
 
-_LIVE_STATUSES = frozenset(
-    {
-        JobStatus.PENDING.value,
-        JobStatus.RUNNING.value,
-        JobStatus.FAILED_RETRYABLE.value,
-    }
-)
-
 # SQLSTATE codes treated as transient: serialization failure (CRDB/PG),
 # deadlock detection, and lock-not-available.
 _RETRYABLE_SQLSTATES = frozenset({"40001", "40P01", "55P03"})
@@ -1169,8 +1161,6 @@ def execute_historical_ingestion(
             and governance_run is not None
             and governance_run.background_job_id is not None
         ):
-            from app.models import BackgroundJob, JobStatus as _JobStatus
-
             now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
 
             def _still_owned() -> bool:
@@ -1178,7 +1168,7 @@ def execute_historical_ingestion(
                     db.scalar(
                         select(BackgroundJob.id).where(
                             BackgroundJob.id == governance_run.background_job_id,
-                            BackgroundJob.status == _JobStatus.RUNNING.value,
+                            BackgroundJob.status == JobStatus.RUNNING.value,
                             BackgroundJob.lease_owner == worker_id,
                             BackgroundJob.lease_expires_at.isnot(None),
                             BackgroundJob.lease_expires_at > now_naive,
