@@ -467,12 +467,67 @@ describe("amoQueueOutcome", () => {
     }
   });
 
-  it("treats QUEUED without the required session information as unconfirmed", () => {
-    for (const session of [undefined, null, "", "   ", 20260907]) {
+  it("accepts a canonical YYYY-MM-DD session, including leap day", () => {
+    for (const session of [
+      "2026-09-07", // ordinary date
+      "2028-02-29", // leap day
+      "2024-02-29", // leap day in a leap year
+      "2026-02-28", // February in a non-leap year
+      "2026-03-01", // adjacent non-leap-year date
+      "2026-12-31",
+      "2026-01-01",
+    ]) {
+      expect(amoQueueOutcome({ status: "QUEUED", session_date: session })).toEqual({
+        outcome: "fresh",
+        notice: null,
+      });
+    }
+  });
+
+  it("rejects any QUEUED session that is not a real canonical date", () => {
+    const invalid = [
+      "not-a-date",
+      "2026-02-30", // impossible day, not normalized to March 2
+      "2026-02-29", // not a leap year
+      "2026-04-31",
+      "2026-13-01", // invalid month
+      "2026-00-10",
+      "2026-01-00", // invalid day
+      "2026-01-32",
+      "2026-9-7", // unpadded
+      "2026-09-07T00:00:00Z", // timestamp
+      "2026-09-07T00:00:00.000Z",
+      "2026/09/07",
+      "07-09-2026",
+      " 2026-09-07", // leading whitespace
+      "2026-09-07 ", // trailing whitespace
+      "\t2026-09-07",
+      "", // empty
+      "   ", // whitespace only
+      20260907, // number
+      null,
+      undefined,
+      ["2026-09-07"],
+      new Date("2026-09-07T00:00:00Z"),
+      { date: "2026-09-07" },
+      true,
+    ];
+    for (const session of invalid) {
       const result = amoQueueOutcome({ status: "QUEUED", session_date: session });
       expect(result.outcome).toBe("unconfirmed");
       expect(result.notice.toLowerCase()).toContain(
         "could not confirm whether the amo was queued"
+      );
+      expect(result.notice.toLowerCase()).not.toContain("amo queued in strikenova");
+    }
+  });
+
+  it("keeps replay classification independent of the session date", () => {
+    // A recognised lifecycle status is a replay whatever session_date holds; the
+    // date is only proof for a fresh QUEUED response.
+    for (const session of [undefined, "2026-02-30", "not-a-date"]) {
+      expect(amoQueueOutcome({ status: "FILLED", session_date: session }).outcome).toBe(
+        "replay"
       );
     }
   });

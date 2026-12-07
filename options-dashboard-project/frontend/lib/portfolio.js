@@ -524,6 +524,28 @@ function amoUnconfirmedNotice(reason) {
   );
 }
 
+// A session date is only trustworthy when it is the canonical `YYYY-MM-DD`
+// spelling of a real calendar day. A ten-character shape check alone accepts
+// 2026-02-30 and 2026-13-01, and trimming to it would accept padded strings and
+// timestamps, so both the shape and the calendar are verified. The calendar
+// check is a UTC round-trip: no locale, no local timezone, no normalization of
+// an impossible day into the next month.
+const CANONICAL_SESSION_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isCanonicalSessionDate(value) {
+  if (typeof value !== "string" || !CANONICAL_SESSION_DATE.test(value)) {
+    return false;
+  }
+  const [year, month, day] = value.split("-").map(Number);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const utc = new Date(Date.UTC(year, month - 1, day));
+  return (
+    utc.getUTCFullYear() === year &&
+    utc.getUTCMonth() === month - 1 &&
+    utc.getUTCDate() === day
+  );
+}
+
 // Classify a successful HTTP queue response by what it actually establishes.
 //
 // A fresh queue needs BOTH a valid QUEUED status and the session information
@@ -536,9 +558,9 @@ function amoUnconfirmedNotice(reason) {
 export function amoQueueOutcome(order) {
   const status = order?.status;
   if (status === "QUEUED") {
-    const session =
-      typeof order.session_date === "string" ? order.session_date.trim() : "";
-    if (session) return { outcome: AMO_QUEUE_OUTCOMES.FRESH, notice: null };
+    if (isCanonicalSessionDate(order.session_date)) {
+      return { outcome: AMO_QUEUE_OUTCOMES.FRESH, notice: null };
+    }
     return {
       outcome: AMO_QUEUE_OUTCOMES.UNCONFIRMED,
       notice: amoUnconfirmedNotice(
