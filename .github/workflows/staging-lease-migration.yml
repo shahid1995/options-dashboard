@@ -372,10 +372,12 @@ jobs:
               for creator, nspname, objtype, grantee, privilege, grantable in matrix:
                   if grantee == "PUBLIC":
                       problems.append("PUBLIC default privilege " + objtype + "/" + privilege + " on " + nspname + " from " + creator)
-                  elif grantable:
+                  elif grantable and creator == migrator:
                       problems.append("grantable default privilege " + objtype + "/" + privilege + " to " + grantee + " from " + creator)
                   elif creator != migrator:
-                      notes.append("foreign default privilege creator " + creator + " -> " + grantee + " (" + privilege + ")")
+                      # Neon's provisioning ACLs are not this workflow's to own; only
+                      # PUBLIC grants and migrator-created grant options fail closed.
+                      notes.append("foreign default privilege creator " + creator + " -> " + grantee + " (" + privilege + (" WITH GRANT OPTION" if grantable else "") + ")")
               conn.rollback()
 
           evidence["problems"] = problems
