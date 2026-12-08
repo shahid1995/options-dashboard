@@ -146,6 +146,11 @@ class ValuationSummary:
     positions_unavailable: int = 0
     generated_at: str = ""
     status: str = "available"  # available | partial | unavailable
+    # Chain data that could not be priced, as credential-free diagnostics
+    # (symbol/strike/expiry or the chain plus the exception class name).
+    # Surfaced instead of being collected as dead local state: a degraded
+    # valuation is diagnosable from the response alone.
+    chain_errors: list[str] = field(default_factory=list)
 
 
 def compute_position_pnl(
@@ -313,6 +318,12 @@ async def resolve_live_valuation(
                                 f"{p.option_type.upper()} ({p.expiry})"
                             )
                 except Exception as exc:
+                    # The whole (symbol, expiry) chain failed: record it once,
+                    # by class name only (broker text can embed the token).
+                    chain_errors.append(
+                        f"{symbol} {expiry} chain unavailable "
+                        f"({type(exc).__name__})"
+                    )
                     for p in pos_list:
                         key = (p.symbol.upper(), p.expiry, p.strike, p.option_type)
                         price_data[key] = (None, None)
@@ -521,6 +532,7 @@ async def resolve_live_valuation(
         positions_unavailable=without_price,
         generated_at=now.isoformat(),
         status=status,
+        chain_errors=sorted(chain_errors),
     )
 
     return result, summary

@@ -1469,7 +1469,7 @@ def test_bulk_replay_is_not_visible_to_another_user(client, db_session, upstox):
 
 def test_bulk_replay_is_not_returned_for_an_incompatible_scope(client, db_session, upstox):
     """A reused id for a different scope never returns a foreign result."""
-    session_id, user_id = seed_user(db_session, platform_session=True)
+    session_id, _user_id = seed_user(db_session, platform_session=True)
     buy = execute(client, session_id, exec_payload("exec-bulk-scope-1"))
     assert buy.status_code == 200, buy.text
     execution_id = buy.json()["execution_id"]
@@ -1490,7 +1490,7 @@ def test_exit_strategy_replay_is_not_returned_for_a_different_execution(
     client, db_session, upstox
 ):
     """The stored strategy identity must match the requested execution."""
-    session_id, user_id = seed_user(db_session, platform_session=True)
+    session_id, _user_id = seed_user(db_session, platform_session=True)
     first_buy = execute(client, session_id, exec_payload("exec-bulk-diff-1"))
     assert first_buy.status_code == 200, first_buy.text
     first_exec = first_buy.json()["execution_id"]
@@ -1523,7 +1523,7 @@ def test_exit_strategy_replay_is_not_returned_for_a_different_execution(
     # the conflicting request mutated nothing.
     rows = [(p.strategy_execution_id, p.status) for p in db_session.scalars(select(Position)).all()]
     assert len(rows) >= 1
-    # Only the SECOND execution's position is still open — the conflicted
+    # Only the SECOND execution's position is still open â€” the conflicted
     # request did not replay the first execution's result and did not close
     # the second execution's positions.
     open_for_second = [
@@ -1550,7 +1550,7 @@ def test_new_bulk_exit_still_requires_market_data(client, db_session, upstox):
 
 def test_new_bulk_exit_is_refused_when_the_market_is_shut(client, db_session, upstox):
     """A NEW bulk exit is still refused while the market is closed."""
-    session_id, user_id = seed_user(db_session, platform_session=True)
+    session_id, _user_id = seed_user(db_session, platform_session=True)
     assert execute(client, session_id, exec_payload("exec-bulk-shut-1")).status_code == 200
 
     # The saved Analytics Token IS accepted; Upstox simply reports the market
@@ -1570,7 +1570,7 @@ def test_exit_strategy_unknown_execution_is_404_even_with_a_record(
     client, db_session, upstox
 ):
     """Ownership/existence is still checked before replay."""
-    session_id, user_id = seed_user(db_session, platform_session=True)
+    session_id, _user_id = seed_user(db_session, platform_session=True)
     buy = execute(client, session_id, exec_payload("exec-bulk-404-1"))
     assert buy.status_code == 200, buy.text
     execution_id = buy.json()["execution_id"]
@@ -1579,3 +1579,266 @@ def test_exit_strategy_unknown_execution_is_404_even_with_a_record(
     resp = exit_strategy(client, session_id, "no-such-execution", "bulk-404-key-1")
 
     assert resp.status_code == 404, resp.text
+
+
+# ---- Replay/conflict ordering across the paper execution surface ----------
+#
+# paper.py:604 - the EXIT surfaces resolved the idempotent replay BEFORE the
+# credential/market-hours gate, but submit_execution ran the gate first, so a
+# retried POST /paper/executions with the same client_order_id failed at the
+# gate instead of returning its committed execution.
+#
+# paper_execution.py:881 and paper.py:1158 - a bulk client_order_id reused for
+# a different scope identity was only detected inside bulk_exit, i.e. AFTER the
+# credential gate and price resolution, so the specified 409 was masked by an
+# unrelated 403/409.
+#
+# These tests pin the corrected ordering for every surface.
+
+
+def test_execution_replay_survives_token_revocation(client, db_session, upstox):
+    """A committed execution replays after the Analytics Token is revoked."""
+    session_id, user_id = seed_user(db_session, platform_session=True)
+
+    first = execute(client, session_id, exec_payload("exec-replay-revoked-1"))
+    assert first.status_code == 200, first.text
+    assert first.json()["duplicated"] is False
+
+    revoke_all_credentials(db_session, user_id)
+    upstox.chain_token.clear()
+    upstox.status_token.clear()
+    upstox.quote_token.clear()
+    before = financial_records(db_session)
+
+    replay = execute(client, session_id, exec_payload("exec-replay-revoked-1"))
+
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["duplicated"] is True
+    assert replay.json()["execution_id"] == first.json()["execution_id"]
+    # No market-data request at all: neither the status gate nor the chain.
+    assert upstox.status_token == []
+    assert upstox.chain_token == []
+    assert upstox.quote_token == []
+    assert financial_records(db_session) == before
+
+
+@pytest.mark.parametrize("status_value", ["closed", "unknown"])
+def test_execution_replay_survives_a_closed_market(
+    client, db_session, upstox, status_value
+):
+    """A committed execution replays after the market closes."""
+    session_id, _user_id = seed_user(db_session, platform_session=True)
+    first = execute(client, session_id, exec_payload("exec-replay-closed-1"))
+    assert first.status_code == 200, first.text
+
+    upstox.status_response = {
+        "data": {"status": status_value, "trade_date": "2026-12-06"}
+    }
+    before = financial_records(db_session)
+
+    replay = execute(client, session_id, exec_payload("exec-replay-closed-1"))
+
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["duplicated"] is True
+    assert financial_records(db_session) == before
+
+
+def test_new_execution_still_fails_closed_without_a_credential(
+    client, db_session, upstox
+):
+    """The replay shortcut never weakens the gate for a NEW client_order_id."""
+    session_id, user_id = seed_user(db_session, platform_session=True)
+    revoke_all_credentials(db_session, user_id)
+    before = financial_records(db_session)
+
+    resp = execute(client, session_id, exec_payload("exec-new-no-cred-1"))
+
+    assert resp.status_code == 403, resp.text
+    assert "Analytics Token" in resp.json()["detail"]
+    assert financial_records(db_session) == before
+
+
+def test_execution_replay_is_not_visible_to_another_user(client, db_session, upstox):
+    """Replay lookup is scoped to the authenticated user."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    first = execute(client, session_id, exec_payload("exec-replay-owner-1"))
+    assert first.status_code == 200, first.text
+
+    other_session, _other = seed_user(db_session, platform_session=True)
+    resp = execute(client, other_session, exec_payload("exec-replay-owner-1"))
+
+    # Two different users may legitimately reuse an id: this is an independent
+    # execution, never a replay of the first user's result.
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["duplicated"] is False
+    assert resp.json()["execution_id"] != first.json()["execution_id"]
+
+
+def test_bulk_scope_conflict_is_reported_before_the_credential_gate(
+    client, db_session, upstox
+):
+    """Incompatible scope reuse is a 409, not a masked 403."""
+    session_id, _user_id = seed_user(db_session, platform_session=True)
+    buy = execute(client, session_id, exec_payload("exec-conflict-cred-1"))
+    assert buy.status_code == 200, buy.text
+    execution_id = buy.json()["execution_id"]
+    first = exit_strategy(client, session_id, execution_id, "bulk-conflict-cred-1")
+    assert first.status_code == 200, first.text
+
+    revoke_all_credentials(db_session, _user_id)
+    upstox.chain_token.clear()
+    upstox.status_token.clear()
+    before = financial_records(db_session)
+
+    resp = exit_all(client, session_id, "bulk-conflict-cred-1")
+
+    assert resp.status_code == 409, resp.text
+    assert "BULK_EXIT_IDEMPOTENCY_CONFLICT" in resp.json()["detail"]
+    assert financial_records(db_session) == before
+    assert upstox.status_token == []
+    assert upstox.chain_token == []
+
+
+def test_bulk_scope_conflict_is_reported_while_the_market_is_closed(
+    client, db_session, upstox
+):
+    """Incompatible scope reuse is a 409, not a masked market-closed error."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    buy = execute(client, session_id, exec_payload("exec-conflict-mkt-1"))
+    assert buy.status_code == 200, buy.text
+    execution_id = buy.json()["execution_id"]
+    first = exit_strategy(client, session_id, execution_id, "bulk-conflict-mkt-1")
+    assert first.status_code == 200, first.text
+
+    upstox.status_response = {"data": {"status": "closed", "trade_date": "2026-12-06"}}
+
+    resp = exit_all(client, session_id, "bulk-conflict-mkt-1")
+
+    assert resp.status_code == 409, resp.text
+    assert "BULK_EXIT_IDEMPOTENCY_CONFLICT" in resp.json()["detail"]
+    assert "market" not in resp.json()["detail"].lower()
+
+
+def test_bulk_strategy_scope_conflict_precedes_price_resolution(
+    client, db_session, upstox
+):
+    """A different strategy_execution_id for a bound id is a 409 before pricing."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    first_buy = execute(client, session_id, exec_payload("exec-conflict-strat-1"))
+    assert first_buy.status_code == 200, first_buy.text
+    first_exec = first_buy.json()["execution_id"]
+
+    other_strike = 24500.0
+    upstox.chain_override = chain_payload(
+        EXPIRY,
+        {STRIKE: {"call": LTP, "put": 90.0}, other_strike: {"call": 85.0, "put": 75.0}},
+    )
+    second_buy = execute(
+        client,
+        session_id,
+        exec_payload(
+            "exec-conflict-strat-2",
+            legs=[{**exec_payload()["legs"][0], "strike_price": other_strike}],
+        ),
+    )
+    assert second_buy.status_code == 200, second_buy.text
+    second_exec = second_buy.json()["execution_id"]
+
+    first = exit_strategy(
+        client, session_id, first_exec, "bulk-conflict-strat-key"
+    )
+    assert first.status_code == 200, first.text
+    upstox.chain_token.clear()
+
+    resp = exit_strategy(client, session_id, second_exec, "bulk-conflict-strat-key")
+
+    assert resp.status_code == 409, resp.text
+    assert "BULK_EXIT_IDEMPOTENCY_CONFLICT" in resp.json()["detail"]
+    # No option-chain fetch was issued for the rejected request.
+    assert upstox.chain_token == []
+
+
+def test_compatible_bulk_replay_needs_no_fresh_credential(client, db_session, upstox):
+    """A compatible replay is credential-free while a new key still gates."""
+    session_id, user_id = seed_user(db_session, platform_session=True)
+    buy = execute(client, session_id, exec_payload("exec-compat-1"))
+    assert buy.status_code == 200, buy.text
+    first = exit_all(client, session_id, "bulk-compat-key-1")
+    assert first.status_code == 200, first.text
+    assert first.json()["duplicated"] is False
+
+    revoke_all_credentials(db_session, user_id)
+    upstox.status_token.clear()
+    upstox.chain_token.clear()
+
+    replay = exit_all(client, session_id, "bulk-compat-key-1")
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["duplicated"] is True
+    assert upstox.status_token == []
+    assert upstox.chain_token == []
+
+    # Same route, same (now credential-less) user, but a NEW key: gated.
+    fresh = exit_all(client, session_id, "bulk-compat-key-2")
+    assert fresh.status_code == 403, fresh.text
+
+
+def test_bulk_scope_conflict_is_never_visible_to_another_user(
+    client, db_session, upstox
+):
+    """Another user's bound id is not a conflict for this user."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    buy = execute(client, session_id, exec_payload("exec-conflict-xuser-1"))
+    assert buy.status_code == 200, buy.text
+    execution_id = buy.json()["execution_id"]
+    first = exit_strategy(
+        client, session_id, execution_id, "bulk-conflict-xuser-key"
+    )
+    assert first.status_code == 200, first.text
+
+    other_session, _other = seed_user(db_session, platform_session=True)
+    resp = exit_all(client, other_session, "bulk-conflict-xuser-key")
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["duplicated"] is False
+    assert resp.json()["status"] == "NO_POSITIONS"
+
+
+# ---- valuation: degraded chains are reported, not silently collected -----
+
+
+def test_valuation_reports_chain_errors_for_a_failed_chain(client, db_session, upstox):
+    """A chain that cannot be fetched is reported in summary.chain_errors.
+
+    Review finding (valuation.py:282): ``chain_errors`` was populated and then
+    never read, so a degraded valuation was indistinguishable from a
+    legitimately unpriced one. The diagnostics are credential-free: the
+    exception CLASS name only, never broker text (which can quote the token).
+    """
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    assert execute(client, session_id).status_code == 200
+
+    upstox.chain_error = BrokerError(
+        BrokerErrorCode.NETWORK_ERROR, "boom https://api.upstox.com?token=SECRET123"
+    )
+
+    resp = client.get("/paper/positions/valuation", headers={"X-Session-Id": session_id})
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["summary"]["chain_errors"] == [f"NIFTY {EXPIRY} chain unavailable (BrokerError)"]
+    assert len(body["summary"]["chain_errors"]) == 1  # recorded once, not per leg
+    assert "SECRET123" not in resp.text
+    assert body["positions"][0]["price_status"] == "unavailable"
+
+
+def test_valuation_chain_errors_are_empty_when_every_chain_prices(
+    client, db_session, upstox
+):
+    """A healthy valuation reports no chain errors."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    assert execute(client, session_id).status_code == 200
+
+    resp = client.get("/paper/positions/valuation", headers={"X-Session-Id": session_id})
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["summary"]["chain_errors"] == []

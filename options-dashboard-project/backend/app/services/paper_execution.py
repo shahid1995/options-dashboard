@@ -612,6 +612,34 @@ def find_exit_replay(user_id: str, position: Position, client_order_id: str, db:
     return ExitOut(order=_serialize_order(existing), position=position_out, duplicated=True)
 
 
+def find_execution_replay(user_id: str, client_order_id: str, db: Session) -> ExecutionOut | None:
+    """Idempotent replay lookup for a strategy execution.
+
+    Runs BEFORE the market-data credential, market-hours and price-resolution
+    guards so a strategy execution that committed while its response was lost
+    stays retrievable by the same ``client_order_id`` even after the user
+    revokes the saved Analytics Token or the market closes — the same
+    contract ``find_exit_replay`` and ``find_bulk_exit_replay`` already
+    provide for exits.
+
+    The lookup is scoped to the AUTHENTICATED user, so one user can never
+    read another user's execution this way, and only the stored ORIGINAL
+    result is returned — nothing is re-executed, re-priced or re-written.
+    Returns ``None`` when nothing was committed under this id, so the caller
+    proceeds with the full guarded operation. ``execute_strategy`` keeps its
+    own replay lookup as defence in depth.
+    """
+    existing = db.scalar(
+        select(StrategyExecution).where(
+            StrategyExecution.user_id == user_id,
+            StrategyExecution.client_order_id == client_order_id,
+        )
+    )
+    if existing is None:
+        return None
+    return _execution_out(existing, db, duplicated=True)
+
+
 def exit_position(
     user_id: str, position_id: int, request, db: Session, fill_price: float,
     *, commit: bool = True, exit_side: str | None = None,
@@ -874,9 +902,12 @@ def bulk_exit(
         )
     )
     if stored is not None:
-        replay = find_bulk_exit_replay(user_id, scope, strategy_execution_id, key, db)
-        if replay is not None:
-            return replay
+        scope_matches = stored.scope == scope and (
+            scope != "STRATEGY"
+            or stored.strategy_execution_id == strategy_execution_id
+        )
+        if scope_matches:
+            return _bulk_exit_replay(stored)
         raise PaperExecutionError(
             "BULK_EXIT_IDEMPOTENCY_CONFLICT",
             f"client_order_id {key!r} was already used for a different bulk-exit scope.",
@@ -1096,7 +1127,11 @@ def _record_bulk_exit(
     user_id: str, scope: str, strategy_execution_id: str | None, key: str, result: BulkExitOut, db: Session
 ) -> None:
     """Persist the bulk-exit result (idempotency record) in the SAME
-    transaction as the exits, then commit — the whole operation is atomic."""
+    transaction as the exits, then commit — the whole operation is atomic.
+
+    The row is kept in the identity map, so ``find_bulk_exit_replay`` can
+    return it without re-querying the database in the same session.
+    """
     db.add(
         BulkExitRecord(
             user_id=user_id,
@@ -1140,10 +1175,15 @@ def find_bulk_exit_replay(
       ``strategy_execution_id`` (two strategies owned by one user are
       distinct operations and may legitimately reuse an id).
 
-    Returns ``None`` when no compatible record exists, so the caller proceeds
-    with a real operation. ``bulk_exit`` keeps its own replay lookup as
+    Returns ``None`` when no record exists at all, so the caller proceeds
+    with a real operation. When a record exists but belongs to a different
+    scope identity, ``BULK_EXIT_IDEMPOTENCY_CONFLICT`` is raised HERE — before
+    the market-data credential, market-hours and price-resolution guards — so
+    the caller sees the specified 409 instead of an unrelated 403/409 produced
+    further down the request. ``bulk_exit`` keeps its own replay lookup as
     defence in depth.
     """
+    # Exactly ONE read answers both questions below.
     record = db.scalar(
         select(BulkExitRecord).where(
             BulkExitRecord.user_id == user_id,
@@ -1152,10 +1192,19 @@ def find_bulk_exit_replay(
     )
     if record is None:
         return None
-    if record.scope != scope:
-        return None
-    if scope == "STRATEGY" and record.strategy_execution_id != strategy_execution_id:
-        return None
+    # One read serves both decisions: a compatible record is a replay, an
+    # incompatible one is a conflict. A compatible replay therefore never
+    # needs a fresh market-data credential.
+    if record.scope != scope or (
+        scope == "STRATEGY"
+        and record.strategy_execution_id != strategy_execution_id
+    ):
+        raise PaperExecutionError(
+            "BULK_EXIT_IDEMPOTENCY_CONFLICT",
+            f"client_order_id {client_order_id!r} was already used for a "
+            f"different bulk-exit scope ({record.scope}); reusing it here would "
+            "return another operation's result. Paper order was not executed.",
+        )
     return _bulk_exit_replay(record)
 
 

@@ -56,6 +56,7 @@ from app.services.paper_execution import (
     execute_strategy,
     exit_position,
     find_bulk_exit_replay,
+    find_execution_replay,
     find_exit_replay,
     get_open_positions,
     get_order_history,
@@ -591,12 +592,27 @@ async def submit_execution(
 ):
     """Execute a strategy as a group of paper orders (idempotent).
 
-    Guards, in order: session, market OPEN re-checked at execution time,
-    required chain data for every leg, then an atomic write of execution +
-    orders + positions + ledger + journal record. Replays of the same
-    ``client_order_id`` return the original execution without new writes.
+    Guards, in order: session, idempotent replay (a retried
+    ``client_order_id`` returns the ORIGINAL execution without touching
+    market data), THEN the market-data credential and the market OPEN
+    re-check at execution time, required chain data for every leg, then an
+    atomic write of execution + orders + positions + ledger + journal record.
+
+    Replay deliberately precedes the credential/market guards, matching the
+    exit surfaces: an execution that committed while its response was lost
+    stays retrievable by the same ``client_order_id`` even after the saved
+    Analytics Token has been revoked or the market has closed. The lookup is
+    scoped to the authenticated user, so no other user can read the result
+    this way, and nothing is re-executed or re-priced.
     """
-    user_id, market_data = require_paper_market_data(db, user)
+    user_id, _session_token = require_session(user)
+    try:
+        replay = find_execution_replay(user_id, request.client_order_id, db)
+        if replay is not None:
+            return replay
+    except PaperExecutionError as exc:
+        raise _paper_error(exc, db=db, user_id=user_id) from exc
+    market_data = require_market_data_credential(db, user)
     await require_paper_market_open(market_data)
     try:
         prices = await resolve_market_prices(
@@ -701,9 +717,14 @@ async def submit_execution_exit_all(
     )
     if execution is None:
         raise HTTPException(status_code=404, detail="Strategy execution not found.")
-    replay = find_bulk_exit_replay(
-        user_id, "STRATEGY", strategy_execution_id, request.client_order_id, db
-    )
+    try:
+        replay = find_bulk_exit_replay(
+            user_id, "STRATEGY", strategy_execution_id, request.client_order_id, db
+        )
+    except PaperExecutionError as exc:
+        # A reused client_order_id for a DIFFERENT operation is a 409 conflict,
+        # reported before the credential/market/price guards can mask it.
+        raise _paper_error(exc, db=db, user_id=user_id) from exc
     if replay is not None:
         return replay
     market_data = require_market_data_credential(db, user)
@@ -749,9 +770,12 @@ async def submit_exit_all(
     from app.models import Position as PositionModel
 
     user_id, _session_token = require_session(user)
-    replay = find_bulk_exit_replay(
-        user_id, "ACCOUNT", None, request.client_order_id, db
-    )
+    try:
+        replay = find_bulk_exit_replay(
+            user_id, "ACCOUNT", None, request.client_order_id, db
+        )
+    except PaperExecutionError as exc:
+        raise _paper_error(exc, db=db, user_id=user_id) from exc
     if replay is not None:
         return replay
     market_data = require_market_data_credential(db, user)
@@ -1275,6 +1299,7 @@ async def positions_valuation(
         "positions_unavailable": summary.positions_unavailable,
         "generated_at": summary.generated_at,
         "status": summary.status,
+        "chain_errors": list(summary.chain_errors),
     }
 
     return PositionValuationResponseOut(positions=position_outs, summary=summary_out)
