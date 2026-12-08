@@ -228,8 +228,23 @@ def _validated_lease_seconds(value: Any) -> int | None:
     return seconds
 
 
+def _validated_max_attempts(value: Any) -> int | None:
+    """Return a representable attempt budget, or None when it is not one.
+
+    ``int(float('inf'))`` raises ``OverflowError`` rather than ``ValueError``,
+    so an infinity stored in a payload escaped every caller's error handling
+    and made the claiming worker raise on every poll (review 4841889133).
+    """
+    try:
+        attempts = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    # A representable budget below one keeps the existing floor at one attempt.
+    return max(1, attempts)
+
+
 def _validate_new_policy(payload: dict[str, Any] | None) -> None:
-    """Fail closed on a NEWLY supplied unrepresentable lease duration.
+    """Fail closed on a NEWLY supplied unrepresentable retry/lease policy.
 
     A policy stored by an older/other writer is tolerated at claim time (it
     falls back to the default so queue progress is never blocked), but a new
@@ -238,14 +253,23 @@ def _validate_new_policy(payload: dict[str, Any] | None) -> None:
     if not isinstance(payload, dict):
         return
     policy = payload.get("policy")
-    if not isinstance(policy, dict) or "lease_seconds" not in policy:
+    if not isinstance(policy, dict):
         return
-    seconds = _validated_lease_seconds(policy.get("lease_seconds"))
-    if seconds is None:
-        raise ValueError(
-            "payload policy 'lease_seconds' must be a whole number of seconds "
-            f"between 1 and {MAX_LEASE_SECONDS}"
-        )
+    if "lease_seconds" in policy:
+        seconds = _validated_lease_seconds(policy.get("lease_seconds"))
+        if seconds is None:
+            raise ValueError(
+                "payload policy 'lease_seconds' must be a whole number of seconds "
+                f"between 1 and {MAX_LEASE_SECONDS}"
+            )
+    if "max_attempts" in policy:
+        if _validated_max_attempts(policy.get("max_attempts")) is None:
+            # Reject it at the producer: the claim path raises on a
+            # non-representable budget, and a due row that raises there would
+            # be selected again ahead of later jobs instead of being claimed.
+            raise ValueError(
+                "payload policy 'max_attempts' must be a positive whole number"
+            )
 
 
 def policy_from_payload(payload_json: str | None) -> JobPolicy:
@@ -271,9 +295,19 @@ def policy_from_payload(payload_json: str | None) -> JobPolicy:
             policy.get("lease_seconds"),
         )
         stored_lease = DEFAULT_LEASE_SECONDS
+    stored_attempts = _validated_max_attempts(
+        policy.get("max_attempts", DEFAULT_MAX_ATTEMPTS)
+    )
+    if stored_attempts is None:
+        logger.warning(
+            "stored job policy has an unrepresentable max_attempts (%r); "
+            "using the default so the queue keeps making progress",
+            policy.get("max_attempts"),
+        )
+        stored_attempts = DEFAULT_MAX_ATTEMPTS
     try:
         return JobPolicy(
-            max_attempts=max(1, int(policy.get("max_attempts", DEFAULT_MAX_ATTEMPTS))),
+            max_attempts=stored_attempts,
             backoff_base_seconds=max(
                 0.0, float(policy.get("backoff_base_seconds", DEFAULT_BACKOFF_BASE_SECONDS))
             ),

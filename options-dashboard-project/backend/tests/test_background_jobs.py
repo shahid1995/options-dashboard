@@ -408,6 +408,52 @@ class TestBackoffAndPolicy:
         policy = bj.policy_from_payload(json.dumps({"policy": {"max_attempts": 0}}))
         assert policy.max_attempts == 1
 
+    def test_unrepresentable_stored_attempt_budget_falls_back_to_the_default(self):
+        # Review 4841889133: ``int(float('inf'))`` raises OverflowError, which
+        # used to escape the claim path and re-select the same due row forever.
+        policy = bj.policy_from_payload('{"policy": {"max_attempts": Infinity}}')
+        assert policy.max_attempts == bj.DEFAULT_MAX_ATTEMPTS
+
+
+class TestUnrepresentableAttemptBudget:
+    def test_enqueue_rejects_an_infinite_attempt_budget(self, session_factory):
+        db = session_factory()
+        try:
+            with pytest.raises(ValueError):
+                _enqueue(
+                    db,
+                    "job:infinite-budget",
+                    payload={"policy": {"max_attempts": float("inf")}},
+                )
+        finally:
+            db.close()
+
+    def test_a_stored_infinite_budget_does_not_block_the_queue(self, session_factory):
+        # A row written by an older/other producer must stay claimable rather
+        # than raising on every poll ahead of later jobs.
+        db = session_factory()
+        try:
+            db.add(
+                BackgroundJob(
+                    id="budget-inf-1",
+                    job_type="HISTORICAL_INGESTION",
+                    idempotency_key="job:stored-inf",
+                    payload='{"policy": {"max_attempts": Infinity}}',
+                    status="PENDING",
+                    attempt_count=0,
+                    available_at=_utcnow(),
+                    created_at=_utcnow(),
+                    updated_at=_utcnow(),
+                )
+            )
+            db.commit()
+            claimed = bj.claim_next(db, worker_id="w-budget")
+            assert claimed is not None
+            assert claimed.idempotency_key == "job:stored-inf"
+            assert claimed.attempt_count == 1
+        finally:
+            db.close()
+
 
 class TestRetryabilityClassification:
     def test_explicit_verdict_wins(self):
