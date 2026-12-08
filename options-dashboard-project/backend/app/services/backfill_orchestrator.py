@@ -814,12 +814,17 @@ class BackfillOrchestrator:
                 ).scalars().all()
             )
 
-            # Filter to instruments needing work
+            # Filter to instruments needing work. The checkpoint is the ONLY
+            # completion signal: an instrument whose checkpoint is missing,
+            # FAILED or PENDING stays eligible even when durable candles exist,
+            # and a COMPLETED checkpoint means the work is done even if the
+            # candle table is empty. Review 4817880403: the previous condition
+            # OR-ed the candle set in, which re-ran every instrument with a
+            # COMPLETED checkpoint but no candles.
             if not self.force:
                 remaining = [
                     s for s in specs
-                    if s.instrument_key not in instruments_with_data
-                    or s.instrument_key not in completed_checkpoints
+                    if s.instrument_key not in completed_checkpoints
                 ]
             else:
                 remaining = list(specs)

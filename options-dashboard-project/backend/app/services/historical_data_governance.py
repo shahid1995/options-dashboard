@@ -1424,6 +1424,16 @@ def enforce_retention(
 
     model, timestamp_name, _clock_convention = model_roots
     timestamp_column = getattr(model, timestamp_name)
+    # Review 4817880416: ``plan.candidate_rows`` was counted BEFORE this
+    # transaction took the catalog row lock, so it may reflect a different
+    # retention_days/cutoff/clock convention than the deletion below. Report
+    # the count of exactly the rows this deletion targets.
+    candidate_rows = int(
+        db.scalar(
+            select(func.count()).select_from(model).where(timestamp_column < cutoff)
+        )
+        or 0
+    )
     result = db.execute(
         delete(model).where(timestamp_column < cutoff)
     )
@@ -1433,7 +1443,7 @@ def enforce_retention(
         tier=row.dataset_tier,
         policy=row.retention_policy,
         cutoff=cutoff,
-        candidate_rows=plan.candidate_rows,
+        candidate_rows=candidate_rows,
         executable=plan.executable,
         reason=plan.reason,
         deleted_rows=int(result.rowcount or 0),

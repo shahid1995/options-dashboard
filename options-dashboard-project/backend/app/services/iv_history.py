@@ -66,7 +66,16 @@ def record_iv_observations(db: Session, observations: list[dict]) -> int:
         if observed_at is None:
             observed_at = _utcnow()
         elif isinstance(observed_at, str):
-            observed_at = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
+            # Review 4810123905: one unparseable upstream timestamp must skip
+            # that observation, not abort the whole batch (the caller stores
+            # nothing at all when this raises). Batch isolation is the contract
+            # the other per-row validations above already follow.
+            try:
+                observed_at = datetime.fromisoformat(
+                    observed_at.replace("Z", "+00:00")
+                )
+            except ValueError:
+                continue
         normalized_observed_at = to_ist_naive(observed_at)
         if normalized_observed_at is None:
             continue

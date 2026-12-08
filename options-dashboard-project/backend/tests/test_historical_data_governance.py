@@ -1884,3 +1884,36 @@ def test_checkpoint_history_preserves_an_earlier_runs_evidence(db):
     # The mutable marker now speaks for run 2 only.
     live = db.scalar(select(IngestionCheckpoint))
     assert live.run_id == "run-history-2"
+
+
+def test_retention_reports_the_count_of_the_rows_it_actually_targets(db, monkeypatch):
+    """Review 4817880416: ``candidate_rows`` came from the pre-lock plan.
+
+    The deletion uses the retention_days/clock of the LOCKED catalog row, so a
+    plan counted against a different cutoff could report a number that does not
+    describe the delete that actually ran.
+    """
+    key = "STRIKENOVA_OPTION_GREEKS"
+    _catalog(db, key="UPSTOX_OPTION_CANDLES_3MIN")
+    fixed_now = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    _destructive_greeks_target(db, now=fixed_now)
+    db.add(_option_greek(open_time=fixed_now.replace(tzinfo=None) - timedelta(days=45)))
+    db.commit()
+
+    plan = hdg.plan_retention(db, key, now=fixed_now)
+    assert plan.candidate_rows == 2
+    stale_plan = hdg.RetentionPlan(
+        dataset_key=plan.dataset_key,
+        tier=plan.tier,
+        policy=plan.policy,
+        cutoff=plan.cutoff,
+        candidate_rows=1,
+        executable=plan.executable,
+        reason=plan.reason,
+    )
+    monkeypatch.setattr(hdg, "plan_retention", lambda *a, **kw: stale_plan)
+
+    applied = hdg.enforce_retention(db, key, now=fixed_now, execute=True)
+
+    assert applied.deleted_rows == 2
+    assert applied.candidate_rows == 2

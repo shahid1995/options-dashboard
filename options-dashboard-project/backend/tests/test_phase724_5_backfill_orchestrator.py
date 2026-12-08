@@ -693,3 +693,54 @@ class TestLimit:
             )
         ).scalars().all()
         assert len(checkpoints) <= 2
+
+
+class TestCompletionSignal:
+    def test_the_checkpoint_alone_decides_eligibility(self, db):
+        """Review 4817880403: the candle set OR-ed into the filter.
+
+        A COMPLETED checkpoint is the completion signal even when the candle
+        table holds no rows for that instrument, and a durable candle is NOT
+        proof of completion — an instrument with candles but no COMPLETED
+        checkpoint still needs (idempotent) work.
+        """
+        done = "NSE_FO|63935|28-07-2026"
+        unfinished = "NSE_FO|63936|28-07-2026"
+        _add_spec(db, done, "2026-07-28", 24500, "CE")
+        _add_spec(db, unfinished, "2026-07-28", 24500, "PE")
+        db.add(
+            IngestionCheckpoint(
+                pipeline=PIPELINE_OPTIONS,
+                instrument_key=done,
+                status="COMPLETED",
+            )
+        )
+        db.add(
+            OptionCandle(
+                instrument_key=unfinished,
+                interval="3min",
+                open_time=datetime(2026, 7, 28, 3, 45),
+                open=150.5,
+                high=155.0,
+                low=148.0,
+                close=152.3,
+                volume=5000,
+                open_interest=325000,
+                source="UPSTOX_EXPIRED_CANDLE",
+                fetched_at=datetime.now(timezone.utc),
+            )
+        )
+        db.commit()
+
+        orch = BackfillOrchestrator(db, _mock_client(), dry_run=True)
+        loop = __import__("asyncio").new_event_loop()
+        try:
+            result = loop.run_until_complete(orch.run_options())
+        finally:
+            loop.close()
+
+        assert result.status == "DRY_RUN"
+        assert result.metadata["instruments_with_data"] == 1
+        assert result.metadata["instruments_to_process"] == 1
+        assert [s["key"] for s in result.metadata["sample_instruments"]] == [unfinished]
+        assert result.rows_skipped == 1

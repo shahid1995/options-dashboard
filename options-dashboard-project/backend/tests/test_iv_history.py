@@ -135,3 +135,12 @@ def test_record_normalizes_observation_timestamp_to_ist(db_session):
     assert n == 1
     row = db_session.query(iv_history.IVObservation).one()
     assert row.observed_at == datetime(2026, 8, 27, 10, 3)
+
+
+def test_an_unparseable_timestamp_skips_only_that_observation(db_session):
+    """Review 4810123905: one malformed upstream timestamp used to raise out of
+    record_iv_observations, so the caller stored NONE of the batch."""
+    bad = obs(timestamp="2026-08-16T09:00:00-ish", strike=25100)
+    assert iv_history.record_iv_observations(db_session, [bad, obs()]) == 1
+    rows = iv_history.get_iv_observations(db_session, "NIFTY")
+    assert [r["strike"] for r in rows] == [25000]

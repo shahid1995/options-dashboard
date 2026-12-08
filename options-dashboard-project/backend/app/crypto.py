@@ -52,6 +52,8 @@ import hashlib
 import secrets
 from collections import OrderedDict
 
+import threading
+
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
@@ -64,6 +66,12 @@ _fernet_instance: Fernet | None = None
 # built from the previous secret, and each salt gets its own entry.
 _MAX_DERIVED_KEYS = 16
 _derived_key_cache: "OrderedDict[tuple[bytes, bytes], Fernet]" = OrderedDict()
+# Review 4810123889: ``encrypt`` mints a salt per call and reaches this cache,
+# so under threaded request handling concurrent get/move_to_end/__setitem__/
+# popitem could interleave, corrupt the LRU ordering or raise from popitem. A
+# lock around the (tiny, bounded) critical section removes the race; the
+# expensive PBKDF2 derivation deliberately stays OUTSIDE it.
+_derived_key_lock = threading.Lock()
 
 # Fixed salt for legacy key derivation. The TOKEN_ENCRYPTION_KEY is the
 # secret; the salt prevents rainbow-table attacks on the derivation itself.
@@ -130,15 +138,17 @@ def _envelope_fernet(salt: bytes) -> Fernet:
     secret = _configured_key()
     secret_fingerprint = hashlib.sha256(secret.encode("utf-8")).digest()[:16]
     cache_key = (secret_fingerprint, salt)
-    cached = _derived_key_cache.get(cache_key)
-    if cached is not None:
-        _derived_key_cache.move_to_end(cache_key)
-        return cached
+    with _derived_key_lock:
+        cached = _derived_key_cache.get(cache_key)
+        if cached is not None:
+            _derived_key_cache.move_to_end(cache_key)
+            return cached
 
     fernet = _derive_fernet(secret, salt)
-    _derived_key_cache[cache_key] = fernet
-    while len(_derived_key_cache) > _MAX_DERIVED_KEYS:
-        _derived_key_cache.popitem(last=False)
+    with _derived_key_lock:
+        _derived_key_cache[cache_key] = fernet
+        while len(_derived_key_cache) > _MAX_DERIVED_KEYS:
+            _derived_key_cache.popitem(last=False)
     return fernet
 
 

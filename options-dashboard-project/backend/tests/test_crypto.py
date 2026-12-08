@@ -249,3 +249,54 @@ class TestVersionedCiphertextEnvelope:
         # The stored value is untouched: no implicit re-encryption/rotation.
         assert decrypt(legacy) == "in-place"
         assert not legacy.startswith("v2:")
+
+
+class TestDerivationCacheThreadSafety:
+    """Review 4810123889: the bounded v2 derivation cache was mutated without
+    any lock while ``encrypt`` (a fresh salt per call) reaches it from
+    threaded request handlers."""
+
+    def test_every_cache_mutation_happens_under_the_lock(self, monkeypatch):
+        import threading
+
+        import app.crypto as crypto_mod
+
+        unlocked = []
+
+        class _GuardedCache(crypto_mod.OrderedDict):
+            def __setitem__(self, key, value):
+                if not crypto_mod._derived_key_lock.locked():
+                    unlocked.append("setitem")
+                super().__setitem__(key, value)
+
+            def move_to_end(self, key, last=True):
+                if not crypto_mod._derived_key_lock.locked():
+                    unlocked.append("move_to_end")
+                super().move_to_end(key, last)
+
+            def popitem(self, last=True):
+                if not crypto_mod._derived_key_lock.locked():
+                    unlocked.append("popitem")
+                return super().popitem(last)
+
+        monkeypatch.setattr(crypto_mod, "_derived_key_cache", _GuardedCache())
+
+        failures = []
+
+        def worker():
+            try:
+                for _ in range(2):
+                    token = encrypt("thread-safe-cache")
+                    assert decrypt(token) == "thread-safe-cache"
+            except Exception as exc:  # pragma: no cover - reported below
+                failures.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert failures == []
+        assert unlocked == []
+        assert len(crypto_mod._derived_key_cache) <= crypto_mod._MAX_DERIVED_KEYS
