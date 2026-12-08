@@ -97,11 +97,6 @@ def _parse_expiry(raw_expiry: object) -> tuple[date | None, bool]:
     except ValueError:
         return None, True
 
-
-def _expiry_date(raw_expiry: object) -> date | None:
-    """Compatibility helper: the parsed expiry, ignoring malformedness."""
-    return _parse_expiry(raw_expiry)[0]
-
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------

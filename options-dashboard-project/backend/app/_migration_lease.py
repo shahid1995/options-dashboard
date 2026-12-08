@@ -79,10 +79,6 @@ RETRYABLE_SQLSTATES = frozenset(
     {SQLSTATE_INVALID_STATE, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_SERIALIZATION, SQLSTATE_DEADLOCK}
 )
 
-DEFAULT_TTL_SECONDS = 300.0
-DEFAULT_LOCK_TIMEOUT_MS = 10_000
-DEFAULT_WAIT_SECONDS = 180.0
-
 
 class LeaseError(RuntimeError):
     """A lease protocol failure carrying the PostgreSQL SQLSTATE.
@@ -868,7 +864,7 @@ def verify_installation(
     problems.extend(_acl_problems(conn, runtime_role))
     problems.extend(_schema_acl_problems(conn, runtime_role))
     problems.extend(_default_acl_problems(conn, migrator_role, runtime_role))
-    problems.extend(_row_problems(conn, expected_version))
+    problems.extend(_row_problems(conn))
 
     _problems_raise(problems, "migration lease installation verification failed")
 
@@ -1867,7 +1863,7 @@ def verify_application_privileges(
     _problems_raise(problems, "ADR §8.3 application privilege verification failed")
 
 
-def _row_problems(conn: Connection, expected_version: int) -> list[str]:
+def _row_problems(conn: Connection) -> list[str]:
     problems: list[str] = []
     protocol_rows = conn.execute(
         text(f"SELECT count(*) AS n FROM {PROTOCOL_TABLE}")

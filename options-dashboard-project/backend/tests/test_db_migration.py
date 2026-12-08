@@ -626,6 +626,59 @@ class _ExplodingEngine:
         return None
 
 
+class _QueryFailingConnection:
+    """A connection whose first ``execute`` raises the supplied error."""
+
+    def __init__(self, error: BaseException) -> None:
+        self._error = error
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def execute(self, *args, **kwargs):
+        raise self._error
+
+
+class _QueryFailingEngine:
+    def __init__(self, error: BaseException) -> None:
+        self._error = error
+
+    def connect(self):
+        return _QueryFailingConnection(self._error)
+
+    def dispose(self) -> None:
+        return None
+
+
+def test_read_protocol_info_translates_an_absent_protocol_function():
+    """42883 on ``lease_protocol_info_v1`` is SQLSTATE_MISSING, not a raw error.
+
+    ``preflight`` and ``_bootstrap_mode`` refuse on SQLSTATE_MISSING, so this
+    reader is where a never-created or dropped protocol function has to be
+    translated into the bootstrap remedy. The existing 42883 test covered
+    ``_cluster_system_identifier``, not this reader. A revoked function (42501)
+    is still refused, but with its own SQLSTATE so the remedy stays accurate.
+    """
+    from app import _migration_lease as lease
+
+    engine = _QueryFailingEngine(
+        _operational_error("no function", "42883")
+    )
+    with pytest.raises(lease.LeaseError) as exc:
+        lease.read_protocol_info(engine)
+    assert exc.value.sqlstate == lease.SQLSTATE_MISSING
+    assert "bootstrap-lease" in str(exc.value)
+
+    engine = _QueryFailingEngine(_operational_error("permission denied", "42501"))
+    with pytest.raises(lease.LeaseError) as exc:
+        lease.read_protocol_info(engine)
+    assert exc.value.sqlstate == "42501"
+    assert "bootstrap-lease" not in str(exc.value)
+
+
 def _credential_bearing_error(secret: str):
     return _operational_error(
         "relation migration_internal.migration_lease does not exist; the "

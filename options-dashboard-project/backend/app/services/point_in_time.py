@@ -5,7 +5,9 @@ The interface centralizes the temporal invariant that backtesting depends on.
 Point observations (such as IV quotes) are available when their observation
 timestamp is <= the decision time. Candle-derived rows are available only after
 their interval has completed, so only the latest candle whose full interval
-has completed by the decision time is eligible. Forward labels are intentionally outside this interface.
+has completed by the decision time is eligible.
+
+Forward labels are intentionally outside this interface.
 """
 
 from __future__ import annotations
@@ -602,7 +604,7 @@ class PointInTimeDataset:
 
         Element i is the latest completed candle for decision_timestamps[i],
         one entry per instrument. When no fresh bar exists by a decision time,
-        the latest earlier completed bar is        returned with its original source
+        the latest earlier completed bar is returned with its original source
         ``open_time`` intact — consumers must attribute it to that source
         observation time, never to the requesting decision time.
         """
