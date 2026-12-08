@@ -273,3 +273,84 @@ def test_a_probe_inside_the_deadline_still_succeeds():
         )
         == 1
     )
+
+
+def test_the_retry_sleep_is_clamped_to_the_remaining_budget():
+    """Review 4841889202: never sleep past the deadline.
+
+    A retry with 1.8 s of budget left must sleep 1.8 s, not the full default
+    delay (which would overrun the budget before the next deadline check).
+    """
+    helper = _load_helper()
+    now = [0.0]
+    sleeps: list[float] = []
+
+    class _FailingOnce:
+        calls = 0
+
+        def __call__(self, url, **kwargs):
+            _FailingOnce.calls += 1
+            if _FailingOnce.calls == 1:
+                raise _operational("08006")
+            return _Conn()
+
+    def clock() -> float:
+        now[0] += 0.1
+        return now[0]
+
+    attempt = helper.wait_for_postgres(
+        "postgresql://user:secret@127.0.0.1:5432/postgres",
+        connect=_FailingOnce(),
+        attempts=5,
+        delay=100.0,
+        deadline=2.0,
+        sleep=sleeps.append,
+        clock=clock,
+    )
+    assert attempt == 2
+    # The requested delay is 100 s; only the ~1.7 s of budget left is slept.
+    assert sleeps and sleeps[0] == pytest.approx(1.7, abs=0.1)
+
+
+def test_the_statement_timeout_reflects_the_budget_left_after_connecting():
+    """Review 4841889191: the query timeout must be the REMAINING budget.
+
+    Connection establishment consumes part of the deadline. The server-side
+    statement timeout has to be derived from what is left, not from the
+    budget read before the connect call.
+    """
+    helper = _load_helper()
+    now = [0.0]
+    executed: list[tuple[str, tuple]] = []
+
+    class _Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, *args):
+            executed.append((sql, args))
+            return None
+
+    def connect(url, **kwargs):
+        now[0] = 1.5  # 1.5 s of the 2 s budget spent connecting
+        return _Conn()
+
+    assert (
+        helper.wait_for_postgres(
+            "postgresql://user:secret@127.0.0.1:5432/postgres",
+            connect=connect,
+            attempts=3,
+            delay=0,
+            deadline=2.0,
+            sleep=lambda seconds: None,
+            clock=lambda: now[0],
+        )
+        == 1
+    )
+    timeout_param = [
+        args[0][0] for sql, args in executed if "set_config" in sql
+    ][0]
+    assert timeout_param == "500"

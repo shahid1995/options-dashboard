@@ -94,13 +94,28 @@ def wait_for_postgres(
             break
         try:
             connect_timeout = max(1, min(5, int(remaining) or 1))
-            with connect(url, connect_timeout=connect_timeout) as conn:
+            # Review 4841889191: ``connect_timeout`` bounds only connection
+            # establishment and the server-side timeout used to be set by the
+            # FIRST statement of the session, which therefore had no bound at
+            # all. Pass the statement timeout as a connection OPTION so the
+            # server applies it before any statement runs, and recompute the
+            # remaining budget after connecting so the query gets what is
+            # left rather than the budget read before the connect.
+            connect_options = f"-c statement_timeout={max(1, int(remaining * 1000))}"
+            with connect(
+                url, connect_timeout=connect_timeout, options=connect_options
+            ) as conn:
+                remaining = deadline - (clock() - started)
+                if remaining <= 0:
+                    # The connection itself consumed the budget: report
+                    # exhaustion instead of probing a server that may stall.
+                    break
                 # Parameterised on purpose: PostgreSQL's ``SET`` does not
                 # accept bind parameters, but ``set_config(name, value,
                 # is_local)`` does. ``is_local=True`` keeps the timeout
-                # transaction-scoped exactly as before, and the numeric value
-                # is bound as a parameter instead of being interpolated into
-                # the statement text.
+                # transaction-scoped, and the numeric value is bound as a
+                # parameter instead of being interpolated into the statement
+                # text. The value is the budget left after connecting.
                 conn.execute(
                     "SELECT set_config('statement_timeout', %s, true)",
                     (str(max(1, int(remaining * 1000))),),
@@ -117,7 +132,10 @@ def wait_for_postgres(
             last = exc
         if attempt == attempts or clock() - started >= deadline:
             break
-        sleep(delay)
+        # Review 4841889202: never sleep past the deadline. With 0.5 s left a
+        # full default delay would already overrun the budget before the next
+        # check could stop the loop.
+        sleep(min(delay, max(0.0, deadline - (clock() - started))))
     raise RetryExhausted(
         f"the PostgreSQL service did not accept a connection within {attempts} "
         f"attempt(s); last failure {type(last).__name__} "
