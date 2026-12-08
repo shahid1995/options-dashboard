@@ -27,6 +27,13 @@ class Base(DeclarativeBase):
 _BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _DEFAULT_DB_PATH = os.path.join(_BACKEND_DIR, "paper_journal.db")
 
+#: Alembic's stock ``alembic.ini`` is generated with
+#: ``sqlalchemy.url = driver://user:pass@localhost/dbname``. No SQLAlchemy
+#: dialect uses the ``driver`` scheme, so that value is the template's "not
+#: configured" sentinel, not an operator override: an ini left as generated must
+#: keep falling through to the identities in :func:`resolve_migration_database_url`.
+_ALEMBIC_PLACEHOLDER_URL = "driver://"
+
 
 def normalize_database_url(url: str) -> str:
     """Normalize database URLs to dialects supported by this application.
@@ -632,15 +639,24 @@ def resolve_migration_database_url(explicit_url: str | None = None) -> str:
     unguarded PostgreSQL migration: it only serves SQLite, which keeps its
     historical single-process, single-identity behaviour.
 
-    Blank/whitespace values are treated as unset at every level, and every
-    resolved URL passes through :func:`normalize_database_url` exactly like
-    the startup migration path (``cockroachdb+psycopg://`` and other
-    explicit driver URLs are preserved). This resolver never changes which
-    identity serves application traffic — the runtime engine keeps using
-    ``DATABASE_URL`` (ADR-014's production guard semantics are untouched).
+    Blank/whitespace values are treated as unset at every level, and so is
+    Alembic's generated placeholder (see
+    :data:`_ALEMBIC_PLACEHOLDER_URL`): no dialect uses that scheme, so it is
+    the template's "not configured" sentinel rather than an override that could
+    be honoured. Every other explicit URL really is step 1 — it is returned
+    here, and :func:`assert_guarded_migration_configuration` validates that same
+    URL, so an override is never approved against a different target from the
+    one Alembic connects to. Every resolved URL passes through
+    :func:`normalize_database_url` exactly like the startup migration path (an
+    explicit driver suffix such as ``postgresql+psycopg://`` is preserved).
+    This resolver never changes which identity serves application traffic — the
+    runtime engine keeps using ``DATABASE_URL`` (ADR-014's production guard
+    semantics are untouched).
     """
     normalized_explicit = (explicit_url or "").strip()
-    if normalized_explicit and not normalized_explicit.startswith("driver://"):
+    if normalized_explicit and not normalized_explicit.startswith(
+        _ALEMBIC_PLACEHOLDER_URL
+    ):
         return normalize_database_url(normalized_explicit)
     migration_url = getattr(settings, "STRIKENOVA_MIGRATION_DATABASE_URL", None)
     if migration_url and migration_url.strip():
@@ -1245,6 +1261,18 @@ def assert_guarded_migration_configuration(
        login *is* ``STRIKENOVA_RUNTIME_ROLE`` where that is configured — being
        different from each other is not the same as being the named identities.
 
+    ``migration_url``, when supplied, is the URL the caller will migrate with,
+    so *it* is what gets validated and the returned URL is that validated one.
+    An override therefore cannot be approved against a target that is never
+    used: it still has to be PostgreSQL, to serve the runtime database at the
+    same endpoint, and to connect as the configured migration identity.
+    ``STRIKENOVA_MIGRATION_DATABASE_URL`` stays required for a PostgreSQL
+    runtime (ADR-018's separate identity must still be configured), so an
+    override can select a route, never invent an identity. Only PostgreSQL
+    (with a separate identity) and SQLite are migration targets; a runtime URL
+    in any other dialect is refused here, by name, instead of falling through
+    to the SQLite identity comparison.
+
     A URL that cannot be parsed into all attributes fails here, before an
     engine, a connection, a lease or any DDL exists. This proves what the
     configuration *asks for*; :func:`_assert_migration_session_identity` and
@@ -1252,7 +1280,8 @@ def assert_guarded_migration_configuration(
     SQLite keeps its historical single-process, single-identity behaviour.
     """
     runtime_url = runtime_url or _runtime_url_from_settings()
-    migration_url = migration_url or _migration_engine_url()
+    supplied_migration_url = (migration_url or "").strip()
+    migration_url = supplied_migration_url or _migration_engine_url()
 
     if not runtime_url or not _is_postgres_url(runtime_url):
         if _is_postgres_url(migration_url or ""):
@@ -1260,6 +1289,17 @@ def assert_guarded_migration_configuration(
                 "STRIKENOVA_MIGRATION_DATABASE_URL is PostgreSQL while "
                 "DATABASE_URL is not: a migration identity without a PostgreSQL "
                 "runtime database has no proven target"
+            )
+        if runtime_url and not runtime_url.lower().startswith("sqlite"):
+            # A non-empty runtime URL in some other dialect is not a SQLite
+            # target: reaching the SQLite identity helper would refuse it as
+            # "expected a SQLite URL", which names neither the actual problem
+            # nor the dialects that are supported. Never echo the URL itself.
+            dialect = runtime_url.split(":", 1)[0]
+            raise _config_error(
+                f"DATABASE_URL names the {dialect!r} dialect: only PostgreSQL "
+                "(with a separate migration identity) and SQLite are supported "
+                "migration targets"
             )
         return _assert_sqlite_migration_target(runtime_url, migration_url)
 
@@ -1272,9 +1312,21 @@ def assert_guarded_migration_configuration(
             "PostgreSQL: the runtime identity must never execute migrations"
         )
 
+    configured_migration_url = normalize_database_url(explicit)
+    # The supplied URL is the one Alembic will connect with. Validating the
+    # settings URL while returning the supplied one would let the approved
+    # target diverge from the migrated target, so the supplied URL is what gets
+    # parsed and checked below (it still has to be the configured migration
+    # identity, the runtime database and the declared endpoint).
+    migration_url = (
+        normalize_database_url(supplied_migration_url)
+        if supplied_migration_url
+        else configured_migration_url
+    )
+
     runtime = _parse_migration_target(runtime_url, label="DATABASE_URL")
     migration = _parse_migration_target(
-        normalize_database_url(explicit), label="STRIKENOVA_MIGRATION_DATABASE_URL"
+        migration_url, label="STRIKENOVA_MIGRATION_DATABASE_URL"
     )
     # Validate any declared equivalence eagerly, even when the endpoints
     # already match: a malformed declaration is a configuration error, not

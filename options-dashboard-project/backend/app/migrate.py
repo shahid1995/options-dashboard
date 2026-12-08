@@ -44,7 +44,19 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import sys
+
+#: A URL with a scheme — the only shape a setup error can carry credentials
+#: in. It is redacted rather than withholding the whole message, because the
+#: part of a settings failure that says *which* field is wrong is actionable
+#: and sits outside the value.
+_URL_LIKE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s'\"<>)]*")
+
+
+def _sanitized_setup_message(exc: BaseException, *, limit: int = 300) -> str:
+    """The exception message with every URL (and so any credential) removed."""
+    return _URL_LIKE.sub("<url redacted>", str(exc))[:limit]
 
 
 def _setup_logging() -> None:
@@ -64,9 +76,11 @@ def _bootstrap_engine():
     DSN it was handed. Letting it escape would contradict this module's
     promise that no command prints a connection string, so a setup failure is
     translated into the same typed, sanitized refusal the rest of the CLI
-    uses. Only the exception type and, when the driver provides it, the
-    SQLSTATE are reported: the message itself is discarded rather than
-    filtered, because it cannot be proven credential-free.
+    uses: only the exception type and, when the driver provides it, the
+    SQLSTATE are reported for an engine/driver error. An ``ImportError`` or a
+    settings-validation ``ValueError`` cannot hand a driver a DSN and does say
+    which module or field is wrong, so its message is kept — with any URL in it
+    redacted, because settings validation echoes the value it rejected.
     """
     from sqlalchemy.exc import SQLAlchemyError
 
@@ -78,7 +92,13 @@ def _bootstrap_engine():
     except LeaseError:
         # Already a sanitized, typed refusal (identity, target or privilege).
         raise
-    except (SQLAlchemyError, ValueError, ImportError, OSError) as exc:
+    except (ImportError, ValueError) as exc:
+        raise LeaseError(
+            SQLSTATE_CONFIG,
+            "cannot build the migration engine: "
+            f"{type(exc).__name__}: {_sanitized_setup_message(exc)}",
+        ) from None
+    except (SQLAlchemyError, OSError) as exc:
         state = sqlstate_of(exc)
         detail = f"SQLSTATE {state}; " if state else ""
         raise LeaseError(

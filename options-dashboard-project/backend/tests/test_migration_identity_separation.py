@@ -10,7 +10,11 @@ import os
 from unittest.mock import patch
 
 from app.config import Settings
-from app.db import _migration_engine_url, assert_guarded_migration_configuration
+from app.db import (
+    _migration_engine_url,
+    assert_guarded_migration_configuration,
+    resolve_migration_database_url,
+)
 
 
 class TestMigrationIdentityResolution:
@@ -1563,3 +1567,106 @@ class TestSqliteEffectiveTargetIdentity:
         message = self._assert_target_refused(shared, migration)
         assert "separate SQLite migration target" in message
         assert "'mysql'" in message
+
+
+class TestSuppliedMigrationUrlIsTheValidatedTarget:
+    """The URL validated must be the URL Alembic will connect with.
+
+    PR #178: the guard used to parse ``STRIKENOVA_MIGRATION_DATABASE_URL`` while
+    returning the URL the caller supplied, so an override was approved against a
+    target that was never migrated. The supplied URL is now the validated one.
+    These tests never open a connection.
+    """
+
+    RUNTIME = "postgresql://strikenova_app:runtime-secret@db.example:5432/options"
+    MIGRATOR = "postgresql://strikenova_migrator:migrator-secret@db.example:5432/options"
+
+    def _settings(self, **overrides):
+        values = {
+            "DATABASE_URL": self.RUNTIME,
+            "STRIKENOVA_MIGRATION_DATABASE_URL": self.MIGRATOR,
+            "STRIKENOVA_MIGRATOR_ROLE": "strikenova_migrator",
+            "STRIKENOVA_RUNTIME_ROLE": "strikenova_app",
+        }
+        values.update(overrides)
+        return Settings(**values)
+
+    def _refusal(self, **kwargs):
+        import pytest
+
+        from app._migration_lease import LeaseError
+
+        with patch("app.db.settings", self._settings()), pytest.raises(
+            LeaseError
+        ) as exc:
+            assert_guarded_migration_configuration(**kwargs)
+        assert exc.value.sqlstate == "45004"
+        message = str(exc.value)
+        for secret in ("runtime-secret", "migrator-secret", "postgresql://"):
+            assert secret not in message
+        return message
+
+    def test_supplied_url_is_the_returned_and_validated_target(self):
+        supplied = "postgresql://strikenova_migrator:rotated@db.example:5432/options"
+        with patch("app.db.settings", self._settings()):
+            resolved = assert_guarded_migration_configuration(migration_url=supplied)
+        # The override is what Alembic will use, and it is what was checked.
+        assert resolved.startswith("postgresql+psycopg://strikenova_migrator:rotated@")
+        assert resolved.endswith("@db.example:5432/options")
+
+    def test_supplied_url_for_another_database_is_refused(self):
+        message = self._refusal(
+            migration_url=(
+                "postgresql://strikenova_migrator:migrator-secret"
+                "@db.example:5432/other"
+            )
+        )
+        assert "different PostgreSQL databases" in message
+
+    def test_supplied_url_as_the_runtime_login_is_refused(self):
+        message = self._refusal(
+            migration_url=(
+                "postgresql://strikenova_app:runtime-secret@db.example:5432/options"
+            )
+        )
+        assert "same PostgreSQL login" in message
+
+    def test_blank_supplied_url_validates_the_configured_identity(self):
+        with patch("app.db.settings", self._settings()):
+            resolved = assert_guarded_migration_configuration(migration_url="   ")
+        assert resolved.startswith("postgresql+psycopg://strikenova_migrator:")
+
+    def test_non_postgres_runtime_dialect_is_refused_by_name(self):
+        message = self._refusal(
+            runtime_url="mysql+pymysql://app:runtime-secret@db.example:3306/options",
+            migration_url="sqlite:///C:/tmp/unused_ver178.db",
+        )
+        # The refusal names the dialect and the supported targets, and never
+        # echoes the URL it rejected.
+        assert "'mysql+pymysql'" in message
+        assert "only PostgreSQL" in message
+
+
+class TestResolverPrecedence:
+    """PR #178: an operator override wins; the alembic.ini placeholder does not."""
+
+    def _settings(self):
+        return Settings(
+            DATABASE_URL="postgresql://runtime:pw@h:26257/app",
+            STRIKENOVA_MIGRATION_DATABASE_URL="postgresql://migrator:pw@h:26257/app",
+        )
+
+    def test_operator_supplied_url_wins_and_is_normalized(self):
+        with patch("app.db.settings", self._settings()):
+            resolved = resolve_migration_database_url("postgresql://ops:pw@h:26257/app")
+        assert resolved == "postgresql+psycopg://ops:pw@h:26257/app"
+
+    def test_alembic_template_placeholder_is_not_an_override(self):
+        # ``alembic init`` writes this exact placeholder into a fresh ini. No
+        # dialect uses the scheme, so it must keep falling through to the
+        # configured migration identity instead of being handed to Alembic.
+        with patch("app.db.settings", self._settings()):
+            resolved = resolve_migration_database_url(
+                "  driver://user:pass@localhost/dbname  "
+            )
+        assert resolved == "postgresql+psycopg://migrator:pw@h:26257/app"

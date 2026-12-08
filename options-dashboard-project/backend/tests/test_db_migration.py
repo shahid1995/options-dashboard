@@ -474,6 +474,57 @@ def test_cli_never_prints_a_connection_string_when_engine_setup_fails(
         assert "SQLSTATE 08006" in printed
 
 
+def test_cli_preserves_an_import_error_detail(monkeypatch, capsys):
+    """A missing driver names the module it could not import.
+
+    The setup failure used to discard every message, which made
+    ``No module named 'psycopg'`` indistinguishable from a wrong password. An
+    ``ImportError`` cannot hand a driver a DSN, so its message is kept.
+    """
+    from app import db as db_module
+    from app import migrate
+
+    def failing_engine():
+        raise ImportError("No module named 'psycopg'")
+
+    monkeypatch.setattr(db_module, "_migration_engine", failing_engine)
+    assert migrate.main(["status"]) == 1
+    captured = capsys.readouterr()
+    printed = captured.out + captured.err
+    assert "ImportError" in printed
+    assert "No module named 'psycopg'" in printed
+
+
+def test_cli_redacts_a_url_in_a_settings_error(monkeypatch, capsys):
+    """A settings failure keeps the reason but never the value it rejected.
+
+    Settings validation echoes the offending value, so the message is the only
+    way to learn *which* field is wrong — and also the one thing that can carry
+    credentials. The URL is replaced; the field and the reason survive.
+    """
+    from app import db as db_module
+    from app import migrate
+
+    secret = "s3cret-settings-pw"
+
+    def failing_engine():
+        raise ValueError(
+            "STRIKENOVA_MIGRATION_DATABASE_URL: Input should be a valid string, "
+            f"got postgresql://postgres:{secret}@127.0.0.1:1/postgres"
+        )
+
+    monkeypatch.setattr(db_module, "_migration_engine", failing_engine)
+    assert migrate.main(["status"]) == 1
+    captured = capsys.readouterr()
+    printed = captured.out + captured.err
+    assert "ValueError" in printed
+    assert "STRIKENOVA_MIGRATION_DATABASE_URL" in printed
+    assert "Input should be a valid string" in printed
+    assert "<url redacted>" in printed
+    assert secret not in printed
+    assert "postgresql://" not in printed
+
+
 class _StatusRow:
     def __init__(self, mapping):
         self._mapping = mapping
