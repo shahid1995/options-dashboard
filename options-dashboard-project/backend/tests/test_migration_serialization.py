@@ -1195,9 +1195,20 @@ class TestDisposableHarnessUrls:
 def test_neon_bootstrap_exception_is_bound_to_the_named_production_roles():
     """The accepted bootstrap exception must not widen with a refactor.
 
-    The integration suite points these two names at roles its disposable
-    cluster really has so it can create the rows; this DB-free test is what
-    keeps the production literals themselves from drifting.
+    The integration suite points these names at roles its disposable cluster
+    really has so it can create the rows; this DB-free test is what keeps the
+    production literals themselves from drifting.
     """
     assert lease.NEON_BOOTSTRAP_GRANTOR == "cloud_admin"
     assert lease.NEON_BOOTSTRAP_GRANTEE == "strikenova_prod_owner"
+
+
+def test_neon_system_role_exception_is_bound_to_the_managed_role_literal():
+    """The one non-topology membership is pinned to Neon's own managed role.
+
+    The integration suite substitutes a role its disposable cluster really
+    has, so this is what keeps the policy from drifting onto some other role.
+    The value is the role Neon itself grants the provisioning identity in a
+    newly created project, observed directly in ``pg_auth_members``.
+    """
+    assert lease.NEON_SYSTEM_ROLE == "neon_superuser"
