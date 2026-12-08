@@ -634,6 +634,17 @@ jobs:
           print("independent verification: OK (" + str(len(results)) + " checks)")
           PY
 
+      - name: "On failure - read-only lease and protocol status"
+        # Diagnosis only: the same guarded, read-only CLI command, never SQL.
+        if: failure()
+        continue-on-error: true
+        working-directory: options-dashboard-project/backend
+        shell: bash
+        run: |
+          set -uo pipefail
+          echo "::notice::a step failed; printing the sanitized guarded status so the partial state is visible"
+          python -m app.migrate status || true
+
       - name: Upload the sanitized migration evidence
         if: always()
         uses: actions/upload-artifact@v4
