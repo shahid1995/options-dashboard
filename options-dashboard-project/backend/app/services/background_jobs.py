@@ -856,6 +856,15 @@ def fail_job(
     """
     policy = policy_from_payload(job.payload)
     message = str(exc)[:2000]
+    # Review 4810262918: ``exc`` may be a plain string (the retryable check
+    # below wraps it into a ``JobExecutionError``). Recording
+    # ``type(exc).__name__`` then persists the uninformative "str"; the reason
+    # must name the failure type the caller will see in ``last_error``.
+    failure_label = (
+        type(exc).__name__
+        if isinstance(exc, BaseException)
+        else JobExecutionError.__name__
+    )
     counted = attempt_count if attempt_count is not None else job.attempt_count
     now = _utcnow()
     # Read identity while the session is known-good: after a rollback the ORM
@@ -891,9 +900,7 @@ def fail_job(
                     lease_owner=None,
                     lease_expires_at=None,
                     last_error=message,
-                    dead_letter_reason=(
-                        f"non-retryable failure: {type(exc).__name__}"
-                    ),
+                    dead_letter_reason=f"non-retryable failure: {failure_label}",
                 )
             )
             if (result.rowcount or 0) != 1:
@@ -1337,6 +1344,21 @@ def _finalize_governance_run(
             "run %s; writing a bare terminal state",
             run_id,
         )
+        # Review 4799888526: when the failure came from a flush (for example a
+        # failed coverage UPDATE), the session's transaction is already doomed
+        # and every further statement raises PendingRollbackError — including
+        # the fallback below, which would then never reach the write and leave
+        # the manifest RUNNING. Roll back first so the ownership check and the
+        # forced terminal write run on a usable transaction.
+        try:
+            db.rollback()
+        except Exception:  # pragma: no cover - defensive
+            logger.warning(
+                "rollback before the forced terminal write for run %s failed; "
+                "continuing with the fallback",
+                run_id,
+                exc_info=True,
+            )
     try:
         force_terminal_ingestion_run(
             db,
@@ -1411,6 +1433,12 @@ def _execute_one(
     completion) or ``"lost"`` (claimed row could not be safely re-loaded;
     its lease expires and recovery reclaims it).
 
+    A ``BaseException`` raised by the execution seam (KeyboardInterrupt,
+    SystemExit, asyncio.CancelledError) is NOT a failure-isolated outcome: the
+    attempt is recorded as a retryable failure first (so the row never stays
+    RUNNING with no transition), then the original exception is re-raised so a
+    shutdown still stops the worker.
+
     ``lease_seconds`` is the effective lease claim_next applied for this
     claim (explicit override > payload policy > default); the heartbeat
     renews with exactly this value (F3). While the job runs, a daemon
@@ -1469,7 +1497,16 @@ def _execute_one(
         heartbeat.start()
         try:
             execute_job(db, job, rate_limiter=rate_limiter, worker_id=worker_id)
-        except Exception as exc:
+        except BaseException as exc:
+            # Review 4799841338: ``execute_historical_ingestion`` re-raises
+            # ``BaseException`` (KeyboardInterrupt / SystemExit /
+            # asyncio.CancelledError) after terminalizing its manifest, so
+            # catching only ``Exception`` here skipped the failure transition
+            # entirely and left the queue row RUNNING until lease expiry. The
+            # attempt is recorded for EVERY exception; a control-flow
+            # exception is recorded as retryable (the job did not fail on its
+            # own) and then re-raised unchanged so it still stops the worker.
+            #
             # F7: persist the failure transition on a FRESH session via the
             # repository's serialization retry — the execution session may
             # be in a broken transaction state, and a transient error during
@@ -1496,6 +1533,17 @@ def _execute_one(
             finally:
                 db.close()
 
+            interrupted = not isinstance(exc, Exception)
+            recorded_failure: BaseException | str = (
+                JobExecutionError(
+                    f"{type(exc).__name__} interrupted the worker before the "
+                    "job completed",
+                    retryable=True,
+                )
+                if interrupted
+                else exc
+            )
+
             def _transition(session: Session) -> str:
                 fresh = session.get(BackgroundJob, job_id)
                 if fresh is None:  # pragma: no cover - row vanished
@@ -1503,12 +1551,16 @@ def _execute_one(
                 return fail_job(
                     session,
                     fresh,
-                    exc,
+                    recorded_failure,
                     worker_id=worker_id,
                     attempt_count=attempt,
                 )
 
             verdict = retry_on_serialization(_transition, session_factory)
+            if interrupted:
+                # The attempt is durably recorded; the interruption must still
+                # propagate (a shutdown is not a completed job).
+                raise
             if verdict == FAIL_DEAD_LETTERED:
                 return "dead_lettered"
             if verdict == FAIL_STALE:
@@ -1651,11 +1703,13 @@ def run_worker(
     consecutive_claim_failures = 0
 
     while stop is None or not stop.is_set():
-        db = None
         job_id = None
         claim_failed = False
+        # Review 4810123894: the claim session belongs to
+        # ``retry_on_serialization``, which opens (and closes) one per attempt.
+        # Opening another session here only borrowed a pooled connection for
+        # every idle poll iteration without ever being used.
         try:
-            db = session_factory()
             job_id = retry_on_serialization(_claim_id, session_factory)
         except ClaimDeferred as exc:
             # The queue may still hold claimable work: never read this as
@@ -1665,14 +1719,6 @@ def run_worker(
         except Exception:  # pragma: no cover - defensive: never crash the loop
             claim_failed = True
             logger.exception("worker claim failed")
-        finally:
-            try:
-                if db is not None:
-                    db.close()
-            except Exception:  # pragma: no cover - defensive
-                logger.warning(
-                    "worker claim session failed to close cleanly", exc_info=True
-                )
 
         claim_dead_letters = effective_lease_box.pop("dead_lettered", 0)
         if claim_dead_letters:

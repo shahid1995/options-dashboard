@@ -5076,3 +5076,120 @@ class TestNonRetryableDeadLetterManifestInvariant:
         assert "dead-lettered after a non-retryable failure" not in (
             manifest["error_message"] or ""
         )
+
+
+# ---------------------------------------------------------------------------
+# Review 4799841338 / 4810262918 / 4799888526: a BaseException from the
+# execution seam must still record the attempt, the dead-letter reason must
+# name a real failure type, and the finalizer must recover from a doomed
+# execution transaction before writing the forced terminal state.
+# ---------------------------------------------------------------------------
+
+
+def test_a_base_exception_still_records_the_failed_attempt(session_factory, monkeypatch):
+    """KeyboardInterrupt/SystemExit/CancelledError used to bypass the failure
+    transition entirely: the row stayed RUNNING until lease expiry with no
+    recorded attempt. It must be recorded (retryable — the job did not fail)
+    and then re-raised unchanged so the shutdown still stops the worker."""
+    db = session_factory()
+    job, created = _enqueue(db, "base-exc:records", payload={"stages": ["contracts"]})
+    assert created is True
+    job_id = job.id
+    db.close()
+
+    claim_session = session_factory()
+    try:
+        claimed = bj.claim_next(claim_session, worker_id="w-base")
+        assert claimed is not None and claimed.id == job_id
+    finally:
+        claim_session.close()
+
+    seen: dict[str, object] = {}
+    real_fail_job = bj.fail_job
+
+    def recording_fail_job(session, job_row, exc, *, worker_id, attempt_count=None):
+        seen["exc"] = exc
+        return real_fail_job(
+            session, job_row, exc, worker_id=worker_id, attempt_count=attempt_count
+        )
+
+    monkeypatch.setattr(bj, "fail_job", recording_fail_job)
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(bj, "execute_job", interrupted)
+
+    with pytest.raises(KeyboardInterrupt):
+        bj._execute_one(
+            session_factory=session_factory, job_id=job_id, worker_id="w-base"
+        )
+
+    # The recorded failure is retryable and names the interruption.
+    recorded = seen["exc"]
+    assert isinstance(recorded, bj.JobExecutionError)
+    assert recorded.retryable is True
+    assert "KeyboardInterrupt" in str(recorded)
+
+    check = session_factory()
+    try:
+        row = check.get(BackgroundJob, job_id)
+        assert row.status == JobStatus.FAILED_RETRYABLE.value
+        assert row.status != JobStatus.RUNNING.value
+        assert row.status != JobStatus.DEAD_LETTERED.value
+        assert row.lease_owner is None
+        assert row.lease_expires_at is None
+        assert "KeyboardInterrupt" in (row.last_error or "")
+        assert row.dead_letter_reason is None
+    finally:
+        check.close()
+
+
+def test_a_string_dead_letter_reason_names_a_real_failure_type(session_factory):
+    """``type("...").__name__`` persisted the useless reason "str"."""
+    db = session_factory()
+    _enqueue(db, "dead-letter:reason")
+    job = bj.claim_next(db, worker_id="w1")
+    out = bj.fail_job(db, job, "deterministic bug", worker_id="w1")
+    assert out == bj.FAIL_DEAD_LETTERED
+
+    db.expire_all()
+    row = db.scalar(select(BackgroundJob))
+    assert row.dead_letter_reason == "non-retryable failure: JobExecutionError"
+    assert "deterministic bug" in (row.last_error or "")
+
+
+def test_the_finalizer_rolls_back_a_doomed_transaction_before_forcing(monkeypatch):
+    """If finish_ingestion_run failed inside a flush, the session is doomed and
+    force_terminal_ingestion_run would hit PendingRollbackError without ever
+    writing the terminal state. The finalizer must roll back first."""
+    calls: list[str] = []
+    state = {"broken": True}
+
+    class _Session:
+        def rollback(self):
+            calls.append("rollback")
+            state["broken"] = False
+
+    def _finish(*args, **kwargs):
+        calls.append("finish")
+        raise RuntimeError("coverage flush failed")
+
+    def _force(*args, **kwargs):
+        if state["broken"]:
+            raise RuntimeError(
+                "PendingRollbackError: this Session's transaction has been "
+                "rolled back due to a previous exception during flush"
+            )
+        calls.append("force")
+        return True
+
+    monkeypatch.setattr(bj, "finish_ingestion_run", _finish)
+    monkeypatch.setattr(bj, "force_terminal_ingestion_run", _force)
+
+    finalized = bj._finalize_governance_run(
+        _Session(), "run-doomed", status="FAILED", error_message="boom"
+    )
+
+    assert finalized is True
+    assert calls == ["finish", "rollback", "force"]
