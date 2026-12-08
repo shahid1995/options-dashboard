@@ -54,13 +54,14 @@ import sys
 #:
 #: The match deliberately runs to the next *whitespace*, not to the first
 #: quote, angle bracket or closing parenthesis. A password is not restricted to
-#: URL-safe characters: in ``postgresql://user:prefix)suffix@host/db`` the
-#: ``)`` is part of the secret, so a match that stopped there would redact the
-#: prefix and leave ``)suffix@host/db`` on screen. There is no character inside
-#: a whitespace-delimited token that can be *proven* not to be credential
-#: material, so the whole token is treated as the URL and removed. A real URL
-#: cannot contain whitespace (it must be percent-encoded), so nothing that is
-#: part of the value is left behind.
+#: URL-safe characters: it can contain a ``)`` or a ``'``. A match that stopped
+#: at one of those would redact only the part before it and leave the rest of
+#: the secret — an ``@`` and a host are not needed for that suffix to be
+#: sensitive — on screen. There is no character inside a whitespace-delimited
+#: token that can be *proven* not to be credential material, so the whole token
+#: is treated as the URL and removed. A real URL cannot contain whitespace (it
+#: must be percent-encoded), so nothing that is part of the value is left
+#: behind.
 _URL_LIKE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://\S*")
 
 

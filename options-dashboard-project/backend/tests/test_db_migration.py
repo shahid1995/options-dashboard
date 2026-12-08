@@ -548,8 +548,8 @@ def test_cli_redacts_a_credential_whose_password_contains_punctuation(
     """A password may contain ``)`` or ``'``; neither character ends the URL.
 
     The original pattern stopped at ``'"<>`` and ``)``, which is exactly where
-    a real password can continue: ``postgresql://user:prefix)suffix@host/db``
-    printed as ``<url redacted>)suffix@host/db`` and kept the secret suffix.
+    a real password can continue: the prefix was redacted and the remainder —
+    for example ``)suffix@host/db`` — was printed, keeping the secret suffix.
     The matched token now runs to the next whitespace, so no part of the value
     can survive, while the field name and the validation reason still do.
     """
