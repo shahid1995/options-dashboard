@@ -1,0 +1,644 @@
+name: Staging lease migration (one-shot, temporary)
+
+# TEMPORARY, manually dispatched runner for the guarded ADR-017/018 migration of
+# the fresh staging database `strikenova_staging_lease` (Neon project
+# `strikenova-staging-lease`, weathered-bread-91530244, branch
+# main/br-autumn-mountain-biz57ap6, direct compute
+# ep-fragrant-surf-bik0poha.c-5.ap-southeast-1.aws.neon.tech).
+#
+# Deliberate characteristics:
+#   * workflow_dispatch only - no push, pull_request or schedule trigger, no
+#     deployment job and no second job of any kind;
+#   * the checkout is pinned to one implementation SHA and asserted afterwards,
+#     so a moving branch name can never be migrated by accident;
+#   * the only credential is the two staging database URLs, read from
+#     repository secrets and never echoed - every step prints role, host and
+#     database identifiers only, and sanitizes driver failures to an exception
+#     type plus SQLSTATE;
+#   * the commands are the guarded CLI only. Bare `alembic upgrade head`, hand
+#     written schema or lease SQL, the SQLite path and the runtime identity are
+#     never used to migrate;
+#   * the web application is never started and no broker is contacted.
+#
+# This file is scaffolding for one migration window. It must be removed through
+# a normal pull request once the run is finished and its evidence captured.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_database:
+        description: "Type strikenova_staging_lease to confirm the target database"
+        required: true
+        type: string
+      confirm_sha:
+        description: "Type the pinned implementation SHA to confirm the checkout"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # No second migration may start while one is in flight, and a queued run must
+  # never cancel a running migration half way through.
+  group: staging-lease-migration
+  cancel-in-progress: false
+
+env:
+  EXPECTED_SHA: 7e439e4d8cbfb8802a5efc66311300153a185578
+  EXPECTED_DATABASE: strikenova_staging_lease
+  EXPECTED_HOST: ep-fragrant-surf-bik0poha.c-5.ap-southeast-1.aws.neon.tech
+  MIGRATOR_ROLE: strikenova_staging_migrator
+  RUNTIME_ROLE: strikenova_staging_app
+
+jobs:
+  migrate:
+    name: Guarded staging migration (bootstrap, upgrade, verify)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DATABASE_URL: ${{ secrets.STRIKENOVA_STAGING_RUNTIME_DATABASE_URL }}
+      STRIKENOVA_MIGRATION_DATABASE_URL: ${{ secrets.STRIKENOVA_STAGING_MIGRATION_DATABASE_URL }}
+      STRIKENOVA_MIGRATOR_ROLE: strikenova_staging_migrator
+      STRIKENOVA_RUNTIME_ROLE: strikenova_staging_app
+      STRIKENOVA_OWNER_ROLE: ""
+      STRIKENOVA_MIGRATION_TARGET_ALIASES: ""
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Guard the dispatch inputs
+        shell: bash
+        env:
+          INPUT_DATABASE: ${{ inputs.confirm_database }}
+          INPUT_SHA: ${{ inputs.confirm_sha }}
+        run: |
+          set -euo pipefail
+          if [ "${INPUT_DATABASE}" != "${EXPECTED_DATABASE}" ]; then
+            echo "::error::confirm_database must be exactly ${EXPECTED_DATABASE}"
+            exit 1
+          fi
+          if [ "${INPUT_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "::error::confirm_sha must be exactly ${EXPECTED_SHA}"
+            exit 1
+          fi
+          echo "target ${EXPECTED_DATABASE} on ${EXPECTED_HOST}, revision ${EXPECTED_SHA}"
+
+      - name: Checkout the pinned implementation revision
+        uses: actions/checkout@v4
+        with:
+          ref: 7e439e4d8cbfb8802a5efc66311300153a185578
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Assert the checked-out revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          if [ "${actual}" != "${EXPECTED_SHA}" ]; then
+            echo "::error::checkout is ${actual}, expected ${EXPECTED_SHA}"
+            exit 1
+          fi
+          echo "checked out ${actual}"
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install the pinned backend requirements
+        working-directory: options-dashboard-project/backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --only-binary :all: -r requirements.txt
+          python - <<'PY'
+          import sys
+
+          import alembic
+          import psycopg
+          import sqlalchemy
+
+          print(
+              "python {python} | sqlalchemy {sa} | alembic {al} | psycopg {pg}".format(
+                  python=sys.version.split()[0],
+                  sa=sqlalchemy.__version__,
+                  al=alembic.__version__,
+                  pg=psycopg.__version__,
+              )
+          )
+          PY
+      - name: Guard the target identity and configuration
+        working-directory: options-dashboard-project/backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          import sys
+          import urllib.parse
+
+          EXPECTED_HOST = os.environ["EXPECTED_HOST"]
+          EXPECTED_DB = os.environ["EXPECTED_DATABASE"]
+          MIGRATOR = os.environ["MIGRATOR_ROLE"]
+          RUNTIME = os.environ["RUNTIME_ROLE"]
+
+
+          def split_url(raw):
+              for prefix in ("postgresql+psycopg://", "postgresql+psycopg2://", "postgres://"):
+                  if raw.startswith(prefix):
+                      raw = "postgresql://" + raw.split("://", 1)[1]
+                      break
+              return urllib.parse.urlsplit(raw)
+
+
+          def parsed(name):
+              raw = (os.environ.get(name) or "").strip()
+              if not raw:
+                  print("::error::" + name + " is not configured; create the repository secret before dispatching")
+                  raise SystemExit(1)
+              return split_url(raw)
+
+
+          def describe(url):
+              query = urllib.parse.parse_qs(url.query)
+              return "{user}@{host}:{port}/{db} (sslmode={ssl})".format(
+                  user=url.username,
+                  host=url.hostname,
+                  port=url.port or 5432,
+                  db=(url.path or "/")[1:],
+                  ssl=query.get("sslmode", ["driver default"])[0],
+              )
+
+
+          runtime = parsed("DATABASE_URL")
+          migration = parsed("STRIKENOVA_MIGRATION_DATABASE_URL")
+
+          problems = []
+          for label, url in (("DATABASE_URL", runtime), ("STRIKENOVA_MIGRATION_DATABASE_URL", migration)):
+              if url.scheme != "postgresql":
+                  problems.append(label + " is not a PostgreSQL URL")
+              if (url.hostname or "") != EXPECTED_HOST:
+                  problems.append(label + " does not name the approved direct Neon host")
+              if "-pooler." in (url.hostname or ""):
+                  problems.append(label + " names a pooled host; the direct compute endpoint is required")
+              if (url.port or 5432) != 5432:
+                  problems.append(label + " does not use port 5432")
+              if (url.path or "/")[1:] != EXPECTED_DB:
+                  problems.append(label + " does not name the database " + EXPECTED_DB)
+              sslmode = urllib.parse.parse_qs(url.query).get("sslmode", [""])[0]
+              if sslmode in ("disable", "allow", "prefer"):
+                  problems.append(label + " does not require TLS (sslmode=" + sslmode + ")")
+          if (runtime.username or "") != RUNTIME:
+              problems.append("DATABASE_URL does not authenticate as " + RUNTIME)
+          if (migration.username or "") != MIGRATOR:
+              problems.append("STRIKENOVA_MIGRATION_DATABASE_URL does not authenticate as " + MIGRATOR)
+          if (runtime.username or "") == (migration.username or ""):
+              problems.append("the runtime and migration URLs name the same login")
+
+          for problem in problems:
+              print("::error::" + problem)
+          if problems:
+              raise SystemExit(1)
+
+          print("runtime:  " + describe(runtime))
+          print("migrator: " + describe(migration))
+          print("configuration: one compute endpoint, one database, two distinct logins")
+
+          sys.path.insert(0, os.getcwd())
+          from app.db import assert_guarded_migration_configuration
+
+          try:
+              assert_guarded_migration_configuration()
+          except Exception as exc:  # the application emits sanitized, URL-free refusals
+              print("::error::guarded migration configuration refused: " + type(exc).__name__ + ": " + str(exc))
+              raise SystemExit(1)
+          print("application configuration guard: OK")
+          PY
+
+      - name: Reconfirm the approved pre-migration database state (read-only)
+        working-directory: options-dashboard-project/backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          import sys
+
+          from sqlalchemy import text
+
+          sys.path.insert(0, os.getcwd())
+
+          from app.db import _migration_engine
+
+          EXPECTED_DB = os.environ["EXPECTED_DATABASE"]
+          MIGRATOR = os.environ["MIGRATOR_ROLE"]
+          RUNTIME = os.environ["RUNTIME_ROLE"]
+
+          problems = []
+
+
+          def check(condition, message):
+              if not condition:
+                  problems.append(message)
+
+
+          def acl_privileges(acl):
+              body = (acl or "").strip()
+              if body.startswith("{") and body.endswith("}"):
+                  body = body[1:-1]
+              grants = {}
+              for item in body.split(","):
+                  if "=" not in item:
+                      continue
+                  grantee, rest = item.split("=", 1)
+                  grants[grantee.strip()] = rest.split("/", 1)[0]
+              return grants
+
+
+          engine = _migration_engine()
+          try:
+              with engine.connect() as conn:
+                  ident = conn.execute(
+                      text(
+                          "SELECT current_user AS who, current_database() AS db, "
+                          "current_setting('server_version_num') AS num"
+                      )
+                  ).mappings().one()
+                  check(ident["who"] == MIGRATOR, "connected as " + str(ident["who"]) + ", expected " + MIGRATOR)
+                  check(ident["db"] == EXPECTED_DB, "connected to " + str(ident["db"]) + ", expected " + EXPECTED_DB)
+                  check(int(ident["num"]) // 10000 == 16, "server major version is not 16 (" + str(ident["num"]) + ")")
+                  print("connected as " + str(ident["who"]) + " to " + str(ident["db"]) + " (server " + str(ident["num"]) + ")")
+
+                  relations = conn.execute(
+                      text(
+                          "SELECT count(*) FROM pg_class c "
+                          "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                          "WHERE n.nspname = 'public' "
+                          "AND c.relkind IN ('r','p','v','m','S','f','c')"
+                      )
+                  ).scalar()
+                  check(relations == 0, "public holds " + str(relations) + " relation(s); the target must be empty")
+
+                  legacy = conn.execute(text("SELECT to_regclass('public.alembic_version') IS NULL")).scalar()
+                  check(legacy, "public.alembic_version exists; a legacy-migrated database is not adoptable")
+
+                  lease_schema = conn.execute(
+                      text("SELECT count(*) FROM pg_namespace WHERE nspname = 'migration_internal'")
+                  ).scalar()
+                  check(lease_schema == 0, "migration_internal already exists; bootstrap is not the next step")
+
+                  roles = conn.execute(
+                      text(
+                          "SELECT rolname, rolsuper, rolcanlogin, rolcreaterole, rolcreatedb, "
+                          "rolbypassrls, rolreplication FROM pg_roles "
+                          "WHERE rolname IN (:migrator, :runtime)"
+                      ),
+                      {"migrator": MIGRATOR, "runtime": RUNTIME},
+                  ).mappings().all()
+                  by_name = {row["rolname"]: row for row in roles}
+                  for name in (MIGRATOR, RUNTIME):
+                      if name not in by_name:
+                          problems.append("role " + name + " does not exist")
+                          continue
+                      row = by_name[name]
+                      check(row["rolcanlogin"], "role " + name + " is not a LOGIN role")
+                      for attribute in ("rolsuper", "rolcreaterole", "rolcreatedb", "rolbypassrls", "rolreplication"):
+                          check(not row[attribute], "role " + name + " holds " + attribute)
+
+                  database = conn.execute(
+                      text(
+                          "SELECT pg_get_userbyid(datdba) AS owner, "
+                          "has_database_privilege(:migrator, current_database(), 'CREATE') AS migrator_create, "
+                          "has_database_privilege(:runtime, current_database(), 'CREATE') AS runtime_create, "
+                          "has_database_privilege(:migrator, current_database(), 'CONNECT') AS migrator_connect, "
+                          "has_database_privilege(:runtime, current_database(), 'CONNECT') AS runtime_connect "
+                          "FROM pg_database WHERE datname = current_database()"
+                      ),
+                      {"migrator": MIGRATOR, "runtime": RUNTIME},
+                  ).mappings().one()
+                  check(database["owner"] == MIGRATOR, "database owner is " + str(database["owner"]) + ", expected " + MIGRATOR)
+                  check(database["migrator_create"], "the migrator lacks CREATE on the database")
+                  check(not database["runtime_create"], "the runtime role holds CREATE on the database")
+                  check(database["migrator_connect"], "the migrator lacks CONNECT on the database")
+                  check(database["runtime_connect"], "the runtime role lacks CONNECT on the database")
+
+                  schema = conn.execute(
+                      text(
+                          "SELECT has_schema_privilege(:migrator, 'public', 'USAGE') AS m_usage, "
+                          "has_schema_privilege(:migrator, 'public', 'CREATE') AS m_create, "
+                          "has_schema_privilege(:runtime, 'public', 'USAGE') AS r_usage, "
+                          "has_schema_privilege(:runtime, 'public', 'CREATE') AS r_create"
+                      ),
+                      {"migrator": MIGRATOR, "runtime": RUNTIME},
+                  ).mappings().one()
+                  check(schema["m_usage"] and schema["m_create"], "the migrator lacks USAGE/CREATE on public")
+                  check(schema["r_usage"], "the runtime role lacks USAGE on public")
+                  check(not schema["r_create"], "the runtime role holds effective CREATE on public")
+
+                  global_acls = conn.execute(
+                      text("SELECT count(*) FROM pg_default_acl WHERE defaclnamespace = 0")
+                  ).scalar()
+                  check(global_acls == 0, str(global_acls) + " global default ACL entr(y/ies) exist")
+
+                  defaults = conn.execute(
+                      text(
+                          "SELECT defaclrole::regrole::text AS creator, "
+                          "defaclnamespace::regnamespace::text AS schema, "
+                          "defaclobjtype AS objtype, defaclacl::text AS acl FROM pg_default_acl"
+                      )
+                  ).mappings().all()
+                  check(len(defaults) == 2, str(len(defaults)) + " default ACL rows, expected 2 (tables and sequences)")
+                  expected_privileges = {"r": set("arwd"), "S": {"U"}}
+                  for row in defaults:
+                      check(row["creator"] == MIGRATOR, "default ACL creator is " + str(row["creator"]))
+                      check(row["schema"] == "public", "default ACL is not scoped to public (" + str(row["schema"]) + ")")
+                      grants = acl_privileges(row["acl"])
+                      check("" not in grants, "default ACL grants to PUBLIC")
+                      check(
+                          set(grants.get(RUNTIME, "")) == expected_privileges.get(row["objtype"], set()),
+                          "runtime default privileges for objtype " + str(row["objtype"]) + " are '" + grants.get(RUNTIME, "") + "'",
+                      )
+          finally:
+              engine.dispose()
+
+          for problem in problems:
+              print("::error::" + problem)
+          if problems:
+              raise SystemExit(1)
+          print("target reconfirmation: OK (empty schema, no legacy Alembic state, approved roles and default ACLs)")
+          PY
+      - name: "Step A - bootstrap the lease protocol"
+        working-directory: options-dashboard-project/backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m app.migrate bootstrap-lease
+
+      - name: "Step B - verify the bootstrap"
+        working-directory: options-dashboard-project/backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m app.migrate bootstrap-lease --verify
+
+      - name: "Step C - run the guarded migration"
+        working-directory: options-dashboard-project/backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m app.migrate upgrade head
+
+      - name: "Step D - final protocol status"
+        working-directory: options-dashboard-project/backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m app.migrate status
+
+      - name: Independent post-migration verification (read-only)
+        working-directory: options-dashboard-project/backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import sys
+
+          from alembic.config import Config
+          from alembic.script import ScriptDirectory
+          from sqlalchemy import text
+
+          sys.path.insert(0, os.getcwd())
+
+          from app._migration_lease import (
+              EXPECTED_PROTOCOL_VERSION,
+              LEASE_NAME,
+              LEASE_TABLE,
+              PROTOCOL_TABLE,
+              SUPPORTED_PROTOCOL_MAX,
+              SUPPORTED_PROTOCOL_MIN,
+              LeaseError,
+              read_protocol_info,
+              verify_application_privileges,
+          )
+          from app.db import _migration_engine
+
+          MIGRATOR = os.environ["MIGRATOR_ROLE"]
+          RUNTIME = os.environ["RUNTIME_ROLE"]
+          DATABASE = os.environ["EXPECTED_DATABASE"]
+          HOST = os.environ["EXPECTED_HOST"]
+          SHA = os.environ["EXPECTED_SHA"]
+          TABLES = ("positions", "paper_orders", "strategy_leg_exposures")
+          SEQUENCE = "strategy_leg_exposures_id_seq"
+
+          results = []
+          problems = []
+
+
+          def check(name, ok, detail=""):
+              results.append({"check": name, "ok": bool(ok), "detail": detail})
+              print(("PASS " if ok else "FAIL ") + name + ((" - " + detail) if detail else ""))
+              if not ok:
+                  problems.append(name + ": " + detail)
+
+
+          def acl_privileges(acl):
+              body = (acl or "").strip()
+              if body.startswith("{") and body.endswith("}"):
+                  body = body[1:-1]
+              grants = {}
+              for item in body.split(","):
+                  if "=" not in item:
+                      continue
+                  grantee, rest = item.split("=", 1)
+                  grants[grantee.strip()] = rest.split("/", 1)[0]
+              return grants
+
+
+          engine = _migration_engine()
+          try:
+              info = read_protocol_info(engine)
+              check("protocol control row readable", True)
+              check("bootstrap_state is ready", info.bootstrap_state == "ready", info.bootstrap_state)
+              check("barrier_state is open", info.barrier_state == "open", info.barrier_state)
+              check(
+                  "installed protocol is this release's",
+                  info.installed_version == EXPECTED_PROTOCOL_VERSION
+                  and SUPPORTED_PROTOCOL_MIN <= info.installed_version <= SUPPORTED_PROTOCOL_MAX,
+                  str(info.installed_version),
+              )
+
+              with engine.connect() as conn:
+                  check(
+                      "migration_internal schema exists",
+                      conn.execute(text("SELECT count(*) FROM pg_namespace WHERE nspname = 'migration_internal'")).scalar() == 1,
+                  )
+                  check(
+                      "protocol table exists",
+                      conn.execute(text("SELECT to_regclass(:q) IS NOT NULL"), {"q": PROTOCOL_TABLE}).scalar(),
+                  )
+                  check(
+                      "lease table exists",
+                      conn.execute(text("SELECT to_regclass(:q) IS NOT NULL"), {"q": LEASE_TABLE}).scalar(),
+                  )
+                  protocol_rows = conn.execute(text("SELECT count(*) FROM " + PROTOCOL_TABLE)).scalar()
+                  check("protocol singleton row count is 1", protocol_rows == 1, str(protocol_rows))
+                  lease_rows = conn.execute(
+                      text("SELECT count(*) FROM " + LEASE_TABLE + " WHERE lease_name = :n"),
+                      {"n": LEASE_NAME},
+                  ).scalar()
+                  check("lease row count is 1", lease_rows == 1, str(lease_rows))
+                  lease = conn.execute(
+                      text(
+                          "SELECT protocol_version, owner_fingerprint, released_at FROM "
+                          + LEASE_TABLE
+                          + " WHERE lease_name = :n"
+                      ),
+                      {"n": LEASE_NAME},
+                  ).mappings().first()
+                  if lease is None:
+                      check("lease row readable", False, "missing")
+                  else:
+                      check(
+                          "lease and protocol versions agree",
+                          int(lease["protocol_version"]) == info.installed_version,
+                          str(lease["protocol_version"]) + " vs " + str(info.installed_version),
+                      )
+                      check(
+                          "no lease is held after the run",
+                          lease["owner_fingerprint"] is None or lease["released_at"] is not None,
+                      )
+
+                  heads = sorted(ScriptDirectory.from_config(Config("alembic.ini")).get_heads())
+                  versions = conn.execute(text("SELECT version_num FROM public.alembic_version")).scalars().all()
+                  check("alembic_version holds exactly one revision", len(versions) == 1, str(list(versions)))
+                  check("alembic_version equals the script head", sorted(versions) == heads, str(sorted(versions)) + " vs " + str(heads))
+
+                  for table in TABLES:
+                      check(
+                          "table public." + table + " exists",
+                          conn.execute(text("SELECT to_regclass(:q) IS NOT NULL"), {"q": "public." + table}).scalar(),
+                      )
+                  check(
+                      "sequence public." + SEQUENCE + " exists",
+                      conn.execute(text("SELECT to_regclass(:q) IS NOT NULL"), {"q": "public." + SEQUENCE}).scalar(),
+                  )
+
+                  owners = conn.execute(
+                      text(
+                          "SELECT c.relname, pg_get_userbyid(c.relowner) AS owner FROM pg_class c "
+                          "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                          "WHERE n.nspname = 'public' AND c.relname = ANY(:names)"
+                      ),
+                      {"names": list(TABLES)},
+                  ).mappings().all()
+                  owner_map = {row["relname"]: row["owner"] for row in owners}
+                  check("the three application tables are present", len(owner_map) == 3, str(sorted(owner_map)))
+                  for table in TABLES:
+                      check(
+                          "public." + table + " is owned by the migrator",
+                          owner_map.get(table) == MIGRATOR,
+                          str(owner_map.get(table)),
+                      )
+
+                  global_acls = conn.execute(
+                      text("SELECT count(*) FROM pg_default_acl WHERE defaclnamespace = 0")
+                  ).scalar()
+                  check("no global default ACLs", global_acls == 0, str(global_acls))
+
+                  defaults = conn.execute(
+                      text(
+                          "SELECT defaclrole::regrole::text AS creator, "
+                          "defaclnamespace::regnamespace::text AS schema, "
+                          "defaclobjtype AS objtype, defaclacl::text AS acl FROM pg_default_acl"
+                      )
+                  ).mappings().all()
+                  check("default ACLs are scoped and complete", len(defaults) == 2, str(len(defaults)))
+                  expected_privileges = {"r": set("arwd"), "S": {"U"}}
+                  for row in defaults:
+                      check("default ACL creator is the migrator", row["creator"] == MIGRATOR, str(row["creator"]))
+                      check("default ACL is scoped to public", row["schema"] == "public", str(row["schema"]))
+                      grants = acl_privileges(row["acl"])
+                      check("no default ACL grants to PUBLIC", "" not in grants)
+                      check(
+                          "runtime default privileges for objtype " + str(row["objtype"]),
+                          set(grants.get(RUNTIME, "")) == expected_privileges.get(row["objtype"], set()),
+                          grants.get(RUNTIME, ""),
+                      )
+
+                  table_acls = conn.execute(
+                      text(
+                          "SELECT c.relname, c.relacl::text AS acl FROM pg_class c "
+                          "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                          "WHERE n.nspname = 'public' AND c.relname = ANY(:names)"
+                      ),
+                      {"names": list(TABLES)},
+                  ).mappings().all()
+                  for row in table_acls:
+                      grants = acl_privileges(row["acl"])
+                      check("public." + row["relname"] + " grants nothing to PUBLIC", "" not in grants)
+
+              with engine.connect() as acl_conn:
+                  try:
+                      verify_application_privileges(
+                          acl_conn,
+                          migrator_role=MIGRATOR,
+                          runtime_role=RUNTIME,
+                          owner_role=None,
+                      )
+                      check("ADR-018 application privilege matrix", True)
+                  except LeaseError as exc:
+                      check("ADR-018 application privilege matrix", False, str(exc))
+          finally:
+              engine.dispose()
+
+          evidence = {
+              "repository": "shahid1995/options-dashboard",
+              "implementation_sha": SHA,
+              "database": DATABASE,
+              "host": HOST,
+              "migrator_role": MIGRATOR,
+              "runtime_role": RUNTIME,
+              "protocol": {
+                  "installed_version": info.installed_version,
+                  "bootstrap_state": info.bootstrap_state,
+                  "barrier_state": info.barrier_state,
+              },
+              "checks": results,
+              "problems": problems,
+          }
+          with open("migration-evidence.json", "w", encoding="utf-8") as handle:
+              json.dump(evidence, handle, indent=2, sort_keys=True)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as handle:
+                  handle.write("## Staging lease migration evidence\n\n")
+                  handle.write("| field | value |\n|---|---|\n")
+                  handle.write("| implementation SHA | `" + SHA + "` |\n")
+                  handle.write("| database | `" + DATABASE + "` |\n")
+                  handle.write("| protocol version | `" + str(info.installed_version) + "` |\n")
+                  handle.write("| bootstrap state | `" + info.bootstrap_state + "` |\n")
+                  handle.write("| barrier state | `" + info.barrier_state + "` |\n")
+                  handle.write("\n| check | result |\n|---|---|\n")
+                  for item in results:
+                      handle.write("| " + item["check"] + " | " + ("pass" if item["ok"] else "**fail**: " + item["detail"]) + " |\n")
+
+          for problem in problems:
+              print("::error::" + problem)
+          if problems:
+              raise SystemExit(1)
+          print("independent verification: OK (" + str(len(results)) + " checks)")
+          PY
+
+      - name: Upload the sanitized migration evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-lease-migration-evidence
+          path: options-dashboard-project/backend/migration-evidence.json
+          if-no-files-found: warn
+          retention-days: 30
