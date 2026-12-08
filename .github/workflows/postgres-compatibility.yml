@@ -78,21 +78,22 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Configure disposable PostgreSQL credentials
-        # The first step that holds the value, and the only one besides the
-        # service container: the expressions are the same ones the container
-        # uses, so there is no second literal that could drift from them. An
-        # ``add-mask`` call only affects output produced after it, so this is
-        # the earliest accurate point — and no step prints the environment.
+        # The earliest step that holds the password, so the earliest accurate
+        # point to mask it: an ``add-mask`` call only affects output produced
+        # after it, and no step prints the environment.
+        #
+        # The admin URL is passed to the four steps that open a connection
+        # through a step-level ``env:`` and is deliberately not written to
+        # ``$GITHUB_ENV`` (review 4810123866). ``$GITHUB_ENV`` injects it into
+        # the environment of every later step — the compile check, the gates, the
+        # artifact upload, and any step added later that dumps its environment —
+        # while ``add-mask`` only redacts the password inside log output. The
+        # value is the service container's own expression, so there is still no
+        # second secret literal.
         env:
           PGCOMPAT_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-pgcompat
         run: |
           echo "::add-mask::$PGCOMPAT_PASSWORD"
-          # ISSUE145_PG_ADMIN_URL is the only connection variable the suites
-          # below consume: each provisions and drops its own uniquely named
-          # database/role through tests/issue145_pg_support.py. No
-          # TEST_DATABASE_URL is exported, so no test can silently connect to
-          # the shared service database instead of its own disposable one.
-          echo "ISSUE145_PG_ADMIN_URL=postgresql://postgres:${PGCOMPAT_PASSWORD}@127.0.0.1:5432/postgres" >> "$GITHUB_ENV"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -116,15 +117,25 @@ jobs:
         # keeps that race from failing the job before pytest runs (and before
         # ``postgres-compatibility.rc`` is written); non-retryable credential or
         # configuration errors still fail immediately, and no DSN is printed.
+        env:
+          ISSUE145_PG_ADMIN_URL: postgresql://postgres:${{ github.run_id }}-${{ github.run_attempt }}-pgcompat@127.0.0.1:5432/postgres
         run: python scripts/wait_for_postgres.py
 
       - name: Require PostgreSQL 16.16 exactly
+        # ``connect_timeout`` bounds this probe (review 4809714518): the
+        # readiness step above already retried, so a half-ready server here is a
+        # real fault and must fail in seconds, not hold the job until its
+        # 45-minute timeout. ``psycopg.connect`` has no default timeout.
+        env:
+          ISSUE145_PG_ADMIN_URL: postgresql://postgres:${{ github.run_id }}-${{ github.run_attempt }}-pgcompat@127.0.0.1:5432/postgres
         run: |
           python - <<'PY'
           import os
           import psycopg
 
-          with psycopg.connect(os.environ["ISSUE145_PG_ADMIN_URL"]) as conn:
+          with psycopg.connect(
+              os.environ["ISSUE145_PG_ADMIN_URL"], connect_timeout=10
+          ) as conn:
               banner = conn.execute("SHOW server_version").fetchone()[0]
               num = int(conn.execute("SHOW server_version_num").fetchone()[0])
           print("server_version:", banner)
@@ -137,6 +148,13 @@ jobs:
       # named databases/roles provisioned from ISSUE145_PG_ADMIN_URL. The
       # admin URL is used only to CREATE/DROP those resources and to seed the
       # import fixtures: no test engine connects as the cluster superuser.
+      #
+      # The connection variable each of those steps receives names the
+      # disposable cluster's superuser only to CREATE/DROP uniquely named
+      # databases and roles. No selected module gates on TEST_DATABASE_URL, and
+      # ``scripts/pytest_gate.py`` fails a suite that records any skip, so a
+      # module that began skipping here would fail the job rather than vanish
+      # from the passing count unnoticed (review 4810123864).
       #
       # ``tests/test_migration_rehearsal_postgres.py`` is deliberately absent.
       # It exercised the retired ADR-017 renewal-thread lease
@@ -168,6 +186,8 @@ jobs:
       # so the gate step below can always run; the gate is what decides the
       # job outcome.
       - name: Run PostgreSQL compatibility and migration safety tests
+        env:
+          ISSUE145_PG_ADMIN_URL: postgresql://postgres:${{ github.run_id }}-${{ github.run_attempt }}-pgcompat@127.0.0.1:5432/postgres
         run: |
           set +e
           python -m pytest -q -rs \
@@ -287,4 +307,6 @@ jobs:
         # backend termination and best-effort error handling cannot drift
         # between jobs. It only targets names matching sn145\_%, and it can
         # never fail the job (cleanup must not mask a test result).
+        env:
+          ISSUE145_PG_ADMIN_URL: postgresql://postgres:${{ github.run_id }}-${{ github.run_attempt }}-pgcompat@127.0.0.1:5432/postgres
         run: python scripts/drop_sn145_leftovers.py

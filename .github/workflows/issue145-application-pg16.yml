@@ -186,6 +186,15 @@ jobs:
           echo "$rc" > issue145-application.rc
           exit 0
 
+      # ``regression: 288`` in ``scripts/pytest_floors.json`` is one number for
+      # all eight modules in this invocation, not a per-module minimum (review
+      # 4810123852). The gate still fails on any failure or error, and on any
+      # skip, so a module cannot silently stop running: what a summed floor
+      # cannot see is one module losing parametrized cases while another gains
+      # them, because only the total is compared. A per-module floor would need
+      # a schema change to ``pytest_floors.json`` and a matching change in
+      # ``scripts/pytest_gate.py`` (both gated by ``tests/test_pytest_gate.py``),
+      # so it stays a reviewed follow-up rather than an unrequested change here.
       - name: Migration and SQLite regression suite
         env:
           STRIKENOVA_ENV: ""
