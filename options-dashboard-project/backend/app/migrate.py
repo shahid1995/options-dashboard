@@ -51,12 +51,31 @@ import sys
 #: in. It is redacted rather than withholding the whole message, because the
 #: part of a settings failure that says *which* field is wrong is actionable
 #: and sits outside the value.
-_URL_LIKE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s'\"<>)]*")
+#:
+#: The match deliberately runs to the next *whitespace*, not to the first
+#: quote, angle bracket or closing parenthesis. A password is not restricted to
+#: URL-safe characters: in ``postgresql://user:prefix)suffix@host/db`` the
+#: ``)`` is part of the secret, so a match that stopped there would redact the
+#: prefix and leave ``)suffix@host/db`` on screen. There is no character inside
+#: a whitespace-delimited token that can be *proven* not to be credential
+#: material, so the whole token is treated as the URL and removed. A real URL
+#: cannot contain whitespace (it must be percent-encoded), so nothing that is
+#: part of the value is left behind.
+_URL_LIKE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://\S*")
 
 
 def _sanitized_setup_message(exc: BaseException, *, limit: int = 300) -> str:
     """The exception message with every URL (and so any credential) removed."""
-    return _URL_LIKE.sub("<url redacted>", str(exc))[:limit]
+    redacted = _URL_LIKE.sub("<url redacted>", str(exc))
+    # Fail closed. The rewrite above removes every non-whitespace run that
+    # starts with a scheme, so anything still presenting ``scheme://`` (for
+    # example a token whose scheme letters were themselves consumed as part of
+    # a preceding match) cannot be proven credential-free. Drop the rest of the
+    # message rather than risk keeping a credential suffix.
+    survivor = redacted.find("://")
+    if survivor != -1:
+        redacted = redacted[:survivor] + "<url redacted>"
+    return redacted[:limit]
 
 
 def _setup_logging() -> None:

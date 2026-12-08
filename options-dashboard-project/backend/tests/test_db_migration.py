@@ -525,6 +525,148 @@ def test_cli_redacts_a_url_in_a_settings_error(monkeypatch, capsys):
     assert "postgresql://" not in printed
 
 
+@pytest.mark.parametrize(
+    "password",
+    [
+        "prefix)suffix",
+        "prefix'suffix",
+        "prefix)suffix'and\"more",
+        "p%40ss%3Aword%29",
+        "value)",
+    ],
+    ids=[
+        "closing-paren",
+        "single-quote",
+        "mixed-punctuation",
+        "percent-encoded",
+        "trailing-paren",
+    ],
+)
+def test_cli_redacts_a_credential_whose_password_contains_punctuation(
+    monkeypatch, capsys, password
+):
+    """A password may contain ``)`` or ``'``; neither character ends the URL.
+
+    The original pattern stopped at ``'"<>`` and ``)``, which is exactly where
+    a real password can continue: ``postgresql://user:prefix)suffix@host/db``
+    printed as ``<url redacted>)suffix@host/db`` and kept the secret suffix.
+    The matched token now runs to the next whitespace, so no part of the value
+    can survive, while the field name and the validation reason still do.
+    """
+    from app import db as db_module
+    from app import migrate
+
+    def failing_engine():
+        raise ValueError(
+            "STRIKENOVA_MIGRATION_DATABASE_URL: Input should be a valid string, "
+            f"got postgresql://postgres:{password}@127.0.0.1:1/postgres"
+        )
+
+    monkeypatch.setattr(db_module, "_migration_engine", failing_engine)
+
+    assert migrate.main(["status"]) == 1
+
+    captured = capsys.readouterr()
+    printed = captured.out + captured.err
+    assert password not in printed
+    # No recognisable part of the credential-bearing token survives either.
+    assert "postgresql://" not in printed
+    assert "@127.0.0.1" not in printed
+    assert "/postgres" not in printed
+    assert "<url redacted>" in printed
+    # The actionable part of the failure is untouched.
+    assert "ValueError" in printed
+    assert "STRIKENOVA_MIGRATION_DATABASE_URL" in printed
+    assert "Input should be a valid string" in printed
+
+
+def test_cli_keeps_the_diagnostic_text_around_a_redacted_url(monkeypatch, capsys):
+    """A URL embedded in prose is removed; the surrounding advice is not."""
+    from app import db as db_module
+    from app import migrate
+
+    def failing_engine():
+        raise ValueError(
+            "could not parse STRIKENOVA_MIGRATION_DATABASE_URL "
+            "(postgresql://postgres:embed-pw@db.internal:5432/postgres) - "
+            "check the migration settings"
+        )
+
+    monkeypatch.setattr(db_module, "_migration_engine", failing_engine)
+
+    assert migrate.main(["status"]) == 1
+
+    printed = "".join(capsys.readouterr())
+    assert "embed-pw" not in printed
+    assert "db.internal" not in printed
+    assert "postgresql://" not in printed
+    # Both the leading reason and the trailing remedy survive.
+    assert "could not parse" in printed
+    assert "check the migration settings" in printed
+
+
+def test_cli_redacts_every_url_in_one_message(monkeypatch, capsys):
+    """One message can quote two DSNs (runtime and migration identity)."""
+    from app import db as db_module
+    from app import migrate
+
+    def failing_engine():
+        raise ValueError(
+            "runtime postgresql://u1:first-pw@h1:5432/db1 "
+            "vs migration postgresql://u2:second-pw@h2:5432/db2"
+        )
+
+    monkeypatch.setattr(db_module, "_migration_engine", failing_engine)
+
+    assert migrate.main(["status"]) == 1
+
+    printed = "".join(capsys.readouterr())
+    assert printed.count("<url redacted>") == 2
+    assert "first-pw" not in printed
+    assert "second-pw" not in printed
+    assert "h1:5432" not in printed
+    assert "h2:5432" not in printed
+    assert "vs migration" in printed
+
+
+def test_cli_leaves_a_url_free_settings_error_intact(monkeypatch, capsys):
+    """Redaction must not turn an actionable message into a blank one."""
+    from app import db as db_module
+    from app import migrate
+
+    def failing_engine():
+        raise ValueError(
+            "STRIKENOVA_MIGRATION_DATABASE_URL is empty; set it to the "
+            "migration login"
+        )
+
+    monkeypatch.setattr(db_module, "_migration_engine", failing_engine)
+
+    assert migrate.main(["status"]) == 1
+
+    printed = "".join(capsys.readouterr())
+    assert "is empty; set it to the migration login" in printed
+    assert "STRIKENOVA_MIGRATION_DATABASE_URL" in printed
+    assert "<url redacted>" not in printed
+
+
+def test_sanitizer_fails_closed_when_a_scheme_cannot_be_attributed():
+    """A bare ``://``-shaped token is dropped, never partially kept.
+
+    ``_URL_LIKE`` needs a scheme letter, so ``://user:pw@host/db`` (no scheme)
+    does not match it. The residual guard is what keeps such a token from
+    reaching the terminal; it fails closed by discarding the remainder.
+    """
+    from app.migrate import _sanitized_setup_message
+
+    message = _sanitized_setup_message(
+        ValueError("driver said ://postgres:guard-pw@host/db (unattributed)")
+    )
+    assert "guard-pw" not in message
+    assert "@host" not in message
+    assert "driver said <url redacted>" in message
+
+
 class _StatusRow:
     def __init__(self, mapping):
         self._mapping = mapping
