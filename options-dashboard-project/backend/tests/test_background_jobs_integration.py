@@ -36,7 +36,7 @@ from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.orm import sessionmaker
 
 from app.db import Base, normalize_database_url
-from app.models import BackgroundJob
+from app.models import BackgroundJob, HistoricalDatasetGovernance, HistoricalIngestionRun
 from app.services import background_jobs as bj
 
 
@@ -620,6 +620,426 @@ class TestPostgresDurableQueue(_RealQueueBase):
             db.close()
         finally:
             _cleanup(engine)
+            engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Review 4839602740: a coverage-commit flush failure must not bypass
+# governance finalization, and must not let a stale worker touch a
+# replacement attempt's manifest.
+#
+# The failure is provoked at the DATABASE rather than with a mock: a
+# ``BEFORE UPDATE`` trigger on ``historical_ingestion_runs`` raises SQLSTATE
+# 40001 when the coverage UPDATE writes the sentinel window. That is a real
+# retryable PostgreSQL transaction failure inside ``Session.commit()``'s
+# flush, so the session really does require a rollback — the exact condition
+# under which an expired ORM attribute read used to raise
+# ``PendingRollbackError`` in ``finally`` before the manifest was terminalized.
+# ---------------------------------------------------------------------------
+
+COVERAGE_FAIL_SENTINEL = "1999-12-31"
+
+
+def _governance_catalog() -> list[dict]:
+    """The catalog rows ``authorize_ingestion``/``start_ingestion_run`` read."""
+    return [
+        {
+            "dataset_key": "UPSTOX_OPTION_CANDLES_3MIN",
+            "domain": "MARKET_DATA",
+            "dataset_tier": "RAW",
+            "table_name": "option_candles",
+            "pipeline": "backfill_options",
+            "completeness_data_type": "option_candles",
+            "source": "UPSTOX",
+            "source_reference": "test",
+            "source_version": "test",
+            "entitlement_requirement": "TEST",
+            "entitlement_status": "REVIEW_REQUIRED",
+            "license_status": "REVIEW_REQUIRED",
+            "usage_policy": "INTERNAL_ONLY",
+            "redistribution_status": "REVIEW_REQUIRED",
+            "retention_policy": "KEEP",
+            "raw_immutable": True,
+            "recomputable": True,
+            "dependencies_json": "[]",
+        },
+        {
+            "dataset_key": "UPSTOX_NIFTY_CANDLES_3MIN",
+            "domain": "MARKET_DATA",
+            "dataset_tier": "RAW",
+            "table_name": "nifty_candles",
+            "pipeline": "backfill_nifty",
+            "completeness_data_type": "nifty_candles",
+            "source": "UPSTOX",
+            "source_reference": "test",
+            "source_version": "test",
+            "entitlement_requirement": "TEST",
+            "entitlement_status": "REVIEW_REQUIRED",
+            "license_status": "REVIEW_REQUIRED",
+            "usage_policy": "INTERNAL_ONLY",
+            "redistribution_status": "REVIEW_REQUIRED",
+            "retention_policy": "KEEP",
+            "raw_immutable": True,
+            "recomputable": True,
+            "dependencies_json": "[]",
+        },
+        {
+            "dataset_key": "UPSTOX_CONTRACT_SPECS",
+            "domain": "MARKET_DATA",
+            "dataset_tier": "RAW",
+            "table_name": "contract_specs",
+            "pipeline": "backfill_contracts",
+            "completeness_data_type": "contract_metadata",
+            "source": "UPSTOX",
+            "source_reference": "test",
+            "source_version": "test",
+            "entitlement_requirement": "TEST",
+            "entitlement_status": "REVIEW_REQUIRED",
+            "license_status": "REVIEW_REQUIRED",
+            "usage_policy": "INTERNAL_ONLY",
+            "redistribution_status": "REVIEW_REQUIRED",
+            "retention_policy": "KEEP",
+            "raw_immutable": True,
+            "recomputable": True,
+            "dependencies_json": "[]",
+        },
+    ]
+
+
+class TestCoverageFlushFailureRealDatabase(_RealQueueBase):
+    def _seed_catalog(self, factory) -> None:
+        db = factory()
+        try:
+            present = set(db.scalars(select(HistoricalDatasetGovernance.dataset_key)))
+            for spec in _governance_catalog():
+                if spec["dataset_key"] not in present:
+                    db.add(HistoricalDatasetGovernance(**spec))
+            db.commit()
+        finally:
+            db.close()
+
+    def _install_coverage_failure_trigger(self, engine) -> None:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE OR REPLACE FUNCTION bj_fail_coverage_update() "
+                    "RETURNS trigger LANGUAGE plpgsql AS $fn$ "
+                    "BEGIN "
+                    "    IF NEW.coverage_end = TG_ARGV[0] THEN "
+                    "        RAISE EXCEPTION 'simulated serialization failure on "
+                    "coverage update' USING ERRCODE = '40001'; "
+                    "    END IF; "
+                    "    RETURN NEW; "
+                    "END; $fn$"
+                )
+            )
+            conn.execute(
+                text(
+                    "DROP TRIGGER IF EXISTS bj_fail_coverage_update_trg "
+                    "ON historical_ingestion_runs"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE TRIGGER bj_fail_coverage_update_trg "
+                    "BEFORE UPDATE ON historical_ingestion_runs "
+                    "FOR EACH ROW EXECUTE FUNCTION "
+                    f"bj_fail_coverage_update('{COVERAGE_FAIL_SENTINEL}')"
+                )
+            )
+
+    def _drop_coverage_failure_trigger(self, engine) -> None:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "DROP TRIGGER IF EXISTS bj_fail_coverage_update_trg "
+                    "ON historical_ingestion_runs"
+                )
+            )
+            conn.execute(
+                text("DROP FUNCTION IF EXISTS bj_fail_coverage_update()")
+            )
+
+    def _cleanup_all(self, engine) -> None:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM historical_ingestion_runs"))
+            conn.execute(text("DELETE FROM background_jobs"))
+
+    def _patch_orchestrator(self, monkeypatch, on_run=None) -> None:
+        import app.services.backfill_orchestrator as orch_mod
+        import app.services.upstox_client as client_mod
+
+        class _FakeTokenBridge:
+            def get_token(self):
+                return "fake-token"
+
+        class _FakeClient:
+            def __init__(self, token_provider=None):
+                self.token_provider = token_provider
+
+        class _FakeResult:
+            operation = "backfill_nifty"
+            status = "SUCCESS"
+            api_calls = 1
+            rows_fetched = 1
+            rows_inserted = 1
+            rows_skipped = 0
+            errors: list[str] = []
+            # The executed window the orchestrator reports; the sentinel is
+            # what the trigger rejects, so the coverage commit fails.
+            metadata = {
+                "nifty_coverage_start": "2024-01-01",
+                "nifty_coverage_end": COVERAGE_FAIL_SENTINEL,
+            }
+
+        class _FakeOrchestrator:
+            def __init__(self, db, client, *, force=False, rate_limiter=None):
+                self.run_id = None
+                self.force = force
+                self.rate_limiter = rate_limiter
+
+            async def run_all(
+                self, *, stages=None, nifty_start_date=None, options_concurrency=None
+            ):
+                if on_run is not None:
+                    on_run()
+                return _FakeResult()
+
+        monkeypatch.setattr(orch_mod, "BackfillOrchestrator", _FakeOrchestrator)
+        monkeypatch.setattr(orch_mod, "TokenBridge", _FakeTokenBridge)
+        monkeypatch.setattr(client_mod, "UpstoxClient", _FakeClient)
+
+    def _enqueue_and_claim(self, factory, key: str, *, worker_id: str, lease_seconds=None):
+        db = factory()
+        try:
+            bj.enqueue(
+                db,
+                job_type="HISTORICAL_INGESTION",
+                idempotency_key=key,
+                payload={"stages": ["nifty"]},
+            )
+            claimed = bj.claim_next(
+                db, worker_id=worker_id, lease_seconds=lease_seconds
+            )
+            assert claimed is not None
+            return claimed.id
+        finally:
+            db.close()
+
+    def _manifest(self, factory, job_id: str):
+        db = factory()
+        try:
+            return db.scalar(
+                select(HistoricalIngestionRun)
+                .where(HistoricalIngestionRun.background_job_id == job_id)
+                .order_by(HistoricalIngestionRun.id)
+            )
+        finally:
+            db.close()
+
+    def test_coverage_commit_failure_terminalizes_manifest_and_preserves_claim(
+        self, pg_queue_url, monkeypatch
+    ):
+        """The exact reported scenario, on a real engine.
+
+        A coverage-commit flush failure must surface as the ORIGINAL database
+        error and still leave the manifest terminal on the same exit path,
+        without the finalization bookkeeping raising ``PendingRollbackError``
+        and without disturbing the worker's live claim.
+        """
+        from sqlalchemy.exc import DBAPIError
+
+        engine, factory = self.make_stack(pg_queue_url)
+        try:
+            self._seed_catalog(factory)
+            self._install_coverage_failure_trigger(engine)
+            job_id = self._enqueue_and_claim(
+                factory, "pg:coverage-flush:direct", worker_id="w-coverage"
+            )
+            self._patch_orchestrator(monkeypatch)
+
+            db = factory()
+            try:
+                job = db.get(BackgroundJob, job_id)
+                with pytest.raises(DBAPIError) as excinfo:
+                    bj.execute_historical_ingestion(
+                        db, job, worker_id="w-coverage"
+                    )
+            finally:
+                db.close()
+
+            # The original coverage failure propagates unchanged: the
+            # finalization must never replace it with its own bookkeeping
+            # error (the old code raised PendingRollbackError here).
+            assert getattr(excinfo.value.orig, "sqlstate", None) == "40001", (
+                excinfo.value
+            )
+            assert "PendingRollbackError" not in repr(excinfo.value)
+
+            run = self._manifest(factory, job_id)
+            assert run is not None
+            assert run.status == "FAILED"
+            assert run.completed_at is not None
+            assert "simulated serialization failure" in (run.error_message or "")
+            # The rejected coverage window was rolled back, not persisted as
+            # if the run had covered it.
+            assert run.coverage_end != COVERAGE_FAIL_SENTINEL
+
+            check = factory()
+            try:
+                row = check.get(BackgroundJob, job_id)
+                assert row.status == "RUNNING"
+                assert row.lease_owner == "w-coverage"
+                assert row.attempt_count == 1
+            finally:
+                check.close()
+        finally:
+            self._drop_coverage_failure_trigger(engine)
+            self._cleanup_all(engine)
+            engine.dispose()
+
+    def test_coverage_commit_failure_is_retryable_and_the_retry_succeeds(
+        self, pg_queue_url, monkeypatch
+    ):
+        """Retryable failure semantics: the queue reschedules, the failed
+        manifest stays terminal, and the retried attempt owns its own
+        manifest."""
+        engine, factory = self.make_stack(pg_queue_url)
+        try:
+            self._seed_catalog(factory)
+            self._install_coverage_failure_trigger(engine)
+            job_id = self._enqueue_and_claim(
+                factory, "pg:coverage-flush:retry", worker_id="w-first"
+            )
+            self._patch_orchestrator(monkeypatch)
+
+            outcome = bj._execute_one(
+                session_factory=factory, job_id=job_id, worker_id="w-first"
+            )
+            assert outcome == "retried"
+
+            check = factory()
+            try:
+                row = check.get(BackgroundJob, job_id)
+                assert row.status == "FAILED_RETRYABLE"
+                assert row.lease_owner is None
+                assert row.attempt_count == 1
+                assert row.available_at > _utcnow()
+                assert "serialization" in (row.last_error or "").lower()
+            finally:
+                check.close()
+
+            failed_run = self._manifest(factory, job_id)
+            assert failed_run is not None
+            assert failed_run.status == "FAILED"
+
+            # Clear the DB fault and let the rescheduled attempt run.
+            self._drop_coverage_failure_trigger(engine)
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "UPDATE background_jobs SET available_at = "
+                        "(now() AT TIME ZONE 'UTC') WHERE id = :id"
+                    ),
+                    {"id": job_id},
+                )
+            other = factory()
+            try:
+                claimed = bj.claim_next(other, worker_id="w-second")
+                assert claimed is not None and claimed.id == job_id
+            finally:
+                other.close()
+
+            assert (
+                bj._execute_one(
+                    session_factory=factory, job_id=job_id, worker_id="w-second"
+                )
+                == "succeeded"
+            )
+
+            final = factory()
+            try:
+                row = final.get(BackgroundJob, job_id)
+                assert row.status == "SUCCEEDED"
+                runs = list(
+                    final.scalars(
+                        select(HistoricalIngestionRun)
+                        .where(HistoricalIngestionRun.background_job_id == job_id)
+                        .order_by(HistoricalIngestionRun.id)
+                    )
+                )
+                # One manifest per attempt, each with its own terminal state:
+                # the retry never rewrote the failed attempt's record.
+                assert [run.status for run in runs] == ["FAILED", "SUCCEEDED"]
+                assert runs[0].completed_at is not None
+                assert runs[1].completed_at is not None
+            finally:
+                final.close()
+        finally:
+            self._drop_coverage_failure_trigger(engine)
+            self._cleanup_all(engine)
+            engine.dispose()
+
+    def test_coverage_commit_failure_after_ownership_loss_only_terminalizes_own_manifest(
+        self, pg_queue_url, monkeypatch
+    ):
+        """A stale worker that hits the same flush failure may only record its
+        OWN manifest as failed: the replacement worker's claim is untouched."""
+        from sqlalchemy.exc import DBAPIError
+
+        engine, factory = self.make_stack(pg_queue_url)
+        try:
+            self._seed_catalog(factory)
+            self._install_coverage_failure_trigger(engine)
+            job_id = self._enqueue_and_claim(
+                factory, "pg:coverage-flush:stale", worker_id="w-old"
+            )
+
+            def _reclaimed_by_replacement() -> None:
+                # The replacement attempt takes the row while the old worker
+                # is still executing (its lease is no longer the live claim).
+                other = factory()
+                try:
+                    other.execute(
+                        text(
+                            "UPDATE background_jobs SET lease_owner = 'w-new', "
+                            "lease_expires_at = (now() AT TIME ZONE 'UTC') "
+                            "+ interval '15 minutes', "
+                            "attempt_count = attempt_count + 1 "
+                            "WHERE id = :id"
+                        ),
+                        {"id": job_id},
+                    )
+                    other.commit()
+                finally:
+                    other.close()
+
+            self._patch_orchestrator(monkeypatch, on_run=_reclaimed_by_replacement)
+
+            db = factory()
+            try:
+                job = db.get(BackgroundJob, job_id)
+                with pytest.raises(DBAPIError):
+                    bj.execute_historical_ingestion(db, job, worker_id="w-old")
+            finally:
+                db.close()
+
+            run = self._manifest(factory, job_id)
+            assert run is not None
+            assert run.status == "FAILED"
+            assert "ownership lost" in (run.error_message or "")
+
+            check = factory()
+            try:
+                row = check.get(BackgroundJob, job_id)
+                assert row.status == "RUNNING"
+                assert row.lease_owner == "w-new"
+                assert row.attempt_count == 2
+            finally:
+                check.close()
+        finally:
+            self._drop_coverage_failure_trigger(engine)
+            self._cleanup_all(engine)
             engine.dispose()
 
 

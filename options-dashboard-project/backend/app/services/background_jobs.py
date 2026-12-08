@@ -1160,10 +1160,22 @@ def execute_historical_ingestion(
                 retryable=False,
             )
 
+    # Review 4839602740: capture the immutable ownership identity as a plain
+    # scalar BEFORE any failure-prone work. ``job`` and ``governance_run`` are
+    # ORM instances whose attributes are expired by every commit below, so
+    # reading ``governance_run.background_job_id`` in the ``finally`` block
+    # emits a refresh. When the coverage commit fails during flush the session
+    # requires a rollback, and that refresh raises ``PendingRollbackError``
+    # from inside the ``finally`` — before ``_finalize_governance_run`` can
+    # roll back and write the terminal state, leaving the manifest RUNNING.
+    # The owner identity must therefore never come from ORM state at
+    # finalization time.
+    owner_job_id = job.id
+
     governance_run = start_ingestion_run(
         db,
         dataset_keys=dataset_keys,
-        background_job_id=job.id,
+        background_job_id=owner_job_id,
         purpose=PURPOSE_INTERNAL_RESEARCH,
         coverage_start=coverage_start,
         coverage_end=coverage_end,
@@ -1280,11 +1292,7 @@ def execute_historical_ingestion(
             governance_run_id,
             status=terminal_status or RUN_FAILED,
             error_message=terminal_error,
-            owner_job_id=(
-                governance_run.background_job_id
-                if governance_run is not None
-                else None
-            ),
+            owner_job_id=owner_job_id,
             owner_worker_id=worker_id,
         )
         if not finalized:
