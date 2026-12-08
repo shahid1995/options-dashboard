@@ -273,6 +273,9 @@ class _CapacityGate:
         self._limit = max(1, int(limit))
         self._active = 0
         self._waiters: list[Any] = []
+        # The event loop that owns ``_active``/``_waiters``; see
+        # ``_rebind_if_loop_closed``.
+        self._loop: Any | None = None
 
     @property
     def limit(self) -> int:
@@ -282,11 +285,35 @@ class _CapacityGate:
     def active(self) -> int:
         return self._active
 
+    def _rebind_if_loop_closed(self, loop: Any) -> None:
+        """Discard capacity state left behind by an already-closed loop.
+
+        ``run_worker`` executes each job inside its own ``asyncio.run()``, so a
+        gate outlives the loop that used it. If that run is cancelled or
+        aborted, a holder's ``finally: release()`` may never execute and a
+        queued waiter's future dies with its loop — the next job would then
+        queue forever behind a slot nobody can release, or behind a future no
+        loop will ever complete.
+
+        A closed loop cannot own a live holder, so its slots and queue are
+        discarded. A previous loop that is still running is left untouched:
+        that is genuine concurrent use of one limiter, not a teardown.
+        """
+        previous = self._loop
+        if previous is loop:
+            return
+        if previous is not None and not previous.is_closed():
+            return
+        self._loop = loop
+        self._active = 0
+        self._waiters.clear()
+
     async def acquire(self) -> None:
+        loop = _asyncio.get_running_loop()
+        self._rebind_if_loop_closed(loop)
         if self._active < self._limit:
             self._active += 1
             return
-        loop = _asyncio.get_running_loop()
         waiter = loop.create_future()
         self._waiters.append(waiter)
         try:
@@ -510,8 +537,25 @@ class GlobalRateLimiter:
         it back above the adaptively-reduced value. The recovery ceiling
         (``config.initial_concurrency``) is still the job's request, so
         successes may step concurrency back up toward it, never beyond.
+
+        The request also raises ``config.max_concurrency`` when it exceeds it.
+        That ceiling defaults to 6 and is the ceiling ``_maybe_increase_
+        concurrency`` may recover to, so leaving it in place silently capped a
+        larger ``--concurrency`` request at 6 for the whole worker lifetime.
+
+        This mutates the shared config, so jobs sharing one limiter must be
+        serialized (``run_worker`` executes one job at a time).
         """
         requested = max(1, int(concurrency))
+        if requested > self._config.max_concurrency:
+            _backfill_logger.info(
+                "GlobalRateLimiter: run ceiling %d exceeds max_concurrency %d; "
+                "raising the worker's ceiling to %d",
+                requested,
+                self._config.max_concurrency,
+                requested,
+            )
+            self._config.max_concurrency = requested
         self._config.initial_concurrency = requested
         target = min(self._concurrency, min(requested, self._config.max_concurrency))
         self._concurrency = max(self._config.min_concurrency, target)

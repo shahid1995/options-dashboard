@@ -1330,6 +1330,62 @@ class TestResizableGateLiveness:
 
 
 # ---------------------------------------------------------------------------
+# Review 4799841301: a run ceiling above ``max_concurrency`` must raise the
+# worker-lifetime ceiling instead of being silently clamped to the default 6.
+# ---------------------------------------------------------------------------
+
+
+class TestRunCeilingAboveConfiguredMaximum:
+    def test_a_request_above_the_default_maximum_raises_the_ceiling(self):
+        limiter = GlobalRateLimiter()  # RateLimiterConfig.max_concurrency == 6
+        assert limiter.config.max_concurrency == 6
+
+        limiter.apply_run_ceiling(12)
+
+        # The operator's request is not silently downscaled...
+        assert limiter.config.max_concurrency == 12
+        assert limiter.config.initial_concurrency == 12
+        # ...and the adaptive recovery ceiling can reach it.
+        assert min(limiter.config.initial_concurrency, limiter.config.max_concurrency) == 12
+
+    @pytest.mark.asyncio
+    async def test_adaptive_recovery_reaches_the_requested_ceiling(self):
+        limiter = GlobalRateLimiter(config=RateLimiterConfig(initial_interval=0.0))
+        limiter.apply_run_ceiling(9)
+        for _ in range(20):
+            await limiter.on_success()
+        assert limiter.concurrency == 9
+        assert limiter.gate_limit == 9
+
+
+# ---------------------------------------------------------------------------
+# Review 4810123930: each job runs in a fresh ``asyncio.run()``, so capacity
+# state left behind by a closed loop must not block the next job forever.
+# ---------------------------------------------------------------------------
+
+
+class TestCapacityGateLoopRebinding:
+    def test_a_slot_leaked_by_a_closed_loop_is_reclaimed(self):
+        gate = _CapacityGate(1)
+
+        async def first_job():
+            await gate.acquire()
+            # The job is cancelled before its ``finally: release()`` runs.
+            assert gate.active == 1
+
+        asyncio.run(first_job())
+        assert gate.active == 1  # the slot leaked with the closed loop
+
+        async def next_job():
+            await asyncio.wait_for(gate.acquire(), 1.0)
+            assert gate.active == 1
+            gate.release()
+            assert gate.active == 0
+
+        asyncio.run(next_job())
+
+
+# ---------------------------------------------------------------------------
 # Review 4810123924: cancellation after a slot has been transferred must not
 # leak capacity, and a queued (untransferred) cancellation must not consume it.
 # ---------------------------------------------------------------------------
