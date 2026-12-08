@@ -282,12 +282,19 @@ class TestDerivationCacheThreadSafety:
         monkeypatch.setattr(crypto_mod, "_derived_key_cache", _GuardedCache())
 
         failures = []
+        mismatches = []
 
         def worker():
             try:
                 for _ in range(2):
                     token = encrypt("thread-safe-cache")
-                    assert decrypt(token) == "thread-safe-cache"
+                    # No ``assert`` inside this guarded block: the ``except``
+                    # below catches ``AssertionError`` too, so a failed
+                    # round-trip would be recorded as a generic failure and
+                    # never reported as the assertion it is (python:S5779).
+                    # Record the mismatch and assert it outside the thread.
+                    if decrypt(token) != "thread-safe-cache":
+                        mismatches.append(token)
             except Exception as exc:  # pragma: no cover - reported below
                 failures.append(exc)
 
@@ -298,5 +305,6 @@ class TestDerivationCacheThreadSafety:
             thread.join()
 
         assert failures == []
+        assert mismatches == []
         assert unlocked == []
         assert len(crypto_mod._derived_key_cache) <= crypto_mod._MAX_DERIVED_KEYS
