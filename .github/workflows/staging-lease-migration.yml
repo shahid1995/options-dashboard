@@ -11,7 +11,7 @@ name: Staging lease migration (one-shot, temporary)
 #     deployment job and no second job of any kind;
 #   * the job refuses to run unless its ref is refs/heads/main, the checkout is
 #     pinned to one reviewed SHA and asserted afterwards, and PR #182 is proved
-#     to be still open, draft and unmerged at that exact head;
+#     to be still open, draft and unmerged at that exact head, on its exact base;
 #   * the two database URLs live in the `staging-lease-migration` environment
 #     and are injected only into the steps that talk to PostgreSQL - never at
 #     job level, never into checkout, setup, install or upload steps;
@@ -51,6 +51,11 @@ concurrency:
 
 env:
   EXPECTED_SHA: 7e439e4d8cbfb8802a5efc66311300153a185578
+  # PR #182 targets a feature branch, not main. Both the branch and the base SHA
+  # are part of the reviewed statement "this is the code under review", so they
+  # are pinned exactly and re-asserted live before the first connection.
+  EXPECTED_BASE_REF: feat/strikenova-day35-portfolio-intelligence
+  EXPECTED_BASE_SHA: ebdf49f053dc6141698139ffa29ae3267683a998
   EXPECTED_DATABASE: strikenova_staging_lease
   EXPECTED_HOST: ep-fragrant-surf-bik0poha.c-5.ap-southeast-1.aws.neon.tech
   MIGRATOR_ROLE: strikenova_staging_migrator
@@ -102,7 +107,9 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
 
-      - name: Assert the checkout and that PR #182 is still the reviewed head
+      # No unquoted '#': a name containing one would be parsed as a YAML comment
+      # and silently truncated.
+      - name: Assert the checkout and that PR 182 is still the reviewed head
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -120,6 +127,8 @@ jobs:
           import urllib.request
 
           EXPECTED = os.environ["EXPECTED_SHA"]
+          EXPECTED_BASE_REF = os.environ["EXPECTED_BASE_REF"]
+          EXPECTED_BASE_SHA = os.environ["EXPECTED_BASE_SHA"]
           URL = "https://api.github.com/repos/shahid1995/options-dashboard/pulls/182"
 
           request = urllib.request.Request(
@@ -136,8 +145,10 @@ jobs:
           problems = []
           if pr["head"]["sha"] != EXPECTED:
               problems.append("PR #182 head is " + pr["head"]["sha"] + ", expected " + EXPECTED)
-          if pr["base"]["ref"] != "main":
-              problems.append("PR #182 base branch is " + pr["base"]["ref"] + ", expected main")
+          if pr["base"]["ref"] != EXPECTED_BASE_REF:
+              problems.append("PR #182 base branch is " + pr["base"]["ref"] + ", expected " + EXPECTED_BASE_REF)
+          if pr["base"]["sha"] != EXPECTED_BASE_SHA:
+              problems.append("PR #182 base commit is " + pr["base"]["sha"] + ", expected " + EXPECTED_BASE_SHA)
           if pr["state"] != "open":
               problems.append("PR #182 state is " + pr["state"] + ", expected open")
           if pr.get("merged"):
@@ -148,7 +159,7 @@ jobs:
               print("::error::" + problem)
           if problems:
               raise SystemExit(1)
-          print("PR #182 open, draft, unmerged at " + EXPECTED + " (base main)")
+          print("PR #182 open, draft, unmerged at " + EXPECTED + " on " + EXPECTED_BASE_REF + " (" + EXPECTED_BASE_SHA + ")")
           PY
 
       - name: Set up Python 3.13
