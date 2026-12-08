@@ -1654,7 +1654,12 @@ def test_new_execution_still_fails_closed_without_a_credential(
     resp = execute(client, session_id, exec_payload("exec-new-no-cred-1"))
 
     assert resp.status_code == 403, resp.text
-    assert "Analytics Token" in resp.json()["detail"]
+    # /paper is mounted UNVERSIONED, so the /api/v1 envelope -- the only
+    # reader of exc.error_code -- does not apply. The code must therefore
+    # ride the detail string, exactly like every other paper error.
+    detail = resp.json()["detail"]
+    assert detail.startswith("MARKET_DATA_NOT_CONNECTED: ")
+    assert "Analytics Token" in detail  # guidance is retained
     assert financial_records(db_session) == before
 
 

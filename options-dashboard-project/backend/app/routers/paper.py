@@ -105,7 +105,15 @@ def _market_data_not_connected() -> HTTPException:
     or an authorized OAuth credential; neither is present here, so the request
     fails closed instead of sending a platform session identifier to Upstox.
     """
-    exc = HTTPException(status_code=403, detail=MARKET_DATA_NOT_CONNECTED_MSG)
+    # The code rides the detail string, exactly like every other paper error
+    # produced by _paper_error (e.g. "CHAIN_DATA_MISSING: ..."): the /paper
+    # routes are mounted UNVERSIONED, so the /api/v1 envelope -- the only
+    # reader of exc.error_code -- never sees them, and a bare prose detail
+    # would leave the client without the specified machine-readable code.
+    exc = HTTPException(
+        status_code=403,
+        detail=f"MARKET_DATA_NOT_CONNECTED: {MARKET_DATA_NOT_CONNECTED_MSG}",
+    )
     exc.error_code = "MARKET_DATA_NOT_CONNECTED"
     return exc
 
