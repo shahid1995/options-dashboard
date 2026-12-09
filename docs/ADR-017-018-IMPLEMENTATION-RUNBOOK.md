@@ -621,7 +621,7 @@ migration. This is recorded as a known limitation in §10.
 | Barrier left closed | Read-only `status` reports `barrier_state=closed`; use `--verify` only when intentionally reopening after quiescence and completion of the protected change |
 | Runtime role tries migration DDL/functions | `42501` (no `USAGE` on `migration_internal`, no EXECUTE) |
 | Bootstrap half-finished | `bootstrap_state <> 'ready'` → `45005`; re-run bootstrap in a known-empty state |
-| `alembic downgrade` below `d49aa0000001` | Refused by design (`NotImplementedError`): the UTC→IST correction is irreversible. Restore a pre-migration backup instead of downgrading (§10) |
+| Downgrade target below `d49aa0000001` | Unsupported. The d49 downgrade raises, but on SQLite a later revision (for example d50) may already have been downgraded/committed before Alembic reaches d49; the command is not an atomic preflight refusal and may leave partial state. Do not run it. Recovery is from a verified pre-migration backup, not by re-upgrading and assuming later data was preserved (§5.6, §10). |
 
 ### 5.6 Forward-only data migrations (`d49aa0000001`, IV timestamp normalization)
 
