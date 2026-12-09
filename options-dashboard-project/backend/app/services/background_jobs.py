@@ -595,6 +595,14 @@ def claim_next_detailed(
                     update(BackgroundJob)
                     .where(BackgroundJob.id == candidate.id)
                     .where(_runnable(now))
+                    # Review 4841889139: fence the dead letter on the lifecycle
+                    # it was DECIDED from. Between the SELECT above and this
+                    # UPDATE the row can be re-armed (status PENDING,
+                    # attempt_count 0) or re-claimed; ``_runnable`` alone still
+                    # matches a fresh PENDING row, so a stale budget verdict
+                    # could dead-letter a job before its first new attempt.
+                    .where(BackgroundJob.status == candidate.status)
+                    .where(BackgroundJob.attempt_count == candidate.attempt_count)
                     .values(
                         status=JobStatus.DEAD_LETTERED.value,
                         lease_owner=None,
@@ -1055,6 +1063,7 @@ def execute_historical_ingestion(
     resumes from durable checkpoints.
     """
     from app.services.backfill_orchestrator import (
+        MAX_CONCURRENCY,
         BackfillOrchestrator,
         TokenBridge,
         resolve_nifty_window,
@@ -1104,6 +1113,18 @@ def execute_historical_ingestion(
         raise JobExecutionError(
             f"payload 'concurrency' must be an integer: {exc}", retryable=False
         ) from exc
+    # Review 4841889094 / finding 4799841301: the option stage clamps its own
+    # concurrency to ``MAX_CONCURRENCY``. A payload above that ceiling used to
+    # be accepted and then silently reduced, so an operator who asked for 20
+    # ran 6 and was told nothing. The request is rejected instead, naming the
+    # ceiling the acquisition path actually supports.
+    if concurrency > MAX_CONCURRENCY:
+        raise JobExecutionError(
+            f"payload 'concurrency' {concurrency} exceeds the supported ceiling "
+            f"{MAX_CONCURRENCY}; the option stage cannot run more than "
+            f"{MAX_CONCURRENCY} concurrent broker requests",
+            retryable=False,
+        )
     start_raw = params.get("nifty_start_date")
     nifty_start_date = None
     if start_raw:
@@ -1133,9 +1154,19 @@ def execute_historical_ingestion(
     coverage_start: str | None = None
     coverage_end: str | None = None
     if "nifty" in stages:
-        provisional_nifty_start, provisional_nifty_end = resolve_nifty_window(
-            db, start_date=nifty_start_date
-        )
+        try:
+            provisional_nifty_start, provisional_nifty_end = resolve_nifty_window(
+                db, start_date=nifty_start_date
+            )
+        except ValueError as exc:
+            # Review 4841889076: an inverted window used to yield no chunks, a
+            # SUCCESS and an inverted window recorded as executed coverage. It
+            # is a payload defect, so it fails closed before a manifest exists.
+            raise JobExecutionError(
+                f"payload 'nifty_start_date' produces an invalid coverage "
+                f"window: {exc}",
+                retryable=False,
+            ) from exc
         coverage_start = provisional_nifty_start.isoformat()
         coverage_end = provisional_nifty_end.isoformat()
     force = bool(params.get("force", False))
@@ -1682,8 +1713,10 @@ def run_worker(
 
     ``once=True`` drains until no runnable job remains (used by tests and
     administrative runs). ``stop`` is an optional ``threading.Event``.
-    Returns a summary of transitions performed (``stale`` counts outcomes
-    discarded because the attempt's lease was lost).
+    Returns a summary of transitions performed: ``failed`` counts COMMITTED
+    retryable reschedules, ``deferred`` counts outcomes whose terminal
+    transition was withheld (no retry scheduled), and ``stale`` counts outcomes
+    discarded because the attempt's lease was lost.
 
     Claim failure vs empty queue (Issue #178 review, `4810262923`): a claim
     that raises, or that defers a dead-letter transition, is NOT an empty
@@ -1698,6 +1731,11 @@ def run_worker(
         "claimed": 0,
         "succeeded": 0,
         "failed": 0,
+        # Review 4841889177: a WITHHELD dead letter (the terminal transition
+        # rolled back and the row is still leased) is not a scheduled retry.
+        # Counting it as ``failed`` made the CLI print
+        # ``retry-scheduled=<n>`` for outcomes that scheduled none.
+        "deferred": 0,
         "dead_lettered": 0,
         "stale": 0,
     }
@@ -1816,13 +1854,19 @@ def run_worker(
 
         if outcome == "succeeded":
             summary["succeeded"] += 1
-        elif outcome in ("retried", "deferred"):
+        elif outcome == "retried":
+            # A retry WAS committed (FAILED_RETRYABLE with a future
+            # ``available_at``), so only this outcome may be reported as a
+            # scheduled retry.
+            summary["failed"] += 1
+        elif outcome == "deferred":
             # "deferred" is a failure transition that could NOT be persisted
             # (the dead letter and the manifest terminalization rolled back
-            # together). It is not a success and not a dead letter: the row
-            # keeps its live lease and is re-delivered after lease expiry, so
-            # it is accounted as a failed attempt.
-            summary["failed"] += 1
+            # together). It is not a success, not a dead letter and NOT a
+            # scheduled retry: the row keeps its live lease and is re-delivered
+            # after lease expiry. It is reported separately so the CLI cannot
+            # claim a retry that was never committed.
+            summary["deferred"] += 1
         elif outcome == "dead_lettered":
             summary["dead_lettered"] += 1
         elif outcome in ("stale", "lost"):

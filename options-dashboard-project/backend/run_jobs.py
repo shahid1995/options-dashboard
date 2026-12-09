@@ -167,19 +167,24 @@ def _print_status(SessionLocal, show_failed: bool) -> None:
 
 
 def _concurrency(value: str) -> int:
-    """Validate ``--concurrency`` at enqueue time.
+    """Validate ``--concurrency`` against the ceiling the job will honour.
 
-    The execute path clamps to ``[1, 100]``, so an out-of-range value used to
-    be accepted here and silently corrected later, hiding the typo (``--concurrency
-    0`` became 1) from the operator who asked for it.
+    The execute path rejects a request above
+    ``app.services.backfill_orchestrator.MAX_CONCURRENCY``, because the option
+    stage cannot run more concurrent broker requests than that. Advertising
+    ``1-100`` here while the acquisition path ran 6 was the defect reported in
+    finding 4799841301; the value is checked against the REAL ceiling instead
+    of being accepted and silently reduced later.
     """
     try:
         number = int(value)
     except ValueError:
         raise argparse.ArgumentTypeError(f"{value!r} is not an integer") from None
-    if not 1 <= number <= 100:
+    from app.services.backfill_orchestrator import MAX_CONCURRENCY
+
+    if not 1 <= number <= MAX_CONCURRENCY:
         raise argparse.ArgumentTypeError(
-            f"concurrency must be between 1 and 100, got {number}"
+            f"concurrency must be between 1 and {MAX_CONCURRENCY}, got {number}"
         )
     return number
 
@@ -249,6 +254,10 @@ def _cmd_work(args) -> int:
         f"Worker done: claimed={summary['claimed']} "
         f"succeeded={summary['succeeded']} "
         f"retry-scheduled={summary['failed']} "
+        # ``deferred`` counts outcomes whose terminal transition was withheld:
+        # no retry was committed, so counting them as ``retry-scheduled``
+        # reported a retry that did not exist (review 4841889177).
+        f"deferred={summary['deferred']} "
         f"dead-lettered={summary['dead_lettered']} "
         # ``stale`` counts work that was executed but whose outcome was
         # discarded because the lease was lost. Omitting it hid jobs that ran
@@ -280,7 +289,10 @@ def main() -> int:
         "--concurrency",
         type=_concurrency,
         default=1,
-        help="API concurrency (1-100; the execute path clamps to the same range)",
+        help=(
+            "API concurrency (1-6; the option stage's broker ceiling, checked "
+            "again at execute time)"
+        ),
     )
     p_enqueue.set_defaults(func=_cmd_enqueue_backfill)
 

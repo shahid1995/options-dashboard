@@ -500,7 +500,10 @@ class TestWorkerLoop:
         monkeypatch.setattr(bj, "execute_job", fake_execute)
         summary = bj.run_worker(session_factory=session_factory, once=True)
         assert executed == ["job:1", "job:2", "job:3"]
-        assert summary == {"claimed": 3, "succeeded": 3, "failed": 0, "dead_lettered": 0, "stale": 0}
+        assert summary == {
+            "claimed": 3, "succeeded": 3, "failed": 0, "deferred": 0,
+            "dead_lettered": 0, "stale": 0,
+        }
         db = session_factory()
         statuses = {
             j.idempotency_key: j.status
@@ -706,6 +709,109 @@ class TestHistoricalIngestionExecution:
         with pytest.raises(bj.JobExecutionError) as excinfo:
             bj.execute_job(db, job)
         assert excinfo.value.retryable is False
+
+
+class TestReview4841889Remediation:
+    """Regressions for the fourth independent-review round."""
+
+    def _patch(self, monkeypatch, fake):
+        TestHistoricalIngestionExecution()._patch_dependencies(monkeypatch, fake)
+
+    def test_a_concurrency_above_the_broker_ceiling_is_rejected_not_clamped(
+        self, session_factory, monkeypatch
+    ):
+        """Finding 4799841301: the advertised range must be the real range."""
+        _FakeOrchestrator.last_instance = None
+        self._patch(monkeypatch, _FakeOrchestrator)
+        db = session_factory()
+        job, _ = _enqueue(
+            db, "job:conc", payload={"stages": ["options"], "concurrency": 7}
+        )
+        with pytest.raises(bj.JobExecutionError) as excinfo:
+            bj.execute_historical_ingestion(db, job)
+        assert excinfo.value.retryable is False
+        assert "ceiling 6" in str(excinfo.value)
+        # No broker work and no manifest were started for a request that cannot
+        # be honoured: the ceiling is named instead of silently applied.
+        assert _FakeOrchestrator.last_instance is None
+        assert db.scalar(
+            select(func.count(HistoricalIngestionRun.id))
+        ) == 0
+
+    def test_an_inverted_nifty_window_is_rejected_before_a_manifest_exists(
+        self, session_factory, monkeypatch
+    ):
+        """Review 4841889076: no SUCCESS, no inverted executed-coverage window."""
+        _FakeOrchestrator.last_instance = None
+        self._patch(monkeypatch, _FakeOrchestrator)
+        db = session_factory()
+        job, _ = _enqueue(
+            db,
+            "job:inverted",
+            payload={"stages": ["nifty"], "nifty_start_date": "2999-01-01"},
+        )
+        with pytest.raises(bj.JobExecutionError) as excinfo:
+            bj.execute_historical_ingestion(db, job)
+        assert excinfo.value.retryable is False
+        assert "inverted" in str(excinfo.value)
+        assert _FakeOrchestrator.last_instance is None
+        assert db.scalar(select(func.count(HistoricalIngestionRun.id))) == 0
+
+    def test_a_rearmed_row_cannot_be_dead_lettered_on_a_stale_attempt_count(
+        self, tmp_path, monkeypatch
+    ):
+        """Review 4841889139: fence the budget dead letter on the observed row."""
+        from sqlalchemy import update
+
+        engine = create_engine(
+            f"sqlite:///{tmp_path / 'rearm.db'}",
+            connect_args={"check_same_thread": False},
+        )
+        Base.metadata.create_all(bind=engine)
+        factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+        db = factory()
+        job, _ = _enqueue(
+            db,
+            "job:rearm",
+            payload={"stages": ["contracts"], "policy": {"max_attempts": 1}},
+        )
+        job.status = JobStatus.FAILED_RETRYABLE.value
+        job.attempt_count = 1
+        job.available_at = _utcnow() - timedelta(seconds=1)
+        db.commit()
+        db.close()
+
+        original = bj.policy_from_payload
+
+        def rearm_then_resolve(payload):
+            # A producer re-arms the row between the claim's SELECT and its
+            # dead-letter UPDATE: fresh lifecycle, attempt budget restored.
+            other = factory()
+            other.execute(
+                update(BackgroundJob)
+                .where(BackgroundJob.idempotency_key == "job:rearm")
+                .values(
+                    status=JobStatus.PENDING.value,
+                    attempt_count=0,
+                    available_at=_utcnow() - timedelta(seconds=1),
+                    completed_at=None,
+                    dead_letter_reason=None,
+                )
+            )
+            other.commit()
+            other.close()
+            return original(payload)
+
+        monkeypatch.setattr(bj, "policy_from_payload", rearm_then_resolve)
+        claim_db = factory()
+        result = bj.claim_next_detailed(claim_db, worker_id="w-fence")
+        assert result.dead_lettered_job_ids == ()
+        assert result.job is not None
+        assert result.job.idempotency_key == "job:rearm"
+        assert result.job.attempt_count == 1
+        claim_db.close()
+        engine.dispose()
 
 
 # ---------------------------------------------------------------------------
@@ -2722,6 +2828,7 @@ class TestHeartbeatSessionAcquisitionFailure:
                 "claimed": 2,
                 "succeeded": 1,
                 "failed": 0,
+                "deferred": 0,
                 "dead_lettered": 0,
                 "stale": 1,
             }, summary
@@ -3248,7 +3355,7 @@ class TestCliLeaseOverrideDefault:
         def fake_run_worker(**kwargs):
             captured.update(kwargs)
             return {"claimed": 0, "succeeded": 0, "failed": 0,
-                    "dead_lettered": 0, "stale": 0}
+                    "deferred": 0, "dead_lettered": 0, "stale": 0}
 
         monkeypatch.setattr(run_jobs.settings, "DATABASE_URL", f"sqlite:///{db_path}",
                             raising=False)
@@ -3275,7 +3382,7 @@ class TestCliLeaseOverrideDefault:
         def fake_run_worker(**kwargs):
             captured.update(kwargs)
             return {"claimed": 0, "succeeded": 0, "failed": 0,
-                    "dead_lettered": 0, "stale": 0}
+                    "deferred": 0, "dead_lettered": 0, "stale": 0}
 
         monkeypatch.setattr(run_jobs.settings, "DATABASE_URL", f"sqlite:///{db_path}",
                             raising=False)
@@ -4949,10 +5056,14 @@ class TestNonRetryableDeadLetterManifestInvariant:
             session_factory=session_factory, once=True, worker_id="worker-A"
         )
         assert summary["claimed"] == 1
-        # Nothing terminal was recorded: not a dead letter, not a success.
+        # Nothing terminal was recorded: not a dead letter, not a success, and
+        # NOT a scheduled retry. Review 4841889177: a withheld transition is
+        # ``deferred``; only a committed FAILED_RETRYABLE reschedule may be
+        # reported as ``failed`` (the CLI prints that as ``retry-scheduled``).
         assert summary["dead_lettered"] == 0
         assert summary["succeeded"] == 0
-        assert summary["failed"] == 1
+        assert summary["failed"] == 0
+        assert summary["deferred"] == 1
 
         snap = self._snapshot(session_factory, job_id)
         assert snap["status"] == JobStatus.RUNNING.value, (
