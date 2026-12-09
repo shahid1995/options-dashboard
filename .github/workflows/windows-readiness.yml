@@ -30,7 +30,11 @@ jobs:
           python-version: "3.13"
 
       - name: Install test dependencies
-        run: pip install pytest "psycopg[binary]"
+        # tests/conftest.py imports the application package, so the helper is
+        # tested in the same environment CI uses on Linux, not in isolation.
+        run: |
+          pip install -r requirements.txt
+          pip install pytest "psycopg[binary]"
 
       - name: Report the real process model
         run: python -c "import multiprocessing as m, platform, sys; print(sys.platform, platform.platform()); print('start method:', m.get_start_method())"
