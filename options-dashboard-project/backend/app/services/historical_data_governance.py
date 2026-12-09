@@ -1322,7 +1322,32 @@ def force_terminal_ingestion_run(
     # rollback above cannot discard them a second time. If the recompute
     # itself fails, refresh_ingestion_run_metrics raises and no terminal
     # status is recorded at all — success stays unresolved, never false.
-    run = refresh_ingestion_run_metrics(db, run_id, commit=True)
+    stored_completeness = run.completeness_status
+    try:
+        run = refresh_ingestion_run_metrics(db, run_id, commit=True)
+    except HistoricalDataGovernanceError:
+        # A legacy run has no mapping snapshot, so refresh fails closed by
+        # design. That run must still close: leave its stored completeness
+        # unchanged below instead of stranding it RUNNING. Any other
+        # governance error still propagates and blocks the terminal write.
+        try:
+            mapping = json.loads(run.dataset_mapping_snapshot_json or "{}")
+        except (TypeError, ValueError):
+            mapping = None
+        if not isinstance(mapping, dict) or any(
+            not isinstance(mapping.get(key), dict) for key in _run_dataset_keys(run)
+        ):
+            db.rollback()
+            run = db.scalar(
+                select(HistoricalIngestionRun).where(
+                    HistoricalIngestionRun.run_id == run_id
+                )
+            )
+            if run is None:
+                raise HistoricalDataGovernanceError(f"unknown ingestion run: {run_id}")
+            run.completeness_status = stored_completeness
+        else:
+            raise
     effective = _effective_terminal_status(status, run.completeness_status)
     # Same ownership fence as the normal finalizer: only a still-RUNNING
     # manifest can be terminalized, so the last-resort write can never clobber

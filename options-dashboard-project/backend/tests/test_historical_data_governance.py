@@ -471,6 +471,66 @@ def test_legacy_run_without_mapping_snapshot_fails_closed(db):
     assert forced.status == hdg.RUN_FAILED
 
 
+def test_force_terminal_unknown_completeness_does_not_downgrade_success(db):
+    """A legacy run with stored UNKNOWN completeness closes as requested.
+
+    UNKNOWN is not PARTIAL evidence, so a SUCCEEDED request is not reduced
+    to PARTIAL. The run still closes even though refresh cannot run.
+    """
+    key = "UPSTOX_OPTION_CANDLES_3MIN"
+    _catalog(db, key=key)
+    run = hdg.start_ingestion_run(db, dataset_keys=[key], run_id="run-legacy-success")
+    run.dataset_mapping_snapshot_json = "{}"
+    run.completeness_status = "UNKNOWN"
+    db.commit()
+    forced = hdg.force_terminal_ingestion_run(db, run.run_id, status=hdg.RUN_SUCCEEDED)
+    assert forced.status == hdg.RUN_SUCCEEDED
+    assert forced.completeness_status == "UNKNOWN"
+
+
+def test_force_terminal_stored_partial_downgrades_success_when_refresh_unavailable(db):
+    """Stored PARTIAL evidence downgrades SUCCEEDED when refresh is unavailable.
+
+    A legacy run has no mapping snapshot, so refresh cannot run. Its stored
+    PARTIAL completeness is durable evidence and must still prevent a clean
+    SUCCEEDED record.
+    """
+    key = "UPSTOX_OPTION_CANDLES_3MIN"
+    _catalog(db, key=key)
+    run = hdg.start_ingestion_run(db, dataset_keys=[key], run_id="run-legacy-partial")
+    run.dataset_mapping_snapshot_json = "{}"
+    run.completeness_status = "PARTIAL"
+    db.commit()
+    forced = hdg.force_terminal_ingestion_run(db, run.run_id, status=hdg.RUN_SUCCEEDED)
+    assert forced.status == hdg.RUN_PARTIAL
+    assert forced.completeness_status == "PARTIAL"
+
+
+def test_force_terminal_other_refresh_error_still_blocks(monkeypatch, db):
+    """A non-mapping refresh error blocks the fallback terminal write."""
+    key = "UPSTOX_OPTION_CANDLES_3MIN"
+    _catalog(db, key=key)
+    run = hdg.start_ingestion_run(db, dataset_keys=[key], run_id="run-mapping-ok")
+    db.commit()
+
+    def broken_refresh(db_, run_id, *, commit=True):
+        raise hdg.HistoricalDataGovernanceError("invalid dataset_keys_json for run")
+
+    monkeypatch.setattr(hdg, "refresh_ingestion_run_metrics", broken_refresh)
+    with pytest.raises(
+        hdg.HistoricalDataGovernanceError, match="invalid dataset_keys_json"
+    ):
+        hdg.force_terminal_ingestion_run(db, run.run_id, status=hdg.RUN_SUCCEEDED)
+    db.rollback()
+    stored = db.scalar(
+        select(HistoricalIngestionRun).where(
+            HistoricalIngestionRun.run_id == run.run_id
+        )
+    )
+    db.refresh(stored)
+    assert stored.status == hdg.RUN_RUNNING
+
+
 def test_ingestion_run_snapshots_policy_and_metrics(db):
     key = "UPSTOX_OPTION_CANDLES_3MIN"
     _catalog(db, key=key)
