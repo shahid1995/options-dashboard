@@ -1,0 +1,42 @@
+name: Windows readiness
+
+# Focused platform job for the PostgreSQL readiness helper (issue #176 / PR
+# #178). It exists because `fork` is unavailable on Windows, so the helper's
+# `spawn` path, its deadline accounting and its cleanup must be proven on a
+# real Windows runner. Scoped to the helper only: no deployment step, and no
+# existing gate is changed.
+
+on:
+  pull_request:
+  push:
+    branches: [release/**]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  readiness-windows:
+    name: Readiness helper (Windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: options-dashboard-project/backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install test dependencies
+        run: pip install pytest "psycopg[binary]"
+
+      - name: Report the real process model
+        run: python -c "import multiprocessing as m, platform, sys; print(sys.platform, platform.platform()); print('start method:', m.get_start_method())"
+
+      - name: Assert Windows uses spawn
+        run: python -c "import multiprocessing as m; assert m.get_start_method() == 'spawn', m.get_start_method()"
+
+      - name: Readiness helper tests (blocked child, deadline, cleanup)
+        run: python -m pytest tests/test_wait_for_postgres.py -q

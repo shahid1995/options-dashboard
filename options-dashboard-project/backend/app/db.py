@@ -1486,6 +1486,20 @@ def _sqlite_target_identity(url: str | None) -> tuple[str, str, str | None]:
                 "ambiguous target"
             )
         query[name] = value
+    # ``vfs`` selects the storage backend INSIDE SQLite and ``immutable``
+    # changes whether the file may be written. Neither changes the path this
+    # helper compares, yet SQLAlchemy forwards both verbatim to the driver:
+    # ``file:/tmp/x.db?vfs=memdb&uri=true`` names /tmp/x.db here and opens a
+    # private in-memory database there, so two URLs would compare equal while
+    # Alembic migrates a database the runtime never uses (review 4853428058).
+    # The identity cannot describe that target, so it is refused instead of
+    # guessed at.
+    for name in query:
+        if name.lower() == "vfs":
+            raise _config_error(
+                "a SQLite ?vfs= option selects a storage backend that this "
+                "target identity cannot describe; refusing an ambiguous target"
+            )
     database = parsed.database or ""
     uri_value = query.get("uri")
     if uri_value is None:

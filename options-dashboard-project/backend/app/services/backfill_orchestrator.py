@@ -955,11 +955,20 @@ class BackfillOrchestrator:
             # eligible even when it has durable candles. The candle upsert is
             # idempotent, so retrying an already-partially-stored instrument is
             # safe.
+            # A COMPLETED marker only proves completion when it also declares
+            # that every declared row was processed. The base revision could
+            # store COMPLETED with items_processed=0 and items_total=1 after it
+            # rejected a truncated candle, and older rows still carry that
+            # shape. The candle upsert is idempotent, so trusting such a marker
+            # would skip the instrument forever even after the broker recovers
+            # (review 4853428073); it stays eligible instead.
             completed_checkpoints = set(
                 self.db.execute(
                     select(IngestionCheckpoint.instrument_key).where(
                         IngestionCheckpoint.pipeline == PIPELINE_OPTIONS,
                         IngestionCheckpoint.status == "COMPLETED",
+                        IngestionCheckpoint.items_processed
+                        >= IngestionCheckpoint.items_total,
                     )
                 ).scalars().all()
             )
@@ -1291,11 +1300,31 @@ class BackfillOrchestrator:
                         async with lock:
                             result.rows_inserted += inserted
 
+                        # A batch is complete only when every row the broker
+                        # returned validated AND was stored. The stored rows are
+                        # kept, but a truncated or partly rejected batch used to
+                        # be checkpointed COMPLETED with items_processed <
+                        # items_total, so the manifest reported COMPLETE with no
+                        # missing rows and a normal run skipped the instrument
+                        # (review 4853428080). PARTIAL declares the shortfall and
+                        # keeps the instrument eligible for the next run.
+                        batch_total = len(candles)
+                        shortfall = batch_total - inserted
                         _upsert_checkpoint(
                             task_db, PIPELINE_OPTIONS, ik,
-                            status="COMPLETED", run_id=self.run_id,
+                            status="COMPLETED" if shortfall <= 0 else "PARTIAL",
+                            run_id=self.run_id,
                             items_processed=inserted,
-                            items_total=len(candles),
+                            items_total=batch_total,
+                            error_message=(
+                                None
+                                if shortfall <= 0
+                                else (
+                                    "broker batch incomplete: "
+                                    f"{len(valid)} of {batch_total} row(s) "
+                                    f"valid, {inserted} stored"
+                                )
+                            ),
                         )
                     else:
                         _upsert_checkpoint(

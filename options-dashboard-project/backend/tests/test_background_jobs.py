@@ -3990,7 +3990,10 @@ class TestGovernanceManifestTerminalization:
 
         # 1. The real refresh persisted the calculated metrics, and the
         #    manifest was still RUNNING at that point.
-        assert observed["metrics"] == (90, 90, 10, "PARTIAL")
+        # actual_records counts the rows the declaring checkpoints stored, so
+        # actual + missing == expected (review 4853428111); the log's fetched
+        # total used to be reported as actual while 10 rows were still missing.
+        assert observed["metrics"] == (90, 80, 10, "PARTIAL")
         assert observed["status_after_refresh"] == "RUNNING"
 
         # 2. The terminal-status persistence really failed ...

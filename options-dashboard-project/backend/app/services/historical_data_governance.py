@@ -1001,10 +1001,14 @@ def refresh_ingestion_run_metrics(
                 "items_processed": int(row.items_processed or 0),
                 "items_total": int(row.items_total or 0),
             }
-        # Live rows win over an older snapshot of the same instrument; history
-        # is what keeps a finished run's evidence after reassignment.
-        merged_checkpoints.update(merged_from_history)
+        # Per-run history wins over the live row. The live marker is mutable
+        # and shared: another run can reassign it between this run's load and
+        # flush, leaving one run id paired with another run's counts (review
+        # 4853428104). A history snapshot is written once under this run id and
+        # never reassigned, so it is the authoritative per-run evidence; the
+        # live row is used only for instruments this run has no snapshot for.
         merged_checkpoints.update(merged_from_live)
+        merged_checkpoints.update(merged_from_history)
         checkpoint_pipelines = sorted(
             {pipeline for pipeline, _ in merged_checkpoints}
         )
@@ -1064,26 +1068,13 @@ def refresh_ingestion_run_metrics(
         if value["status"] != "COMPLETED"
     )
 
-    # The log operations that publish the checkpoint-backed pipelines. Rows
-    # fetched by any other operation in this run have no declared expectation
-    # to be measured against, so they are outside the expected/actual
-    # population and must not inflate it. Their operations still count
-    # towards completeness_status above.
-    checkpointed_operations = [
-        operation_by_pipeline[pipeline]
-        for pipeline in checkpoint_pipelines
-        if pipeline in operation_by_pipeline
-    ]
-
-    actual = 0
-    if checkpointed_operations:
-        fetched = db.scalar(
-            select(func.coalesce(func.sum(IngestionLog.rows_fetched), 0)).where(
-                IngestionLog.run_id == run_id,
-                IngestionLog.operation.in_(checkpointed_operations),
-            )
-        )
-        actual = int(fetched or 0)
+    # Actual rows come from the same checkpoints that declared the
+    # expectation, never from IngestionLog.rows_fetched. A log row covers a
+    # whole operation, including instruments that declared no total, so the
+    # fetched sum measured a different population than `expected` and could
+    # report actual > expected while work was still outstanding (review
+    # 4853428111). Both fields now describe the declaring instruments only.
+    actual = sum(value["items_processed"] for value in merged_checkpoints.values())
 
     # Rows this run expected to retrieve. Declared by the producer on the
     # checkpoints of the checkpoint-backed pipelines, and measured against the

@@ -64,7 +64,13 @@ _fernet_instance: Fernet | None = None
 # Bounded cache of v2 derivation results. The key includes a fingerprint of
 # the current secret, so rotating TOKEN_ENCRYPTION_KEY cannot serve a Fernet
 # built from the previous secret, and each salt gets its own entry.
-_MAX_DERIVED_KEYS = 16
+#: How many (secret, salt) derivations to keep. Every v2 ciphertext carries
+#: its own salt, so the bound must exceed the number of ACTIVE credentials: a
+#: deployment with more tokens than entries evicted the entry each request
+#: needed and paid 480,000 PBKDF2 iterations on the event loop every time,
+#: even after warm-up (review 4853428050). 256 covers the documented token
+#: population with headroom while still bounding memory.
+_MAX_DERIVED_KEYS = 256
 _derived_key_cache: "OrderedDict[tuple[bytes, bytes], Fernet]" = OrderedDict()
 # Review 4810123889: ``encrypt`` mints a salt per call and reaches this cache,
 # so under threaded request handling concurrent get/move_to_end/__setitem__/

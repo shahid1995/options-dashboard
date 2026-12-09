@@ -1600,10 +1600,15 @@ def test_production_partial_checkpoint_declares_genuine_expectation(
     # Only A declared an expectation; B and the foreign checkpoint contribute
     # nothing, and contract/NIFTY rows never enter the population.
     assert refreshed.expected_records == 5
-    assert refreshed.actual_records == 5
+    # Actual counts the rows the SAME declaring checkpoint stored, not the
+    # operation's rows_fetched: summing the log let a run report actual ==
+    # expected while a row was still missing (review 4853428111). The two
+    # populations now agree, so actual + missing == expected.
+    assert refreshed.actual_records == 4
     # The incomplete declaring checkpoint is short by its unprocessed row:
     # the metric does NOT collapse to zero merely because it is incomplete.
     assert refreshed.missing_records == 1
+    assert refreshed.actual_records + refreshed.missing_records == 5
     assert refreshed.checkpoints_total == 2
     assert refreshed.checkpoints_completed == 0
     assert refreshed.completeness_status == "PARTIAL"
@@ -1644,7 +1649,10 @@ def test_production_partial_checkpoint_declares_genuine_expectation(
     # are durable) and walked the same failure path, so its expectation comes
     # from ITS OWN attempt — not from the earlier run's stored manifest.
     assert refreshed2.expected_records == 5
-    assert refreshed2.actual_records == 5
+    # Same population rule as above: run 2's own checkpoint stored 4 of the 5
+    # rows it declared (review 4853428111).
+    assert refreshed2.actual_records == 4
+    assert refreshed2.actual_records + refreshed2.missing_records == 5
     assert refreshed2.missing_records == 1
     assert refreshed2.checkpoints_total == 2
     assert refreshed2.completeness_status == "PARTIAL"

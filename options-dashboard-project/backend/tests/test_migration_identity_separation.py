@@ -9,6 +9,8 @@ import contextlib
 import os
 from unittest.mock import patch
 
+import pytest
+
 from app.config import Settings
 from app.db import (
     _migration_engine_url,
@@ -1670,3 +1672,24 @@ class TestResolverPrecedence:
                 "  driver://user:pass@localhost/dbname  "
             )
         assert resolved == "postgresql+psycopg://migrator:pw@h:26257/app"
+
+
+def test_a_sqlite_vfs_override_is_refused():
+    """Review 4853428058: a vfs override names a target the guard cannot see.
+
+    ``file:/tmp/x.db?vfs=memdb&uri=true`` makes SQLAlchemy pass ``vfs=memdb``
+    to SQLite, which then opens a private in-memory database. The path the
+    identity compares is unchanged, so both URLs compared equal while Alembic
+    migrated a database the runtime never used. The guard must refuse it.
+    """
+    from app._migration_lease import LeaseError
+    from app.db import _sqlite_target_identity
+
+    with pytest.raises(LeaseError) as excinfo:
+        _sqlite_target_identity(
+            "sqlite:///file:/tmp/journal.db?vfs=memdb&uri=true"
+        )
+    message = str(excinfo.value)
+    assert "vfs" in message
+    # The refusal never echoes the URL it rejected.
+    assert "/tmp/journal.db" not in message

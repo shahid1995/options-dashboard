@@ -590,6 +590,14 @@ def claim_next_detailed(
         return or_(and_(*due), and_(*expired))
 
     dead_lettered: list[str] = []
+    # Ids whose dead-letter transition failed in THIS call. They stay
+    # claimable, but selecting one again would block every healthy job behind
+    # it for the whole poll: the row is still at the head of the runnable
+    # queue and its manifest update keeps failing (review 4853428090). The
+    # worker loop owns the retry cadence, so this call skips the candidate and
+    # tries the next one. ``raise_on_defer`` keeps the strict single-candidate
+    # contract for callers that ask for it.
+    deferred: list[str] = []
 
     while True:
         # Re-read the clock on EVERY pass. A `now` captured once before the
@@ -600,6 +608,8 @@ def claim_next_detailed(
         conditions = [_runnable(now)]
         if job_type is not None:
             conditions.append(BackgroundJob.job_type == job_type)
+        if deferred:
+            conditions.append(BackgroundJob.id.notin_(deferred))
 
         candidate = (
             db.execute(
@@ -718,7 +728,8 @@ def claim_next_detailed(
                         "dead-letter transition for job "
                         f"{candidate.id} failed; the row remains claimable"
                     ) from exc
-                return ClaimResult(dead_lettered_job_ids=tuple(dead_lettered))
+                deferred.append(candidate_id)
+                continue
             logger.warning(
                 "job %s dead-lettered after exhausting %s attempts",
                 candidate.id,
