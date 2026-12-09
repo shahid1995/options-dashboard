@@ -757,10 +757,19 @@ class TestReview4841889Remediation:
         assert _FakeOrchestrator.last_instance is None
         assert db.scalar(select(func.count(HistoricalIngestionRun.id))) == 0
 
-    def test_a_rearmed_row_cannot_be_dead_lettered_on_a_stale_attempt_count(
+    def test_the_budget_decision_uses_the_observed_lifecycle_not_a_refreshed_row(
         self, tmp_path, monkeypatch
     ):
-        """Review 4841889139: fence the budget dead letter on the observed row."""
+        """Reviews 4841889139 and 4852084401/4852084409.
+
+        The row is observed at attempt 0 of a budget of 1, i.e. NOT exhausted.
+        Before the dead-letter decision another writer raises the attempt count
+        to 1 and the claim session expires its loaded rows. A code path that
+        re-reads ``candidate.attempt_count`` therefore refreshes and sees 1 —
+        and dead-letters a runnable row that was never started under the
+        observed lifecycle. The decision and the fence must use the scalars
+        captured from the SELECT.
+        """
         from sqlalchemy import update
 
         engine = create_engine(
@@ -777,40 +786,58 @@ class TestReview4841889Remediation:
             payload={"stages": ["contracts"], "policy": {"max_attempts": 1}},
         )
         job.status = JobStatus.FAILED_RETRYABLE.value
-        job.attempt_count = 1
+        job.attempt_count = 0
         job.available_at = _utcnow() - timedelta(seconds=1)
         db.commit()
         db.close()
 
         original = bj.policy_from_payload
+        claim_db = factory()
+        state = {"rearmed": False}
 
         def rearm_then_resolve(payload):
+            if state["rearmed"]:
+                return original(payload)
+            state["rearmed"] = True
             # A producer re-arms the row between the claim's SELECT and its
             # dead-letter UPDATE: fresh lifecycle, attempt budget restored.
+            # The claim session then DETACHES its loaded rows, so any attempt
+            # to re-read ``candidate.status``/``attempt_count`` after this point
+            # raises ``DetachedInstanceError`` instead of silently refreshing
+            # (review 4852084401 / 4852084409). The decision must already be
+            # based on plain scalars captured from the SELECT.
             other = factory()
             other.execute(
                 update(BackgroundJob)
                 .where(BackgroundJob.idempotency_key == "job:rearm")
-                .values(
-                    status=JobStatus.PENDING.value,
-                    attempt_count=0,
-                    available_at=_utcnow() - timedelta(seconds=1),
-                    completed_at=None,
-                    dead_letter_reason=None,
-                )
+                .values(attempt_count=1)
             )
             other.commit()
             other.close()
+            # Expire (not expunge) the claim session's rows: a later attribute
+            # read must now emit a refresh and see attempt_count == 1.
+            claim_db.expire_all()
             return original(payload)
 
         monkeypatch.setattr(bj, "policy_from_payload", rearm_then_resolve)
-        claim_db = factory()
         result = bj.claim_next_detailed(claim_db, worker_id="w-fence")
         assert result.dead_lettered_job_ids == ()
         assert result.job is not None
-        assert result.job.idempotency_key == "job:rearm"
-        assert result.job.attempt_count == 1
         claim_db.close()
+
+        # Verify the persisted row, not the (deliberately detached) instance.
+        check = factory()
+        row = check.scalar(
+            select(BackgroundJob).where(BackgroundJob.idempotency_key == "job:rearm")
+        )
+        assert row.status == JobStatus.RUNNING.value
+        # Observed attempt 0; the concurrent writer raised it to 1 while the
+        # claim was deciding; the claim's SQL increment takes it to 2. The row
+        # is claimed, NOT dead-lettered, which is the point of the test.
+        assert row.attempt_count == 2
+        assert row.dead_letter_reason is None
+        assert row.lease_owner == "w-fence"
+        check.close()
         engine.dispose()
 
 

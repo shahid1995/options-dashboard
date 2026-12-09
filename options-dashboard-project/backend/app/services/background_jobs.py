@@ -561,7 +561,21 @@ def claim_next_detailed(
             db.commit()
             return ClaimResult(dead_lettered_job_ids=tuple(dead_lettered))
 
-        stored = policy_from_payload(candidate.payload)
+        # Capture the lifecycle this decision is based on as PLAIN SCALARS, from
+        # the attributes the SELECT just loaded. Earlier loop iterations commit
+        # or roll back, which expires every ORM instance, so reading
+        # ``candidate.status`` / ``candidate.attempt_count`` later emits an
+        # implicit refresh as a separate round-trip — or raises on a session
+        # that was just rolled back (review 4852084401 / 4852084409). It would
+        # also make the fence below compare refreshed values rather than the
+        # observed ones, which is not a fence at all.
+        candidate_id = candidate.id
+        candidate_status = candidate.status
+        candidate_attempts = candidate.attempt_count
+        candidate_last_error = candidate.last_error
+        candidate_payload = candidate.payload
+
+        stored = policy_from_payload(candidate_payload)
         explicit_lease = (
             _validated_lease_seconds(lease_seconds)
             if lease_seconds is not None
@@ -583,17 +597,17 @@ def claim_next_detailed(
                 lease_seconds=effective_lease, max_attempts=stored.max_attempts
             )
 
-        budget_exhausted = candidate.attempt_count >= policy.max_attempts
+        budget_exhausted = candidate_attempts >= policy.max_attempts
         if budget_exhausted:
             reason = (
                 f"max attempts ({policy.max_attempts}) exhausted "
-                f"after {candidate.attempt_count} attempts; "
-                f"last error: {candidate.last_error or 'n/a'}"
+                f"after {candidate_attempts} attempts; "
+                f"last error: {candidate_last_error or 'n/a'}"
             )
             try:
                 updated = db.execute(
                     update(BackgroundJob)
-                    .where(BackgroundJob.id == candidate.id)
+                    .where(BackgroundJob.id == candidate_id)
                     .where(_runnable(now))
                     # Review 4841889139: fence the dead letter on the lifecycle
                     # it was DECIDED from. Between the SELECT above and this
@@ -601,8 +615,8 @@ def claim_next_detailed(
                     # attempt_count 0) or re-claimed; ``_runnable`` alone still
                     # matches a fresh PENDING row, so a stale budget verdict
                     # could dead-letter a job before its first new attempt.
-                    .where(BackgroundJob.status == candidate.status)
-                    .where(BackgroundJob.attempt_count == candidate.attempt_count)
+                    .where(BackgroundJob.status == candidate_status)
+                    .where(BackgroundJob.attempt_count == candidate_attempts)
                     .values(
                         status=JobStatus.DEAD_LETTERED.value,
                         lease_owner=None,
