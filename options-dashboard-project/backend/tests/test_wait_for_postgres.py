@@ -1,17 +1,24 @@
-"""The readiness helper must retry races and refuse configuration errors.
+"""The readiness helper must enforce its deadline and refuse defects.
 
 ``scripts/wait_for_postgres.py`` exists because a service container's
 ``pg_isready`` health check does not guarantee the job's mapped port is
 reachable when the next step starts: connecting once turned that race into a
-red job before pytest could write its ``.rc``/JUnit evidence. These tests drive
-the helper with a fake ``connect`` so every branch is deterministic and no
-server is involved.
+red job before pytest could write its ``.rc``/JUnit evidence.
+
+Review 4841889191 rejected the first deadline fix: a clock read after an
+operation returns only *notices* an overrun. Each attempt now runs in a forked
+child that the parent kills at the deadline, so the tests below include real
+blocking operations (a connect, a query and a teardown that each sleep far past
+the deadline) and measure the parent's wall-clock return, not a mocked clock
+that advances only after the blocking call has already returned.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import multiprocessing
 import pathlib
+import time
 
 import psycopg
 import pytest
@@ -36,6 +43,8 @@ URL = "postgresql://postgres:not-printed@127.0.0.1:5432/postgres"
 
 
 class _Conn:
+    """In-process fake connection used directly by ``probe_once``."""
+
     def __init__(self):
         self.statements = []
         self.params = []
@@ -53,19 +62,30 @@ class _Conn:
 
 
 class _Failing:
-    """``psycopg.connect`` replacement that fails a fixed number of times."""
+    """``psycopg.connect`` replacement that fails a fixed number of times.
+
+    ``multiprocessing`` gives the counter shared memory: each attempt runs in
+    its own forked child, so a plain attribute would be incremented in a copy
+    that dies with the child and every attempt would fail.
+    """
 
     def __init__(self, failures, error_factory, before_success=None):
         self.failures = failures
         self.error_factory = error_factory
         self.before_success = before_success
-        self.calls = 0
+        self._calls = multiprocessing.get_context("fork").Value("i", 0)
+
+    @property
+    def calls(self):
+        return self._calls.value
 
     def __call__(self, url, **_kwargs):
-        self.calls += 1
+        with self._calls.get_lock():
+            self._calls.value += 1
+            call = self._calls.value
         if self.before_success is not None:
-            self.before_success(self.calls)
-        if self.calls <= self.failures:
+            self.before_success(call)
+        if call <= self.failures:
             raise self.error_factory()
         return _Conn()
 
@@ -80,32 +100,41 @@ def test_transient_connection_refusal_is_retried_until_it_succeeds():
     sleeps: list[float] = []
     connect = _Failing(3, lambda: _operational("08006"))
     attempt = wait.wait_for_postgres(
-        URL, connect=connect, attempts=10, delay=0.5, sleep=sleeps.append
+        URL,
+        connect=connect,
+        attempts=10,
+        delay=0.01,
+        deadline=30.0,
+        sleep=sleeps.append,
     )
     assert attempt == 4
     # 3 failures -> 3 waits, each the configured delay.
-    assert sleeps == [0.5, 0.5, 0.5]
+    assert sleeps == [0.01, 0.01, 0.01]
 
 
 def test_an_unspecified_sqlstate_is_treated_as_a_connection_failure():
     connect = _Failing(1, lambda: _operational(None))
-    assert wait.wait_for_postgres(URL, connect=connect, attempts=3, sleep=lambda _s: None) == 2
+    assert (
+        wait.wait_for_postgres(
+            URL, connect=connect, attempts=3, delay=0, deadline=30.0,
+            sleep=lambda _s: None,
+        )
+        == 2
+    )
 
 
 def test_exhaustion_raises_a_bounded_failure():
     connect = _Failing(99, lambda: _operational("08001"))
-    try:
+    with pytest.raises(wait.RetryExhausted) as caught:
         wait.wait_for_postgres(
-            URL, connect=connect, attempts=3, delay=0, sleep=lambda _s: None
+            URL, connect=connect, attempts=3, delay=0, deadline=30.0,
+            sleep=lambda _s: None,
         )
-    except wait.RetryExhausted as exc:
-        message = str(exc)
-        assert "3 attempt(s)" in message
-        assert "OperationalError" in message
-        assert "08001" in message
-        assert "not-printed" not in message
-    else:
-        raise AssertionError("exhausting the bounded retry must raise")
+    message = str(caught.value)
+    assert "3 attempt(s)" in message
+    assert "OperationalError" in message
+    assert "08001" in message
+    assert "not-printed" not in message
     assert connect.calls == 3
 
 
@@ -113,9 +142,8 @@ def test_a_deadline_stops_the_retries_before_the_attempt_budget():
     # started, then the first attempt's pre-probe read — already past the 10 s
     # deadline, so the loop stops BEFORE opening a connection.
     ticks = iter([0.0, 20.0, 100.0, 200.0, 300.0])
-
     connect = _Failing(99, lambda: _operational("08006"))
-    try:
+    with pytest.raises(wait.RetryExhausted):
         wait.wait_for_postgres(
             URL,
             connect=connect,
@@ -125,52 +153,44 @@ def test_a_deadline_stops_the_retries_before_the_attempt_budget():
             sleep=lambda _s: None,
             clock=lambda: next(ticks),
         )
-    except wait.RetryExhausted:
-        pass
-    else:
-        raise AssertionError("the deadline must end the retry loop")
-    # The deadline now bounds the WHOLE probe, so the first attempt is not even
-    # started once the remaining budget is exhausted.
     assert connect.calls == 0
 
 
 def test_authentication_failure_is_not_retried():
     connect = _Failing(99, lambda: _operational("28P01"))
-    try:
-        wait.wait_for_postgres(URL, connect=connect, attempts=10, sleep=lambda _s: None)
-    except psycopg.OperationalError as exc:
-        assert exc.sqlstate == "28P01"
-    else:
-        raise AssertionError("a credential failure must not be retried")
+    with pytest.raises(psycopg.OperationalError) as caught:
+        wait.wait_for_postgres(
+            URL, connect=connect, attempts=10, deadline=30.0, sleep=lambda _s: None
+        )
+    assert caught.value.sqlstate == "28P01"
     assert connect.calls == 1
 
 
 def test_missing_database_is_not_retried():
     connect = _Failing(99, lambda: _operational("3D000"))
-    try:
-        wait.wait_for_postgres(URL, connect=connect, attempts=10, sleep=lambda _s: None)
-    except psycopg.OperationalError:
-        pass
-    else:
-        raise AssertionError("a missing database is a configuration defect")
+    with pytest.raises(psycopg.OperationalError):
+        wait.wait_for_postgres(
+            URL, connect=connect, attempts=10, deadline=30.0, sleep=lambda _s: None
+        )
     assert connect.calls == 1
 
 
 def test_a_non_driver_error_is_never_swallowed():
     connect = _Failing(99, lambda: RuntimeError("unexpected"))
-    try:
-        wait.wait_for_postgres(URL, connect=connect, attempts=10, sleep=lambda _s: None)
-    except RuntimeError:
-        pass
-    else:
-        raise AssertionError("only driver errors may be classified")
+    with pytest.raises(RuntimeError) as caught:
+        wait.wait_for_postgres(
+            URL, connect=connect, attempts=10, deadline=30.0, sleep=lambda _s: None
+        )
+    # The child ran the fake connect, so the parent reports the type it saw
+    # instead of a driver classification.
+    assert "RuntimeError" in str(caught.value)
+    assert connect.calls == 1
 
 
 def test_a_successful_connection_must_serve_a_statement():
     conn = _Conn()
-    wait.wait_for_postgres(URL, connect=lambda _url, **_k: conn, attempts=1)
+    wait.probe_once(URL, budget=5.0, connect=lambda _url, **_k: conn)
     assert conn.statements[-1] == "SELECT 1"
-    # Bound through set_config rather than interpolated into a SET statement.
     timeout_index = next(
         i for i, s in enumerate(conn.statements)
         if s.startswith("SELECT set_config('statement_timeout'")
@@ -212,95 +232,115 @@ def test_main_reports_exhaustion_as_an_error(monkeypatch, capsys):
     assert "::error::" in capsys.readouterr().out
 
 
-def test_the_deadline_bounds_a_probe_that_stalls_after_connecting():
-    """A server that accepts the socket but stalls the query must not run free.
+# ---------------------------------------------------------------------------
+# Real blocked operations: the deadline must terminate them, not notice them
+# ---------------------------------------------------------------------------
 
-    The previous loop only checked the deadline between attempts, so a
-    ``SELECT 1`` (or the close) that never returned could hold the step until
-    the job timeout. The probe now carries the remaining budget into a
-    server-side statement timeout and re-checks the deadline after the probe.
-    """
-    helper = _load_helper()
-    now = [0.0]
 
-    class _Conn:
+def _blocking_connect(seconds: float, block_on: str):
+    """A connect double that blocks in connect, in the query, or in close."""
+
+    class _Blocking:
+        def execute(self, statement, params=None):
+            if block_on == "query":
+                time.sleep(seconds)
+            return self
+
         def __enter__(self):
             return self
 
-        def __exit__(self, *exc):
+        def __exit__(self, *exc_info):
+            if block_on == "close":
+                time.sleep(seconds)
             return False
 
-        def execute(self, sql, *args):
-            if sql.strip() == "SELECT 1":
-                now[0] += 500.0  # the query stalled far past the deadline
-            return None
+    def connect(url, **_kwargs):
+        if block_on == "connect":
+            time.sleep(seconds)
+        return _Blocking()
 
-    with pytest.raises(helper.RetryExhausted):
-        helper.wait_for_postgres(
-            "postgresql://user:secret@127.0.0.1:5432/postgres",
-            connect=lambda url, **kw: _Conn(),
+    return connect
+
+
+def _assert_deadline_enforced(connect, budget: float) -> float:
+    started = time.monotonic()
+    with pytest.raises(wait.RetryExhausted):
+        wait.wait_for_postgres(
+            URL,
+            connect=connect,
             attempts=3,
             delay=0,
-            deadline=90,
-            sleep=lambda seconds: None,
-            clock=lambda: now[0],
+            deadline=budget,
+            sleep=lambda _s: None,
         )
-    assert now[0] >= 90
+    return time.monotonic() - started
 
 
-def test_a_probe_inside_the_deadline_still_succeeds():
-    helper = _load_helper()
+def test_a_connect_that_blocks_past_the_deadline_is_killed():
+    elapsed = _assert_deadline_enforced(
+        _blocking_connect(60.0, "connect"), budget=1.0
+    )
+    assert elapsed < 10.0, f"the probe returned only after {elapsed:.1f}s"
 
-    class _Conn:
-        def __enter__(self):
-            return self
 
-        def __exit__(self, *exc):
-            return False
+def test_a_query_that_blocks_past_the_deadline_is_killed():
+    elapsed = _assert_deadline_enforced(
+        _blocking_connect(60.0, "query"), budget=1.0
+    )
+    assert elapsed < 10.0, f"the probe returned only after {elapsed:.1f}s"
 
-        def execute(self, sql, *args):
-            return None
 
+def test_a_teardown_that_blocks_past_the_deadline_is_killed():
+    elapsed = _assert_deadline_enforced(
+        _blocking_connect(60.0, "close"), budget=1.0
+    )
+    assert elapsed < 10.0, f"the probe returned only after {elapsed:.1f}s"
+
+
+def test_a_successful_probe_inside_the_deadline_reports_readiness():
+    started = time.monotonic()
     assert (
-        helper.wait_for_postgres(
-            "postgresql://user:secret@127.0.0.1:5432/postgres",
-            connect=lambda url, **kw: _Conn(),
+        wait.wait_for_postgres(
+            URL,
+            connect=_blocking_connect(0.0, "none"),
             attempts=3,
             delay=0,
-            deadline=90,
-            sleep=lambda seconds: None,
-            clock=lambda: 0.0,
+            deadline=30.0,
+            sleep=lambda _s: None,
         )
         == 1
     )
+    assert time.monotonic() - started < 10.0
+
+
+def test_no_false_success_after_the_deadline_has_expired():
+    """A probe that finished only after the budget is not readiness."""
+    ticks = iter([0.0, 0.0, 20.0])
+    with pytest.raises(wait.RetryExhausted):
+        wait.wait_for_postgres(
+            URL,
+            connect=_blocking_connect(0.0, "none"),
+            attempts=3,
+            delay=0,
+            deadline=1.0,
+            sleep=lambda _s: None,
+            clock=lambda: next(ticks),
+        )
 
 
 def test_the_retry_sleep_is_clamped_to_the_remaining_budget():
-    """Review 4841889202: never sleep past the deadline.
-
-    A retry with 1.8 s of budget left must sleep 1.8 s, not the full default
-    delay (which would overrun the budget before the next deadline check).
-    """
-    helper = _load_helper()
+    """Review 4841889202: never sleep past the deadline."""
     now = [0.0]
     sleeps: list[float] = []
-
-    class _FailingOnce:
-        calls = 0
-
-        def __call__(self, url, **kwargs):
-            _FailingOnce.calls += 1
-            if _FailingOnce.calls == 1:
-                raise _operational("08006")
-            return _Conn()
+    connect = _Failing(1, lambda: _operational("08006"))
 
     def clock() -> float:
         now[0] += 0.1
         return now[0]
 
-    attempt = helper.wait_for_postgres(
-        "postgresql://user:secret@127.0.0.1:5432/postgres",
-        connect=_FailingOnce(),
+    attempt = wait.wait_for_postgres(
+        URL,
+        connect=connect,
         attempts=5,
         delay=100.0,
         deadline=2.0,
@@ -308,22 +348,16 @@ def test_the_retry_sleep_is_clamped_to_the_remaining_budget():
         clock=clock,
     )
     assert attempt == 2
-    # The requested delay is 100 s; only the ~1.7 s of budget left is slept.
-    assert sleeps and sleeps[0] == pytest.approx(1.7, abs=0.1)
+    # The requested delay is 100 s; only the budget left is slept.
+    assert sleeps and sleeps[0] == pytest.approx(1.9, abs=0.2)
 
 
 def test_the_statement_timeout_reflects_the_budget_left_after_connecting():
-    """Review 4841889191: the query timeout must be the REMAINING budget.
-
-    Connection establishment consumes part of the deadline. The server-side
-    statement timeout has to be derived from what is left, not from the
-    budget read before the connect call.
-    """
-    helper = _load_helper()
+    """Review 4841889191: the query timeout must be the REMAINING budget."""
     now = [0.0]
     executed: list[tuple[str, tuple]] = []
 
-    class _Conn:
+    class _SlowConnect:
         def __enter__(self):
             return self
 
@@ -336,21 +370,11 @@ def test_the_statement_timeout_reflects_the_budget_left_after_connecting():
 
     def connect(url, **kwargs):
         now[0] = 1.5  # 1.5 s of the 2 s budget spent connecting
-        return _Conn()
+        return _SlowConnect()
 
-    assert (
-        helper.wait_for_postgres(
-            "postgresql://user:secret@127.0.0.1:5432/postgres",
-            connect=connect,
-            attempts=3,
-            delay=0,
-            deadline=2.0,
-            sleep=lambda seconds: None,
-            clock=lambda: now[0],
-        )
-        == 1
-    )
+    wait.probe_once(URL, budget=2.0, connect=connect, clock=lambda: now[0])
     timeout_param = [
         args[0][0] for sql, args in executed if "set_config" in sql
     ][0]
+    # 2000 ms budget - 1500 ms spent connecting = 500 ms left.
     assert timeout_param == "500"

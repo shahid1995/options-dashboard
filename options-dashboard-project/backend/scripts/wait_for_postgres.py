@@ -16,12 +16,31 @@ misconfigured run fails fast instead of looking slow.
 
 It prints no DSN, host, user or password: only the attempt number, the elapsed
 time and, per failure, the exception type and SQLSTATE.
+
+Deadline enforcement (review 4841889191)
+----------------------------------------
+Reading a monotonic clock after an operation returns only *notices* an
+overrun; it cannot stop the operation. ``connect_timeout`` bounds connection
+establishment and ``statement_timeout`` bounds server-side execution, but
+neither bounds a stalled client-side read, a half-open socket or a blocking
+``close()`` — libpq has no per-statement socket timeout, so a probe can block
+past the budget in C code that Python cannot interrupt.
+
+Each attempt therefore runs in a forked child process. The parent waits at most
+the remaining budget and then kills the child, so a connection that never
+returns, a query that never returns and a teardown that never returns all cost
+at most the budget. The child reports what happened through a pipe (success,
+exception type, SQLSTATE, retryability); the parent applies the retry policy
+and the retry sleep, both bounded by what is left of the deadline.
 """
 
 from __future__ import annotations
 
+import math
+import multiprocessing
 import os
 import time
+from typing import NamedTuple
 
 import psycopg
 
@@ -43,6 +62,30 @@ class RetryExhausted(RuntimeError):
     """The server did not become reachable within the bounded retry budget."""
 
 
+class _BudgetSpent(RuntimeError):
+    """The remaining budget ran out before the probe could be attempted."""
+
+
+class _DeadlineExceeded(RuntimeError):
+    """The parent killed an attempt that outlived the remaining budget."""
+
+
+class _Outcome(NamedTuple):
+    """What one bounded attempt produced, as the parent sees it.
+
+    A NamedTuple rather than a dataclass: the test harness loads this file
+    through a private import spec, and ``@dataclass`` resolves the defining
+    module through ``sys.modules``, which that loader does not register.
+    """
+
+    ok: bool = False
+    error_type: str | None = None
+    sqlstate: str | None = None
+    retryable: bool = False
+    is_driver: bool = False
+    timed_out: bool = False
+
+
 def is_retryable(exc: BaseException) -> bool:
     """True for a transient readiness/connection failure, never for a defect."""
     if not isinstance(exc, psycopg.OperationalError):
@@ -51,6 +94,149 @@ def is_retryable(exc: BaseException) -> bool:
     if state is None:
         return True
     return state.startswith("08") or state in _RETRYABLE_SQLSTATES
+
+
+def _statement_timeout_option(milliseconds: int) -> str:
+    """A libpq connection option that bounds every statement of the session.
+
+    Passed as a connection option rather than run as the session's first
+    statement: the first statement had no bound of its own, and the timeout it
+    installed was derived from a budget read before the connect.
+    """
+    return f"-c statement_timeout={max(1, int(milliseconds))}"
+
+
+def probe_once(
+    url: str,
+    *,
+    budget: float,
+    connect=None,
+    clock=time.monotonic,
+) -> None:
+    """Connect and run ``SELECT 1``, bounded by ``budget`` seconds.
+
+    Intended to run inside the bounded child process. ``connect`` and ``clock``
+    are injectable so the timeout arithmetic can be exercised directly; the
+    wall-clock bound itself is the parent's job, because a blocked libpq call
+    cannot be interrupted from inside this function.
+    """
+    connect = psycopg.connect if connect is None else connect
+    started = clock()
+    if budget <= 0:
+        raise _BudgetSpent()
+    connect_timeout = max(1, min(5, int(math.ceil(budget))))
+    with connect(
+        url,
+        connect_timeout=connect_timeout,
+        options=_statement_timeout_option(int(budget * 1000)),
+    ) as conn:
+        # Connection establishment consumes part of the budget. The statement
+        # timeout is derived from what is LEFT, not from the budget read before
+        # the connect call.
+        left = budget - (clock() - started)
+        if left <= 0:
+            raise _BudgetSpent()
+        # Parameterised on purpose: PostgreSQL's ``SET`` does not accept bind
+        # parameters, but ``set_config(name, value, is_local)`` does.
+        # ``is_local=True`` keeps the timeout transaction-scoped.
+        conn.execute(
+            "SELECT set_config('statement_timeout', %s, true)",
+            (str(max(1, int(left * 1000))),),
+        )
+        conn.execute("SELECT 1")
+
+
+def _report(pipe, outcome: _Outcome) -> None:
+    """Send the outcome as a primitive tuple.
+
+    A tuple, not the NamedTuple instance: the test harness loads this file
+    through a private import spec, so pickling a class defined here would fail
+    in the child ("import of module ... failed").
+    """
+    pipe.send(tuple(outcome))
+
+
+def _child(pipe, url: str, budget: float, connect) -> None:  # pragma: no cover
+    """Run one probe in a forked child and report the result, never a DSN."""
+    try:
+        probe_once(url, budget=budget, connect=connect)
+    except _BudgetSpent:
+        _report(pipe, _Outcome(retryable=True, timed_out=True))
+    except psycopg.Error as exc:
+        _report(
+            pipe,
+            _Outcome(
+                error_type=type(exc).__name__,
+                sqlstate=getattr(exc, "sqlstate", None),
+                retryable=is_retryable(exc),
+                is_driver=True,
+            ),
+        )
+    except BaseException as exc:  # noqa: BLE001 - reported, then discarded
+        _report(pipe, _Outcome(error_type=type(exc).__name__, is_driver=False))
+    else:
+        _report(pipe, _Outcome(ok=True))
+    finally:
+        try:
+            pipe.close()
+        except Exception:  # pragma: no cover - defensive
+            pass
+
+
+def _fork_context():
+    """The process context that can run one attempt with a hard wall-clock cap.
+
+    ``fork`` inherits the injected ``connect`` (a test double may close over
+    state) without pickling. Without ``fork`` the hard bound cannot be provided
+    at all, and silently degrading to an unbounded call is exactly the defect
+    this helper exists to fix — so fail closed instead.
+    """
+    if "fork" not in multiprocessing.get_all_start_methods():
+        raise RuntimeError(
+            "the PostgreSQL readiness probe needs a forking process context to "
+            "enforce its wall-clock deadline; this platform has none"
+        )
+    return multiprocessing.get_context("fork")
+
+
+def run_bounded(url: str, budget: float, connect) -> _Outcome:
+    """One attempt in a forked child, killed when ``budget`` seconds elapse.
+
+    A process is the only mechanism here that reliably terminates a blocked
+    C-level call (libpq connect/recv/close) and a blocked Python call alike: the
+    parent's ``kill`` cannot be ignored. Returns an outcome that says whether
+    the attempt succeeded, failed retryably, failed permanently, or was killed
+    at the deadline.
+    """
+    context = _fork_context()
+    receive, send = context.Pipe(duplex=False)
+    process = context.Process(
+        target=_child,
+        args=(send, url, budget, connect),
+        daemon=True,
+    )
+    process.start()
+    send.close()
+    try:
+        finished = receive.poll(max(0.0, budget))
+        if not finished:
+            return _Outcome(
+                error_type=_DeadlineExceeded.__name__,
+                retryable=True,
+                is_driver=False,
+                timed_out=True,
+            )
+        try:
+            return _Outcome(*receive.recv())
+        except EOFError:  # pragma: no cover - child died before reporting
+            return _Outcome(error_type="ChildExit", retryable=True)
+    finally:
+        receive.close()
+        process.join(0.05)
+        if process.is_alive():
+            # Blocked past the deadline: terminate hard, then reap.
+            process.kill()
+            process.join(5.0)
 
 
 def wait_for_postgres(
@@ -62,6 +248,7 @@ def wait_for_postgres(
     deadline: float | None = None,
     sleep=None,
     clock=None,
+    runner=None,
 ) -> int:
     """Return the attempt number on which the server answered, or raise.
 
@@ -70,8 +257,9 @@ def wait_for_postgres(
 
     The defaults are resolved here rather than at definition time so a caller
     (or a test) can substitute the driver, the clock or the budget. The budget
-    is always finite: ``attempts`` and ``deadline`` bound the loop, and the
-    loop also stops as soon as either is reached.
+    is always finite: ``attempts`` and ``deadline`` bound the loop, and every
+    attempt — connect, query and teardown — runs inside ``runner``, which kills
+    it when the remaining budget is spent.
     """
     connect = psycopg.connect if connect is None else connect
     attempts = DEFAULT_ATTEMPTS if attempts is None else attempts
@@ -79,57 +267,47 @@ def wait_for_postgres(
     deadline = DEFAULT_DEADLINE_SECONDS if deadline is None else deadline
     sleep = time.sleep if sleep is None else sleep
     clock = time.monotonic if clock is None else clock
+    runner = run_bounded if runner is None else runner
     if attempts < 1:
         raise ValueError("attempts must be at least 1")
     started = clock()
-    last: BaseException | None = None
+    last: _Outcome | None = None
     for attempt in range(1, attempts + 1):
-        # The deadline covers the WHOLE probe, not only connection setup: a
-        # server that accepts the socket and then stalls before SELECT 1 (or
-        # during close) must not run past it. The remaining budget bounds the
-        # connect timeout, the server-side statement timeout and the floor
-        # delay between attempts.
+        # The deadline covers the WHOLE probe, not only connection setup.
         remaining = deadline - (clock() - started)
         if remaining <= 0:
             break
-        try:
-            connect_timeout = max(1, min(5, int(remaining) or 1))
-            # Review 4841889191: ``connect_timeout`` bounds only connection
-            # establishment and the server-side timeout used to be set by the
-            # FIRST statement of the session, which therefore had no bound at
-            # all. Pass the statement timeout as a connection OPTION so the
-            # server applies it before any statement runs, and recompute the
-            # remaining budget after connecting so the query gets what is
-            # left rather than the budget read before the connect.
-            connect_options = f"-c statement_timeout={max(1, int(remaining * 1000))}"
-            with connect(
-                url, connect_timeout=connect_timeout, options=connect_options
-            ) as conn:
-                remaining = deadline - (clock() - started)
-                if remaining <= 0:
-                    # The connection itself consumed the budget: report
-                    # exhaustion instead of probing a server that may stall.
-                    break
-                # Parameterised on purpose: PostgreSQL's ``SET`` does not
-                # accept bind parameters, but ``set_config(name, value,
-                # is_local)`` does. ``is_local=True`` keeps the timeout
-                # transaction-scoped, and the numeric value is bound as a
-                # parameter instead of being interpolated into the statement
-                # text. The value is the budget left after connecting.
-                conn.execute(
-                    "SELECT set_config('statement_timeout', %s, true)",
-                    (str(max(1, int(remaining * 1000))),),
-                )
-                conn.execute("SELECT 1")
+        outcome = runner(url, remaining, connect)
+        if outcome.ok:
             if clock() - started >= deadline:
-                # The probe completed only after the budget was spent: report
-                # exhaustion rather than readiness.
+                # The probe completed only because it returned just as the
+                # budget ended: readiness after the deadline is not readiness.
+                last = _Outcome(
+                    error_type=_DeadlineExceeded.__name__, timed_out=True
+                )
                 break
             return attempt
-        except psycopg.Error as exc:
-            if not is_retryable(exc):
-                raise
-            last = exc
+        if outcome.timed_out:
+            # Killed at the deadline: the budget is gone, so there is nothing
+            # left to retry with.
+            last = outcome
+            break
+        if not outcome.is_driver:
+            # ``is_driver`` is False for anything that is not a psycopg error:
+            # an injectable connect that raised RuntimeError, or a killed
+            # child. Only driver errors may be classified as retryable.
+            raise RuntimeError(
+                f"the PostgreSQL readiness probe raised a non-driver error "
+                f"({outcome.error_type}); SQLSTATE {outcome.sqlstate or 'none'}"
+            )
+        if not outcome.retryable:
+            # Re-raise a credential/configuration defect instead of retrying it.
+            error = psycopg.OperationalError(
+                f"{outcome.error_type}; SQLSTATE {outcome.sqlstate or 'none'}"
+            )
+            error.sqlstate = outcome.sqlstate  # type: ignore[attr-defined]
+            raise error
+        last = outcome
         if attempt == attempts or clock() - started >= deadline:
             break
         # Review 4841889202: never sleep past the deadline. With 0.5 s left a
@@ -138,8 +316,8 @@ def wait_for_postgres(
         sleep(min(delay, max(0.0, deadline - (clock() - started))))
     raise RetryExhausted(
         f"the PostgreSQL service did not accept a connection within {attempts} "
-        f"attempt(s); last failure {type(last).__name__} "
-        f"(SQLSTATE {getattr(last, 'sqlstate', None) or 'none'})"
+        f"attempt(s); last failure {last.error_type if last else 'none'} "
+        f"(SQLSTATE {(last.sqlstate if last else None) or 'none'})"
     )
 
 
