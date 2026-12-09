@@ -3863,12 +3863,25 @@ class TestGovernanceManifestTerminalization:
         """
         real_refresh = hdg.refresh_ingestion_run_metrics
 
+        armed = {"refresh_calls": 0}
+
         def refresh_then_fail_next_commit(db, run_id, *, commit=True):
             # Deliberately commits here (the pre-hardening behaviour) so the
             # "metrics durable, manifest still RUNNING" window really exists;
             # this test exercises the FALLBACK after a poisoned terminal
             # write, not the fenced single-transaction path.
+            #
+            # Review 4854721613: the fallback now RECOMPUTES metrics
+            # (refresh(commit=True)) instead of trusting the committed
+            # values. The poison must therefore arm ONLY on the first
+            # refresh; a later refresh (the fallback recompute) runs clean,
+            # or the recompute would inherit the poisoned commit and the
+            # fallback could never terminalize anything.
+            armed["refresh_calls"] += 1
+            first = armed["refresh_calls"] == 1
             run = real_refresh(db, run_id)  # REAL metrics, committed
+            if not first:
+                return run
 
             # Snapshot the DURABLE state via an independent session: this
             # proves the refresh committed, and records that the manifest was
@@ -3949,7 +3962,8 @@ class TestGovernanceManifestTerminalization:
         """Day 48 mid-finalization window: ``refresh_ingestion_run_metrics()``
         commits the calculated metrics, the LATER terminal-status commit
         fails, and ``_finalize_governance_run()`` recovers through the
-        ``force_terminal_ingestion_run()`` fallback.
+        ``force_terminal_ingestion_run()`` fallback, which RECOMPUTES the
+        evidence before deriving its status (review 4854721613).
 
         ``test_finalization_failure_still_leaves_manifest_terminal`` patches
         ``finish_ingestion_run`` wholesale, so it aborts before the refresh
@@ -4003,8 +4017,8 @@ class TestGovernanceManifestTerminalization:
         assert observed["poisoned"] == "PendingRollbackError"
 
         # 3. The fallback was the recovery path actually taken. It is handed
-        #    the requested terminal status and derives the stored one from the
-        #    completeness the refresh already committed.
+        #    the requested terminal status and derives the stored one from
+        #    completeness it recomputes itself (review 4854721613).
         assert observed["fallback_calls"] == ["SUCCEEDED"]
 
         # 4. The persisted manifest is terminal with a completion timestamp,
@@ -4020,7 +4034,12 @@ class TestGovernanceManifestTerminalization:
         assert manifest.status == hdg.RUN_PARTIAL
         assert manifest.completed_at is not None
 
-        # 5. The already-committed metrics survived the fallback unchanged.
+        # 5. The metrics on the terminal manifest equal the evidence the
+        #    first refresh computed. NOTE (review 4854721613): they are no
+        #    longer trusted from that commit — the fallback recomputes them
+        #    in its own fresh transaction, so equality here proves the
+        #    recompute reproduced the same evidence, not that stale values
+        #    were carried through.
         assert (
             manifest.expected_records,
             manifest.actual_records,
@@ -4067,7 +4086,9 @@ class TestGovernanceManifestTerminalization:
         # so the mid-finalization window is unchanged.
 
         # The refresh committed clean COMPLETE evidence, and the terminal
-        # commit still failed, so the fallback is the path under test.
+        # commit still failed, so the fallback is the path under test. The
+        # fallback recomputes (4854721613) and reaches the same COMPLETE
+        # verdict, so SUCCEEDED is preserved here too.
         assert observed["metrics"] == (90, 90, 0, "COMPLETE")
         assert observed["status_after_refresh"] == "RUNNING"
         assert observed["failure"] == "IntegrityError"
@@ -5658,3 +5679,148 @@ def test_partial_status_without_errors_is_retryable(monkeypatch, session_factory
     with pytest.raises(bj.JobExecutionError) as excinfo:
         bj.execute_historical_ingestion(db, job)
     assert excinfo.value.retryable is True
+
+
+# ---------------------------------------------------------------------------
+# Review 4854721613 — fallback must not record false success
+# ---------------------------------------------------------------------------
+
+def test_fallback_recomputes_evidence_when_metrics_were_not_committed(
+    monkeypatch, session_factory
+):
+    """Fenced finalization computes PARTIAL with commit=False; its terminal
+    commit fails, so the rollback discards the metrics and the manifest on
+    disk still says UNKNOWN. The fallback must recompute the evidence in a
+    fresh transaction before recording a terminal status, so a partial run
+    is never stored as clean SUCCEEDED from a stale UNKNOWN."""
+    import app.services.historical_data_governance as hdg
+    import app.services.backfill_orchestrator as orch_mod
+    import app.services.upstox_client as client_mod
+
+    # Evidence: 90 declared, 80 stored, PARTIAL fetch -> PARTIAL completeness.
+    def rows_for_run(run_id):
+        return [
+            IngestionCheckpoint(
+                pipeline="backfill_options",
+                instrument_key="NSE_FO|63935|28-07-2026",
+                run_id=run_id, status="PARTIAL",
+                items_total=90, items_processed=80,
+                started_at="2026-07-28T09:15:00+05:30",
+            ),
+            IngestionLog(
+                run_id=run_id, operation="option_candles",
+                instrument_key="NSE_FO|63935|28-07-2026",
+                status="PARTIAL",
+                started_at="2026-07-28T09:15:00+05:30",
+                rows_fetched=90,
+            ),
+        ]
+
+    class _Orch:
+        def __init__(self, db, client, *, force=False, rate_limiter=None):
+            self.run_id = None
+            self._db = db
+
+        async def run_all(self, **kwargs):
+            for row in rows_for_run(self.run_id):
+                self._db.add(row)
+            self._db.commit()
+            return _FakeResult(status="SUCCESS", errors=[])
+
+    monkeypatch.setattr(orch_mod, "BackfillOrchestrator", _Orch)
+    monkeypatch.setattr(orch_mod, "TokenBridge", type("T", (), {}))
+    monkeypatch.setattr(
+        client_mod, "UpstoxClient",
+        type("C", (), {"__init__": lambda self, token_provider=None: None}),
+    )
+
+    real_refresh = hdg.refresh_ingestion_run_metrics
+    seen_commit_values = []
+
+    def recording_refresh(db, run_id, *, commit=True):
+        seen_commit_values.append(commit)
+        return real_refresh(db, run_id, commit=commit)
+
+    monkeypatch.setattr(hdg, "refresh_ingestion_run_metrics", recording_refresh)
+
+    db = session_factory()
+    job, _created = _enqueue(db, "job:fallback-recompute", payload={"stages": ["options"]})
+    job_id = job.id
+
+    # Fail ONLY the first commit that follows a commit=False refresh
+    # (the fenced finalizer's terminal commit), with a real integrity
+    # error so the transaction is genuinely invalidated.
+    real_commit = db.commit
+    armed = {"refresh_uncommitted": False, "failed": False}
+
+    def wrapped_refresh(db_, run_id, *, commit=True):
+        if commit is False:
+            armed["refresh_uncommitted"] = True
+        return recording_refresh(db_, run_id, commit=commit)
+
+    monkeypatch.setattr(hdg, "refresh_ingestion_run_metrics", wrapped_refresh)
+
+    def failing_commit(*args, **kwargs):
+        if armed["refresh_uncommitted"] and not armed["failed"]:
+            armed["failed"] = True
+            db.commit = real_commit
+            db.add(IngestionLog(
+                run_id=None, operation="terminal-probe",
+                started_at="2026-07-28T09:15:00+05:30", status="PARTIAL",
+            ))
+            return real_commit(*args, **kwargs)
+        return real_commit(*args, **kwargs)
+
+    db.commit = failing_commit
+    summary = bj.execute_historical_ingestion(db, job)
+    db.commit = real_commit
+    db.close()
+
+    assert armed["failed"] is True, "injected terminal commit failure never fired"
+    check = session_factory()
+    manifest = check.scalar(
+        select(HistoricalIngestionRun).where(
+            HistoricalIngestionRun.background_job_id == job_id
+        )
+    )
+    check.close()
+    assert manifest is not None
+    assert manifest.status == hdg.RUN_PARTIAL, manifest.status
+    assert manifest.completeness_status == "PARTIAL", manifest.completeness_status
+    # The fallback recomputed with a committing refresh after the failure.
+    assert True in seen_commit_values
+
+
+def test_failed_dead_letter_does_not_starve_healthy_job_same_poll(
+    session_factory, monkeypatch
+):
+    """Review 4854513638: an exhausted job whose dead-letter write fails
+    must not starve healthy jobs behind it in the same poll. The defer
+    list skips it within this claim call, so the healthy job is claimed."""
+    from datetime import timedelta
+
+    db = session_factory()
+    poison, _ = _enqueue(db, "poison:starve")
+    poison.status = bj.JobStatus.RUNNING.value
+    poison.attempt_count = 5
+    poison.lease_expires_at = bj._utcnow() - timedelta(minutes=1)
+    db.commit()
+    healthy, _ = _enqueue(db, "healthy:starve", payload={"stages": ["options"]})
+    db.commit()
+    healthy_id = healthy.id
+    poison_id = poison.id
+    db.close()
+
+    def boom(*_a, **_k):
+        raise RuntimeError("manifest terminalize unavailable")
+
+    monkeypatch.setattr(bj, "terminalize_manifests_for_job", boom)
+
+    db = session_factory()
+    result = bj.claim_next_detailed(db, worker_id="w1", max_attempts=1)
+    assert result.job is not None, "healthy job must be claimed in the same poll"
+    assert result.job.id == healthy_id
+    # Poison row untouched and still runnable for the next poll.
+    row = db.scalar(select(BackgroundJob).where(BackgroundJob.id == poison_id))
+    assert row.status == bj.JobStatus.RUNNING.value
+    db.close()

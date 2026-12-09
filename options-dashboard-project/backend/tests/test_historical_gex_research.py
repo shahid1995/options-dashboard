@@ -939,8 +939,11 @@ def test_expired_option_stops_contributing_after_expiry_date(db_session):
     assert oi_data[ts_next_day]["total_oi"] == 300
     assert oi_data[ts_next_day]["call_oi"] == 300
     assert oi_data[ts_next_day]["total_volume"] == 5
-    # The expired contract's OI leaves the change calculation cleanly.
-    assert oi_data[ts_next_day]["oi_change"] == 300 - 700
+    # Review 4854721629 (supersedes the old expectation): the expired
+    # contract's OI leaving the active set is a membership change, not a
+    # position change, so the flow change across it is unavailable (None),
+    # not 300 - 700. The level assertions above are unchanged.
+    assert oi_data[ts_next_day]["oi_change"] is None
     assert oi_data[ts_next_day]["oi_source_open_time"] == ts_next_day
 
 
@@ -1475,3 +1478,34 @@ def test_regime_percentiles_need_minimum_causal_evidence(db_session):
     assert regimes[ordered[-1]]["detailed_regime"] == "STRONG_POSITIVE"
     # Causal: the first classification is unchanged by later samples.
     assert regimes[ordered[0]]["detailed_regime"] == "WEAK_POSITIVE"
+
+
+def test_expiry_removal_is_not_an_oi_flow_change(db_session):
+    """Review 4854721629: contract A expires out; B unchanged.
+
+    A contributes 700 carried OI on its expiry day. The next day A is no
+    longer active, so the total falls 800 -> 100 with no change in B. That
+    fall is a membership change, not traders closing positions, so the flow
+    change must be unavailable (None), not -700.
+    """
+    day1 = datetime(2026, 8, 27, 10, 0)
+    day2 = datetime(2026, 8, 28, 10, 0)
+    _add_contract_spec(db_session, "TESTA|CE", option_type="CE", expiry="2026-08-27")
+    _add_contract_spec(db_session, "TESTB|CE", option_type="CE", expiry="2026-09-30")
+    _add_candle(db_session, "TESTA|CE", day1, oi=700, volume=10)
+    _add_candle(db_session, "TESTB|CE", day1, oi=100, volume=10)
+    _add_candle(db_session, "TESTB|CE", day2, oi=100, volume=10)
+    _add_greek(db_session, "TESTA|CE", day1, expiry="2026-08-27")
+    _add_greek(db_session, "TESTB|CE", day1, expiry="2026-09-30")
+    _add_greek(db_session, "TESTB|CE", day2, expiry="2026-09-30")
+    db_session.commit()
+
+    engine = GexResearchEngine(db_session)
+    oi_data = engine._fetch_oi_data([day1, day2])
+
+    # Levels: A is active on day1 (expiry day), gone on day2. B stays 100.
+    assert oi_data[day1]["total_oi"] == 800
+    assert oi_data[day2]["total_oi"] == 100
+    # Flow: the -700 is only A's expiry removal. Not a position change.
+    assert oi_data[day2]["oi_change"] is None, oi_data[day2]
+    assert oi_data[day2]["call_oi_change"] is None, oi_data[day2]

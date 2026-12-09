@@ -59,7 +59,11 @@ from typing import Iterable, Optional
 from sqlalchemy import select, func, and_, distinct
 from sqlalchemy.orm import Session
 
-from app.services.point_in_time import PointInTimeDataset, interval_duration
+from app.services.point_in_time import (
+    DEFAULT_GREEKS_CALC_VERSION,
+    PointInTimeDataset,
+    interval_duration,
+)
 
 from app.models import (
     HistoricalGexSnapshot,
@@ -559,7 +563,7 @@ class GexResearchEngine:
             decision_timestamps,
             instrument_keys=instruments,
             interval=DEFAULT_INTERVAL,
-            calc_version="greeks_v3",
+            calc_version=DEFAULT_GREEKS_CALC_VERSION,
             successful_only=False,
         )
         # Metadata is resolved PER DECISION, from that decision's own selection.
@@ -687,16 +691,38 @@ class GexResearchEngine:
                 "oi_change": None,
                 "call_oi_change": None,
                 "put_oi_change": None,
+                "_active_keys": frozenset(decision_selection),
+                # Filled in the flow pass below.
+                "_active_keys_dirty": False,
             }
 
         sorted_ts = sorted(result)
         for i in range(1, len(sorted_ts)):
             curr = result[sorted_ts[i]]
             prev = result[sorted_ts[i - 1]]
-            curr["oi_change"] = curr["total_oi"] - prev["total_oi"]
-            curr["call_oi_change"] = curr["call_oi"] - prev["call_oi"]
-            curr["put_oi_change"] = curr["put_oi"] - prev["put_oi"]
+            # Review 4854721629: a contract leaving the active set because it
+            # expired is a membership change, not traders closing positions.
+            # The OI LEVEL keeps the expiry filter (above), but the flow
+            # change across such a removal would read as short covering /
+            # unwinding, so it is unavailable (None) — matching the existing
+            # no-observation case — rather than a fabricated delta.
+            curr_keys = curr.get("_active_keys") or frozenset()
+            prev_keys = prev.get("_active_keys") or frozenset()
+            removed = prev_keys - curr_keys
+            curr["_active_keys_dirty"] = bool(removed)
+            if curr.get("_active_keys_dirty"):
+                curr["oi_change"] = None
+                curr["call_oi_change"] = None
+                curr["put_oi_change"] = None
+            else:
+                curr["oi_change"] = curr["total_oi"] - prev["total_oi"]
+                curr["call_oi_change"] = curr["call_oi"] - prev["call_oi"]
+                curr["put_oi_change"] = curr["put_oi"] - prev["put_oi"]
 
+        # Internal membership bookkeeping must not leak to callers.
+        for _entry in result.values():
+            _entry.pop("_active_keys", None)
+            _entry.pop("_active_keys_dirty", None)
         return result
 
     # ==================================================================

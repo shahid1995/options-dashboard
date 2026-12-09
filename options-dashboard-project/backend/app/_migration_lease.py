@@ -247,11 +247,18 @@ BEGIN
 
     PERFORM set_config('lock_timeout', v_prev, true);
 
+    -- Review 4853428045: FOR UPDATE on the control row, taken AFTER the
+    -- lease-row lock above. close_barrier updates this row under the same
+    -- row lock before touching the lease row, so a concurrent close either
+    -- commits first (and this locked read sees 'closed') or waits here
+    -- until this acquisition commits. Under REPEATABLE READ this also
+    -- forces a serialization retry instead of reading a stale snapshot.
     SELECT pr.installed_version, pr.min_supported_version, pr.max_supported_version,
            pr.barrier_state, pr.bootstrap_state
       INTO v_inst, v_min, v_max, v_bar, v_boot
       FROM migration_internal.lease_protocol AS pr
-     WHERE pr.singleton;
+     WHERE pr.singleton
+       FOR UPDATE;
 
     IF NOT FOUND THEN
         RAISE EXCEPTION 'protocol row missing; bootstrap required' USING ERRCODE = '45005';
@@ -355,11 +362,13 @@ BEGIN
 
     PERFORM set_config('lock_timeout', v_prev, true);
 
+    -- Review 4853428045: same control-row lock discipline as acquire.
     SELECT pr.installed_version, pr.min_supported_version, pr.max_supported_version,
            pr.bootstrap_state
       INTO v_inst, v_min, v_max, v_boot
       FROM migration_internal.lease_protocol AS pr
-     WHERE pr.singleton;
+     WHERE pr.singleton
+       FOR UPDATE;
 
     IF NOT FOUND THEN
         RAISE EXCEPTION 'protocol row missing; bootstrap required' USING ERRCODE = '45005';
@@ -449,7 +458,8 @@ BEGIN
     SELECT pr.installed_version, pr.min_supported_version, pr.max_supported_version
       INTO v_inst, v_min, v_max
       FROM migration_internal.lease_protocol AS pr
-     WHERE pr.singleton;
+     WHERE pr.singleton
+       FOR UPDATE;
 
     IF NOT FOUND THEN
         RAISE EXCEPTION 'protocol row missing; bootstrap required' USING ERRCODE = '45005';

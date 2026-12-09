@@ -582,3 +582,280 @@ class TestDurableCount:
         ])
         assert stored == 2
         assert count_option_candles(db, "TEST4854721587") == 2
+
+
+    def test_open_savepoints_do_not_accumulate_across_batch(self, db):
+        """Review 4854721587 follow-up: a large batch must not leave one
+        open nested savepoint per row. After recording, no nested
+        transaction may still be open (each row's savepoint was released;
+        the batch commit then closes the outer transaction)."""
+        candles = [_candle(f"2024-10-31T09:{m:02d}:00") for m in range(30)]
+        stored = record_option_candles(db, candles)
+        assert stored == 30
+        assert not db.in_nested_transaction()
+        assert count_option_candles(db, "TEST4854721587") == 30
+
+    def test_large_batch_releases_savepoints_in_bounded_chunks(self, db):
+        """Review 4854721587 lifecycle: open savepoints are released every
+        _SAVEPOINT_CHUNK rows, so a huge batch cannot accumulate unbounded
+        nested savepoints. The final-commit failure still propagates with
+        no count published; earlier released chunks are durable (retry is
+        an idempotent upsert), while a sub-chunk batch stays
+        all-or-nothing (test_outer_rollback_after_partial_failure)."""
+        real_commit = db.commit
+        calls = {"n": 0}
+
+        def _fail_first_commit():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("batch commit failed")
+            return real_commit()
+
+        db.commit = _fail_first_commit
+        candles = [
+            _candle(f"2024-10-31T{10 + (m // 60):02d}:{m % 60:02d}:00")
+            for m in range(501)
+        ]
+        try:
+            with pytest.raises(RuntimeError, match="batch commit failed"):
+                record_option_candles(db, candles)
+        finally:
+            db.commit = real_commit
+        db.rollback()
+        # First chunk (500 released savepoints) is durable; the tail row
+        # was in the unreleased final chunk and rolled back.
+        assert count_option_candles(db, "TEST4854721587") == 500
+
+
+# ---------------------------------------------------------------------------
+# Review 4854721587 — PostgreSQL row-level recovery (disposable instance)
+# ---------------------------------------------------------------------------
+
+def _pg_option_candle_session():
+    """Disposable PostgreSQL session, or None (skip) when unavailable.
+
+    Uses the ``pgserver`` wheel installed at /tmp/pglib when present, else
+    the STRIKENOVA_TEST_PG_URL environment variable. A CHECK constraint
+    (open > 0) is added to the option_candle table so one row fails at the
+    DATABASE level — the failure mode the parent implementation could not
+    recover from (whole batch lost) and the validation-level bad-row test
+    above cannot reproduce.
+    """
+    import os
+    import sys
+
+    url = os.environ.get("STRIKENOVA_TEST_PG_URL")
+    if not url:
+        for candidate in ("/tmp/pglib",):
+            if candidate not in sys.path and os.path.isdir(candidate):
+                sys.path.insert(0, candidate)
+        try:
+            import pgserver
+        except Exception:
+            return None
+        server = pgserver.get_server("/tmp/pgtest-review1587")
+        url = server.get_uri(database="postgres")
+        # pgserver returns a psycopg2-style URI; SQLAlchemy needs the dialect.
+        url = url.replace("postgresql://", "postgresql+psycopg://", 1)
+    try:
+        from sqlalchemy import create_engine, event
+
+        engine = create_engine(url)
+        Base.metadata.create_all(engine)
+
+        @event.listens_for(engine, "connect")
+        def _fk(dbapi_connection, _record):
+            pass
+
+        from sqlalchemy import text as _text
+        with engine.begin() as conn:
+            exists = conn.execute(_text(
+                "SELECT 1 FROM pg_constraint WHERE conname='ck_open_positive'"
+            )).first()
+            if not exists:
+                conn.execute(_text(
+                    "ALTER TABLE option_candles ADD CONSTRAINT ck_open_positive "
+                    "CHECK (open > 0)"
+                ))
+        return sessionmaker(bind=engine)(), engine
+    except Exception:
+        return None
+
+
+def test_postgresql_row_level_recovery_after_database_failure():
+    """Real PostgreSQL: a CHECK-violating row must not poison the batch.
+
+    Good row, DB-rejected row, good row -> stored == 2, exactly the two
+    good rows persisted. This is the recovery the savepoint exists for;
+    the parent implementation lost the whole batch here (stored=0).
+    """
+    provisioned = _pg_option_candle_session()
+    if provisioned is None:
+        pytest.skip(
+            "disposable PostgreSQL unavailable "
+            "(install pgserver wheel or set STRIKENOVA_TEST_PG_URL)"
+        )
+    db, engine = provisioned
+    try:
+        from sqlalchemy import text
+        # Clean slate for reruns.
+        db.execute(text("DELETE FROM option_candles WHERE instrument_key='TESTPG1587'"))
+        db.commit()
+
+        def candle(open_time, price):
+            return {
+                "instrument_key": "TESTPG1587", "interval": "3min",
+                "openTime": open_time, "open": price, "high": price,
+                "low": price, "close": price, "volume": 1.0,
+                "open_interest": 0.0,
+            }
+
+        stored = record_option_candles(db, [
+            candle("2024-10-31T09:15:00", 10.0),
+            candle("2024-10-31T09:18:00", -5.0),  # violates CHECK (open > 0)
+            candle("2024-10-31T09:21:00", 11.0),
+        ])
+        assert stored == 2, stored
+        assert count_option_candles(db, "TESTPG1587") == 2
+        db.rollback()
+        # Durable: still there after the batch transaction has ended.
+        assert count_option_candles(db, "TESTPG1587") == 2
+    finally:
+        db.close()
+        engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Review 4853428045 — lease acquire must not read a stale RR snapshot
+# ---------------------------------------------------------------------------
+
+def _pg_lease_engine():
+    """Disposable PostgreSQL with lease schema installed, or None (skip)."""
+    import os
+    import sys
+
+    url = os.environ.get("STRIKENOVA_TEST_PG_URL")
+    if not url:
+        for candidate in ("/tmp/pglib",):
+            if candidate not in sys.path and os.path.isdir(candidate):
+                sys.path.insert(0, candidate)
+        try:
+            import pgserver
+        except Exception:
+            return None
+        server = pgserver.get_server("/tmp/pgtest-review8045")
+        url = server.get_uri(database="postgres").replace(
+            "postgresql://", "postgresql+psycopg://", 1
+        )
+    try:
+        from sqlalchemy import create_engine
+        from sqlalchemy.pool import NullPool
+
+        import app._migration_lease as lease
+
+        engine = create_engine(url, poolclass=NullPool)
+
+        def run(sql):
+            with engine.begin() as c:
+                c.execute(text(sql))
+
+        # Idempotent-ish install for reruns on a warm disposable instance.
+        from sqlalchemy import text
+
+        try:
+            run(lease.CREATE_SCHEMA_SQL)
+        except Exception:
+            pass
+        try:
+            for s in lease.CREATE_TABLES_SQL:
+                run(s)
+        except Exception:
+            pass
+        for s in lease.FUNCTION_SQL:
+            run(s)
+        return engine
+    except Exception:
+        return None
+
+
+def test_lease_acquire_rejects_stale_repeatable_read_snapshot():
+    """4853428045: a REPEATABLE READ transaction that took its snapshot
+    before the barrier closed must not acquire the lease from the stale
+    'open' barrier. With the control-row FOR UPDATE lock the read either
+    serializes (40001) or sees 'closed' and refuses — never admits."""
+    engine = _pg_lease_engine()
+    if engine is None:
+        pytest.skip("disposable PostgreSQL unavailable")
+    from sqlalchemy import text
+
+    token = "t" * 40
+
+    def seed(barrier):
+        with engine.begin() as c:
+            c.execute(text("DELETE FROM migration_internal.migration_lease"))
+            c.execute(text("DELETE FROM migration_internal.lease_protocol"))
+            c.execute(
+                text(
+                    "INSERT INTO migration_internal.lease_protocol "
+                    "VALUES (true,1,1,1,:b,'ready',now(),'probe','')"
+                ),
+                {"b": barrier},
+            )
+            c.execute(
+                text(
+                    "INSERT INTO migration_internal.migration_lease "
+                    "(lease_name,protocol_version,generation) "
+                    "VALUES ('migration-lease',1,0)"
+                )
+            )
+
+    try:
+        # Control: open barrier admits (proves the harness itself works).
+        seed("open")
+        with engine.begin() as c:
+            row = c.execute(
+                text(
+                    "SELECT out_generation FROM "
+                    "migration_internal.lease_acquire_v1(1,:t,60,5000)"
+                ),
+                {"t": token},
+            ).all()
+            assert row and row[0][0] == 1
+
+        # Race: RR snapshot taken while open, barrier closes+commits,
+        # then acquire runs inside the stale snapshot transaction.
+        seed("open")
+        stale = engine.connect()
+        stale.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        stale.execute(
+            text("SELECT barrier_state FROM migration_internal.lease_protocol WHERE singleton")
+        ).scalar()
+        with engine.begin() as c:
+            c.execute(
+                text(
+                    "UPDATE migration_internal.lease_protocol "
+                    "SET barrier_state='closed' WHERE singleton"
+                )
+            )
+        try:
+            admitted = stale.execute(
+                text(
+                    "SELECT out_generation FROM "
+                    "migration_internal.lease_acquire_v1(1,:t,60,5000)"
+                ),
+                {"t": token},
+            ).all()
+        except Exception:
+            admitted = None  # serialization failure or closed-barrier refusal
+        finally:
+            try:
+                stale.rollback()
+            except Exception:
+                pass
+            stale.close()
+        assert admitted is None, (
+            "stale REPEATABLE READ snapshot acquired the lease after the "
+            "barrier closed (review 4853428045)"
+        )
+    finally:
+        engine.dispose()

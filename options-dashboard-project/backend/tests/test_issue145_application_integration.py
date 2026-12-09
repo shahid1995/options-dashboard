@@ -4659,6 +4659,35 @@ def _claimed_job_with_manifest(prov, worker: str = "worker-A"):
     return engine, Session, job_id, run_id
 
 
+
+def _wait_for_blocked_backend(engine, description, timeout=10.0):
+    """Wait until some backend is blocked on a row lock (review 4853428138).
+
+    Observes PostgreSQL itself (``pg_stat_activity.wait_event_type =
+    'Lock'``) instead of inferring the block from a thread still being
+    alive after a fixed sleep — a thread can be alive for many reasons
+    (slow start, scheduling) without ever having reached the lock.
+    """
+    import time
+
+    from sqlalchemy import text
+
+    deadline = time.monotonic() + timeout
+    statement = (
+        "SELECT count(*) FROM pg_stat_activity "
+        "WHERE wait_event_type = 'Lock' AND state <> 'idle'"
+    )
+    with engine.connect() as conn:
+        while time.monotonic() < deadline:
+            count = conn.execute(text(statement)).scalar()
+            if count and count >= 1:
+                return True
+            time.sleep(0.05)
+    raise AssertionError(
+        f"no backend observed blocked on a lock ({description}): "
+        "the takeover write was never queued behind the holder"
+    )
+
 def test_finalization_holds_the_queue_row_until_the_manifest_commits(pg_ready):
     """PG 16.16: SELECT ... FOR UPDATE closes the reclaim window.
 
@@ -4729,10 +4758,14 @@ def test_finalization_holds_the_queue_row_until_the_manifest_commits(pg_ready):
 
         thief = threading.Thread(target=steal, daemon=True)
         thief.start()
-        thief.join(timeout=2.0)
+        # Review 4853428138: prove the block in PostgreSQL, not by thread
+        # liveness after a sleep.
+        _wait_for_blocked_backend(
+            engine, "takeover write behind finalization row lock"
+        )
         assert thief.is_alive(), (
-            "a takeover write landed while worker A was finalizing: the "
-            "ownership row lock is not holding"
+            "takeover thread finished before the gate released: the write "
+            "was not held by the ownership row lock"
         )
 
         release.set()
@@ -4906,10 +4939,13 @@ def test_the_dead_letter_holds_the_queue_row_until_its_manifest_is_terminal(
 
         thief = threading.Thread(target=steal, daemon=True)
         thief.start()
-        thief.join(timeout=2.0)
+        # Review 4853428152: same observation fix as 4853428138.
+        _wait_for_blocked_backend(
+            engine, "takeover write behind dead-letter row lock"
+        )
         assert thief.is_alive(), (
-            "a takeover write landed between the dead letter and its manifest "
-            "terminalization: the queue row lock is not holding"
+            "takeover thread finished before the gate released: the write "
+            "was not held by the queue row lock"
         )
 
         release.set()

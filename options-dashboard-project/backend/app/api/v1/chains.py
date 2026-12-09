@@ -19,6 +19,7 @@ from app.routers.chains import (
     call_upstox,
     gateway,
     require_market_data_token,
+    require_market_data_token_async,
     resolve_symbol,
     validate_expiry_date,
 )
@@ -41,7 +42,7 @@ async def list_expiries(
     symbol: str, session_id: str | None = Depends(get_session_id)
 ):
     symbol = resolve_symbol(symbol)
-    credential, _user_id = require_market_data_token(session_id)
+    credential, _user_id = await require_market_data_token_async(session_id)
     adapter = gateway.create(BROKER_ID_UPSTOX, access_token=credential.token)
     payload = await call_upstox(
         adapter.get_option_contracts(symbol),
@@ -59,7 +60,7 @@ async def get_chain(
 ):
     symbol = resolve_symbol(symbol)
     expiry_date = validate_expiry_date(expiry_date)
-    credential, _user_id = require_market_data_token(session_id)
+    credential, _user_id = await require_market_data_token_async(session_id)
     adapter = gateway.create(BROKER_ID_UPSTOX, access_token=credential.token)
     payload = await call_upstox(
         adapter.get_option_chain(symbol, expiry_date),

@@ -236,8 +236,16 @@ class TestFailClosedIdentityRules:
         assert url.startswith("postgresql+psycopg://migrator")
 
     def test_sqlite_needs_no_separate_identity(self, monkeypatch):
+        # Review 4853428160: pin the migrator URL empty explicitly so the
+        # test can never inherit a real STRIKENOVA_MIGRATION_DATABASE_URL
+        # from the environment.
         monkeypatch.setattr(
-            db_module, "settings", Settings(DATABASE_URL="sqlite:///local.db")
+            db_module,
+            "settings",
+            Settings(
+                DATABASE_URL="sqlite:///local.db",
+                STRIKENOVA_MIGRATION_DATABASE_URL="",
+            ),
         )
         assert db_module.assert_guarded_migration_configuration().startswith("sqlite")
 

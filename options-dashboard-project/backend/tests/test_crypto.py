@@ -308,3 +308,51 @@ class TestDerivationCacheThreadSafety:
         assert mismatches == []
         assert unlocked == []
         assert len(crypto_mod._derived_key_cache) <= crypto_mod._MAX_DERIVED_KEYS
+
+
+# ---------------------------------------------------------------------------
+# Review 4853428050 — PBKDF2 must not block the event loop
+# ---------------------------------------------------------------------------
+
+def test_decrypt_in_thread_runs_derivation_off_event_loop_thread(monkeypatch):
+    import asyncio
+    import threading
+
+    from app import crypto
+
+    main_thread = threading.get_ident()
+    seen = {}
+
+    real_derive = crypto._derive_fernet
+
+    def recording_derive(secret, salt):
+        seen["ident"] = threading.get_ident()
+        return real_derive(secret, salt)
+
+    ciphertext = crypto.encrypt("event-loop-probe")
+    # Cold cache for the decrypt: only the decrypt's derivation counts.
+    crypto._derived_key_cache.clear()
+    monkeypatch.setattr(crypto, "_derive_fernet", recording_derive)
+
+    async def probe():
+        return await crypto.decrypt_in_thread(ciphertext)
+
+    result = asyncio.run(probe())
+    assert result == "event-loop-probe"
+    assert seen["ident"] != main_thread
+
+
+def test_async_chain_handlers_offload_credential_resolution():
+    """The async chains handlers await the offloaded resolver; the sync
+    resolver must not be called directly on the event loop."""
+    import inspect
+
+    from app.routers import chains as chains_mod
+    from app.api.v1 import chains as chains_v1
+
+    for fn in (chains_mod.list_expiries, chains_mod.get_chain):
+        assert inspect.iscoroutinefunction(fn)
+        assert "require_market_data_token_async" in inspect.getsource(fn)
+    for fn in (chains_v1.list_expiries, chains_v1.get_chain):
+        assert inspect.iscoroutinefunction(fn)
+        assert "require_market_data_token_async" in inspect.getsource(fn)

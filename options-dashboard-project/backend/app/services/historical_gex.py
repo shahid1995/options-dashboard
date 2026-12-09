@@ -297,14 +297,17 @@ class HistoricalGexService:
             .order_by(OptionCandle.open_time)
         )
         candle_rows = list(self.db.execute(stmt_candles).scalars().all())
-        # Build OI lookup by open_time
+        # Build OI lookup by (interval, open_time) — review 4853428123: a
+        # 5min candle opening at 10:00 must never supply OI to a 3min Greeks
+        # row, because that 5min bar is not complete until 10:05 while the
+        # 3min row becomes PIT-visible at 10:03.
         oi_map = {}
         for c in candle_rows:
-            oi_map[c.open_time] = c.open_interest
+            oi_map[(c.interval, c.open_time)] = c.open_interest
 
         results: list[OptionGexRow] = []
         for g in greeks_rows:
-            oi = oi_map.get(g.open_time)
+            oi = oi_map.get((g.interval, g.open_time))
 
             exclusion = _validate_option_row(
                 gamma=g.gamma,

@@ -715,3 +715,69 @@ class TestProductionDbProtection:
         assert "StaticPool" in source, (
             "test_persist_and_status should use StaticPool for isolation"
         )
+
+
+# ---------------------------------------------------------------------------
+# Review 4853428123 — GEX must use the OI candle of the same interval
+# ---------------------------------------------------------------------------
+
+def test_gex_uses_oi_from_same_interval_only(db):
+    """A 5min OI bar must not feed a 3min Greeks row at the same open_time."""
+    ts = datetime(2024, 10, 3, 10, 0)
+    greeks = OptionGreeks(
+        instrument_key="TEST|8123|03-10-2024", interval="3min",
+        open_time=ts, spot=25000.0, strike=25000.0, expiry="2024-10-03",
+        option_type="CE", option_price=100.0, lot_size=75,
+        time_to_expiry=0.01, risk_free_rate=0.065, intrinsic_value=0.0,
+        implied_volatility=0.18, delta=0.5, gamma=0.005, vega=10.0, theta=-0.5,
+        calc_version="1.0.0", status="SUCCESS",
+        calculated_at=datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+    db.add(greeks)
+    # Only a 5min candle exists at this open_time, with large OI.
+    db.add(OptionCandle(
+        instrument_key="TEST|8123|03-10-2024", interval="5min",
+        open_time=ts, open=100, high=110, low=90, close=100, volume=1000,
+        open_interest=999999.0, source="TEST",
+        fetched_at=datetime.now(timezone.utc).replace(tzinfo=None),
+    ))
+    db.commit()
+
+    results = HistoricalGexService(db).calculate_instrument("TEST|8123|03-10-2024")
+    assert len(results) == 1
+    # No 3min OI source: the row is excluded, never built from the 5min bar.
+    assert results[0].status == "EXCLUDED", results[0]
+    assert results[0].open_interest == 0.0
+
+
+def test_gex_uses_matching_interval_oi(db):
+    """A matching 3min OI bar is used and the row succeeds."""
+    ts = datetime(2024, 10, 3, 10, 0)
+    greeks = OptionGreeks(
+        instrument_key="TEST|8123B|03-10-2024", interval="3min",
+        open_time=ts, spot=25000.0, strike=25000.0, expiry="2024-10-03",
+        option_type="CE", option_price=100.0, lot_size=75,
+        time_to_expiry=0.01, risk_free_rate=0.065, intrinsic_value=0.0,
+        implied_volatility=0.18, delta=0.5, gamma=0.005, vega=10.0, theta=-0.5,
+        calc_version="1.0.0", status="SUCCESS",
+        calculated_at=datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+    db.add(greeks)
+    db.add(OptionCandle(
+        instrument_key="TEST|8123B|03-10-2024", interval="3min",
+        open_time=ts, open=100, high=110, low=90, close=100, volume=1000,
+        open_interest=5000.0, source="TEST",
+        fetched_at=datetime.now(timezone.utc).replace(tzinfo=None),
+    ))
+    db.add(OptionCandle(
+        instrument_key="TEST|8123B|03-10-2024", interval="5min",
+        open_time=ts, open=100, high=110, low=90, close=100, volume=1000,
+        open_interest=999999.0, source="TEST",
+        fetched_at=datetime.now(timezone.utc).replace(tzinfo=None),
+    ))
+    db.commit()
+
+    results = HistoricalGexService(db).calculate_instrument("TEST|8123B|03-10-2024")
+    assert len(results) == 1
+    assert results[0].status == "SUCCESS"
+    assert results[0].open_interest == 5000.0

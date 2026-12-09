@@ -90,6 +90,21 @@ def hermetic_init_db(monkeypatch, tmp_path):
     )
     monkeypatch.setattr("app.db.engine", engine)
     monkeypatch.setattr("app.db.SessionLocal", sessionmaker(bind=engine))
+    # Review 4853428160: pin app.db.settings to this same disposable DB.
+    # The engine swap alone leaves db.settings (imported from app.config)
+    # pointing at whatever DATABASE_URL the environment carries, so a
+    # stray env value could send init_db's Alembic run at a real database.
+    # STRIKENOVA_MIGRATION_DATABASE_URL is cleared for the same reason:
+    # SQLite needs no separate migrator identity.
+    from app.config import Settings
+
+    monkeypatch.setattr(
+        "app.db.settings",
+        Settings(
+            DATABASE_URL=f"sqlite:///{db_path}",
+            STRIKENOVA_MIGRATION_DATABASE_URL="",
+        ),
+    )
 
     from app.db import init_db
 

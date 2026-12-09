@@ -1593,3 +1593,30 @@ class TestIntervalAliasConsistency:
         # Decision at the bar's open: the bar has not completed yet.
         assert pit.option_candles_at(ts) == []
         assert len(pit.option_candles_at(ts + timedelta(minutes=3))) == 1
+
+
+# ---------------------------------------------------------------------------
+# Review 4854721638 — PIT default must match the daily-ingestion writer
+# ---------------------------------------------------------------------------
+
+def test_pit_default_greeks_version_matches_daily_writer(db_session):
+    """A row written by the default HistoricalGreeksEngine is readable."""
+    from app.services.historical_greeks import HistoricalGreeksEngine
+
+    ts = BASE_TS
+    row = _greeks(ts)
+    row.calc_version = HistoricalGreeksEngine(db_session).calc_version
+    db_session.add(row)
+    db_session.commit()
+
+    pit = PointInTimeDataset(db_session)
+    produced = pit.option_greeks_at(datetime(2026, 8, 27, 10, 3))
+    assert produced, (
+        "daily ingestion writes calc_version="
+        f"{row.calc_version!r} but the PIT default read returned nothing"
+    )
+    assert produced[0].calc_version == row.calc_version
+    # Explicit overrides still work: an unknown version finds nothing.
+    assert pit.option_greeks_at(
+        datetime(2026, 8, 27, 10, 3), calc_version="no-such-version"
+    ) == []

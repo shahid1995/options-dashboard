@@ -1412,6 +1412,25 @@ def _sqlite_uri_filename(name: str) -> str:
     return unquote(rest)
 
 
+_SQLITE_TRUE_VALUES = {"true", "1", "yes", "on"}
+_SQLITE_FALSE_VALUES = {"false", "0", "no", "off"}
+
+
+def _sqlite_uri_flag(value: object) -> bool | None:
+    """Parse a SQLite ``uri`` flag the way SQLAlchemy 2.0 does (review
+    4854721576): ``on``/``off`` are accepted alongside true/1/yes and
+    false/0/no. Returns None for a non-string or unrecognised value, so
+    callers keep rejecting values such as ``maybe``."""
+    if not isinstance(value, str):
+        return None
+    lowered = value.lower()
+    if lowered in _SQLITE_TRUE_VALUES:
+        return True
+    if lowered in _SQLITE_FALSE_VALUES:
+        return False
+    return None
+
+
 def _sqlite_target_identity(url: str | None) -> tuple[str, str, str | None]:
     """Canonical identity of the SQLite database a URL really opens.
 
@@ -1504,9 +1523,9 @@ def _sqlite_target_identity(url: str | None) -> tuple[str, str, str | None]:
     uri_value = query.get("uri")
     if uri_value is None:
         uri = False
-    elif uri_value.lower() in {"true", "1", "yes"}:
+    elif _sqlite_uri_flag(uri_value) is True:
         uri = True
-    elif uri_value.lower() in {"false", "0", "no"}:
+    elif _sqlite_uri_flag(uri_value) is False:
         uri = False
     else:
         raise _config_error("SQLite ?uri= must be true or false")
@@ -1612,7 +1631,7 @@ def _sqlite_declares_inert_memory(url: str | None) -> bool:
         return False
     # Only the exact keys the driver reads can make that declaration effective.
     uri_value = options.get("uri")
-    uri = isinstance(uri_value, str) and uri_value.lower() in {"true", "1", "yes"}
+    uri = _sqlite_uri_flag(uri_value) is True
     return not (
         options.get("mode") == "memory"
         and uri

@@ -1280,10 +1280,10 @@ def force_terminal_ingestion_run(
     terminal error. Evidence metrics are left exactly as the failed refresh
     left them rather than being guessed.
 
-    The stored status is derived from the completeness the metric refresh
-    already committed, so a run whose persisted evidence says PARTIAL is not
-    recorded as a clean SUCCEEDED here: the fallback and the normal finalizer
-    agree on the same derived terminal status.
+    The stored status is derived from a fresh recompute of the run's own
+    evidence (review 4854721613), so a run whose evidence says PARTIAL is
+    not recorded as a clean SUCCEEDED here: the fallback and the normal
+    finalizer agree on the same derived terminal status.
 
     When owner identity is supplied the same ownership fence as the normal
     finalizer applies: the queue row is locked and re-verified in this
@@ -1312,6 +1312,17 @@ def force_terminal_ingestion_run(
     )
     if run is None:
         raise HistoricalDataGovernanceError(f"unknown ingestion run: {run_id}")
+    # Review 4854721613: the normal finalizer now refreshes metrics with
+    # commit=False, so a failed terminal commit rolls the computed metrics
+    # back with it and this read sees the manifest's previous UNKNOWN
+    # completeness. Deriving the stored status from that stale value would
+    # record clean SUCCEEDED for a run whose durable evidence is partial.
+    # Recompute the evidence here, in this fresh transaction, before
+    # deriving the status. The refresh commits its own metrics, so the
+    # rollback above cannot discard them a second time. If the recompute
+    # itself fails, refresh_ingestion_run_metrics raises and no terminal
+    # status is recorded at all — success stays unresolved, never false.
+    run = refresh_ingestion_run_metrics(db, run_id, commit=True)
     effective = _effective_terminal_status(status, run.completeness_status)
     # Same ownership fence as the normal finalizer: only a still-RUNNING
     # manifest can be terminalized, so the last-resort write can never clobber

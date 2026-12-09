@@ -33,7 +33,9 @@ The supported deployment path already guarantees that ordering:
   migrations; it does **not** stop an already-running older application
   replica or an external writer from inserting rows while the migration runs.
   The startup ordering protects the new process from writing before its own
-  migration; it is not a cluster-wide writer fence.
+  migration; it is not a cluster-wide writer fence. (Review 4853428169:
+  "holding the lease" must never be read as "writers are stopped" — the
+  stop-and-drain steps below remain mandatory regardless of lease state.)
 - `d49aa0000001` is a forward-only revision in the Alembic chain; later
   revisions (including `d50aa0000001`) follow it. Its `downgrade()` raises
   deliberately, but that does **not** make a multi-revision downgrade an

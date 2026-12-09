@@ -226,3 +226,24 @@ def decrypt(encrypted: str) -> str:
 
     # Legacy format: a bare Fernet token derived with the fixed salt.
     return get_fernet().decrypt(encrypted.encode("utf-8")).decode("utf-8")
+
+
+async def decrypt_in_thread(encrypted: str) -> str:
+    """Decrypt off the event loop (review 4853428050).
+
+    A cold-cache decrypt pays 480,000 PBKDF2 iterations. Calling
+    :func:`decrypt` from an ``async def`` handler blocks the loop for that
+    whole derivation, stalling every other request. Async callers await
+    this instead; the derivation (and its cache lookup) runs in a worker
+    thread. Synchronous callers keep using :func:`decrypt` unchanged.
+    """
+    import asyncio
+
+    return await asyncio.to_thread(decrypt, encrypted)
+
+
+async def encrypt_in_thread(plaintext: str) -> str:
+    """Encrypt off the event loop; see :func:`decrypt_in_thread`."""
+    import asyncio
+
+    return await asyncio.to_thread(encrypt, plaintext)

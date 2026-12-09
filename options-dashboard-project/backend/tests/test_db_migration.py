@@ -949,3 +949,37 @@ def test_topology_b_grant_fails_loudly_without_a_sequence(monkeypatch):
     assert exc.value.sqlstate == "45004"
     assert "no id sequence" in str(exc.value)
     assert not [statement for statement in conn.statements if "SEQUENCE" in statement]
+
+import app.db as db_module
+
+
+# ---------------------------------------------------------------------------
+# Review 4854721576 — SQLite uri=on/off must match SQLAlchemy
+# ---------------------------------------------------------------------------
+
+def test_sqlite_uri_on_is_accepted_for_file_target(tmp_path):
+    target = tmp_path / "uri_on.db"
+    url = f"sqlite:///file:{target}?uri=on"
+    identity = db_module._sqlite_target_identity(url)
+    assert identity[1] == "file"
+
+
+def test_sqlite_uri_on_is_accepted_for_shared_memory():
+    url = "sqlite:///file:sharedmem_on?mode=memory&cache=shared&uri=on"
+    identity = db_module._sqlite_target_identity(url)
+    assert identity[1] == "memory"
+    assert identity[2] == "shared"
+    assert db_module._sqlite_declares_inert_memory(url) is False
+
+
+def test_sqlite_uri_on_memory_without_uri_flag_still_detected():
+    # mode=memory declared but uri is off -> inert declaration.
+    url = "sqlite:///file:sharedmem_off?mode=memory&cache=shared&uri=off"
+    assert db_module._sqlite_declares_inert_memory(url) is True
+
+
+def test_sqlite_uri_maybe_still_rejected(tmp_path):
+    url = f"sqlite:///file:{tmp_path / 'x.db'}?uri=maybe"
+    with pytest.raises(Exception) as excinfo:
+        db_module._sqlite_target_identity(url)
+    assert "uri" in str(excinfo.value).lower()

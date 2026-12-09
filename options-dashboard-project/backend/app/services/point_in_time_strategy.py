@@ -12,7 +12,7 @@ from datetime import datetime
 
 from sqlalchemy.orm import Session
 
-from app.services.point_in_time import PointInTimeDataset
+from app.services.point_in_time import DEFAULT_GREEKS_CALC_VERSION, PointInTimeDataset
 from app.utils.market_time import to_ist_naive
 
 
@@ -33,7 +33,7 @@ def build_point_in_time_strategy_inputs(
     *,
     instrument_keys: list[str],
     gex_calc_version: str = "h_gex_v1",
-    greeks_calc_version: str = "greeks_v3",
+    greeks_calc_version: str = DEFAULT_GREEKS_CALC_VERSION,
 ) -> PointInTimeStrategyInputs:
     """Build a PIT-safe strategy-input bundle without evaluating the strategy."""
     normalized_decision = to_ist_naive(decision_timestamp)
