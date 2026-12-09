@@ -30,11 +30,15 @@ new migrations require independent evidence of a schema-contract gap. Evidence:
 
 > **Superseded (ADR-019, accepted on `main` in PR #148, 2026-11-20).**
 > CockroachDB is **retired**; the accepted strategic production database is
-> **Neon PostgreSQL** (PostgreSQL 16). Neon provisioning and production cutover
-> are separate authorized work and are **not** complete. The historical
-> CockroachDB evidence cited below is retained as historical record and is not
-> active target configuration. ADR-017/018 (the row-lock migration lease) is
-> PostgreSQL-only; `app/db.py` refuses an unleased CockroachDB migration path.
+> **Neon PostgreSQL** (PostgreSQL 16). The `strikenova-production` project and
+> Neon provisioning-membership artifacts are recorded as observed in the
+> ADR-017/018 amendment below. Those project-level artifacts do **not** mean
+> that the production application database has completed guarded bootstrap,
+> role/privilege verification, data carry-over or cutover; those remain
+> separately controlled readiness steps. The historical CockroachDB evidence
+> cited below is retained as historical record and is not active target
+> configuration. ADR-017/018 (the row-lock migration lease) is PostgreSQL-only;
+> `app/db.py` refuses an unleased CockroachDB migration path.
 
 The backend stays portable: SQLite for local development, PostgreSQL-compatible
 CI (service container), CockroachDB validated as the production runtime
@@ -48,9 +52,13 @@ Evidence: `docs/architecture/COCKROACH_RUNTIME_VALIDATION.md`,
 
 > **Database target superseded (ADR-019, accepted on `main` in PR #148).** The
 > topology is frontend on **Vercel**, backend on **Render**, strategic production
-> database **Neon PostgreSQL** — not CockroachDB Cloud. Neither the Neon
-> instance nor any live role/grant configuration exists as part of this work;
-> no Render or Neon change is authorized here. The CockroachDB wording below is
+> database **Neon PostgreSQL** — not CockroachDB Cloud. The Neon project and
+> provisioning-membership artifacts are recorded in the ADR-017/018 amendment
+> below; their existence does not certify the application database as
+> production-ready or cut over. Guarded application role/privilege verification,
+> lease bootstrap, data carry-over, Render configuration and production cutover
+> remain distinct founder-controlled readiness steps. No Render or production
+> cutover is authorized by this record. The CockroachDB wording below is
 > historical.
 
 Railway was an early staging experiment (see `docs/RAILWAY_INFRASTRUCTURE_AUDIT.md`,
@@ -383,47 +391,46 @@ URL overrides it. Operators must ensure that identity is the intended one:
 running a manual migration under a DML-only runtime identity would create
 future tables that lack the runtime default privileges (ADR-018).
 
-## ADR-018 · Production future-table privilege defaults (migrator-creator scope) · Accepted
+## ADR-018 · Production future-table privilege defaults (actual creator-role scope) · Accepted
 
-Context: `GRANT ... ON ALL TABLES IN SCHEMA` binds only to tables existing at
-grant time. With ADR-016/ADR-017 in force, migration DDL runs as
-`strikenova_prod_migrator`, so a future Alembic revision that creates a table
-would produce an object the runtime credential (`strikenova_production_app`)
-could not read or write — breaking the DML-only runtime contract on the next
-schema change. Independent verification of PR #106 surfaced this (finding
-V-3) before it could occur in production.
+Context: a table-level `GRANT ... ON ALL TABLES IN SCHEMA` affects only
+objects that exist when the grant is applied. Future application objects must
+therefore receive runtime privileges through schema-scoped default ACLs.
+Those defaults must be attached to the role that actually creates the objects,
+which differs between the supported ownership topologies.
 
 Decision:
 
-* In the production database `strikenova`, default privileges are bound to
-  the migration/creator role:
-  `ALTER DEFAULT PRIVILEGES FOR ROLE strikenova_prod_migrator IN SCHEMA
-  public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO
-  strikenova_production_app;` and the equivalent `GRANT USAGE ON SEQUENCES`.
-* The grant is exactly DML (+ sequence USAGE). The runtime identity never
-  receives CREATE, ALTER, DROP, TRUNCATE, ownership, admin, or
-  role-management privileges through defaults or otherwise.
-* Scope is precise: this applies only to objects created by
-  `strikenova_prod_migrator` in database `strikenova`, schema `public`. It
-  does not apply to objects created by arbitrary roles, other schemas, or
-  other databases.
-* Operational dependency: the contract is coupled to the creator role. If
-  future schema migrations are executed under a different creator/owner
-  role, the default-privilege configuration does NOT follow automatically;
-  re-applying `ALTER DEFAULT PRIVILEGES` for the new creator role is a
-  mandatory step of any migration-role change (Invariant 6e).
-* Verified 2026-09-26 (disposable CockroachDB, then production): future
-  migrator-created tables/sequences automatically carried runtime DML/USAGE;
-  CREATE/DROP/ALTER/TRUNCATE/GRANT all denied to the runtime role;
-  memberships remained zero; no cross-schema or cross-database leakage.
-  Live confirmation: the PR #106 production deploy created
-  `_migration_lock` under the migrator identity and runtime DML on it was
-  granted automatically via these defaults.
+* Default privileges are scoped to database `strikenova`, schema
+  `public`, and the actual application-object creator. They are never a
+  global default ACL.
+* **Topology A:** the migrator itself creates application objects, so defaults
+  are bound to `strikenova_prod_migrator`.
+* **Topology B:** the migration connection authenticates as
+  `strikenova_prod_migrator`, but application DDL executes inside the
+  verified `SET ROLE strikenova_prod_ddl_owner` window. The DDL owner is the
+  object creator, so defaults are bound to
+  `strikenova_prod_ddl_owner`, not the migrator login.
+* In either topology the defaults grant exactly
+  `SELECT, INSERT, UPDATE, DELETE` on future tables and `USAGE` on future
+  sequences to `strikenova_production_app`.
+* The runtime identity receives no `CREATE`, `ALTER`, `DROP`,
+  `TRUNCATE`, ownership, admin or role-management privileges through these
+  defaults or otherwise.
+* Creator-role changes require reapplying and verifying the schema-scoped
+  defaults for the new creator in the same approved topology change. Defaults
+  do not follow a creator-role change automatically (Invariant 6f).
 
-Residual: the two `pg_default_acl` rows in production `strikenova` are now
-critical operational state. Operators must not revoke them while the
-migrator-creator model is in force, and any role-model change must update
-them in the same change.
+Historical evidence: the 2026-09-26 verification and the PR #106 live
+confirmation described the earlier Topology A migrator-creator arrangement.
+The two migrator-bound `pg_default_acl` rows and the
+`_migration_lock` observation are retained as a dated historical snapshot;
+they are not instructions for Topology B. The Topology B role sequence and
+the privilege verifier matrix are specified in
+`docs/ADR-017-018-IMPLEMENTATION-RUNBOOK.md` §§5.1, 8.1 and 8.2. The
+Neon project/provisioning membership observations are recorded in the
+ADR-017/018 amendment immediately below; they do not, on their own, certify
+production cutover or completion of the application database readiness gates.
 
 ## ADR-017/018 amendment · Neon bootstrap membership compatibility · Accepted (2026-12-03)
 
