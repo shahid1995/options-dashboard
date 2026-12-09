@@ -437,8 +437,10 @@ python -m app.migrate status                        # read-only snapshot
   and only for the declared authorized transition. A direct
   `UPDATE migration_internal.lease_protocol SET installed_version = …` is not a
   supported upgrade.
-* `--close-barrier` records the live owner and blocks admission; reopening is
-  a verified bootstrap (`--verify`) once the owner has quiesced.
+* `--close-barrier` records the live owner and blocks admission. Use the
+  read-only `status` command while the barrier must remain closed. Reopening
+  is a deliberate `--verify` operation, permitted only after the live owner
+  has quiesced and the protected change has completed.
 * Interrupting any command rolls the open transaction back; `status` and
   `--verify` hold the lease row lock briefly and release it on commit.
 * `upgrade head` applies the **schema only**: the Alembic chain and the §8.3
@@ -526,9 +528,13 @@ exist yet; the startup backfill only becomes possible after step 6.
 
 ### 5.2 Existing installation
 
-`--verify` must pass before and after any change. If verification reports a
-catalog or ACL problem, stop: no automatic repair is performed by design.
-Re-run `bootstrap-lease` only when the installation is genuinely absent.
+Use `status` for read-only inspection before, during and after a change.
+`--verify` verifies the installation and may reopen a closed barrier; it is
+therefore an admission-changing operation, not a status probe. Run it on a
+closed barrier only when reopening is intended and the required quiescence and
+change-completion checks have passed. If verification reports a catalog or ACL
+problem, stop: no automatic repair is performed by design. Re-run
+`bootstrap-lease` only when the installation is genuinely absent.
 
 **A database migrated by the pre-lease (legacy bare-Alembic) path is not
 adoptable in place.** `bootstrap-lease` refuses (`45004`) with "partial or
@@ -552,13 +558,18 @@ migration. This is recorded as a known limitation in §10.
 
 1. `bootstrap-lease --close-barrier`; confirm the reported
    `lease_row_lock`/owner fingerprint.
-2. Wait for the live owner to finish (quiescence), then `--verify`.
-3. `bootstrap-lease --upgrade-protocol N`; both `state before` and
-   `state after` are printed.
-4. Reopen the barrier with `--verify` and resume admission.
+2. Inspect with the read-only `python -m app.migrate status` command and wait
+   for the live owner to finish (quiescence). Keep the barrier closed; do not
+   use `--verify` as an inspection step.
+3. Run `bootstrap-lease --upgrade-protocol N` while admission remains closed;
+   both `state before` and `state after` are printed.
+4. After the protocol upgrade has completed, use `status` to confirm the
+   barrier/owner state, then deliberately run `bootstrap-lease --verify` to
+   verify and reopen admission. Resume workers only after the reopened state
+   is confirmed.
 5. Cancellation: nothing is committed until the protocol row transaction
    commits, so an interrupted upgrade leaves the previous version installed;
-   re-verify and retry.
+   inspect with `status` and retry only after reconciling the state.
 
 ### 5.4 Deployment ordering (availability)
 
@@ -577,7 +588,7 @@ migration. This is recorded as a known limitation in §10.
 | Process dies holding the lease | PostgreSQL aborts its transaction; the next admission takes the row after `expires_at`, no manual cleanup |
 | Process dies mid-backfill | Its user transaction rolls back; that user is retried on the next startup; already committed users are not duplicated |
 | Admission times out | `LeaseError` with the last SQLSTATE (`55P03` under contention); platform restart policy applies |
-| Barrier left closed | `--verify` reports `barrier_state=closed`; reopen only after quiescence |
+| Barrier left closed | Read-only `status` reports `barrier_state=closed`; use `--verify` only when intentionally reopening after quiescence and completion of the protected change |
 | Runtime role tries migration DDL/functions | `42501` (no `USAGE` on `migration_internal`, no EXECUTE) |
 | Bootstrap half-finished | `bootstrap_state <> 'ready'` → `45005`; re-run bootstrap in a known-empty state |
 | `alembic downgrade` below `d49aa0000001` | Refused by design (`NotImplementedError`): the UTC→IST correction is irreversible. Restore a pre-migration backup instead of downgrading (§10) |
