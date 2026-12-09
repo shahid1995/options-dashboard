@@ -1134,7 +1134,10 @@ class TestSessionFactoryLifecycleOrdering:
 
     @staticmethod
     def _record_limiter(limiter, events):
-        real_acquire = limiter.acquire
+        # The option stage takes the concurrency slot first (``acquire_slot``)
+        # and the pacing admission only at the fetch (review 4841889169). The
+        # invariant here is about the SLOT, so that is what is recorded.
+        real_acquire = limiter.acquire_slot
         real_release = limiter.release
 
         async def recording_acquire():
@@ -1146,7 +1149,7 @@ class TestSessionFactoryLifecycleOrdering:
             events.append("release")
             return real_release()
 
-        limiter.acquire = recording_acquire
+        limiter.acquire_slot = recording_acquire
         limiter.release = recording_release
         return limiter
 

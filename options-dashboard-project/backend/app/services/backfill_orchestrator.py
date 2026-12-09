@@ -154,6 +154,63 @@ def _get_checkpoint(
     ).scalar_one_or_none()
 
 
+def _record_checkpoint_history(
+    db: Session,
+    *,
+    run_id: str,
+    pipeline: str,
+    instrument_key: str,
+    status: str,
+    items_processed: int,
+    items_total: int,
+    error_message: str | None,
+    now_str: str,
+) -> None:
+    """Keep this RUN's own snapshot of a checkpoint, keyed by its run id.
+
+    Review 4841889057: ``ingestion_checkpoint`` is one mutable row per
+    ``(pipeline, instrument_key)``, so two overlapping runs for the same
+    instrument overwrite each other's row. The run that wrote its COMPLETED
+    state first could then be reported as incomplete (its evidence gone), and
+    the run that took the row over could be downgraded when the first run wrote
+    again. Writing the run's OWN snapshot at every transition means each run's
+    expected/observed record survives regardless of who holds the resume marker
+    last. The row is upserted on ``(run_id, pipeline, instrument_key)`` so a
+    run has exactly one snapshot per instrument, ending at its final state.
+    """
+    existing = db.scalar(
+        select(IngestionCheckpointHistory).where(
+            IngestionCheckpointHistory.run_id == run_id,
+            IngestionCheckpointHistory.pipeline == pipeline,
+            IngestionCheckpointHistory.instrument_key == instrument_key,
+        )
+    )
+    if existing is None:
+        db.add(
+            IngestionCheckpointHistory(
+                run_id=run_id,
+                pipeline=pipeline,
+                instrument_key=instrument_key,
+                status=status,
+                items_processed=items_processed,
+                items_total=items_total,
+                error_message=error_message,
+                snapshot_at=now_str,
+            )
+        )
+        db.flush()
+        return
+    # The live row is a mutable resume marker; this table is the per-run
+    # evidence ledger, so the same run updating its own row is not an archive
+    # of a different run's work.
+    existing.status = status
+    existing.items_processed = items_processed
+    existing.items_total = items_total
+    if error_message:
+        existing.error_message = error_message
+    existing.snapshot_at = now_str
+
+
 def _upsert_checkpoint(
     db: Session,
     pipeline: str,
@@ -167,6 +224,21 @@ def _upsert_checkpoint(
     """Create or update a checkpoint record."""
     now_str = datetime.now(timezone.utc).isoformat()
     existing = _get_checkpoint(db, pipeline, instrument_key)
+
+    if run_id:
+        # The run's own evidence is recorded whatever happens to the shared
+        # resume marker below (review 4841889057).
+        _record_checkpoint_history(
+            db,
+            run_id=run_id,
+            pipeline=pipeline,
+            instrument_key=instrument_key,
+            status=status,
+            items_processed=items_processed,
+            items_total=items_total,
+            error_message=error_message,
+            now_str=now_str,
+        )
 
     if existing:
         # Reassigning this mutable resume marker to a DIFFERENT run would erase
@@ -248,6 +320,17 @@ def _declared_progress(
     return {"items_processed": persisted, "items_total": fetched}
 
 
+class RejectedCandleBatch(RuntimeError):
+    """The broker returned rows, and none of them survived validation.
+
+    Review 4841889113: this used to fall through to a COMPLETED checkpoint
+    with ``items_processed=0`` of ``items_total=N``, which marks the instrument
+    finished and skips it on every later run until ``--force``. A rejected
+    batch is a failed attempt, not an empty response: it must stay eligible for
+    recovery.
+    """
+
+
 def _log_ingestion(
     db: Session,
     run_id: str,
@@ -327,6 +410,16 @@ def resolve_nifty_window(
             start_date = earliest_expiry - timedelta(days=3)
         else:
             start_date = end_date - timedelta(days=365)
+    elif start_date > end_date:
+        # Review 4841889076: a start after the end produced no chunks, so the
+        # stage reported SUCCESS and the inverted window was recorded as
+        # executed coverage. Reject it where the window is resolved, before any
+        # search or manifest write, and keep a valid same-day range
+        # (``start_date == end_date``) working.
+        raise ValueError(
+            "nifty coverage window is inverted: start "
+            f"{start_date.isoformat()} is after end {end_date.isoformat()}"
+        )
     return start_date, end_date
 
 
@@ -1036,11 +1129,15 @@ class BackfillOrchestrator:
             # nothing rather than inventing a total or a zero remainder.
             fetched: int | None = None
             persisted: int | None = 0
-            # Phase 7.24.8C: Wait for rate-limiter permission FIRST, so no
-            # Session (and no pooled connection) is opened while the task
-            # waits for its turn. The slot is always released afterwards,
-            # even if the factory below fails.
-            await limiter.acquire()
+            # Phase 7.24.8C: take the CONCURRENCY slot first, so no Session
+            # (and no pooled connection) is opened while the task waits for a
+            # turn. The pacing admission itself is taken immediately before the
+            # broker fetch below (review 4841889169): pacing recorded at slot
+            # admission let two instruments fetch closer together than the
+            # interval whenever the RUNNING checkpoint commit in between was
+            # slow. The slot is always released afterwards, even if the
+            # factory below fails.
+            await limiter.acquire_slot()
             try:
                 # Session isolation: this task owns its OWN Session end to
                 # end; a database failure below poisons (and is rolled back
@@ -1069,6 +1166,13 @@ class BackfillOrchestrator:
                     )
                     task_db.commit()
 
+                    # Pacing admission happens HERE, at the moment of the
+                    # fetch (review 4841889169), not when the concurrency slot
+                    # was taken: the RUNNING checkpoint commit above can take
+                    # time, and pacing recorded before it let two instruments
+                    # reach the broker closer together than the interval.
+                    await limiter.pace_before_fetch()
+
                     # Fetch candles
                     candles = await self.client.get_expired_historical_candles(
                         ik, DEFAULT_INTERVAL_API, spec.expiry, spec.expiry,
@@ -1095,6 +1199,16 @@ class BackfillOrchestrator:
                             candles, instrument_key=ik,
                         )
                         valid = [c for c in normalized if validate_candle(c, 0).is_valid]
+                        if not valid:
+                            # A non-empty broker batch whose every row was
+                            # rejected is NOT an empty response. Raise so the
+                            # instrument is checkpointed FAILED (with the
+                            # declared total and a zero remainder) instead of
+                            # COMPLETED, and stays eligible for the next run.
+                            raise RejectedCandleBatch(
+                                f"broker returned {len(candles)} candle(s) for "
+                                f"{ik} and none passed validation"
+                            )
                         try:
                             inserted = record_option_candles(task_db, valid)
                         except Exception:

@@ -1917,3 +1917,185 @@ def test_retention_reports_the_count_of_the_rows_it_actually_targets(db, monkeyp
 
     assert applied.deleted_rows == 2
     assert applied.candidate_rows == 2
+
+
+# ---------------------------------------------------------------------------
+# Fourth independent-review round — checkpoint evidence and finalization
+# ---------------------------------------------------------------------------
+
+
+def test_an_overlapping_run_cannot_downgrade_an_earlier_runs_completed_evidence(db):
+    """Review 4841889057.
+
+    ``ingestion_checkpoint`` is one mutable row per (pipeline, instrument). Two
+    overlapping runs overwrite it, and the archive-on-reassignment guard stored
+    only the FIRST snapshot of each run, so a run's final COMPLETED state could
+    be lost. A delayed manifest refresh then read its RUNNING (or absent)
+    evidence and downgraded a finished run from SUCCEEDED to PARTIAL.
+    """
+    from app.services import backfill_orchestrator as bo
+
+    key = "UPSTOX_OPTION_CANDLES_3MIN"
+    _catalog(db, key=key)
+    instrument = "NSE_FO|70001|28-07-2026"
+
+    run_a = hdg.start_ingestion_run(db, dataset_keys=[key], run_id="run-overlap-a")
+    bo._upsert_checkpoint(
+        db, bo.PIPELINE_OPTIONS, instrument, "RUNNING", run_id=run_a.run_id
+    )
+    db.commit()
+
+    run_b = hdg.start_ingestion_run(db, dataset_keys=[key], run_id="run-overlap-b")
+    bo._upsert_checkpoint(
+        db, bo.PIPELINE_OPTIONS, instrument, "RUNNING", run_id=run_b.run_id
+    )
+    db.commit()
+
+    # A finishes its instrument, then B finishes it too and owns the live row.
+    bo._upsert_checkpoint(
+        db, bo.PIPELINE_OPTIONS, instrument, "COMPLETED",
+        run_id=run_a.run_id, items_processed=10, items_total=10,
+    )
+    db.commit()
+    bo._upsert_checkpoint(
+        db, bo.PIPELINE_OPTIONS, instrument, "COMPLETED",
+        run_id=run_b.run_id, items_processed=10, items_total=10,
+    )
+    db.commit()
+
+    # A's manifest refresh happens LAST. It must still see A's own completed
+    # evidence rather than the RUNNING state that was archived first.
+    refreshed_a = hdg.refresh_ingestion_run_metrics(db, run_a.run_id)
+    assert refreshed_a.checkpoints_total == 1
+    assert refreshed_a.checkpoints_completed == 1
+    assert refreshed_a.completeness_status == "COMPLETE"
+
+    finished_a = hdg.finish_ingestion_run(
+        db, run_a.run_id, status=hdg.RUN_SUCCEEDED
+    )
+    assert finished_a.status == hdg.RUN_SUCCEEDED
+
+
+def test_live_and_archived_checkpoint_evidence_is_read_in_one_statement(db):
+    """Review 4841889148: two reads let a concurrent archive erase a run.
+
+    The archive below commits after the FIRST statement that touches checkpoint
+    evidence, which is exactly the window the previous implementation left
+    between its live read and its history read.
+    """
+    from sqlalchemy import delete
+
+    key = "UPSTOX_OPTION_CANDLES_3MIN"
+    _catalog(db, key=key)
+    instrument = "NSE_FO|70010|28-07-2026"
+    run = hdg.start_ingestion_run(db, dataset_keys=[key], run_id="run-snapshot")
+    db.add(
+        IngestionCheckpoint(
+            pipeline="backfill_options",
+            instrument_key=instrument,
+            run_id=run.run_id,
+            status="COMPLETED",
+            items_processed=9,
+            items_total=9,
+        )
+    )
+    db.commit()
+
+    original_execute = db.execute
+    state = {"archived": False}
+
+    def execute(statement, *args, **kwargs):
+        result = original_execute(statement, *args, **kwargs)
+        if not state["archived"] and "ingestion_checkpoint" in str(statement):
+            state["archived"] = True
+            # A concurrent archive commits between what used to be two reads:
+            # the live row moves to the history table for the same run.
+            original_execute(
+                delete(IngestionCheckpoint).where(
+                    IngestionCheckpoint.run_id == run.run_id
+                )
+            )
+            db.add(
+                IngestionCheckpointHistory(
+                    run_id=run.run_id,
+                    pipeline="backfill_options",
+                    instrument_key=instrument,
+                    status="COMPLETED",
+                    items_processed=9,
+                    items_total=9,
+                    snapshot_at="2026-12-09T00:00:00+00:00",
+                )
+            )
+            db.commit()
+        return result
+
+    db.execute = execute
+    try:
+        refreshed = hdg.refresh_ingestion_run_metrics(db, run.run_id)
+    finally:
+        del db.execute
+
+    assert state["archived"] is True
+    assert refreshed.checkpoints_total == 1
+    assert refreshed.checkpoints_completed == 1
+    assert refreshed.completeness_status == "COMPLETE"
+
+
+def test_a_rejected_terminal_write_does_not_commit_its_metric_refresh(db):
+    """Review 4841889156: owner-less finalization was two commits.
+
+    The metric refresh committed FIRST, so a manifest that another writer had
+    already terminalized kept the refreshed metrics while its status write was
+    rejected — evidence changed for a run that never recorded an outcome.
+    """
+    from sqlalchemy import update
+
+    key = "UPSTOX_OPTION_CANDLES_3MIN"
+    _catalog(db, key=key)
+    run = hdg.start_ingestion_run(db, dataset_keys=[key], run_id="run-unfenced")
+    db.add(
+        IngestionCheckpoint(
+            pipeline="backfill_options",
+            instrument_key="NSE_FO|70011|28-07-2026",
+            run_id=run.run_id,
+            status="COMPLETED",
+            items_processed=5,
+            items_total=5,
+        )
+    )
+    db.add(
+        IngestionLog(
+            run_id=run.run_id,
+            operation="option_candles",
+            started_at="2026-12-09T00:00:00+00:00",
+            status="SUCCESS",
+            rows_fetched=5,
+            rows_inserted=5,
+        )
+    )
+    db.commit()
+
+    # Another writer terminalizes the manifest first.
+    db.execute(
+        update(HistoricalIngestionRun)
+        .where(HistoricalIngestionRun.run_id == run.run_id)
+        .values(status=hdg.RUN_FAILED, completed_at=datetime(2026, 12, 9))
+    )
+    db.commit()
+
+    with pytest.raises(hdg.IngestionRunLost):
+        hdg.finish_ingestion_run(db, run.run_id, status=hdg.RUN_SUCCEEDED)
+
+    db.expire_all()
+    fresh = db.scalar(
+        select(HistoricalIngestionRun).where(
+            HistoricalIngestionRun.run_id == run.run_id
+        )
+    )
+    # The metric refresh was rolled back with the rejected status write: the
+    # run keeps the column defaults it started with (actual/checkpoints default
+    # to 0 in the model; the derived fields stay unset).
+    assert fresh.expected_records is None
+    assert fresh.actual_records == 0
+    assert fresh.checkpoints_total == 0
+    assert fresh.completeness_status == "UNKNOWN"

@@ -810,6 +810,61 @@ class TestPartialDurabilityAndTaskFailures:
         assert result.status == "PARTIAL"
         assert any("session factory down" in error for error in result.errors)
 
+    async def test_pacing_is_decided_at_the_fetch_not_at_slot_admission(self, db, monkeypatch):
+        """Review 4841889169: pacing must be taken immediately before the fetch.
+
+        The RUNNING checkpoint commit happens between the concurrency slot and
+        the broker call. Pacing recorded at slot admission let two instruments
+        reach the broker closer together than the interval whenever that commit
+        was slow, so admission now happens after the commit.
+        """
+        import app.services.backfill_orchestrator as bo
+        from app.services.rate_limiter import GlobalRateLimiter, RateLimiterConfig
+
+        _add_nifty_candles(db, date(2024, 9, 30))
+        _add_specs_for_expiry(db, "2024-10-03", [25000])
+
+        order = []
+        limiter = GlobalRateLimiter(
+            config=RateLimiterConfig(
+                initial_concurrency=1,
+                min_concurrency=1,
+                max_concurrency=6,
+                initial_interval=0.0,
+            )
+        )
+
+        original_upsert = bo._upsert_checkpoint
+
+        def upsert(session, pipeline, key, status, **kwargs):
+            if status == "RUNNING":
+                order.append("checkpoint")
+            return original_upsert(session, pipeline, key, status, **kwargs)
+
+        monkeypatch.setattr(bo, "_upsert_checkpoint", upsert)
+
+        original_pace = limiter.pace_before_fetch
+
+        async def pace():
+            order.append("pace")
+            return await original_pace()
+
+        monkeypatch.setattr(limiter, "pace_before_fetch", pace)
+
+        client = _mock_client()
+
+        async def fetch(*_a, **_k):
+            order.append("fetch")
+            return []
+
+        client.get_expired_historical_candles = fetch
+
+        await BackfillOrchestrator(
+            db, client, rate_limiter=limiter
+        ).run_options(concurrency=1)
+
+        assert order[:3] == ["checkpoint", "pace", "fetch"], order
+
     async def test_task_session_factory_failure_releases_every_slot(self, db):
         """Grant/factory/release pairing is per instrument, not a global count."""
         _add_nifty_candles(db, date(2024, 9, 30))
@@ -823,18 +878,21 @@ class TestPartialDurabilityAndTaskFailures:
 
         grants = []
         releases = []
-        original_acquire = limiter.acquire
+        # The option stage takes the concurrency slot first and the pacing
+        # admission only at the fetch (review 4841889169), so the slot grant to
+        # observe is ``acquire_slot``, not the combined ``acquire``.
+        original_acquire_slot = limiter.acquire_slot
         original_release = limiter.release
 
-        async def _acquire():
+        async def _acquire_slot():
             grants.append(True)
-            return await original_acquire()
+            return await original_acquire_slot()
 
         def _release():
             releases.append(True)
             return original_release()
 
-        limiter.acquire = _acquire
+        limiter.acquire_slot = _acquire_slot
         limiter.release = _release
 
         def _broken_factory():
@@ -846,3 +904,42 @@ class TestPartialDurabilityAndTaskFailures:
 
         assert len(grants) == len(releases) == 4
         assert limiter._gate.active == 0
+
+
+class TestReview4841889BatchOutcome:
+    async def test_a_rejected_non_empty_batch_is_not_marked_completed(self, db, monkeypatch):
+        """Review 4841889113: a rejected batch is not an empty response.
+
+        Every broker row failing validation used to write a COMPLETED
+        checkpoint with 0 of N processed, which marks the instrument finished
+        and skips it until ``--force``. It is a failed attempt and must stay
+        eligible for the next run.
+        """
+        import app.services.candle_validation as validation
+
+        _add_nifty_candles(db, date(2024, 9, 30))
+        _add_specs_for_expiry(db, "2024-10-03", [25000])
+
+        class _Verdict:
+            is_valid = False
+
+        monkeypatch.setattr(validation, "validate_candle", lambda *a, **k: _Verdict())
+
+        result = await BackfillOrchestrator(db, _mock_client()).run_options(
+            concurrency=1
+        )
+
+        checkpoint = db.scalar(
+            select(IngestionCheckpoint).where(
+                IngestionCheckpoint.pipeline == PIPELINE_OPTIONS
+            )
+        )
+        assert checkpoint is not None
+        assert checkpoint.status == "FAILED", (
+            "a non-empty rejected batch must not be recorded as COMPLETED"
+        )
+        assert checkpoint.items_total == 100
+        assert checkpoint.items_processed == 0
+        assert "none passed validation" in (checkpoint.error_message or "")
+        assert result.status == "PARTIAL"
+        assert any("none passed validation" in e for e in result.errors)

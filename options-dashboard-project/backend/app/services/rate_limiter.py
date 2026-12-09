@@ -471,18 +471,45 @@ class GlobalRateLimiter:
         shared across those loops; only this async mutex is rebound when
         the loop changes.
         """
-        loop = _asyncio.get_running_loop()
-        if self._lock_loop is not loop:
-            self._lock = _asyncio.Lock()
-            self._lock_loop = loop
-        await self._gate.acquire()
+        await self.acquire_slot()
         try:
-            await self._await_admission()
+            await self.pace_before_fetch()
         except BaseException:
             # Cancelled or interrupted after capacity was granted but before
             # a request was admitted: give the slot back.
             self.release()
             raise
+
+    def _bind_loop(self) -> None:
+        """Rebind the pacing mutex when execution moved to a new event loop."""
+        loop = _asyncio.get_running_loop()
+        if self._lock_loop is not loop:
+            self._lock = _asyncio.Lock()
+            self._lock_loop = loop
+
+    async def acquire_slot(self) -> None:
+        """Take a concurrency slot only, without reserving a request time.
+
+        For callers that do work between reservation and the actual request
+        (the option stage writes its RUNNING checkpoint first): pacing must be
+        decided at the request, so it is taken separately by
+        :meth:`pace_before_fetch`.
+        """
+        self._bind_loop()
+        await self._gate.acquire()
+
+    async def pace_before_fetch(self) -> None:
+        """Admit ONE upstream request now, honouring pacing and cooldown.
+
+        Review 4841889169: pacing used to be decided when the concurrency slot
+        was granted, so a slow step (a checkpoint commit) before the fetch let
+        successive instruments start their requests closer together than the
+        interval. Calling this immediately before the request closes that gap;
+        the cooldown and interval read here are the current ones, and a 429
+        recorded while this coroutine waited is honoured.
+        """
+        self._bind_loop()
+        await self._await_admission()
 
     async def _await_admission(self) -> None:
         """Wait until pacing and cooldown both permit a request, then admit.

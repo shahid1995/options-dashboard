@@ -19,7 +19,7 @@ from uuid import uuid4
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, literal, select, update
 from sqlalchemy.orm import Session
 
 import logging
@@ -962,28 +962,49 @@ def refresh_ingestion_run_metrics(
     checkpoint_completed = 0
     merged_checkpoints: dict[tuple[str, str], dict[str, Any]] = {}
     if pipelines:
-        for hist in db.execute(
-            select(IngestionCheckpointHistory).where(
-                IngestionCheckpointHistory.run_id == run_id,
-                IngestionCheckpointHistory.pipeline.in_(pipelines),
+        # Review 4841889148: live rows and archived snapshots were read by TWO
+        # statements, so under READ COMMITTED an archive that commits between
+        # them (live row reassigned or deleted, history row inserted) made this
+        # run's evidence vanish from both reads. ONE UNION ALL statement is one
+        # snapshot: a row is either live or already archived at that instant,
+        # never neither.
+        live_rows = select(
+            literal("live").label("source"),
+            IngestionCheckpoint.pipeline.label("pipeline"),
+            IngestionCheckpoint.instrument_key.label("instrument_key"),
+            IngestionCheckpoint.status.label("status"),
+            IngestionCheckpoint.items_processed.label("items_processed"),
+            IngestionCheckpoint.items_total.label("items_total"),
+        ).where(
+            IngestionCheckpoint.run_id == run_id,
+            IngestionCheckpoint.pipeline.in_(pipelines),
+        )
+        history_rows = select(
+            literal("history").label("source"),
+            IngestionCheckpointHistory.pipeline.label("pipeline"),
+            IngestionCheckpointHistory.instrument_key.label("instrument_key"),
+            IngestionCheckpointHistory.status.label("status"),
+            IngestionCheckpointHistory.items_processed.label("items_processed"),
+            IngestionCheckpointHistory.items_total.label("items_total"),
+        ).where(
+            IngestionCheckpointHistory.run_id == run_id,
+            IngestionCheckpointHistory.pipeline.in_(pipelines),
+        )
+        merged_from_history: dict[tuple[str, str], dict[str, Any]] = {}
+        merged_from_live: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in db.execute(live_rows.union_all(history_rows)).all():
+            target = (
+                merged_from_live if row.source == "live" else merged_from_history
             )
-        ).scalars():
-            merged_checkpoints[(hist.pipeline, hist.instrument_key)] = {
-                "status": hist.status,
-                "items_processed": int(hist.items_processed or 0),
-                "items_total": int(hist.items_total or 0),
+            target[(row.pipeline, row.instrument_key)] = {
+                "status": row.status,
+                "items_processed": int(row.items_processed or 0),
+                "items_total": int(row.items_total or 0),
             }
-        for live in db.execute(
-            select(IngestionCheckpoint).where(
-                IngestionCheckpoint.run_id == run_id,
-                IngestionCheckpoint.pipeline.in_(pipelines),
-            )
-        ).scalars():
-            merged_checkpoints[(live.pipeline, live.instrument_key)] = {
-                "status": live.status,
-                "items_processed": int(live.items_processed or 0),
-                "items_total": int(live.items_total or 0),
-            }
+        # Live rows win over an older snapshot of the same instrument; history
+        # is what keeps a finished run's evidence after reassignment.
+        merged_checkpoints.update(merged_from_history)
+        merged_checkpoints.update(merged_from_live)
         checkpoint_pipelines = sorted(
             {pipeline for pipeline, _ in merged_checkpoints}
         )
@@ -1159,7 +1180,13 @@ def finish_ingestion_run(
             f"{error_message}; {lost_note}" if error_message else lost_note
         )
 
-    run = refresh_ingestion_run_metrics(db, run_id, commit=not fenced)
+    # Review 4841889156: the owner-less path used to commit the metric refresh
+    # FIRST (``commit=True``), so when the terminal UPDATE below matched no
+    # still-RUNNING manifest the metrics were already durable while the status
+    # was not — a run whose evidence changed but which stayed RUNNING. Both
+    # paths now hold the metric writes in this transaction until the terminal
+    # write has succeeded.
+    run = refresh_ingestion_run_metrics(db, run_id, commit=False)
     effective = _effective_terminal_status(status, run.completeness_status)
     # Fence the terminal write itself, not just the read that preceded it: the
     # UPDATE only matches a manifest still RUNNING. A stale worker whose claim
@@ -1183,12 +1210,17 @@ def finish_ingestion_run(
             _claim_owned_predicate(owner_job_id, owner_worker_id, _utcnow_naive())
         )
     result = db.execute(statement)
-    db.commit()
     if (result.rowcount or 0) != 1:
+        # Discard the metric writes with the rejected terminal write: neither
+        # is recorded. (The fenced path reaches this only on a fencing bug —
+        # the row lock and the claim predicate make a lost update unreachable
+        # there — but the same rule must hold on both paths.)
+        db.rollback()
         raise IngestionRunLost(
             f"ingestion run {run_id} was already terminalized by another "
             "owner; this attempt's outcome was not recorded"
         )
+    db.commit()
     db.refresh(run)
     return run
 
