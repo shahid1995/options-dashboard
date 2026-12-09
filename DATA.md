@@ -25,9 +25,13 @@ Portability is an invariant ([`INVARIANTS.md`](INVARIANTS.md) §6): engine
 construction is `DATABASE_URL`-driven (`backend/app/db.py`), and no
 production code path may depend on a single vendor dialect where portability
 exists today. **Neon PostgreSQL is the accepted strategic production database
-(ADR-019); CockroachDB is retired.** Neon provisioning, live role/grant
-configuration and cutover are separate founder-authorized work and have not
-happened, so no document may present them as complete.
+(ADR-019); CockroachDB is retired.** The `strikenova-production` Neon project
+and its provisioning-membership artifacts are recorded as observed in
+[`DECISIONS.md`](DECISIONS.md). Their existence does not establish completed
+application role/privilege verification, lease bootstrap, data carry-over or
+production cutover; those remain separate founder-controlled readiness gates.
+No document may present production readiness or cutover as complete without
+fresh evidence.
 
 ## 3. Data domains
 
@@ -134,7 +138,7 @@ The roles are distinct:
 - `strikenova_prod_ddl_owner`: `NOLOGIN`; owns and creates application
   objects inside the verified DDL window.
 - `strikenova_prod_migrator`: `LOGIN`; performs guarded migration and
-  startup orchestration and has the verified `SET)-only membership needed
+  startup orchestration and has the verified `SET`-only membership needed
   to enter the DDL-owner window.
 - `strikenova_production_app`: `LOGIN`; serves application traffic with
   DML-only privileges.
