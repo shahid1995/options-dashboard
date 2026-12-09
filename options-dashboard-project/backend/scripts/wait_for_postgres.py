@@ -26,12 +26,14 @@ neither bounds a stalled client-side read, a half-open socket or a blocking
 ``close()`` — libpq has no per-statement socket timeout, so a probe can block
 past the budget in C code that Python cannot interrupt.
 
-Each attempt therefore runs in a forked child process. The parent waits at most
-the remaining budget and then kills the child, so a connection that never
-returns, a query that never returns and a teardown that never returns all cost
-at most the budget. The child reports what happened through a pipe (success,
-exception type, SQLSTATE, retryability); the parent applies the retry policy
-and the retry sleep, both bounded by what is left of the deadline.
+Each attempt therefore runs in a child process: ``fork`` where the platform has
+it, ``spawn`` otherwise (Windows, where a forked child would also duplicate the
+parent's handles). The parent waits at most the remaining budget and then kills
+the child, so a connection that never returns, a query that never returns and a
+teardown that never returns all cost at most the budget. The child reports what
+happened through a pipe (success, exception type, SQLSTATE, retryability); the
+parent applies the retry policy and the retry sleep, both bounded by what is
+left of the deadline.
 """
 
 from __future__ import annotations
@@ -183,36 +185,67 @@ def _child(pipe, url: str, budget: float, connect) -> None:  # pragma: no cover
             pass
 
 
-def _fork_context():
-    """The process context that can run one attempt with a hard wall-clock cap.
+def _child_spawn(pipe, url: str, budget: float) -> None:  # pragma: no cover
+    """Run one probe in a SPAWNED child (the Windows/macOS path).
 
-    ``fork`` inherits the injected ``connect`` (a test double may close over
-    state) without pickling. Without ``fork`` the hard bound cannot be provided
-    at all, and silently degrading to an unbounded call is exactly the defect
-    this helper exists to fix — so fail closed instead.
+    ``psycopg.connect`` is resolved inside the child: a spawned child only
+    receives picklable arguments, and the real driver is imported there anyway.
     """
-    if "fork" not in multiprocessing.get_all_start_methods():
-        raise RuntimeError(
-            "the PostgreSQL readiness probe needs a forking process context to "
-            "enforce its wall-clock deadline; this platform has none"
-        )
-    return multiprocessing.get_context("fork")
+    _child(pipe, url, budget, psycopg.connect)
+
+
+def _child_context():
+    """The process context for one attempt, and whether it is ``fork``.
+
+    ``fork`` is preferred: it inherits the injected ``connect`` (a test double
+    may close over state) without pickling. Where ``fork`` does not exist —
+    Windows, where a forked process would also risk duplicating the parent's
+    sockets and handles — ``spawn`` gives the same hard wall-clock bound: the
+    parent still only waits the remaining budget and then kills the child, so
+    a blocked connect, query or teardown costs at most the budget.
+
+    Fail closed only when NO process context exists: silently degrading to an
+    unbounded call is exactly the defect this helper exists to fix.
+    """
+    methods = multiprocessing.get_all_start_methods()
+    if "fork" in methods:
+        return multiprocessing.get_context("fork"), True
+    if "spawn" in methods:
+        return multiprocessing.get_context("spawn"), False
+    raise RuntimeError(
+        "the PostgreSQL readiness probe needs a process context (fork or "
+        "spawn) to enforce its wall-clock deadline; this platform has none"
+    )
 
 
 def run_bounded(url: str, budget: float, connect) -> _Outcome:
-    """One attempt in a forked child, killed when ``budget`` seconds elapse.
+    """One attempt in a child process, killed when ``budget`` seconds elapse.
 
     A process is the only mechanism here that reliably terminates a blocked
     C-level call (libpq connect/recv/close) and a blocked Python call alike: the
     parent's ``kill`` cannot be ignored. Returns an outcome that says whether
     the attempt succeeded, failed retryably, failed permanently, or was killed
     at the deadline.
+
+    A ``fork`` context carries the injected ``connect`` into the child; a
+    ``spawn`` context (Windows) cannot pickle a test double, so it uses the
+    real driver and refuses a custom connector instead of silently ignoring it.
     """
-    context = _fork_context()
+    context, forked = _child_context()
+    if not forked and connect is not None and connect is not psycopg.connect:
+        raise RuntimeError(
+            "a custom connector cannot cross a spawn process boundary (this "
+            "platform has no 'fork' start method); pass no connector or run on "
+            "a platform with 'fork'"
+        )
     receive, send = context.Pipe(duplex=False)
+    if forked:
+        target, args = _child, (send, url, budget, connect)
+    else:
+        target, args = _child_spawn, (send, url, budget)
     process = context.Process(
-        target=_child,
-        args=(send, url, budget, connect),
+        target=target,
+        args=args,
         daemon=True,
     )
     process.start()

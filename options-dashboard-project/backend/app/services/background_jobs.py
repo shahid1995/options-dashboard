@@ -55,6 +55,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import threading
 import uuid
@@ -243,6 +244,33 @@ def _validated_max_attempts(value: Any) -> int | None:
     return max(1, attempts)
 
 
+# Largest accepted retry delay: 30 days. A delay is a REFUSAL bound for the
+# same reason as ``MAX_LEASE_SECONDS``: ``timedelta(seconds=1e20)`` raises, so a
+# policy that passes enqueue would strand the job in RUNNING on its first
+# retryable failure (review 4852080199).
+MAX_BACKOFF_SECONDS = 2_592_000.0
+
+
+def _validated_backoff_seconds(value: Any) -> float | None:
+    """Return a finite, representable retry delay, or ``None`` when it is not.
+
+    ``float('inf')`` and ``float('nan')`` both pass a bare ``float()`` call and
+    only fail later, inside ``timedelta``, when the worker tries to reschedule
+    the job. ``None`` means "invalid", never "clamp".
+    """
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(seconds) or seconds < 0.0 or seconds > MAX_BACKOFF_SECONDS:
+        return None
+    try:
+        _utcnow() + timedelta(seconds=seconds)
+    except (OverflowError, ValueError):  # pragma: no cover - defensive
+        return None
+    return seconds
+
+
 def _validate_new_policy(payload: dict[str, Any] | None) -> None:
     """Fail closed on a NEWLY supplied unrepresentable retry/lease policy.
 
@@ -270,6 +298,15 @@ def _validate_new_policy(payload: dict[str, Any] | None) -> None:
             raise ValueError(
                 "payload policy 'max_attempts' must be a positive whole number"
             )
+    for key in ("backoff_base_seconds", "backoff_cap_seconds"):
+        if key in policy:
+            if _validated_backoff_seconds(policy.get(key)) is None:
+                # Reject it at the producer: the value only fails later, inside
+                # ``timedelta``, when the worker tries to reschedule the job.
+                raise ValueError(
+                    f"payload policy '{key}' must be a finite number of seconds "
+                    f"between 0 and {MAX_BACKOFF_SECONDS:g}"
+                )
 
 
 def policy_from_payload(payload_json: str | None) -> JobPolicy:
@@ -305,19 +342,32 @@ def policy_from_payload(payload_json: str | None) -> JobPolicy:
             policy.get("max_attempts"),
         )
         stored_attempts = DEFAULT_MAX_ATTEMPTS
-    try:
-        return JobPolicy(
-            max_attempts=stored_attempts,
-            backoff_base_seconds=max(
-                0.0, float(policy.get("backoff_base_seconds", DEFAULT_BACKOFF_BASE_SECONDS))
-            ),
-            backoff_cap_seconds=max(
-                0.0, float(policy.get("backoff_cap_seconds", DEFAULT_BACKOFF_CAP_SECONDS))
-            ),
-            lease_seconds=stored_lease,
+    stored_base = _validated_backoff_seconds(
+        policy.get("backoff_base_seconds", DEFAULT_BACKOFF_BASE_SECONDS)
+    )
+    if stored_base is None:
+        logger.warning(
+            "stored job policy has a non-representable backoff_base_seconds "
+            "(%r); using the default so a retry can always be scheduled",
+            policy.get("backoff_base_seconds"),
         )
-    except (TypeError, ValueError):
-        return JobPolicy()
+        stored_base = DEFAULT_BACKOFF_BASE_SECONDS
+    stored_cap = _validated_backoff_seconds(
+        policy.get("backoff_cap_seconds", DEFAULT_BACKOFF_CAP_SECONDS)
+    )
+    if stored_cap is None:
+        logger.warning(
+            "stored job policy has a non-representable backoff_cap_seconds "
+            "(%r); using the default so a retry can always be scheduled",
+            policy.get("backoff_cap_seconds"),
+        )
+        stored_cap = DEFAULT_BACKOFF_CAP_SECONDS
+    return JobPolicy(
+        max_attempts=stored_attempts,
+        backoff_base_seconds=stored_base,
+        backoff_cap_seconds=max(stored_cap, stored_base),
+        lease_seconds=stored_lease,
+    )
 
 
 def backoff_delay_seconds(policy: JobPolicy, failed_attempt: int) -> float:
@@ -327,10 +377,14 @@ def backoff_delay_seconds(policy: JobPolicy, failed_attempt: int) -> float:
     ``4 * base`` ... capped at ``backoff_cap_seconds``. Deterministic (no
     jitter) so scheduling is exactly testable.
     """
-    return min(
-        policy.backoff_cap_seconds,
-        policy.backoff_base_seconds * (2 ** max(0, failed_attempt - 1)),
-    )
+    exponent = min(max(0, failed_attempt - 1), 62)
+    try:
+        delay = policy.backoff_base_seconds * float(2**exponent)
+    except OverflowError:  # pragma: no cover - defensive: exponent is bounded
+        return min(policy.backoff_cap_seconds, MAX_BACKOFF_SECONDS)
+    if not math.isfinite(delay):  # pragma: no cover - defensive
+        delay = MAX_BACKOFF_SECONDS
+    return min(policy.backoff_cap_seconds, MAX_BACKOFF_SECONDS, delay)
 
 
 def is_retryable_failure(exc: BaseException) -> bool:
@@ -677,6 +731,15 @@ def claim_next_detailed(
             update(BackgroundJob)
             .where(BackgroundJob.id == candidate.id)
             .where(_runnable(now))
+            # Review 4852080181: fence the CLAIM on the lifecycle the lease
+            # policy was resolved from. Between the SELECT and this UPDATE the
+            # row can be finished by another worker and re-armed by a producer
+            # with a new policy; ``_runnable`` alone still matches that fresh
+            # PENDING row, so the claim would apply the PREVIOUS payload's
+            # lease while the heartbeat reads the new one. On a mismatch the
+            # update matches no row and the loop re-resolves the policy.
+            .where(BackgroundJob.status == candidate_status)
+            .where(BackgroundJob.attempt_count == candidate_attempts)
             .values(
                 status=JobStatus.RUNNING.value,
                 lease_owner=worker_id,
@@ -1643,11 +1706,37 @@ def _execute_one(
                     attempt_count=attempt,
                 )
 
-            verdict = retry_on_serialization(_transition, session_factory)
+            # Review 4852080207: recording the failure must never REPLACE a
+            # shutdown signal. If the fresh transition session cannot reach the
+            # database, this call used to raise before the ``raise`` below, so
+            # ``run_worker`` logged the database error and kept polling after a
+            # worker was asked to stop. The original interruption is re-raised
+            # unconditionally; for an ordinary execution error the unrecorded
+            # transition is reported as ``lost`` (the row stays RUNNING and its
+            # lease expiry recovers it).
+            verdict: str | None = None
+            transition_error: BaseException | None = None
+            try:
+                verdict = retry_on_serialization(_transition, session_factory)
+            except BaseException as transition_exc:  # noqa: BLE001 - re-raised below
+                transition_error = transition_exc
+                logger.exception(
+                    "could not record the failure transition for job %s; the "
+                    "queue row stays RUNNING and lease expiry recovers it",
+                    job_id,
+                )
             if interrupted:
-                # The attempt is durably recorded; the interruption must still
-                # propagate (a shutdown is not a completed job).
+                # The interruption must propagate even when the attempt could
+                # not be recorded (a shutdown is not a completed job).
+                if transition_error is not None:
+                    logger.error(
+                        "job %s: the interruption was raised with its failure "
+                        "transition unrecorded; lease expiry recovers the row",
+                        job_id,
+                    )
                 raise
+            if transition_error is not None:
+                return "lost"
             if verdict == FAIL_DEAD_LETTERED:
                 return "dead_lettered"
             if verdict == FAIL_STALE:

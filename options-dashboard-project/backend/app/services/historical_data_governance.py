@@ -1212,17 +1212,65 @@ def finish_ingestion_run(
     result = db.execute(statement)
     if (result.rowcount or 0) != 1:
         # Discard the metric writes with the rejected terminal write: neither
-        # is recorded. (The fenced path reaches this only on a fencing bug —
-        # the row lock and the claim predicate make a lost update unreachable
-        # there — but the same rule must hold on both paths.)
+        # is recorded. Then distinguish the two reasons the row did not match:
+        # a manifest another owner already terminalized (leave it alone) or a
+        # manifest that is STILL RUNNING because this attempt's claim lapsed
+        # mid-finalization (never leave it RUNNING with no owner).
         db.rollback()
+        abandoned = _abandon_still_running_manifest(
+            db,
+            run_id,
+            note=(
+                (f"{error_message}; " if error_message else "")
+                + "this attempt's claim lapsed during finalization; the "
+                "abandoned attempt is recorded FAILED"
+            ),
+        )
         raise IngestionRunLost(
             f"ingestion run {run_id} was already terminalized by another "
             "owner; this attempt's outcome was not recorded"
+            if not abandoned
+            else (
+                f"ingestion run {run_id}: this attempt's claim lapsed during "
+                "finalization; the abandoned attempt was recorded FAILED"
+            )
         )
     db.commit()
     db.refresh(run)
     return run
+
+
+def _abandon_still_running_manifest(
+    db: Session,
+    run_id: str,
+    *,
+    note: str,
+) -> bool:
+    """Record FAILED for a manifest that is STILL RUNNING but unfenceable.
+
+    A claim lease can expire DURING finalization. The fenced terminal write
+    then matches no row even though the manifest is still ``RUNNING`` and no
+    other owner has recorded anything, and the queue worker treats
+    :class:`IngestionRunLost` as successful terminalization — so the manifest
+    stayed ``RUNNING`` until a later claim recovered it (review 4852080215).
+
+    Writing the abandoned attempt's FAILED state here is legitimate exactly
+    because the manifest is provably NOT terminal: the UPDATE is restricted to
+    ``RUNNING``, so a manifest another owner already terminalized is never
+    overwritten. Returns True when this attempt's FAILED state was recorded.
+    """
+    result = db.execute(
+        update(HistoricalIngestionRun)
+        .where(HistoricalIngestionRun.run_id == run_id)
+        .where(HistoricalIngestionRun.status == RUN_RUNNING)
+        .values(
+            status=RUN_FAILED,
+            error_message=note[:2000],
+            completed_at=_utcnow_naive(),
+        )
+    )
+    db.commit()
+    return (result.rowcount or 0) == 1
 
 
 def force_terminal_ingestion_run(
@@ -1294,8 +1342,25 @@ def force_terminal_ingestion_run(
     result = db.execute(statement)
     db.commit()
     if (result.rowcount or 0) != 1:
+        # Same two-way distinction as the normal finalizer: never leave an
+        # abandoned manifest RUNNING, never overwrite another owner's terminal
+        # state.
+        abandoned = _abandon_still_running_manifest(
+            db,
+            run_id,
+            note=(
+                (f"{error_message}; " if error_message else "")
+                + "this attempt's claim lapsed before the terminal write; the "
+                "abandoned attempt is recorded FAILED"
+            ),
+        )
         raise IngestionRunLost(
             f"ingestion run {run_id} was already terminalized by another owner"
+            if not abandoned
+            else (
+                f"ingestion run {run_id}: this attempt's claim lapsed before "
+                "the terminal write; the abandoned attempt was recorded FAILED"
+            )
         )
     db.refresh(run)
     return run

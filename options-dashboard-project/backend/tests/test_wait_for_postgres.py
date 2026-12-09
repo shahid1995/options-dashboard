@@ -18,6 +18,7 @@ from __future__ import annotations
 import importlib.util
 import multiprocessing
 import pathlib
+import sys
 import time
 
 import psycopg
@@ -29,12 +30,18 @@ SCRIPT_PATH = (
 
 
 def _load_helper():
-    spec = importlib.util.spec_from_file_location(
-        "wait_for_postgres_under_test", SCRIPT_PATH
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    # Loaded by its REAL module name from its own directory, not by a private
+    # import spec: a SPAWNED child pickles its target function by module
+    # reference and re-imports that module by name in a fresh interpreter, so
+    # the no-fork (Windows) path only works when the module is importable under
+    # the name it was loaded with. ``fork`` never needed this because the child
+    # inherits the already-executed module.
+    directory = str(SCRIPT_PATH.parent)
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
+    if "wait_for_postgres" in sys.modules:
+        return sys.modules["wait_for_postgres"]
+    return importlib.import_module("wait_for_postgres")
 
 
 wait = _load_helper()
@@ -378,3 +385,47 @@ def test_the_statement_timeout_reflects_the_budget_left_after_connecting():
     ][0]
     # 2000 ms budget - 1500 ms spent connecting = 500 ms left.
     assert timeout_param == "500"
+
+
+# ---------------------------------------------------------------------------
+# Windows / no-fork portability
+# ---------------------------------------------------------------------------
+
+
+def test_without_fork_the_probe_runs_in_a_spawned_child(monkeypatch):
+    """Windows has no ``fork``: the deadline must still be enforced.
+
+    The parent code path is identical for ``fork`` and ``spawn`` — it waits for
+    the pipe and kills a child that outlives the budget. This exercises the
+    ``spawn`` branch end-to-end on the real driver: nothing listens on the
+    discard port, so the child reports a driver-level connection failure
+    instead of the parent blocking or inventing a timeout.
+    """
+    monkeypatch.setattr(
+        wait.multiprocessing, "get_all_start_methods", lambda: ("spawn",)
+    )
+    started = time.monotonic()
+    outcome = wait.run_bounded("postgresql://postgres@127.0.0.1:1/postgres", 20.0, None)
+    elapsed = time.monotonic() - started
+    assert outcome.ok is False
+    assert outcome.is_driver is True, outcome
+    assert outcome.timed_out is False
+    assert elapsed < 20.0
+
+
+def test_without_fork_a_custom_connector_is_refused_not_ignored(monkeypatch):
+    """A test double cannot cross a spawn boundary: refuse it, do not drop it."""
+    monkeypatch.setattr(
+        wait.multiprocessing, "get_all_start_methods", lambda: ("spawn",)
+    )
+    with pytest.raises(RuntimeError, match="spawn"):
+        wait.run_bounded(URL, 1.0, lambda *a, **k: None)
+
+
+def test_without_any_process_context_the_probe_fails_closed(monkeypatch):
+    """No fork and no spawn is the only case that cannot honour the deadline."""
+    monkeypatch.setattr(
+        wait.multiprocessing, "get_all_start_methods", lambda: ("threading",)
+    )
+    with pytest.raises(RuntimeError, match="process context"):
+        wait.run_bounded(URL, 1.0, None)

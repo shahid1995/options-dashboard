@@ -762,15 +762,20 @@ class TestReview4841889Remediation:
     ):
         """Reviews 4841889139 and 4852084401/4852084409.
 
-        The row is observed at attempt 0 of a budget of 1, i.e. NOT exhausted.
-        Before the dead-letter decision another writer raises the attempt count
-        to 1 and the claim session expires its loaded rows. A code path that
-        re-reads ``candidate.attempt_count`` therefore refreshes and sees 1 —
-        and dead-letters a runnable row that was never started under the
-        observed lifecycle. The decision and the fence must use the scalars
-        captured from the SELECT.
+        The row is observed EXHAUSTED (attempt 1 of a budget of 1). Before the
+        dead-letter decision a producer re-arms the same row (PENDING, attempt
+        0) and the claim session expires its loaded rows. Two properties must
+        hold:
+
+        1. the fresh lifecycle is not dead-lettered on the stale budget verdict
+           (the fence compares the OBSERVED values, so it matches no row);
+        2. the decision does not re-read the ORM instance. An implicit refresh
+           would be an extra ``SELECT`` on ``background_jobs`` before the
+           UPDATE — reviews 4852084401 / 4852084409 — so the test counts the
+           statements. Exactly ONE select runs (the loop's re-read after the
+           fence correctly rejected the stale verdict).
         """
-        from sqlalchemy import update
+        from sqlalchemy import event, update
 
         engine = create_engine(
             f"sqlite:///{tmp_path / 'rearm.db'}",
@@ -786,10 +791,19 @@ class TestReview4841889Remediation:
             payload={"stages": ["contracts"], "policy": {"max_attempts": 1}},
         )
         job.status = JobStatus.FAILED_RETRYABLE.value
-        job.attempt_count = 0
+        job.attempt_count = 1
         job.available_at = _utcnow() - timedelta(seconds=1)
         db.commit()
         db.close()
+
+        selects = {"count": 0}
+
+        def _count_job_selects(conn, cursor, statement, parameters, context, many):
+            normalized = statement.strip().upper()
+            if normalized.startswith("SELECT") and "FROM BACKGROUND_JOBS" in normalized:
+                selects["count"] += 1
+
+        event.listen(engine, "before_cursor_execute", _count_job_selects)
 
         original = bj.policy_from_payload
         claim_db = factory()
@@ -810,35 +824,46 @@ class TestReview4841889Remediation:
             other.execute(
                 update(BackgroundJob)
                 .where(BackgroundJob.idempotency_key == "job:rearm")
-                .values(attempt_count=1)
+                .values(
+                    status=JobStatus.PENDING.value,
+                    attempt_count=0,
+                    available_at=_utcnow() - timedelta(seconds=1),
+                    completed_at=None,
+                    dead_letter_reason=None,
+                )
             )
             other.commit()
             other.close()
             # Expire (not expunge) the claim session's rows: a later attribute
-            # read must now emit a refresh and see attempt_count == 1.
+            # read must now emit a refresh round-trip.
             claim_db.expire_all()
+            # Count only the statements issued from this point on.
+            selects["count"] = 0
             return original(payload)
 
         monkeypatch.setattr(bj, "policy_from_payload", rearm_then_resolve)
         result = bj.claim_next_detailed(claim_db, worker_id="w-fence")
-        assert result.dead_lettered_job_ids == ()
+        observed_selects = selects["count"]
+        assert result.dead_lettered_job_ids == (
+        ), "the re-armed row was dead-lettered on a stale budget verdict"
         assert result.job is not None
         claim_db.close()
 
-        # Verify the persisted row, not the (deliberately detached) instance.
+        # Verify the persisted row, not the (deliberately expired) instance.
         check = factory()
         row = check.scalar(
             select(BackgroundJob).where(BackgroundJob.idempotency_key == "job:rearm")
         )
         assert row.status == JobStatus.RUNNING.value
-        # Observed attempt 0; the concurrent writer raised it to 1 while the
-        # claim was deciding; the claim's SQL increment takes it to 2. The row
-        # is claimed, NOT dead-lettered, which is the point of the test.
-        assert row.attempt_count == 2
+        assert row.attempt_count == 1
         assert row.dead_letter_reason is None
         assert row.lease_owner == "w-fence"
         check.close()
         engine.dispose()
+        assert observed_selects == 1, (
+            "the dead-letter decision re-read the expired ORM instance "
+            f"({observed_selects} select statements instead of 1)"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -4751,6 +4776,52 @@ class TestFinalizationOwnershipBoundary:
         assert "ownership lost" in (run.error_message or "")
         db.close()
 
+    def test_a_claim_that_lapses_during_finalization_leaves_a_terminal_manifest(
+        self, session_factory, monkeypatch
+    ):
+        """Review 4852080215: lease expiry is not proof of terminalization.
+
+        The claim is verified and then lapses while the metric refresh runs (no
+        replacement owner takes the job). The fenced terminal write matches no
+        row, and the queue worker treats ``IngestionRunLost`` as successful
+        terminalization — so before the fix the manifest stayed RUNNING with no
+        owner until a later claim recovered it.
+        """
+        job_id, run_id = self._owned_job_with_manifest(
+            session_factory, "lapse:1", lease=60
+        )
+        real_refresh = hdg.refresh_ingestion_run_metrics
+
+        def lapse_then_refresh(db, run, *, commit=True):
+            s = session_factory()
+            s.execute(
+                _sa_update(BackgroundJob)
+                .where(BackgroundJob.id == job_id)
+                .values(lease_expires_at=_utcnow() - timedelta(seconds=1))
+            )
+            s.commit()
+            s.close()
+            return real_refresh(db, run, commit=commit)
+
+        monkeypatch.setattr(hdg, "refresh_ingestion_run_metrics", lapse_then_refresh)
+        db = session_factory()
+        with pytest.raises(hdg.IngestionRunLost) as excinfo:
+            hdg.finish_ingestion_run(
+                db,
+                run_id,
+                status=RUN_SUCCEEDED,
+                owner_job_id=job_id,
+                owner_worker_id="worker-A",
+            )
+        assert "lapsed" in str(excinfo.value)
+        db.close()
+
+        run = self._run_row(session_factory, run_id)
+        assert run.status == RUN_FAILED, (
+            "an abandoned manifest was left RUNNING after its claim lapsed"
+        )
+        assert "lapsed" in (run.error_message or "")
+
     def test_terminal_manifest_is_not_overwritten(self, session_factory):
         job_id, run_id = self._owned_job_with_manifest(session_factory, "term:1")
         db = session_factory()
@@ -5377,3 +5448,152 @@ def test_the_finalizer_rolls_back_a_doomed_transaction_before_forcing(monkeypatc
 
     assert finalized is True
     assert calls == ["finish", "rollback", "force"]
+
+
+class TestReview4852080Remediation:
+    """Regressions for the fifth independent-review round."""
+
+    def test_an_unrepresentable_backoff_is_rejected_at_enqueue(
+        self, session_factory
+    ):
+        """Review 4852080199: a delay that ``timedelta`` cannot hold is refused.
+
+        ``1e20`` passed enqueue and claim; the failure transition then raised
+        inside ``timedelta``, stranding the job in RUNNING until lease expiry.
+        """
+        db = session_factory()
+        with pytest.raises(ValueError, match="backoff_base_seconds"):
+            _enqueue(
+                db,
+                "job:backoff-inf",
+                payload={"policy": {"backoff_base_seconds": 1e20}},
+            )
+        db.rollback()
+        with pytest.raises(ValueError, match="backoff_cap_seconds"):
+            _enqueue(
+                db,
+                "job:backoff-nan",
+                payload={"policy": {"backoff_cap_seconds": float("nan")}},
+            )
+        db.close()
+
+    def test_a_stored_unrepresentable_backoff_still_schedules_a_retry(
+        self, session_factory
+    ):
+        """A row written by an older/other producer must not break the queue."""
+        import json as _json
+
+        from sqlalchemy import update as _update
+
+        policy = bj.policy_from_payload(
+            _json.dumps({"policy": {"backoff_base_seconds": 1e20, "backoff_cap_seconds": 1e20}})
+        )
+        assert policy.backoff_base_seconds == bj.DEFAULT_BACKOFF_BASE_SECONDS
+        assert policy.backoff_cap_seconds == bj.DEFAULT_BACKOFF_CAP_SECONDS
+
+        db = session_factory()
+        job, _ = _enqueue(db, "job:stored-backoff")
+        db.execute(
+            _update(BackgroundJob)
+            .where(BackgroundJob.id == job.id)
+            .values(payload=_json.dumps({"policy": {"backoff_base_seconds": 1e20}}))
+        )
+        db.commit()
+        db.close()
+
+        db = session_factory()
+        claimed = bj.claim_next(db, worker_id="w1")
+        assert claimed is not None
+        verdict = bj.fail_job(db, claimed, RuntimeError("timed out"), worker_id="w1")
+        assert verdict == bj.FAIL_RETRIED
+        row = db.scalar(select(BackgroundJob).where(BackgroundJob.id == claimed.id))
+        assert row.status == JobStatus.FAILED_RETRYABLE.value
+        db.close()
+
+    def test_a_rearmed_row_is_claimed_with_its_new_lease_policy(
+        self, session_factory, monkeypatch
+    ):
+        """Review 4852080181: the claim applies the policy it observed.
+
+        The row is observed as FAILED_RETRYABLE/attempt 1 with a 900 s lease.
+        Before the claim UPDATE a producer re-arms it as PENDING/attempt 0 with
+        a 1 s lease, so the heartbeat would use a different policy than the
+        claim. The claim must match nothing, re-resolve, and apply the NEW
+        policy.
+        """
+        import json as _json
+
+        from sqlalchemy import update as _update
+
+        db = session_factory()
+        job, _ = _enqueue(
+            db, "job:new-lease", payload={"policy": {"lease_seconds": 900}}
+        )
+        job.status = JobStatus.FAILED_RETRYABLE.value
+        job.attempt_count = 1
+        job.available_at = _utcnow() - timedelta(seconds=1)
+        db.commit()
+        db.close()
+
+        original = bj.policy_from_payload
+        state = {"rearmed": False}
+
+        def rearm_then_resolve(payload):
+            if not state["rearmed"]:
+                state["rearmed"] = True
+                other = session_factory()
+                other.execute(
+                    _update(BackgroundJob)
+                    .where(BackgroundJob.idempotency_key == "job:new-lease")
+                    .values(
+                        status=JobStatus.PENDING.value,
+                        attempt_count=0,
+                        payload=_json.dumps({"policy": {"lease_seconds": 1}}),
+                        available_at=_utcnow() - timedelta(seconds=1),
+                        completed_at=None,
+                        dead_letter_reason=None,
+                    )
+                )
+                other.commit()
+                other.close()
+            return original(payload)
+
+        monkeypatch.setattr(bj, "policy_from_payload", rearm_then_resolve)
+        db = session_factory()
+        claimed = bj.claim_next(db, worker_id="w1")
+        assert claimed is not None
+        remaining = (claimed.lease_expires_at - _utcnow()).total_seconds()
+        assert remaining <= 10, (
+            f"claimed with the previous payload's lease ({remaining:.0f}s)"
+        )
+        assert claimed.attempt_count == 1
+        db.close()
+
+    def test_a_shutdown_signal_propagates_when_the_transition_fails(
+        self, session_factory, monkeypatch
+    ):
+        """Review 4852080207: recording a failure must not swallow a shutdown.
+
+        The failure transition cannot reach the database. The original
+        ``KeyboardInterrupt`` must still propagate — otherwise ``run_worker``
+        logs the database error and starts more work after being asked to stop.
+        """
+        db = session_factory()
+        _enqueue(db, "job:interrupt")
+        claimed = bj.claim_next(db, worker_id="w1")
+        assert claimed is not None
+        job_id = claimed.id
+        db.close()
+
+        def _interrupt(*args, **kwargs):
+            raise KeyboardInterrupt()
+
+        def _unreachable(fn, factory):
+            raise RuntimeError("database unavailable")
+
+        monkeypatch.setattr(bj, "execute_job", _interrupt)
+        monkeypatch.setattr(bj, "retry_on_serialization", _unreachable)
+        with pytest.raises(KeyboardInterrupt):
+            bj._execute_one(
+                session_factory=session_factory, job_id=job_id, worker_id="w1"
+            )
