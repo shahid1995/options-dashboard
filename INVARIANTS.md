@@ -25,13 +25,17 @@ Founder acceptance.
 ## Runtime topology
 
 5. **Production topology is Vercel (frontend) → Render (backend) → Neon
-   PostgreSQL (accepted strategic production database, ADR-019).** Neon
-   provisioning, live role/grant configuration, Render changes and production
-   cutover are separate founder-authorized work and are **not** complete;
-   nothing in this repository may assume they have happened. CockroachDB is
-   retired (ADR-019); CockroachDB evidence in historical documents is
-   historical record, never current target configuration, and Railway
-   references are historical too.
+   PostgreSQL (accepted strategic production database, ADR-019).** The
+   `strikenova-production` project and its Neon provisioning-membership
+   artifacts are recorded as observed in the ADR-017/018 amendment in
+   `DECISIONS.md`. Project-level provisioning evidence does not certify that
+   the production application database has completed guarded bootstrap,
+   role/privilege verification, data carry-over or cutover. Those readiness
+   steps, Render changes and production cutover remain separately
+   founder-controlled; no document may infer completion from project
+   existence. CockroachDB is retired (ADR-019); CockroachDB evidence in
+   historical documents is historical record, never current target
+   configuration, and Railway references are historical too.
 6. **Database portability is preserved.** Local development on SQLite,
    PostgreSQL-compatible CI, and a PostgreSQL 16 production target (Neon).
    No code path may depend on a single vendor dialect where portability exists
@@ -125,9 +129,14 @@ Founder acceptance.
    and `python -m app.migrate upgrade head` is the only supported path. The
    migration URL must exist and must differ from the runtime URL; equal or
    missing identities fail closed (`45004`). Verification
-   (`python -m app.migrate bootstrap-lease --verify`) reports state and never
-   changes installed protocol versions; upgrades use
+   (`python -m app.migrate bootstrap-lease --verify`) checks protocol state and
+   never changes the installed protocol version; upgrades use
    `--upgrade-protocol N`, never a direct `UPDATE installed_version`.
+   However, `--verify` is not a read-only barrier-inspection command: when
+   the barrier is closed it may reopen admission. Use
+   `python -m app.migrate status` for read-only inspection, and use
+   `--verify` to reopen only deliberately, after quiescence and completion
+   of the protected change (runbook §§5.3 and 5.5).
 6f. **Future application tables carry runtime DML by default.** Default
    privileges are bound to the role that actually creates application objects
    and are **schema-scoped** (`... IN SCHEMA public`), never global: in
