@@ -34,9 +34,14 @@ The supported deployment path already guarantees that ordering:
   replica or an external writer from inserting rows while the migration runs.
   The startup ordering protects the new process from writing before its own
   migration; it is not a cluster-wide writer fence.
-- `d49aa0000001` is the single Alembic head, and its `downgrade()` raises
-  deliberately, so a downgrade followed by an upgrade cannot double-shift
-  rows.
+- `d49aa0000001` is a forward-only revision in the Alembic chain; later
+  revisions (including `d50aa0000001`) follow it. Its `downgrade()` raises
+  deliberately, but that does **not** make a multi-revision downgrade an
+  atomic refusal: on SQLite, a later revision's downgrade may already have
+  committed before Alembic reaches `d49aa0000001` and raises. Do not issue a
+  downgrade target below `d49aa0000001`; it can leave a partially downgraded
+  database. Recovery is from a verified pre-migration backup, not by
+  re-upgrading and assuming later data was preserved.
 
 **Operational prerequisite (must hold):** the revision is applied by the
 application startup path. On PostgreSQL the supported operator command is
