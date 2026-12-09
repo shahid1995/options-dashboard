@@ -906,6 +906,96 @@ class TestPartialDurabilityAndTaskFailures:
         assert limiter._gate.active == 0
 
 
+class TestReview4853428CheckpointHistory:
+    def test_a_duplicate_history_snapshot_is_absorbed_not_raised(self, db):
+        """Review 4853428070: a competing archive must not break the run.
+
+        Two runs can archive the SAME legacy marker at once. Both pass the
+        caller's ``already is None`` check, both insert, and the unique
+        constraint rejects the loser's next checkpoint commit — that run then
+        records the instrument FAILED without fetching.
+        """
+        import app.services.backfill_orchestrator as bo
+
+        bo._insert_history_snapshot(
+            db,
+            run_id="legacy",
+            pipeline=PIPELINE_OPTIONS,
+            instrument_key="NSE_FO|250000|2024-10-03",
+            status="FAILED",
+            items_processed=0,
+            items_total=1,
+            error_message="old failure",
+            now_str="2026-12-09T00:00:00+00:00",
+        )
+        db.commit()
+
+        # The "other" run archives the same key after this session's read.
+        bo._insert_history_snapshot(
+            db,
+            run_id="legacy",
+            pipeline=PIPELINE_OPTIONS,
+            instrument_key="NSE_FO|250000|2024-10-03",
+            status="FAILED",
+            items_processed=1,
+            items_total=1,
+            error_message="old failure",
+            now_str="2026-12-09T00:00:01+00:00",
+        )
+        db.commit()
+
+        from app.models import IngestionCheckpointHistory
+
+        rows = db.scalars(
+            select(IngestionCheckpointHistory).where(
+                IngestionCheckpointHistory.run_id == "legacy"
+            )
+        ).all()
+        assert len(rows) == 1
+        assert rows[0].items_processed == 1
+
+    def test_archiving_a_legacy_checkpoint_keeps_one_snapshot(self, db):
+        import app.services.backfill_orchestrator as bo
+        from app.models import IngestionCheckpointHistory
+
+        ik = "NSE_FO|250000|2024-10-03"
+        db.add(
+            IngestionCheckpoint(
+                pipeline=PIPELINE_OPTIONS,
+                instrument_key=ik,
+                run_id="legacy",
+                status="FAILED",
+                items_processed=0,
+                items_total=1,
+                error_message="legacy failure",
+            )
+        )
+        db.commit()
+
+        bo._upsert_checkpoint(
+            db, PIPELINE_OPTIONS, ik, "RUNNING", run_id="run-a", items_total=1
+        )
+        db.commit()
+        bo._upsert_checkpoint(
+            db, PIPELINE_OPTIONS, ik, "RUNNING", run_id="run-b", items_total=1
+        )
+        db.commit()
+
+        legacy = db.scalars(
+            select(IngestionCheckpointHistory).where(
+                IngestionCheckpointHistory.run_id == "legacy"
+            )
+        ).all()
+        assert len(legacy) == 1
+        assert legacy[0].status == "FAILED"
+        live = db.scalar(
+            select(IngestionCheckpoint).where(
+                IngestionCheckpoint.instrument_key == ik
+            )
+        )
+        assert live.run_id == "run-b"
+
+
 class TestReview4841889BatchOutcome:
     async def test_a_rejected_non_empty_batch_is_not_marked_completed(self, db, monkeypatch):
         """Review 4841889113: a rejected batch is not an empty response.

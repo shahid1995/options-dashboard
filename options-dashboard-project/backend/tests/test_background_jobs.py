@@ -5597,3 +5597,33 @@ class TestReview4852080Remediation:
             bj._execute_one(
                 session_factory=session_factory, job_id=job_id, worker_id="w1"
             )
+
+    def test_a_shutdown_signal_raised_by_the_transition_itself_propagates(
+        self, session_factory, monkeypatch
+    ):
+        """Review 4853428098: Ctrl+C during the failure recording is a stop.
+
+        Execution raised an ordinary retryable error, then the operator pressed
+        Ctrl+C while the transition was being retried. The handler used to fold
+        that new ``KeyboardInterrupt`` into the earlier failure and return
+        ``lost``, so the worker started another job after it was asked to stop.
+        """
+        db = session_factory()
+        _enqueue(db, "job:interrupt-2")
+        claimed = bj.claim_next(db, worker_id="w1")
+        assert claimed is not None
+        job_id = claimed.id
+        db.close()
+
+        def _fails(*args, **kwargs):
+            raise RuntimeError("timed out")
+
+        def _interrupted_transition(fn, factory):
+            raise KeyboardInterrupt()
+
+        monkeypatch.setattr(bj, "execute_job", _fails)
+        monkeypatch.setattr(bj, "retry_on_serialization", _interrupted_transition)
+        with pytest.raises(KeyboardInterrupt):
+            bj._execute_one(
+                session_factory=session_factory, job_id=job_id, worker_id="w1"
+            )

@@ -1719,6 +1719,18 @@ def _execute_one(
             try:
                 verdict = retry_on_serialization(_transition, session_factory)
             except BaseException as transition_exc:  # noqa: BLE001 - re-raised below
+                if not isinstance(transition_exc, Exception):
+                    # Review 4853428098: a shutdown signal delivered WHILE the
+                    # transition is being recorded (Ctrl+C during the retry) is
+                    # not an ordinary transition failure. Swallowing it here
+                    # would return "lost" and the worker would start another
+                    # job after it was asked to stop.
+                    logger.error(
+                        "job %s: shutdown signal received while recording its "
+                        "failure; propagating it",
+                        job_id,
+                    )
+                    raise
                 transition_error = transition_exc
                 logger.exception(
                     "could not record the failure transition for job %s; the "

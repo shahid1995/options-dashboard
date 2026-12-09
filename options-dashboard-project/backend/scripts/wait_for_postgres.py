@@ -248,10 +248,16 @@ def run_bounded(url: str, budget: float, connect) -> _Outcome:
         args=args,
         daemon=True,
     )
+    # Review 4853428129: the budget clock starts BEFORE ``process.start()``.
+    # Forking/importing the child costs real time, and polling with the full
+    # remaining budget ignored it, so the caller could observe the result after
+    # its own deadline.
+    started = time.monotonic()
     process.start()
     send.close()
     try:
-        finished = receive.poll(max(0.0, budget))
+        remaining = max(0.0, budget - (time.monotonic() - started))
+        finished = receive.poll(remaining)
         if not finished:
             return _Outcome(
                 error_type=_DeadlineExceeded.__name__,
@@ -265,11 +271,14 @@ def run_bounded(url: str, budget: float, connect) -> _Outcome:
             return _Outcome(error_type="ChildExit", retryable=True)
     finally:
         receive.close()
-        process.join(0.05)
         if process.is_alive():
-            # Blocked past the deadline: terminate hard, then reap.
+            # Blocked past the deadline: terminate hard IMMEDIATELY (no grace
+            # join before the kill, which would add its wait to the deadline),
+            # then reap with a bounded join.
             process.kill()
             process.join(5.0)
+        else:
+            process.join(0.05)
 
 
 def wait_for_postgres(

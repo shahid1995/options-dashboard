@@ -46,6 +46,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Protocol
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.models import (
@@ -154,6 +155,63 @@ def _get_checkpoint(
     ).scalar_one_or_none()
 
 
+def _insert_history_snapshot(
+    db: Session,
+    *,
+    run_id: str,
+    pipeline: str,
+    instrument_key: str,
+    status: str,
+    items_processed: int,
+    items_total: int,
+    error_message: str | None,
+    now_str: str,
+) -> IngestionCheckpointHistory:
+    """Insert one run's snapshot, tolerating a concurrent writer that won.
+
+    Review 4853428070: two runs can archive the SAME legacy marker at once (a
+    regular and a forced options backfill run under different queue keys). Both
+    pass the caller's ``already is None`` check, both add the row, and the
+    unique constraint rejects the loser's next checkpoint commit — that run then
+    records the instrument FAILED without ever reaching the fetch.
+
+    The insert therefore runs in its own SAVEPOINT. A duplicate key from the
+    competing writer rolls back only this insert; the snapshot that won is kept
+    and the caller continues on the normal path.
+    """
+    try:
+        with db.begin_nested():
+            row = IngestionCheckpointHistory(
+                run_id=run_id,
+                pipeline=pipeline,
+                instrument_key=instrument_key,
+                status=status,
+                items_processed=items_processed,
+                items_total=items_total,
+                error_message=error_message,
+                snapshot_at=now_str,
+            )
+            db.add(row)
+        return row
+    except IntegrityError:
+        existing = db.scalar(
+            select(IngestionCheckpointHistory).where(
+                IngestionCheckpointHistory.run_id == run_id,
+                IngestionCheckpointHistory.pipeline == pipeline,
+                IngestionCheckpointHistory.instrument_key == instrument_key,
+            )
+        )
+        if existing is None:  # pragma: no cover - the winner must be visible
+            raise
+        existing.status = status
+        existing.items_processed = items_processed
+        existing.items_total = items_total
+        if error_message:
+            existing.error_message = error_message
+        existing.snapshot_at = now_str
+        return existing
+
+
 def _record_checkpoint_history(
     db: Session,
     *,
@@ -186,19 +244,17 @@ def _record_checkpoint_history(
         )
     )
     if existing is None:
-        db.add(
-            IngestionCheckpointHistory(
-                run_id=run_id,
-                pipeline=pipeline,
-                instrument_key=instrument_key,
-                status=status,
-                items_processed=items_processed,
-                items_total=items_total,
-                error_message=error_message,
-                snapshot_at=now_str,
-            )
+        _insert_history_snapshot(
+            db,
+            run_id=run_id,
+            pipeline=pipeline,
+            instrument_key=instrument_key,
+            status=status,
+            items_processed=items_processed,
+            items_total=items_total,
+            error_message=error_message,
+            now_str=now_str,
         )
-        db.flush()
         return
     # The live row is a mutable resume marker; this table is the per-run
     # evidence ledger, so the same run updating its own row is not an archive
@@ -253,17 +309,18 @@ def _upsert_checkpoint(
                 )
             )
             if already is None:
-                db.add(
-                    IngestionCheckpointHistory(
-                        run_id=existing.run_id,
-                        pipeline=pipeline,
-                        instrument_key=instrument_key,
-                        status=existing.status,
-                        items_processed=existing.items_processed,
-                        items_total=existing.items_total,
-                        error_message=existing.error_message,
-                        snapshot_at=now_str,
-                    )
+                # Conflict-safe: a competing run may archive the same legacy
+                # marker first (review 4853428070).
+                _insert_history_snapshot(
+                    db,
+                    run_id=existing.run_id,
+                    pipeline=pipeline,
+                    instrument_key=instrument_key,
+                    status=existing.status,
+                    items_processed=existing.items_processed,
+                    items_total=existing.items_total,
+                    error_message=existing.error_message,
+                    now_str=now_str,
                 )
         existing.status = status
         existing.items_processed = items_processed
