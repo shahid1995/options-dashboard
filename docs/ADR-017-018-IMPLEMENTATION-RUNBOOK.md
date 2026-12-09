@@ -427,7 +427,12 @@ python -m app.migrate status                        # read-only snapshot
 
 * `--verify` prints `state before` / report / `state after`. On a valid install
   all three show the same `installed_version`; a mismatch is reported and
-  refused, never repaired.
+  refused, never repaired. **It is not a read-only status command:** when the
+  barrier is closed, this verification path may reopen admission. Use
+  `python -m app.migrate status` to inspect the barrier without changing
+  admission. Do not run `--verify` merely to inspect a closed barrier; invoke
+  it only when intentionally reopening after quiescence and completion of
+  the protected change.
 * `--upgrade-protocol N` is the only path that may change `installed_version`,
   and only for the declared authorized transition. A direct
   `UPDATE migration_internal.lease_protocol SET installed_version = …` is not a
