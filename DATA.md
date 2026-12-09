@@ -67,27 +67,37 @@ happened, so no document may present them as complete.
   (`test_day5_alembic_authority.py`, postgres/migration suites — see
   [`TESTING.md`](TESTING.md)).
 
-## 5. Production privilege model (database `strikenova`)
+## 5. Production privilege models and operational status
 
-Verified against live production metadata 2026-09-26. This is the state that
-actually exists; changes require a decision record.
+The accepted strategic production database is Neon PostgreSQL 16 (ADR-019).
+The `strikenova-production` project and its Neon provisioning-membership
+artifacts are recorded as observed in the ADR-017/018 amendment in
+[`DECISIONS.md`](DECISIONS.md). Their existence is **not** evidence that the
+production application database has completed its guarded bootstrap, role and
+privilege verification, data carry-over, runtime connectivity checks or
+production cutover. Those are separate founder-controlled readiness steps.
+This section distinguishes the historical privilege snapshot below from the
+accepted Topology B creator-role model; it is not a live production-state
+attestation.
 
-**Identities.**
+### 5.1 Historical Topology A privilege snapshot (2026-09-26)
+
+The following records the earlier migrator-creator configuration observed on
+2026-09-26. It is retained as historical evidence and must not be used as the
+Topology B operating procedure.
+
+**Identities at the time of that snapshot.**
 
 | Role | Login | Purpose | Privileges |
 |---|---|---|---|
-| `strikenova_production_app` | yes | Serves all application traffic | DML only: SELECT / INSERT / UPDATE / DELETE on all 53 tables; schema USAGE via PUBLIC; no CREATE, no DDL, no memberships, no admin |
-| `strikenova_prod_migrator` | yes | Runs Alembic + migration lock | Schema CREATE+USAGE on `public`; DML on all tables; no cluster attributes |
-| `strikenova_prod_runtime` | no | Ownership-only role (NOLOGIN) | Owns the 52 application tables; nobody logs in as it |
-| `strikenova_prod_admin` | yes | Break-glass superuser (never deleted) | Cluster admin; retained for recovery only |
+| `strikenova_production_app` | yes | Serves application traffic | DML only: SELECT / INSERT / UPDATE / DELETE; no CREATE, DDL, memberships or admin |
+| `strikenova_prod_migrator` | yes | Migration identity and object creator in Topology A | Schema CREATE+USAGE on `public`; DML on application tables; no cluster attributes |
+| `strikenova_prod_runtime` | no | Historical ownership-only role | Owned the application tables in that snapshot |
+| `strikenova_prod_admin` | yes | Historical break-glass identity | Cluster admin; retained for recovery only |
 
-All 52 application tables are owned by the NOLOGIN `strikenova_prod_runtime`
-role; migration-created objects (including `_migration_lock`) are owned by
-`strikenova_prod_migrator`.
-
-**Future-table privilege defaults (critical operational state).** `pg_default_acl`
-in `strikenova` contains exactly two rows, both bound to the migration/creator
-role:
+**Topology A default-privilege snapshot.** At that time, the two recorded
+`pg_default_acl` entries in database `strikenova` were bound to the
+migrator because the migrator itself created application objects:
 
 ```sql
 ALTER DEFAULT PRIVILEGES FOR ROLE strikenova_prod_migrator IN SCHEMA public
@@ -96,34 +106,65 @@ ALTER DEFAULT PRIVILEGES FOR ROLE strikenova_prod_migrator IN SCHEMA public
     GRANT USAGE ON SEQUENCES TO strikenova_production_app;
 ```
 
-Tables and sequences created by `strikenova_prod_migrator` (i.e. by future
-Alembic revisions) therefore automatically carry runtime DML/USAGE. The
-runtime identity gains no CREATE/ALTER/DROP/TRUNCATE/ownership/admin through
-this mechanism. **The defaults do not follow a creator-role change:** if
-migrations ever run under a different role, re-apply the defaults for that
-role as part of the change (Invariant 6f, ADR-018). Do not revoke these rows
-while the migrator-creator model is in force.
+These commands describe **Topology A only**. They are not the correct
+creator-role binding for Topology B and must not be copied into a Topology B
+provisioning or verification procedure.
 
-**Migration serialization.** The ADR-017/018 lease lives in its own schema
-`migration_internal`, owned by `strikenova_prod_owner`, and consists of the
-single-row `migration_lease` table plus the `lease_protocol` control row and
-the `SECURITY DEFINER` function set (`acquire_lease`, `enter_lease`,
-`release_lease`; `search_path=pg_catalog`; no `PUBLIC` EXECUTE). Outside an
-active migration the lease row is unowned (`owner_token_hash IS NULL`) and the
-barrier is `open`; `bootstrap_state` is `ready` only after a verified
-bootstrap. Only the SHA-256 of the 256-bit owner token is stored. Nobody —
-including the runtime role — gets `USAGE` on `migration_internal`, and the
-schema's default ACLs grant nothing. The renewal thread is retired: ownership
-is the lease row lock, `MIGRATION_LEASE_TTL_SECONDS` (default 300) bounds
-recovery of an abandoned row, and
-`MIGRATION_LEASE_WAIT_SECONDS`/`MIGRATION_LEASE_LOCK_TIMEOUT_MS` bound
-admission. `python -m app.migrate` is the only supported migration path; a
-bare `alembic upgrade head` fails closed. Operating detail:
-`docs/ADR-017-018-IMPLEMENTATION-RUNBOOK.md`. A standalone CLI run must use
-the migration identity (`strikenova_prod_migrator`) unless an explicit
-operator URL is intentionally supplied; running it under the DML-only runtime
-identity would create future tables that lack the runtime default privileges,
-and on PostgreSQL the unguarded path is refused outright.
+### 5.2 Accepted Topology B creator-role model
+
+In Topology B, the migration connection authenticates as
+`strikenova_prod_migrator`, but application DDL runs inside the guarded
+`SET ROLE strikenova_prod_ddl_owner` window. PostgreSQL therefore records
+`strikenova_prod_ddl_owner` as the creator of application tables and
+sequences. Default privileges must be bound to that **actual object creator**,
+not merely to the login used to establish the migration connection.
+
+The Topology B defaults are schema-scoped and grant only the runtime DML and
+sequence usage required by the application:
+
+```sql
+ALTER DEFAULT PRIVILEGES FOR ROLE strikenova_prod_ddl_owner IN SCHEMA public
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO strikenova_production_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE strikenova_prod_ddl_owner IN SCHEMA public
+    GRANT USAGE ON SEQUENCES TO strikenova_production_app;
+```
+
+The roles are distinct:
+
+- `strikenova_prod_ddl_owner`: `NOLOGIN`; owns and creates application
+  objects inside the verified DDL window.
+- `strikenova_prod_migrator`: `LOGIN`; performs guarded migration and
+  startup orchestration and has the verified `SET)-only membership needed
+  to enter the DDL-owner window.
+- `strikenova_production_app`: `LOGIN`; serves application traffic with
+  DML-only privileges.
+- `strikenova_prod_owner`: elevated Neon provisioning identity; it is not
+  the DDL owner and must never be used as an application or migration
+  credential.
+
+For the selected topology, provisioning sequence, verifier matrix and exact
+role relationships, follow
+[`docs/ADR-017-018-IMPLEMENTATION-RUNBOOK.md`](docs/ADR-017-018-IMPLEMENTATION-RUNBOOK.md)
+§5.1 and §8.1–§8.2. Do not install global default ACLs. The default-privilege
+creator must always match the role that actually creates the objects:
+`strikenova_prod_migrator` in Topology A, or
+`strikenova_prod_ddl_owner` in Topology B. A change of creator role requires
+reapplying and verifying the defaults for the new creator; privileges do not
+follow a role change automatically (Invariant 6f, ADR-018).
+
+### 5.3 Migration serialization
+
+The ADR-017/018 lease uses the separate `migration_internal` schema and the
+versioned lease protocol described in the implementation runbook. The lease
+serializes participating migration operations; it does not itself stop an
+already-running application replica or other external writer. In Topology B,
+the migration identity establishes the guarded operation and the application
+DDL runs as `strikenova_prod_ddl_owner` inside the verified role window.
+
+`python -m app.migrate` is the only supported PostgreSQL migration path; a
+bare `alembic upgrade head` fails closed. Use the runbook for the exact
+operator sequence. This document does not authorize production provisioning,
+migration, backfill, role changes or cutover.
 
 ## 6. Historical data architecture
 
