@@ -1543,6 +1543,7 @@ def _finalize_governance_run(
         )
         return False
 
+
 def execute_job(
     db: Session,
     job: BackgroundJob,
