@@ -42,5 +42,13 @@ jobs:
       - name: Assert Windows uses spawn
         run: python -c "import multiprocessing as m; assert m.get_start_method() == 'spawn', m.get_start_method()"
 
-      - name: Readiness helper tests (blocked child, deadline, cleanup)
-        run: python -m pytest tests/test_wait_for_postgres.py -q
+      # Real driver, real start method, no test double: proves the deadline,
+      # the kill of a blocked child and the reap on this platform.
+      - name: Readiness helper tests (real spawn, blocked child, deadline, cleanup)
+        run: python -m pytest tests/test_wait_for_postgres_windows.py -q
+
+      # The fork-specific suite drives the helper with closure test doubles,
+      # which cannot cross a spawn boundary; the helper refuses them by design
+      # and that refusal has its own test here. Only the portable cases run.
+      - name: Readiness helper tests (portable spawn and fail-closed cases)
+        run: python -m pytest tests/test_wait_for_postgres.py -q -k "without_fork or without_any_process"
