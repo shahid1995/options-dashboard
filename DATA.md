@@ -18,7 +18,7 @@ schema.
 |---|---|---|---|
 | Local development | SQLite (`sqlite://` / file) | built-in | Default when `DATABASE_URL` unset; zero external services |
 | CI | PostgreSQL 16.16 (pinned service container) | `postgresql+psycopg` | `PostgreSQL compatibility` and Issue #145 application-integration gates |
-| Production (accepted target) | **Neon PostgreSQL 16** (ADR-019) | `postgresql+psycopg` | Strategic target only: not provisioned by this work, no cutover performed |
+| Production (accepted target) | **Neon PostgreSQL 16** (ADR-019) | `postgresql+psycopg` | Neon project/provisioning-membership artifacts are recorded; guarded application-database readiness and cutover are not certified by this record |
 | Production (historical) | CockroachDB Cloud (retired) | `cockroachdb+psycopg` | Retired by ADR-019; evidence retained as historical record, not active target |
 
 Portability is an invariant ([`INVARIANTS.md`](INVARIANTS.md) §6): engine
