@@ -1395,10 +1395,26 @@ def _role_attribute_problems(row, label: str) -> list[str]:
 # migrator nor the runtime credential ever holds that role -- so the verifier
 # accepts exactly this shape: fixed grantor, fixed grantee, and only the
 # topology's own roles as targets. Nothing else about them is excused: they
-# must grant no inherited privileges and no SET ROLE access, and the
-# provisioning identity may hold no other membership at all.
+# must grant no inherited privileges and no SET ROLE access.
+#
+# The provisioning identity's outgoing memberships are bounded separately, by
+# ``_neon_bootstrap_provisioning_problems``: those three topology roles *and*
+# the one Neon-managed system role below. That second row is a different
+# shape on purpose -- see ``NEON_SYSTEM_ROLE``.
 NEON_BOOTSTRAP_GRANTOR = "cloud_admin"
 NEON_BOOTSTRAP_GRANTEE = "strikenova_prod_owner"
+
+#: Neon's own managed system role, and the *only* non-topology role the
+#: provisioning identity may be a member of.
+#:
+#: It is not a PostgreSQL superuser: ``rolsuper`` is FALSE. Its attributes are
+#: still privileged (CREATEROLE, CREATEDB, REPLICATION, BYPASSRLS), and a
+#: membership with INHERIT and SET gives the grantee an inheritance and
+#: ``SET ROLE`` path into them. That is why the row is accepted for the
+#: dedicated provisioning identity only, in one exact shape, and is never
+#: treated as a general Neon administrator exemption. Observed on the
+#: founder-authorized ``strikenova-staging-lease`` project.
+NEON_SYSTEM_ROLE = "neon_superuser"
 
 
 def _membership_grants(conn: Connection, role: str) -> list[str]:
@@ -1482,6 +1498,31 @@ def _is_neon_bootstrap_membership(row: IncomingMembership) -> bool:
     )
 
 
+def _is_neon_provisioning_system_membership(
+    row: IncomingMembership, *, target: str
+) -> bool:
+    """The exact managed-system-role shape of the provisioning identity.
+
+    This is deliberately a second, independent predicate rather than a wider
+    branch of ``_is_neon_bootstrap_membership``: the two rows carry opposite
+    membership options, serve different purposes, and must not be able to
+    satisfy one another. All six fields are pinned -- target, grantee, grantor,
+    INHERIT, SET and ADMIN -- so a row differing in any one of them is refused
+    by the caller.
+
+    ``target`` is passed in so the caller compares the catalog's own target
+    name; the predicate never infers it from the row.
+    """
+    return (
+        target == NEON_SYSTEM_ROLE
+        and row.member == NEON_BOOTSTRAP_GRANTEE
+        and row.grantor == NEON_BOOTSTRAP_GRANTOR
+        and row.inherit
+        and row.set
+        and not row.admin
+    )
+
+
 def _incoming_membership_problems(
     conn: Connection, *, role: str, label: str, allowed_members: set[str]
 ) -> tuple[list[str], list[str]]:
@@ -1522,14 +1563,19 @@ def _incoming_membership_problems(
 def _neon_bootstrap_provisioning_problems(
     conn: Connection, *, approved_targets: set[str]
 ) -> list[str]:
-    """Reject any membership of the provisioning identity outside the exception.
+    """Reject any membership of the provisioning identity outside the exceptions.
 
-    The exception covers the provisioning identity's memberships *in* the
-    topology's roles. Its own outgoing memberships are therefore bounded to
-    exactly those roles: a membership of anything else (a team role,
-    ``pg_read_all_data``, a second administrative role, a role outside the
-    active topology) is an unreviewed privilege path that the per-role incoming
-    checks cannot see.
+    Two independent and separately exact exceptions exist, and no others:
+
+    * the bootstrap rows this identity holds *in* the topology's roles
+      (``_is_neon_bootstrap_membership``), which carry no privileges; and
+    * the one Neon-managed system-role row (``NEON_SYSTEM_ROLE``), which does
+      carry an inheritance and ``SET ROLE`` path.
+
+    Everything else is refused: a team role, ``pg_read_all_data``, a second
+    administrative role, a role outside the active topology -- any outgoing
+    membership the per-role incoming checks cannot see. Accepting the system
+    row grants nothing to the application roles and does not relax this list.
     """
     exists = conn.execute(
         text("SELECT 1 FROM pg_roles WHERE rolname = :name"),
@@ -1561,10 +1607,17 @@ def _neon_bootstrap_provisioning_problems(
             membership
         ):
             continue
+        # A second, independent exception. It is checked after the bootstrap
+        # branch and against the catalog's own target name, so it can only
+        # ever match the one managed system role -- never a topology role, a
+        # team role or an arbitrary target.
+        if _is_neon_provisioning_system_membership(membership, target=row.target):
+            continue
         problems.append(
             f"provisioning identity {NEON_BOOTSTRAP_GRANTEE} is a member of "
             f"{row.target} ({membership.describe()}); only the accepted Neon "
             "bootstrap memberships of the migration, runtime and owner roles "
+            f"and the exact {NEON_SYSTEM_ROLE} managed-system membership "
             "are allowed"
         )
     return problems
@@ -1589,8 +1642,11 @@ def verify_application_privileges(
     runtime are LOGIN roles and the owner is NOLOGIN), the incoming membership
     model (no other role may inherit or assume the migrator or the runtime; in
     Topology B the migrator is the owner's only approved member; the only
-    exception is Neon's provisioning row, accepted by exact grantor, grantee,
-    target and options -- see ``NEON_BOOTSTRAP_GRANTOR``), object ownership, the full
+    exception there is Neon's provisioning row, accepted by exact grantor,
+    grantee, target and options -- see ``NEON_BOOTSTRAP_GRANTOR`` -- and the
+    provisioning identity's own outgoing memberships are bounded to those
+    roles plus the one ``NEON_SYSTEM_ROLE`` row, itself accepted only in its
+    exact six-field shape), object ownership, the full
     effective migrator and runtime table matrix (including REFERENCES and
     TRIGGER) and the sequence matrix, Topology B's single non-inherited
     set-only membership (or Topology A's absence of any membership), zero

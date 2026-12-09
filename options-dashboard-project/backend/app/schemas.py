@@ -1079,6 +1079,8 @@ class ValuationSummaryOut(BaseModel):
     positions_unavailable: int = 0
     generated_at: str = ""
     status: str = "available"  # available | partial | unavailable
+    # Credential-free diagnostics for chains that could not be priced.
+    chain_errors: list[str] = []
 
 
 class PositionValuationResponseOut(BaseModel):

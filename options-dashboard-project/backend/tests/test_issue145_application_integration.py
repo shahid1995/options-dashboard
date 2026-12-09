@@ -3677,6 +3677,284 @@ def test_verifier_refuses_an_extra_incoming_member_beside_the_bootstrap_rows(
         _drop_loginless_role(pg_ready, role)
 
 
+# ---------------------------------------------------------------------------
+# Neon managed system role (observed on ``strikenova-staging-lease``)
+# ---------------------------------------------------------------------------
+#
+# The provisioning identity is additionally a member of Neon's own managed
+# system role. That row is a *different* shape from the bootstrap rows above:
+# it INHERITS and is SETtable, and it is ADMIN FALSE -- the opposite options,
+# because it is a real privilege path rather than a bookkeeping grant. It is
+# therefore accepted as one separate, independent, exact exception on the
+# provisioning identity only, and never on the migrator, the runtime role or
+# the owner role.
+#
+# The production literal (``neon_superuser``) is pinned by the DB-free
+# contract test in ``test_migration_serialization``; here the policy name is
+# pointed at a role this disposable cluster really has.
+
+
+@pytest.fixture
+def neon_system_role(monkeypatch):
+    """Point the system-role policy at a real role in this cluster."""
+    created: list[tuple[support.Provisioned, str]] = []
+
+    def configure(prov: support.Provisioned) -> str:
+        role = f"{prov.prefix}_neon_system"
+        _ensure_loginless_role(prov, role)
+        created.append((prov, role))
+        monkeypatch.setattr(lease_mod, "NEON_SYSTEM_ROLE", role)
+        return role
+
+    yield configure
+
+    for prov, role in created:
+        _drop_loginless_role(prov, role)
+
+
+def _system_row(prov: support.Provisioned, member: str, target: str):
+    """Read the real ``pg_auth_members`` row back as the verifier's view."""
+    with _admin(prov) as conn:
+        row = conn.execute(
+            "SELECT grantor.rolname, m.inherit_option, m.set_option, "
+            "       m.admin_option "
+            "FROM pg_auth_members m "
+            "JOIN pg_roles grantor ON grantor.oid = m.grantor "
+            "WHERE m.roleid = (SELECT oid FROM pg_roles WHERE rolname = %s) "
+            "  AND m.member = (SELECT oid FROM pg_roles WHERE rolname = %s)",
+            (target, member),
+        ).fetchone()
+    if row is None:
+        raise AssertionError("the membership row was not created")
+    return lease_mod.IncomingMembership(
+        member=member, grantor=row[0], inherit=row[1], set=row[2], admin=row[3]
+    )
+
+
+def test_verifier_accepts_the_neon_system_membership_in_topology_a(
+    pg_ready_a, neon_bootstrap, neon_system_role
+):
+    """Topology A accepts the exact managed-system row, matrix unchanged."""
+    member = neon_bootstrap(pg_ready_a)
+    system = neon_system_role(pg_ready_a)
+    with _bootstrap_rows(
+        pg_ready_a, member, [system], admin=False, inherit=True, set_role=True
+    ):
+        _verify_application_matrix(pg_ready_a)
+
+
+def test_verifier_accepts_the_neon_system_membership_in_topology_b(
+    pg_ready, neon_bootstrap, neon_system_role
+):
+    """Topology B accepts the same row alongside its owner role."""
+    member = neon_bootstrap(pg_ready)
+    system = neon_system_role(pg_ready)
+    with _bootstrap_rows(
+        pg_ready, member, [system], admin=False, inherit=True, set_role=True
+    ):
+        _verify_application_matrix(pg_ready)
+
+
+def test_verifier_accepts_the_system_membership_beside_the_bootstrap_rows(
+    pg_ready, neon_bootstrap, neon_system_role
+):
+    """Both exceptions coexist and the privilege matrix is unchanged.
+
+    This is the catalog shape of a freshly provisioned Neon project: the
+    ADMIN-only bootstrap rows and the inheriting system-role row together.
+    """
+    member = neon_bootstrap(pg_ready)
+    system = neon_system_role(pg_ready)
+    with _bootstrap_rows(
+        pg_ready, member, [system], admin=False, inherit=True, set_role=True
+    ):
+        for target in (
+            pg_ready.owner_role,
+            pg_ready.migrator_role,
+            pg_ready.app_role,
+        ):
+            _admin_exec(
+                pg_ready,
+                f"GRANT {target} TO {member} "
+                "WITH INHERIT FALSE, SET FALSE, ADMIN TRUE",
+            )
+        _verify_application_matrix(pg_ready)
+
+
+@pytest.mark.parametrize(
+    "options, option_name",
+    [
+        ({"admin": True}, "ADMIN TRUE"),
+        ({"set_role": False}, "SET FALSE"),
+        ({"inherit": False}, "INHERIT FALSE"),
+    ],
+)
+def test_verifier_refuses_system_memberships_with_the_wrong_options(
+    pg_ready_a, neon_bootstrap, neon_system_role, options, option_name
+):
+    """ADMIN FALSE, SET TRUE and INHERIT TRUE are all mandatory."""
+    member = neon_bootstrap(pg_ready_a)
+    system = neon_system_role(pg_ready_a)
+    with _bootstrap_rows(pg_ready_a, member, [system], **options):
+        message = _expect_application_refusal(
+            pg_ready_a, f"provisioning identity {member} is a member of {system}"
+        )
+    if option_name not in message:
+        raise AssertionError(f"expected {option_name} in the refusal: {message}")
+
+
+def test_verifier_refuses_a_system_membership_from_an_unknown_grantor(
+    pg_ready_a, neon_bootstrap, neon_system_role, monkeypatch
+):
+    """Only the project superuser may be the grantor of the system row."""
+    member = neon_bootstrap(pg_ready_a)
+    system = neon_system_role(pg_ready_a)
+    monkeypatch.setattr(
+        lease_mod, "NEON_BOOTSTRAP_GRANTOR", f"{pg_ready_a.prefix}_elsewhere"
+    )
+    with _bootstrap_rows(
+        pg_ready_a, member, [system], admin=False, inherit=True, set_role=True
+    ):
+        _expect_application_refusal(
+            pg_ready_a, f"provisioning identity {member} is a member of {system}"
+        )
+
+
+def test_verifier_refuses_the_system_shape_on_an_unrelated_target(
+    pg_ready_a, neon_bootstrap, neon_system_role
+):
+    """The exact system options do not excuse any other outgoing membership."""
+    member = neon_bootstrap(pg_ready_a)
+    neon_system_role(pg_ready_a)
+    unrelated = f"{pg_ready_a.prefix}_neon_unrelated_system"
+    _ensure_loginless_role(pg_ready_a, unrelated)
+    try:
+        with _bootstrap_rows(
+            pg_ready_a, member, [unrelated], admin=False, inherit=True, set_role=True
+        ):
+            _expect_application_refusal(
+                pg_ready_a,
+                f"provisioning identity {member} is a member of {unrelated}",
+            )
+    finally:
+        _drop_loginless_role(pg_ready_a, unrelated)
+
+
+def test_verifier_refuses_an_extra_membership_beside_the_system_row(
+    pg_ready_a, neon_bootstrap, neon_system_role
+):
+    """A second, unapproved outgoing row still fails closed."""
+    member = neon_bootstrap(pg_ready_a)
+    system = neon_system_role(pg_ready_a)
+    unrelated = f"{pg_ready_a.prefix}_neon_extra_system"
+    _ensure_loginless_role(pg_ready_a, unrelated)
+    try:
+        with _bootstrap_rows(
+            pg_ready_a, member, [system], admin=False, inherit=True, set_role=True
+        ):
+            _admin_exec(
+                pg_ready_a,
+                f"GRANT {unrelated} TO {member} "
+                "WITH INHERIT FALSE, SET FALSE, ADMIN FALSE",
+            )
+            _expect_application_refusal(
+                pg_ready_a,
+                f"provisioning identity {member} is a member of {unrelated}",
+            )
+    finally:
+        _drop_loginless_role(pg_ready_a, unrelated)
+
+
+def test_system_predicate_refuses_a_different_grantee(
+    pg_ready_a, neon_bootstrap, neon_system_role
+):
+    """The real row is refused when the grantee is not the provisioner.
+
+    The outgoing check only bounds the provisioning identity, so a
+    system-role membership held by some other role is not that identity's
+    exception. The predicate must not claim it is.
+    """
+    neon_bootstrap(pg_ready_a)
+    system = neon_system_role(pg_ready_a)
+    other = f"{pg_ready_a.prefix}_neon_system_holder"
+    _ensure_loginless_role(pg_ready_a, other)
+    try:
+        with _bootstrap_rows(
+            pg_ready_a, other, [system], admin=False, inherit=True, set_role=True
+        ):
+            row = _system_row(pg_ready_a, other, system)
+            if lease_mod._is_neon_provisioning_system_membership(
+                row, target=system
+            ):
+                raise AssertionError(
+                    "the exception accepted a grantee that is not the "
+                    "provisioning identity"
+                )
+    finally:
+        _drop_loginless_role(pg_ready_a, other)
+
+
+def test_system_predicate_refuses_the_system_shape_on_another_target(
+    pg_ready_a, neon_bootstrap, neon_system_role
+):
+    """A real row with every option right but the wrong target is refused."""
+    member = neon_bootstrap(pg_ready_a)
+    neon_system_role(pg_ready_a)
+    unrelated = f"{pg_ready_a.prefix}_neon_predicate_unrelated"
+    _ensure_loginless_role(pg_ready_a, unrelated)
+    try:
+        with _bootstrap_rows(
+            pg_ready_a, member, [unrelated], admin=False, inherit=True, set_role=True
+        ):
+            row = _system_row(pg_ready_a, member, unrelated)
+            if lease_mod._is_neon_provisioning_system_membership(
+                row, target=unrelated
+            ):
+                raise AssertionError(
+                    "the exception accepted a target that is not the managed "
+                    "system role"
+                )
+    finally:
+        _drop_loginless_role(pg_ready_a, unrelated)
+
+
+def test_system_predicate_does_not_widen_the_topology_exception(
+    pg_ready_a, neon_bootstrap, neon_system_role
+):
+    """The bootstrap shape stays refused when it carries system options.
+
+    The new predicate requires the managed system role as its target. An
+    application topology role granted with the system options is still refused
+    by the outgoing check, so the original exception cannot be widened merely
+    by adding the new one.
+    """
+    member = neon_bootstrap(pg_ready_a)
+    neon_system_role(pg_ready_a)
+    with _bootstrap_rows(
+        pg_ready_a,
+        member,
+        [pg_ready_a.migrator_role],
+        admin=False,
+        inherit=True,
+        set_role=True,
+    ):
+        row = _system_row(pg_ready_a, member, pg_ready_a.migrator_role)
+        if lease_mod._is_neon_provisioning_system_membership(
+            row, target=pg_ready_a.migrator_role
+        ):
+            raise AssertionError(
+                "the system exception accepted an application topology role"
+            )
+        if lease_mod._is_neon_bootstrap_membership(row):
+            raise AssertionError(
+                "the bootstrap exception accepted the system options"
+            )
+        _expect_application_refusal(
+            pg_ready_a,
+            f"provisioning identity {member} is a member of "
+            f"{pg_ready_a.migrator_role}",
+        )
+
 def test_verifier_refuses_a_login_granted_the_runtime_role(pg_ready):
     """No role may inherit or assume the runtime identity either."""
     role, _ = _create_login(pg_ready, "runtime_holder")

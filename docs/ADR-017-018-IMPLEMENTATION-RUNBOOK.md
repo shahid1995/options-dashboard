@@ -695,6 +695,7 @@ statements the code issued) and refuses with `45004` when any of these fail:
 | Incoming membership (who may *become* an identity) | no role is a member of the migrator | same, and the migrator is the owner role's only member; any other member of either role is a failure, except the exact Neon bootstrap row (§8.2) |
 | Runtime incoming membership | no role is a member of the runtime | identical, except the exact Neon bootstrap row (§8.2) |
 | Neon bootstrap membership | — | only `strikenova_prod_owner` → the owner role, the migrator and the runtime, grantor `cloud_admin`, `ADMIN TRUE`, `SET FALSE`, `INHERIT FALSE`; any other grantor, grantee, target role or option is a failure (§8.2) |
+| Neon managed system-role membership | same rule; no topology role is involved | separately, exactly one `strikenova_prod_owner` → `neon_superuser` row, grantor `cloud_admin`, `ADMIN FALSE`, `SET TRUE`, `INHERIT TRUE`; any other grantor, grantee, target or option is a failure, and so is any further outgoing membership of the provisioning identity (§8.2) |
 | Migrator table matrix (`has_table_privilege`, one privilege at a time) | `SELECT` on `positions`/`paper_orders`; `SELECT, INSERT` on `strategy_leg_exposures`; no `UPDATE`/`DELETE`/`TRUNCATE`/`REFERENCES`/`TRIGGER` anywhere | identical |
 | Migrator sequence | `USAGE` true, `SELECT` false, `UPDATE` false | identical |
 | Column-level privileges (`has_column_privilege`) | every forbidden column-grantable privilege (`SELECT`, `INSERT`, `UPDATE`, `REFERENCES`) is refused when it exists only at column level; a `GRANT UPDATE (col)` or `GRANT REFERENCES (col)` is a bypass of the table matrix | identical |
@@ -730,7 +731,12 @@ dedicated group of controls covers the Neon bootstrap exception (§8.2): the
 exact rows are accepted in both topologies, and a wrong grantor, a wrong
 grantee, a target outside the topology, `ADMIN FALSE`, `SET TRUE`,
 `INHERIT TRUE`, a duplicated required membership and a missing required
-membership are each refused. The valid Topology A
+membership are each refused. A second group covers the managed system-role
+row (§8.2): the exact row is accepted in both topologies beside the bootstrap
+rows and beside the full application matrix, and a wrong grantor, a wrong
+grantee, a wrong target, `ADMIN TRUE`, `SET FALSE`, `INHERIT FALSE`, a second
+unapproved outgoing membership and the system options applied to a topology
+role are each refused. The valid Topology A
 and Topology B installations pass. `test_bad_privilege_matrix_aborts_the_guarded_upgrade`
 and `test_guarded_upgrade_refuses_runtime_public_create` prove the enforcement
 path itself refuses an installation the DDL cannot repair (the superuser case
@@ -783,6 +789,13 @@ the application.
 
 #### Rows
 
+Two separate exceptions exist, each exact and each verified independently:
+the provisioning identity's **application topology rows** and its single
+**managed system-role row**. They carry opposite membership options because
+they do different jobs, and neither predicate can satisfy the other.
+
+##### Application topology rows
+
 Neon's project provisioning creates every role with an additional membership
 row of its own provisioning identity in that role. On
 `strikenova-production` (`strikenova`, PostgreSQL 16.16) the rows are:
@@ -821,11 +834,11 @@ Everything else fails closed with `45004` and the row's actual shape: a
 different grantor, a different grantee, a target outside the topology,
 `ADMIN FALSE`, `SET TRUE`, `INHERIT TRUE`, a second row for the same pair, or
 any other membership of the provisioning identity. The last one is checked
-explicitly: the exception covers the provisioning identity's memberships *in*
+explicitly: this exception covers the provisioning identity's memberships *in*
 the topology's roles, and its own outgoing membership list is bounded to
-exactly those rows, so an `ADMIN` membership of a team role or
-`pg_read_all_data` is still a refusal even though no per-role incoming check
-would see it.
+exactly those rows plus the single managed system-role row described next, so
+an `ADMIN` membership of a team role or `pg_read_all_data` is still a refusal
+even though no per-role incoming check would see it.
 
 **What `ADMIN TRUE` actually allows.** `ADMIN TRUE` is not inert: it authorizes
 the grantee to grant membership in the target role to other identities (and to
@@ -834,11 +847,77 @@ on application objects and no `SET ROLE` path, because `INHERIT` and `SET` are
 both false, but the grantee can hand the role to a login it controls, and that
 login then holds whatever options the new grant specifies. That is precisely
 why the exception is bound to the named provisioning identity, the named
-grantor and the topology's own roles, and why every other membership of that
+grantor and the topology's own roles, and why any further membership of that
 identity is refused. `ADMIN TRUE` together with `SET TRUE` or `INHERIT TRUE`,
 or an `ADMIN` membership of any other role, remains a verification failure; the
 exception is not a general allowance for provisioning administrators, and it
 does not make the accepted row powerless.
+
+##### Managed system-role row
+
+Neon also grants its provisioning identity a membership in its own managed
+system role. Read directly from `pg_auth_members` on the founder-authorized
+`strikenova-staging-lease` project (`weathered-bread-91530244`, branch
+`br-autumn-mountain-biz57ap6`, database `strikenova_staging_lease`):
+
+| Grantee | Role | Grantor | `INHERIT` | `SET` | `ADMIN` |
+| --- | --- | --- | --- | --- | --- |
+| `strikenova_prod_owner` | `neon_superuser` | `cloud_admin` | true | true | false |
+
+The same catalog read gives the role attributes:
+
+| Role | `SUPERUSER` | `LOGIN` | `CREATEROLE` | `CREATEDB` | `REPLICATION` | `BYPASSRLS` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `cloud_admin` | true | true | true | true | true | true |
+| `neon_superuser` | false | false | true | true | true | true |
+| `strikenova_prod_owner` | false | true | true | true | true | true |
+
+**Why it exists.** It is Neon's own operational path for managing the project;
+the application, the migrator and the runtime take no part in it and cannot
+revoke it. It is a different shape from the topology rows on purpose --
+`INHERIT TRUE` and `SET TRUE` are what make it useful as a privilege path,
+and `ADMIN FALSE` is what keeps the provisioning identity from handing the
+role on.
+
+**`neon_superuser` is not a PostgreSQL superuser.** Its `rolsuper` is false,
+and the verifier never treats it as one. Its attributes are nevertheless
+privileged: `CREATEROLE`, `CREATEDB`, `REPLICATION` and `BYPASSRLS`. A
+membership with `INHERIT TRUE` and `SET TRUE` therefore gives the grantee both
+an inherited-privilege path and a `SET ROLE` path into exactly those
+attributes. That is the whole reason the row is accepted for one named
+provisioning identity only, and why it is not a general Neon administrator
+exemption.
+
+**What the exception requires.** The verifier accepts the row only when all
+six fields match exactly:
+
+* grantee `strikenova_prod_owner` -- the provisioning identity, no other role;
+* target `neon_superuser` -- the one managed system role, no other target;
+* grantor `cloud_admin` -- the project superuser, no other grantor;
+* `INHERIT TRUE`, `SET TRUE`, `ADMIN FALSE`.
+
+A row differing in any one of those six fields fails closed with `45004` and
+the row's actual shape, as does the same shape on any other target, a second
+unapproved outgoing membership alongside it, and an extra incoming member of
+the migration, runtime or owner role. The predicate is independent of the
+topology predicate: the topology roles keep requiring
+`INHERIT FALSE, SET FALSE, ADMIN TRUE` and are still refused if they carry
+the system options, so neither exception can be widened by adding the other.
+
+**What it does not change.** This exception grants nothing to the application
+roles. The migrator, the runtime and the owner gain no privilege, no
+membership and no `SET ROLE` path, and the table, sequence, schema,
+`migration_internal`, default-ACL and connection-identity checks are
+unchanged. The provisioning identity is still not an application, runtime or
+migration credential, is still never configured in any `STRIKENOVA_*` URL or
+in Render, and its credential remains operator-held.
+
+**The row is permitted, not required.** A project whose provisioning identity
+does not hold it verifies exactly as before; the verifier iterates the rows
+that exist and never demands this one. Every other outgoing membership of
+`strikenova_prod_owner` -- a team role, `pg_read_all_data`, a second
+administrative role, a role outside the active topology -- remains a refusal
+unless it is independently and explicitly approved in a later amendment.
 
 **Verification is a point-in-time check, not an ongoing control.** The verifier
 reads the membership graph during the guarded `upgrade`, after Alembic DDL and
@@ -862,7 +941,8 @@ configured in Render, and its credential is held only by the provisioning
 operator. The identity checks are unchanged and still bind the migration and
 runtime URLs to `strikenova_prod_migrator` and `strikenova_production_app`. The
 accepted rows are the provisioning identity's memberships *in* the topology's
-roles, not the topology's roles' membership in it. The migrator's single `SET`-only
+roles plus its one managed system-role row, never the topology's roles'
+membership in it. The migrator's single `SET`-only
 membership in the DDL owner, the runtime's absence of any membership, the
 owner's absence of any outgoing membership and every role-attribute, schema,
 table, sequence, column and default-ACL check above are all still required.
@@ -885,9 +965,14 @@ WHERE target.rolname IN ('strikenova_prod_ddl_owner',
 ORDER BY target.rolname, grantee.rolname, grantor.rolname;
 ```
 
-The expected result is exactly four rows: the migrator's
+The expected result is four rows on a Topology B project: the migrator's
 `INHERIT FALSE, SET TRUE, ADMIN FALSE` membership of the DDL owner, and the
-three provisioning rows above with `INHERIT FALSE, SET FALSE, ADMIN TRUE`.
+three provisioning rows above with `INHERIT FALSE, SET FALSE, ADMIN TRUE`. A
+project whose provisioning identity also holds the managed system role shows a
+fifth row, `strikenova_prod_owner` → `neon_superuser` with
+`INHERIT TRUE, SET TRUE, ADMIN FALSE`, and that row is expected rather than a
+finding. Its absence is not a failure either: the row is permitted, never
+required.
 A row on a role outside the active topology is a refusal, so a Topology A
 deployment (no `STRIKENOVA_OWNER_ROLE`) would be refused while Neon's
 provisioning row on the DDL owner still exists; production runs Topology B.
@@ -903,7 +988,7 @@ first per-user backfill write. A refusal prevents those backfill writes.
 
 | Suite | Scope | Result |
 | --- | --- | --- |
-| `tests/test_issue145_application_integration.py` | real PG 16.16: concurrent `init_db()`, single connection, killed worker, injected failure, CLI, barrier, protocol, expiry, privileges, both ownership topologies, the Topology A §8.3 matrix and its restricted backfill, schema-ACL positive/negative controls, timing, **the §8.1 application privilege verifier (both topologies plus its negative/positive controls, including every default-privilege overgrant direction and excess privileges on the existing exposure sequence)**, **incoming membership and NOLOGIN controls**, **the Neon bootstrap membership exception (the exact rows accepted in both topologies; wrong grantor, wrong grantee, unapproved target role, `ADMIN FALSE`, `SET TRUE`, `INHERIT TRUE`, an extra incoming member beside the rows, a duplicated and a missing required membership all refused)**, **the actual-connection identity controls (superuser admin login, unrelated login, migrator-member login, superuser migrator role) with unchanged lease/version/data**, **deterministic, restart-stable `system_identifier` target identity, with an unreadable identifier refused and named with its exact grant (unexpected errors fail closed too)**, **a deterministic two-process contention proof that pauses the first worker inside its first protected per-user backfill transaction (database trigger on an advisory lock) and observes the second worker queued on the admission guard with no lease row lock**, **the runtime principal read from the live connection and a `?user=` URL that authenticates as the migrator refused**, **column-level `UPDATE`/`REFERENCES` bypasses refused in both topologies and aborting the guarded upgrade**, **the lease/control protocol mirror mismatch refused without repair**, **a URL-encoded `%40` password accepted on the guarded path**, **a new migration connection pointed at another database refused before it can run a statement**, **every new runtime connection compared with the startup-proven target identity and refused when it differs**, **a timezone-independent diagnostic postmaster epoch (UTC and Asia/Kolkata agree) that is proven absent from the target identity**, **the actual lease-row lock proven with `SELECT … FOR UPDATE NOWAIT` (SQLSTATE 55P03) while worker A is paused, with a negative control after release**, **an inherited `PUBLIC` CREATE on `public` refused and then accepted once revoked** | 115 passed (local PG 16.16; also the CI floor) |
+| `tests/test_issue145_application_integration.py` | real PG 16.16: concurrent `init_db()`, single connection, killed worker, injected failure, CLI, barrier, protocol, expiry, privileges, both ownership topologies, the Topology A §8.3 matrix and its restricted backfill, schema-ACL positive/negative controls, timing, **the §8.1 application privilege verifier (both topologies plus its negative/positive controls, including every default-privilege overgrant direction and excess privileges on the existing exposure sequence)**, **incoming membership and NOLOGIN controls**, **the Neon bootstrap membership exception (the exact rows accepted in both topologies; wrong grantor, wrong grantee, unapproved target role, `ADMIN FALSE`, `SET TRUE`, `INHERIT TRUE`, an extra incoming member beside the rows, a duplicated and a missing required membership all refused)**, **the managed system-role membership exception (the exact `neon_superuser` row accepted in both topologies and beside the bootstrap rows with the full application matrix unchanged; wrong grantor, wrong grantee, wrong target, `ADMIN TRUE`, `SET FALSE`, `INHERIT FALSE`, an extra outgoing membership beside it, and the system options on a topology role all refused)**, **the actual-connection identity controls (superuser admin login, unrelated login, migrator-member login, superuser migrator role) with unchanged lease/version/data**, **deterministic, restart-stable `system_identifier` target identity, with an unreadable identifier refused and named with its exact grant (unexpected errors fail closed too)**, **a deterministic two-process contention proof that pauses the first worker inside its first protected per-user backfill transaction (database trigger on an advisory lock) and observes the second worker queued on the admission guard with no lease row lock**, **the runtime principal read from the live connection and a `?user=` URL that authenticates as the migrator refused**, **column-level `UPDATE`/`REFERENCES` bypasses refused in both topologies and aborting the guarded upgrade**, **the lease/control protocol mirror mismatch refused without repair**, **a URL-encoded `%40` password accepted on the guarded path**, **a new migration connection pointed at another database refused before it can run a statement**, **every new runtime connection compared with the startup-proven target identity and refused when it differs**, **a timezone-independent diagnostic postmaster epoch (UTC and Asia/Kolkata agree) that is proven absent from the target identity**, **the actual lease-row lock proven with `SELECT … FOR UPDATE NOWAIT` (SQLSTATE 55P03) while worker A is paused, with a negative control after release**, **an inherited `PUBLIC` CREATE on `public` refused and then accepted once revoked** | 115 passed (local PG 16.16; also the CI floor) |
 | `tests/test_issue145_pg_restart.py` | **real restart of a self-provisioned PostgreSQL 16.16 cluster** (not a simulated signature change). (1) *Existing process, pre-restart proof:* startup preflight publishes `_RUNTIME_TARGET_SIGNATURE` once; a runtime engine with the application's listener and pool options (`pool_size=5`, `max_overflow=10`, `pool_timeout=30`, `pool_recycle=1800`, `pool_pre_ping=True`) is created and holds one pooled connection; the server is restarted; the **same engine object** is checked out again with no dispose, no `_migration_engine()`/`_verify_logical_target()` and no restart of application startup (both are replaced by fail-fast stubs). `pool_pre_ping` must replace the terminated pooled DBAPI connection (backend PID changes, a new `connect` event fires), the runtime listener must accept it, `SELECT 1` must work, `_RUNTIME_TARGET_SIGNATURE` must stay the *same object and value*, the identity must be unchanged and the postmaster start time must have changed. The test also records the identity the guard itself computes on the reconnection, so the comparison input is observed rather than assumed. (2) *New connection, re-proven target:* a new preflight and a new runtime connection are accepted after the restart, and the start time is asserted absent from the identity. (3) *Negative controls:* a different database in the same cluster and a second cluster with the same database name are still refused, and a revoked `pg_control_system()` after a restart fails closed with the grant and publishes nothing. Requires `ISSUE145_PG_BINDIR`; creates and owns its own scratch cluster and never restarts the CI/admin cluster | 45 passed (CI PostgreSQL 16.16) |
 | `tests/test_migration_serialization.py` | DB-free protocol/config/retirement contract, the timeout-below-TTL rule and its boundaries, finite/positive wait validation, no attempt past the admission deadline, no SQL after a checkout consumes the budget, bounded backoff for very high attempt counts, unchanged fast 55P03 retry, pre-acquisition cleanup, unconditional engine disposal when `release` raises, SQLite URI identity (`mode=memory`, `mode=rwc`, `uri=true`, unsupported modes), connection query/host-list override refusal, disposable-harness endpoint preservation (authority and query-form host/port) and service refusal, and the **JUnit-XML CI gate** (authoritative counts, fabricated-log controls, malformed/inconsistent reports, failures/errors/skips, rc and minimum) | 104 passed (file) |
 | `tests/test_db_migration.py`, `test_alembic_*.py`, `test_day5_alembic_authority.py`, `test_migration_identity_separation.py`, `test_leg_exposure.py` | SQLite chain, FK behavior, identity separation (**including the 16-target §8.1 URL contract: accepted pair, same-login, different database, different endpoint, declared alias, alias port mismatch, Neon pooled route, SQLite and CockroachDB migration targets, blank/malformed URLs, malformed alias configuration, no-password-in-errors, and the configured-identity binding — migration login must be `STRIKENOVA_MIGRATOR_ROLE`, runtime login must be `STRIKENOVA_RUNTIME_ROLE` when set, blank role name refused, unset runtime role not constrained**), **the Neon compute-endpoint contract: one host accepted, the documented direct/pooled pair accepted only with its declaration, two different endpoint identifiers refused even with an alias and even when one server signature is mocked, a Neon/non-Neon mixed pair refused, malformed Neon-looking hosts refused instead of alias-handled, host case/trailing-dot normalization, `options=endpoint=` matching/conflicting/malformed/ambiguous and on a non-Neon host, the unchanged generic alias policy, **Neon's other documented routing inputs (password prefix refused with `;` and `$` separators, including a matching one, and the deprecated `project` spelling; query `project` matching/conflicting; database-component endpoint option matching/conflicting/ambiguous, `host`/`port`/`user`/`password`/`service` parameters refused, an unparseable connection-string value refused, and punctuated database names not parsed at all; generic PostgreSQL hosts keep the previous policy; repeated `options` parameters refused on native Neon hosts only after every value is read independently - matching plus conflicting ids, two ids, identical repetition, a hidden malformed declaration, a hidden selector behind `-c`, and the deprecated `project` spelling - with SQLAlchemy's tuple representation and psycopg's tuple rendering asserted directly), and every refusal asserted to open no engine, connection or server-side proof**, exposure idempotency | 287 passed (current CI regression suite result) |
