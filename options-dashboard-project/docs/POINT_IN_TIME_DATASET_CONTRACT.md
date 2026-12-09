@@ -27,10 +27,13 @@ The supported deployment path already guarantees that ordering:
   before the app serves requests and before the background GEX-capture loop
   starts, so a process cannot write application data before the chain is at
   head.
-- For every non-SQLite target, migrations execute under the ADR-017
-  transactional lease (`app/db.py::_execute_serialized`), so exactly one
-  process runs the chain and no second instance can interleave an
-  `upgrade head` with application writes.
+- For every non-SQLite target, participating migration operations execute
+  under the ADR-017 transactional lease (`app/db.py::_execute_serialized`),
+  so only one process runs the migration chain at a time. The lease serializes
+  migrations; it does **not** stop an already-running older application
+  replica or an external writer from inserting rows while the migration runs.
+  The startup ordering protects the new process from writing before its own
+  migration; it is not a cluster-wide writer fence.
 - `d49aa0000001` is the single Alembic head, and its `downgrade()` raises
   deliberately, so a downgrade followed by an upgrade cannot double-shift
   rows.
@@ -41,9 +44,19 @@ application startup path. On PostgreSQL the supported operator command is
 closed there); SQLite may still use the bare Alembic command
 out-of-band *before* any process running Day-49 code writes IV observations.
 No supported workflow performs `alembic stamp` past this revision or an
-intervening downgrade. If a deployment ever separates "run migrations" from
-"start the app" such that the app can write IV rows first, this prerequisite is
-violated and the migration must be re-evaluated.
+intervening downgrade.
+
+For an existing shared database, Day 49 requires a **stop-and-restart**
+deployment, not a rolling deployment: stop and drain all old application
+replicas and external writers before the rewrite, verify a pre-migration backup
+is restorable, keep every writer stopped through migration and verification,
+and start only the new canonical-naive-IST writer generation afterwards.
+An old replica can continue writing despite the migration lease; any naive-UTC
+IV row it inserts after the rewrite would violate the canonical timestamp
+contract. Follow the mandatory pre-flight in
+`docs/ADR-017-018-IMPLEMENTATION-RUNBOOK.md` §§5.4 and 5.6. If writer
+exclusion and verified backup/restore cannot be established, do not run the
+migration.
 
 ### Feature time vs processing time
 
