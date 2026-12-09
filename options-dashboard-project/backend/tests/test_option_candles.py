@@ -771,11 +771,21 @@ def _pg_lease_engine():
                 run(s)
         except Exception:
             pass
-        for s in lease.FUNCTION_SQL:
-            run(s)
+        # Idempotent function reinstall: DROP ... CASCADE-free overwrite on
+        # warm instances (CREATE FUNCTION fails if the signature exists).
+        for stmt in lease.FUNCTION_SQL:
+            try:
+                run(stmt)
+            except Exception:
+                head = stmt.strip().split("(")[0]
+                name = head.rsplit(" ", 1)[-1].strip()
+                run(f"DROP FUNCTION IF EXISTS {name}(integer, text, double precision, integer)")
+                run(f"DROP FUNCTION IF EXISTS {name}(integer, text)")
+                run(f"DROP FUNCTION IF EXISTS {name}()")
+                run(stmt)
         return engine
     except Exception:
-        return None
+        return None  # disposable PostgreSQL unreachable/unprovisionable: SKIP
 
 
 def test_lease_acquire_rejects_stale_repeatable_read_snapshot():

@@ -4675,7 +4675,8 @@ def _wait_for_blocked_backend(engine, description, timeout=10.0):
     deadline = time.monotonic() + timeout
     statement = (
         "SELECT count(*) FROM pg_stat_activity "
-        "WHERE wait_event_type = 'Lock' AND state <> 'idle'"
+        "WHERE wait_event_type = 'Lock' AND state <> 'idle' "
+        "AND datname = current_database()"
     )
     with engine.connect() as conn:
         while time.monotonic() < deadline:

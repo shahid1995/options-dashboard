@@ -236,23 +236,13 @@ BEGIN
     PERFORM pg_advisory_xact_lock(
         hashtextextended('strikenova:migration_internal:migration_guard', 0));
 
-    SELECT l.* INTO v_row
-      FROM migration_internal.migration_lease AS l
-     WHERE l.lease_name = 'migration-lease'
-       FOR UPDATE;
-
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'lease row missing; bootstrap required' USING ERRCODE = '45005';
-    END IF;
-
-    PERFORM set_config('lock_timeout', v_prev, true);
-
-    -- Review 4853428045: FOR UPDATE on the control row, taken AFTER the
-    -- lease-row lock above. close_barrier updates this row under the same
-    -- row lock before touching the lease row, so a concurrent close either
-    -- commits first (and this locked read sees 'closed') or waits here
-    -- until this acquisition commits. Under REPEATABLE READ this also
-    -- forces a serialization retry instead of reading a stale snapshot.
+    -- Review 4853428045 (lock order protocol -> lease; matches
+    -- _close_barrier, which locks protocol first, so no ordering cycle):
+    -- FOR UPDATE on the control row BEFORE the lease row. A concurrent
+    -- close_barrier therefore either commits first (the locked read then
+    -- sees barrier_state='closed') or waits here until this acquisition
+    -- commits. Under REPEATABLE READ the conflicting locked read forces a
+    -- serialization retry instead of admitting on a stale 'open' snapshot.
     SELECT pr.installed_version, pr.min_supported_version, pr.max_supported_version,
            pr.barrier_state, pr.bootstrap_state
       INTO v_inst, v_min, v_max, v_bar, v_boot
@@ -263,6 +253,17 @@ BEGIN
     IF NOT FOUND THEN
         RAISE EXCEPTION 'protocol row missing; bootstrap required' USING ERRCODE = '45005';
     END IF;
+
+    SELECT l.* INTO v_row
+      FROM migration_internal.migration_lease AS l
+     WHERE l.lease_name = 'migration-lease'
+       FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'lease row missing; bootstrap required' USING ERRCODE = '45005';
+    END IF;
+
+    PERFORM set_config('lock_timeout', v_prev, true);
 
     IF v_inst <> p_protocol OR p_protocol < v_min OR p_protocol > v_max THEN
         RAISE EXCEPTION 'protocol % not admissible: installed %, supported %..%',
@@ -362,13 +363,19 @@ BEGIN
 
     PERFORM set_config('lock_timeout', v_prev, true);
 
-    -- Review 4853428045: same control-row lock discipline as acquire.
+    -- Review 4853428045: enter deliberately does NOT lock the protocol row.
+    -- It does not consult barrier_state (an admitted owner keeps working
+    -- after the barrier closes), and a row lock taken here would be held
+    -- for the caller's whole transaction, which would block
+    -- close_barrier's barrier UPDATE behind a live owner. The lease-row
+    -- FOR UPDATE above still serializes entry against takeover/release,
+    -- and the plain read validates version/bootstrap only. Admission
+    -- (acquire) is the path the barrier races, and it locks protocol.
     SELECT pr.installed_version, pr.min_supported_version, pr.max_supported_version,
            pr.bootstrap_state
       INTO v_inst, v_min, v_max, v_boot
       FROM migration_internal.lease_protocol AS pr
-     WHERE pr.singleton
-       FOR UPDATE;
+     WHERE pr.singleton;
 
     IF NOT FOUND THEN
         RAISE EXCEPTION 'protocol row missing; bootstrap required' USING ERRCODE = '45005';
@@ -444,6 +451,19 @@ BEGIN
     PERFORM pg_advisory_xact_lock(
         hashtextextended('strikenova:migration_internal:migration_guard', 0));
 
+    -- Review 4853428045: protocol-row lock before the lease row, same
+    -- order as acquire/_close_barrier. Release stays ungated: a live
+    -- owner must always be able to release it.
+    SELECT pr.installed_version, pr.min_supported_version, pr.max_supported_version
+      INTO v_inst, v_min, v_max
+      FROM migration_internal.lease_protocol AS pr
+     WHERE pr.singleton
+       FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'protocol row missing; bootstrap required' USING ERRCODE = '45005';
+    END IF;
+
     SELECT l.* INTO v_row
       FROM migration_internal.migration_lease AS l
      WHERE l.lease_name = 'migration-lease'
@@ -454,16 +474,6 @@ BEGIN
     END IF;
 
     PERFORM set_config('lock_timeout', v_prev, true);
-
-    SELECT pr.installed_version, pr.min_supported_version, pr.max_supported_version
-      INTO v_inst, v_min, v_max
-      FROM migration_internal.lease_protocol AS pr
-     WHERE pr.singleton
-       FOR UPDATE;
-
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'protocol row missing; bootstrap required' USING ERRCODE = '45005';
-    END IF;
 
     IF v_inst <> p_protocol OR p_protocol < v_min OR p_protocol > v_max THEN
         RAISE EXCEPTION 'protocol % not admissible: installed %, supported %..%',
