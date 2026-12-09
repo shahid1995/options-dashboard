@@ -156,6 +156,18 @@ def record_option_candles(db: Session, candles: list[dict]) -> int:
     Invalid/incomplete candles are skipped.
 
     Timestamps must be naive IST (Phase 7.24.4 convention).
+
+    Transaction ownership (review 4854721587): this function OWNS the
+    transaction it returns in. It commits the batch before returning, so the
+    returned count is published only after the writes are durable: if the
+    commit fails, the exception propagates and no count is returned.
+    Callers must not commit again expecting to own durability, and must not
+    roll back after this returns expecting to undo the batch (the
+    orchestrator's per-instrument path reads the count, then writes the
+    checkpoint in a separate transaction). Per-row failures are isolated
+    with a savepoint that is left open (never committed) so that a later
+    rollback of the outer transaction still undoes them, while a failed
+    statement rolls back to the savepoint and earlier rows survive.
     """
     stored = 0
     for c in candles or []:
@@ -193,8 +205,14 @@ def record_option_candles(db: Session, candles: list[dict]) -> int:
             ohlcv["volume"] = float(c.get("volume", 0) or 0)
             ohlcv["open_interest"] = float(c.get("open_interest", 0) or 0)
 
-            # Idempotent upsert
+            # Idempotent upsert. One savepoint per row, left OPEN on
+            # success: committing or releasing it here would make this row
+            # durable before the batch commit below (on SQLite a committed
+            # nested transaction is a real COMMIT), so the returned count
+            # could name rows that never durably persisted.
+            row_sp = None
             try:
+                row_sp = db.begin_nested()
                 db.execute(
                     dialect_insert(db.get_bind(), OptionCandle)
                     .values(
@@ -225,9 +243,20 @@ def record_option_candles(db: Session, candles: list[dict]) -> int:
                 )
                 stored += 1
             except Exception:
-                # Silently skip malformed records
-                pass
+                # One bad row must not lose the rest of the batch: roll back
+                # to this row's savepoint and skip the row. On PostgreSQL a
+                # failed statement aborts the transaction, and this rollback
+                # is what makes the following rows writable again.
+                if row_sp is not None:
+                    try:
+                        row_sp.rollback()
+                    except Exception:
+                        pass
+                continue
 
+    # Publish the count only after the batch is durable. A commit failure
+    # propagates (review 4854721587): returning a stored count for rows that
+    # rolled back would let the caller report them as persisted.
     db.commit()
     return stored
 

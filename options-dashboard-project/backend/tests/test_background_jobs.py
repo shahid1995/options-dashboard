@@ -5630,3 +5630,31 @@ class TestReview4852080Remediation:
             bj._execute_one(
                 session_factory=session_factory, job_id=job_id, worker_id="w1"
             )
+
+
+# ---------------------------------------------------------------------------
+# Review 4854721603 — PARTIAL propagates to the queue retry decision
+# ---------------------------------------------------------------------------
+
+def test_partial_status_without_errors_is_retryable(monkeypatch, session_factory):
+    """Queue decision reads result.status/errors, not checkpoints.
+
+    A result that ends PARTIAL with an empty error list must still raise a
+    retryable JobExecutionError, so the worker reschedules instead of
+    completing the job. Before the fix the executor only looked at
+    ``result.status == "SUCCESS"``; a PARTIAL with no errors fell into the
+    failure branch but with an empty detail still raised — this pins the
+    verdict field itself, which is what ``fail_job`` consumes.
+    """
+    import app.services.backfill_orchestrator as orch_mod
+    import app.services.upstox_client as client_mod
+
+    fake = type("FakePartialNoErrors", (_FakeOrchestrator,), {"_result": _FakeResult(status="PARTIAL", errors=[])})
+    monkeypatch.setattr(orch_mod, "BackfillOrchestrator", fake)
+    monkeypatch.setattr(orch_mod, "TokenBridge", type("T", (), {}))
+    monkeypatch.setattr(client_mod, "UpstoxClient", type("C", (), {"__init__": lambda self, token_provider=None: None}))
+    db = session_factory()
+    job, _ = _enqueue(db, "job:partial-empty-errors", payload={"stages": ["options"]})
+    with pytest.raises(bj.JobExecutionError) as excinfo:
+        bj.execute_historical_ingestion(db, job)
+    assert excinfo.value.retryable is True

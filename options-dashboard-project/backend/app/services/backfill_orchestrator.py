@@ -179,21 +179,38 @@ def _insert_history_snapshot(
     competing writer rolls back only this insert; the snapshot that won is kept
     and the caller continues on the normal path.
     """
+    row_sp = None
     try:
-        with db.begin_nested():
-            row = IngestionCheckpointHistory(
-                run_id=run_id,
-                pipeline=pipeline,
-                instrument_key=instrument_key,
-                status=status,
-                items_processed=items_processed,
-                items_total=items_total,
-                error_message=error_message,
-                snapshot_at=now_str,
-            )
-            db.add(row)
+        # Per-statement isolation with a savepoint that is left OPEN, never
+        # committed here (review 4854721582). On SQLite — where a committed
+        # nested transaction is a real COMMIT — the old ``with`` block made
+        # this history row durable the moment the block exited, so a later
+        # rollback of the caller's checkpoint transaction left history
+        # evidence for a checkpoint that never committed. Leaving the
+        # savepoint open keeps the row inside the caller's outer transaction:
+        # the checkpoint commit makes both durable, a rollback undoes both,
+        # and a duplicate-key failure still rolls back only this insert (the
+        # IntegrityError handler below, which rolls back to the savepoint).
+        row_sp = db.begin_nested()
+        row = IngestionCheckpointHistory(
+            run_id=run_id,
+            pipeline=pipeline,
+            instrument_key=instrument_key,
+            status=status,
+            items_processed=items_processed,
+            items_total=items_total,
+            error_message=error_message,
+            snapshot_at=now_str,
+        )
+        db.add(row)
+        db.flush()
         return row
     except IntegrityError:
+        if row_sp is not None:
+            try:
+                row_sp.rollback()
+            except Exception:
+                pass
         existing = db.scalar(
             select(IngestionCheckpointHistory).where(
                 IngestionCheckpointHistory.run_id == run_id,
@@ -1018,6 +1035,24 @@ class BackfillOrchestrator:
             # The rate limiter handles both concurrency and pacing
             await self._run_options_rate_limited(result, remaining)
 
+            # PARTIAL must survive even when the shortfall raised no error
+            # string: any instrument this run checkpointed PARTIAL means
+            # rows are missing, so SUCCESS would tell the queue the work is
+            # done and it would never retry (review 4854721603). The queue
+            # reads only this status and these errors — checkpoint rows are
+            # not read by the retry decision.
+            if not result.errors and remaining:
+                partial_keys = self.db.execute(
+                    select(IngestionCheckpoint.instrument_key).where(
+                        IngestionCheckpoint.pipeline == PIPELINE_OPTIONS,
+                        IngestionCheckpoint.run_id == self.run_id,
+                        IngestionCheckpoint.status == "PARTIAL",
+                    )
+                ).scalars().all()
+                for ik in partial_keys:
+                    result.errors.append(
+                        f"{ik}: PARTIAL checkpoint recorded for this run"
+                    )
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
         except UpstoxAuthenticationError as e:
@@ -1310,6 +1345,20 @@ class BackfillOrchestrator:
                         # keeps the instrument eligible for the next run.
                         batch_total = len(candles)
                         shortfall = batch_total - inserted
+                        if shortfall > 0:
+                            # A shortfall is not an exception here, so nothing
+                            # else records it: without this entry the options
+                            # stage reports SUCCESS and the queue marks the
+                            # job complete instead of retrying the missing
+                            # rows (review 4854721603). The checkpoint below
+                            # also declares PARTIAL, so the instrument stays
+                            # eligible on the next run.
+                            async with lock:
+                                result.errors.append(
+                                    f"{ik}: PARTIAL broker batch incomplete: "
+                                    f"{len(valid)} of {batch_total} row(s) "
+                                    f"valid, {inserted} stored"
+                                )
                         _upsert_checkpoint(
                             task_db, PIPELINE_OPTIONS, ik,
                             status="COMPLETED" if shortfall <= 0 else "PARTIAL",

@@ -524,3 +524,61 @@ class TestTransactionSafety:
         # Verify all committed
         count = count_option_candles(db)
         assert count == 3
+
+
+# ---------------------------------------------------------------------------
+# Review 4854721587 — count is published only after a durable commit
+# ---------------------------------------------------------------------------
+
+def _candle(open_time, **over):
+    c = {
+        "instrument_key": "TEST4854721587",
+        "interval": "3min",
+        "openTime": open_time,
+        "open": 100.0, "high": 105.0, "low": 95.0, "close": 102.0,
+        "volume": 1000.0, "open_interest": 50000.0,
+    }
+    c.update(over)
+    return c
+
+
+class TestDurableCount:
+    def test_successful_commit_publishes_count_and_rows(self, db):
+        stored = record_option_candles(db, [
+            _candle("2024-10-31T09:15:00"),
+            _candle("2024-10-31T09:18:00"),
+        ])
+        assert stored == 2
+        assert count_option_candles(db, "TEST4854721587") == 2
+
+    def test_outer_rollback_after_partial_failure_leaves_no_rows(self, db):
+        """Rollback undoes the batch, including rows before the bad row."""
+        real_commit = db.commit
+        calls = {"n": 0}
+
+        def _fail_first_commit():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("commit failed")
+            return real_commit()
+
+        db.commit = _fail_first_commit
+        try:
+            with pytest.raises(RuntimeError, match="commit failed"):
+                record_option_candles(db, [
+                    _candle("2024-10-31T09:15:00"),
+                    _candle("2024-10-31T09:18:00"),
+                ])
+        finally:
+            db.commit = real_commit
+        db.rollback()
+        assert count_option_candles(db, "TEST4854721587") == 0
+
+    def test_bad_row_does_not_lose_good_rows(self, db):
+        stored = record_option_candles(db, [
+            _candle("2024-10-31T09:15:00"),
+            _candle("2024-10-31T09:18:00", open="bad"),
+            _candle("2024-10-31T09:21:00"),
+        ])
+        assert stored == 2
+        assert count_option_candles(db, "TEST4854721587") == 2
