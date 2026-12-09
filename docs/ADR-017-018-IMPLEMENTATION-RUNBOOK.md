@@ -507,11 +507,33 @@ CLI and startup use the **migration** identity, never the runtime identity.
    'public', 'CREATE');` must return `false`. The guarded upgrade enforces the
    same effective check and refuses to migrate otherwise.
 
-   Create the schema-scoped default privileges for the creator role
-   (`STRIKENOVA_OWNER_ROLE` if set, else the migrator) in schema `public`:
-   `SELECT/INSERT/UPDATE/DELETE ON TABLES` and `USAGE` **only** on sequences to
-   the runtime role. Do **not** create a global (`ALTER DEFAULT PRIVILEGES`
-   without `IN SCHEMA`) entry.
+   Create the schema-scoped default privileges for the **actual object
+   creator** in `public`. Apply exactly one of the following creator-specific
+   pairs; do not apply both to compensate for an incorrect role selection.
+
+   **Topology B** — the DDL owner creates application objects inside the
+   verified `SET ROLE` window:
+
+   ```sql
+   ALTER DEFAULT PRIVILEGES FOR ROLE strikenova_prod_ddl_owner IN SCHEMA public
+       GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO strikenova_production_app;
+   ALTER DEFAULT PRIVILEGES FOR ROLE strikenova_prod_ddl_owner IN SCHEMA public
+       GRANT USAGE ON SEQUENCES TO strikenova_production_app;
+   ```
+
+   **Topology A** — the migrator itself creates application objects:
+
+   ```sql
+   ALTER DEFAULT PRIVILEGES FOR ROLE strikenova_prod_migrator IN SCHEMA public
+       GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO strikenova_production_app;
+   ALTER DEFAULT PRIVILEGES FOR ROLE strikenova_prod_migrator IN SCHEMA public
+       GRANT USAGE ON SEQUENCES TO strikenova_production_app;
+   ```
+
+   The migration identity and the object creator are different in Topology B.
+   Bind the defaults to the DDL owner, not to the login that opened the
+   migration connection. Do **not** create a global (`ALTER DEFAULT
+   PRIVILEGES` without `IN SCHEMA`) entry.
 4. `python -m app.migrate bootstrap-lease` — creates the schema, tables,
    functions and protocol row, verifies catalog shape, schema/table/function
    ACLs and default ACLs, then sets `bootstrap_state='ready'`.
@@ -573,11 +595,19 @@ migration. This is recorded as a known limitation in §10.
 
 ### 5.4 Deployment ordering (availability)
 
-1. Bootstrap (once), then `upgrade head`, **then** ADR-018 grants for the
-   runtime role, **then** start/roll instances.
-2. Rolling deploys: existing instances keep serving; new instances wait on the
-   lease (bounded by `MIGRATION_LEASE_WAIT_SECONDS`) or fail closed with
-   `45002`/`45004` and are restarted by the platform.
+1. For migrations that are compatible with the currently running writer,
+   bootstrap (once), then `upgrade head`, apply the ADR-018 runtime grants,
+   and then start/roll instances. During an ordinary rolling deploy, existing
+   instances may keep serving while new instances wait on the migration lease
+   (bounded by `MIGRATION_LEASE_WAIT_SECONDS`) or fail closed with
+   `45002`/`45004`.
+2. **Day 49 IV timestamp normalization is not a rolling-deploy migration.**
+   Before applying `d49aa0000001`, stop and drain every old application writer
+   and any external writer, verify the pre-migration backup is restorable, and
+   keep all writers stopped throughout the rewrite. Do not leave an older
+   replica serving or inserting naive-UTC IV rows. Start only the new
+   canonical-naive-IST writer generation after the migration and its
+   verification complete. The detailed mandatory pre-flight is §5.6.
 3. The startup backfill of a fresh instance runs under the migrator identity
    after `RESET ROLE`; the runtime role never performs it.
 
