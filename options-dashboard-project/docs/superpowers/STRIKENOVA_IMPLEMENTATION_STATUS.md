@@ -11,7 +11,7 @@
 >
 > **Decision: NO-GO for production cutover.** Code contracts and the guarded migration path are ready on disposable PostgreSQL 16.16; hosted configuration, staging qualification of the exact release head, and founder approvals are not. Production Neon is a fresh, empty database; no CockroachDB data is carried forward. An earlier ChatGPT preflight ran partial read-only SQL on hosted production Neon and woke its compute; that inspection was not a certification. Agent A ran no hosted SQL. Historical Render deploy `dep-dc392qe8bjmc73f0bnpg` failed (`update_failed`, 2026-11-25); its exact cause is unproven (logs unavailable; startup code unchanged in the diff). Staging runs integration `bf6cbf5b` live but has never run the release candidate. Secrets reported exposed by an earlier env tool are recorded by name only in the runbook rotation plan; no value-returning tool was used in this task and no rotation was executed.
 >
-> **Branch status:** `main` `aa7f1aaf`; release `89f9f52a`; integration `bf6cbf5b` (all diverged; not merged here). PR #186 (release docs, Draft, head `0b596d73`, CI green), PR #187 (main docs, Draft, head `2c6b336e`), this PR (integration docs, Draft). Issue #177 remains open until all three merges are accepted.
+> **Branch status:** `main` `aa7f1aaf`; release `89f9f52a`; integration `bf6cbf5b` (all diverged; not merged here). PR #186 (release docs, Draft, head `0b596d73`, CI green), PR #187 (main docs, Draft, head `d0e9ff83`), this PR (integration docs, Draft). Issue #177 remains open until all three merges are accepted.
 
 ---
 
