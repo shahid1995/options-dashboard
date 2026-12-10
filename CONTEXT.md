@@ -17,7 +17,7 @@ StrikeNova is an options trading intelligence platform for Indian index options
    (Upstox first) via OAuth; broker credentials authorize broker API calls only
    and never authenticate the StrikeNova platform.
 
-## 2. Runtime topology (current truth)
+## 2. Accepted target architecture and current project status
 
 ```text
 Browser

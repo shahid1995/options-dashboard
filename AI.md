@@ -31,7 +31,7 @@ tests win.
 
 Details: [`PROJECT-CONTROL.md`](PROJECT-CONTROL.md).
 
-## 3. Runtime topology (current truth)
+## 3. Accepted target architecture and current project status
 
 ```text
 Browser
