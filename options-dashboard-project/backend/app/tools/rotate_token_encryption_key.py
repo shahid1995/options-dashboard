@@ -19,10 +19,9 @@ This is the second half of the TOKEN_ENCRYPTION_KEY rotation procedure
 4. Only when the job reports ``stale_remaining=0`` everywhere, clear
    TOKEN_ENCRYPTION_KEY_PREVIOUS and restart. Never clear it before.
 
-The job never prints a plaintext value, a ciphertext, a key, or a
-connection string. Reports carry counts and SHA-256 fingerprints of the
-stored ciphertext strings only (see app.crypto.fingerprint); a
-fingerprint identifies a stored value without revealing it.
+The job never prints a plaintext value, a ciphertext, a ciphertext
+fingerprint, a key, or a connection string. Reports carry counts only,
+so a report cannot be used to correlate stored values across runs.
 
 Rows covered (verified against app/identity.py and every encrypt()
 call site in app/ — these seven columns are the complete set):
@@ -129,8 +128,7 @@ def _session_factory():
     """
     from app.db import SessionLocal, _migration_engine, engine
 
-    url = engine.url.render_as_string(hide_password=False) if hasattr(engine, "url") else ""
-    if not str(url).startswith("sqlite"):
+    if getattr(engine.dialect, "name", "") != "sqlite":
         proof = _migration_engine()
         try:
             pass
@@ -171,7 +169,7 @@ def _scan(session_factory, *, apply: bool) -> dict:
     rewrite commits immediately, so a crash loses at most one value in
     flight and a re-run resumes safely.
     """
-    from app.crypto import fingerprint, is_current_key_value
+    from app.crypto import is_current_key_value
     from app.identity import BrokerAuthorization, BrokerConnection, BrokerToken
 
     models = {
@@ -195,8 +193,6 @@ def _scan(session_factory, *, apply: bool) -> dict:
                 "conflicts": 0,
                 "rewritten": 0,
             }
-            fingerprints: list[str] = []
-
             # Snapshot phase: read (pk, columns...) only. No ORM objects
             # are held or mutated, so nothing stale can be flushed back.
             snapshot = (
@@ -230,7 +226,6 @@ def _scan(session_factory, *, apply: bool) -> dict:
                     if result.rowcount == 1:
                         db.commit()
                         stats["rewritten"] += 1
-                        fingerprints.append(fingerprint(rewritten))
                     elif result.rowcount == 0:
                         # Zero matched rows: a competing writer changed
                         # this value after the snapshot read. Do not
@@ -258,8 +253,6 @@ def _scan(session_factory, *, apply: bool) -> dict:
                         remaining += 1
             stats["stale_remaining"] = remaining
             tables[table] = stats
-            if fingerprints:
-                tables[table]["fingerprints"] = fingerprints
         return tables
     except Exception:
         try:
