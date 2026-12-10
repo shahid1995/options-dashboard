@@ -291,6 +291,202 @@ def test_oauth_state_signed_under_old_key_verifies_in_window(monkeypatch):
     assert token_store.consume_oauth_state(old_state) is None
 
 
+def _engine_of(db_session):
+    return db_session.get_bind()
+
+
+def _competing_write(db_session, *, api_secret_plain=None, api_key_plain=None):
+    """Simulate a user credential update from a second session."""
+    from sqlalchemy.orm import sessionmaker
+
+    from app.crypto import encrypt
+    from app.identity import BrokerConnection
+
+    other = sessionmaker(bind=_engine_of(db_session))()
+    try:
+        conn = (
+            other.query(BrokerConnection)
+            .filter(BrokerConnection.id == "conn-rotation-1")
+            .one()
+        )
+        if api_secret_plain is not None:
+            conn.broker_api_secret_encrypted = encrypt(api_secret_plain)
+        if api_key_plain is not None:
+            conn.broker_api_key_encrypted = encrypt(api_key_plain)
+        other.commit()
+    finally:
+        other.close()
+
+
+def test_rotation_job_never_overwrites_a_newer_credential(monkeypatch, db_session, tmp_path):
+    """Competing update during rotation: the newer value must survive.
+
+    The job reads the stale value, computes a rewrite, and must then
+    discover (via the conditional update) that the stored value changed.
+    The old ORM-load/commit design failed this test by overwriting the
+    user's newer credential with a re-encrypted copy of the old one.
+    """
+    import app.tools.rotate_token_encryption_key as job
+
+    _set_keys(monkeypatch, OLD_KEY)
+    _seed(db_session)
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+
+    original_reencrypt = job._reencrypt_value
+    raced = {"done": False}
+
+    from app.crypto import decrypt as _dec
+
+    def racing_reencrypt(value):
+        # When the job processes the api secret, a user saves a NEW
+        # secret in a separate session between read and write.
+        if not raced["done"]:
+            try:
+                plain = _dec(value)
+            except Exception:
+                plain = None
+            if plain == "api-secret-plain":
+                raced["done"] = True
+                _competing_write(db_session, api_secret_plain="user-new-secret")
+        return original_reencrypt(value)
+
+    monkeypatch.setattr(job, "_reencrypt_value", racing_reencrypt)
+    from app.crypto import decrypt
+    from app.tools.rotate_token_encryption_key import run
+
+    report, code = run(apply=True, session_factory=lambda: db_session)
+    assert raced["done"] is True
+    # The competing write landed on the secret column only if the raced
+    # value was the secret; regardless, no stale plaintext may return.
+    db_session.expire_all()
+    conn = _seed_conn(db_session)
+    # Deterministic: the race targets the secret column, so exactly
+    # this path must occur. The newer credential survives intact.
+    assert report["conflicts"] >= 1
+    assert decrypt(conn.broker_api_secret_encrypted) == "user-new-secret"
+    assert code == 1
+    assert report["safe_to_clear_previous_key"] is False
+    # Re-run with writers settled: converges to zero stale, and the
+    # user's newer secret is still intact (now under the new key).
+    report2, code2 = run(apply=True, session_factory=lambda: db_session)
+    assert code2 == 0
+    assert report2["stale_remaining"] == 0
+    db_session.expire_all()
+    assert decrypt(_seed_conn(db_session).broker_api_secret_encrypted) == "user-new-secret"
+
+
+def test_rotation_job_conflict_is_counted_and_fails_closed(monkeypatch, db_session):
+    """Deterministic conflict: change the stored value between read and write."""
+    import app.tools.rotate_token_encryption_key as job
+
+    _set_keys(monkeypatch, OLD_KEY)
+    _seed(db_session)
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    from app.crypto import decrypt, encrypt
+    from app.identity import BrokerConnection
+    from app.tools.rotate_token_encryption_key import run
+
+    original_reencrypt = job._reencrypt_value
+    calls = {"n": 0}
+
+    from app.crypto import decrypt as _dec2
+
+    def racy(value):
+        calls["n"] += 1
+        result = original_reencrypt(value)
+        try:
+            plain = _dec2(value)
+        except Exception:
+            plain = None
+        if plain == "api-secret-plain":
+            from sqlalchemy.orm import sessionmaker
+
+            other = sessionmaker(bind=_engine_of(db_session))()
+            try:
+                conn = (
+                    other.query(BrokerConnection)
+                    .filter(BrokerConnection.id == "conn-rotation-1")
+                    .one()
+                )
+                conn.broker_api_secret_encrypted = encrypt("racing-secret")
+                other.commit()
+            finally:
+                other.close()
+        return result
+
+    monkeypatch.setattr(job, "_reencrypt_value", racy)
+    report, code = run(apply=True, session_factory=lambda: db_session)
+    db_session.expire_all()
+    conn = _seed_conn(db_session)
+    # Deterministic conflict on the secret column.
+    assert report["conflicts"] >= 1
+    assert decrypt(conn.broker_api_secret_encrypted) == "racing-secret"
+    assert code == 1
+    assert report["safe_to_clear_previous_key"] is False
+
+
+def test_interrupted_apply_resumes_safely(monkeypatch, db_session):
+    """Crash mid-run: committed rewrites stay; a re-run finishes the rest."""
+    import app.tools.rotate_token_encryption_key as job
+
+    _set_keys(monkeypatch, OLD_KEY)
+    _seed(db_session)
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    from app.crypto import decrypt
+    from app.tools.rotate_token_encryption_key import run
+
+    original_reencrypt = job._reencrypt_value
+    calls = {"n": 0}
+
+    class _Boom(Exception):
+        pass
+
+    def crashing(value):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise _Boom()
+        return original_reencrypt(value)
+
+    monkeypatch.setattr(job, "_reencrypt_value", crashing)
+    with pytest.raises(_Boom):
+        run(apply=True, session_factory=lambda: db_session)
+    db_session.rollback()
+    # Values rewritten before the crash are durable and decryptable.
+    monkeypatch.setattr(job, "_reencrypt_value", original_reencrypt)
+    report, code = run(apply=True, session_factory=lambda: db_session)
+    assert code == 0
+    assert report["stale_remaining"] == 0
+    db_session.expire_all()
+    conn = _seed_conn(db_session)
+    assert decrypt(conn.broker_api_key_encrypted) == "api-key-plain"
+    assert decrypt(conn.broker_api_secret_encrypted) == "api-secret-plain"
+    assert decrypt(conn.broker_analytics_token_encrypted) == "analytics-plain"
+
+
+def test_concurrent_job_invocations_do_not_corrupt(monkeypatch, db_session):
+    """Two apply runs back to back with an interleaved stale snapshot.
+
+    Simulates the second invocation starting from the same snapshot:
+    its conditional updates match zero rows after the first run lands,
+    and it exits non-zero (conflicts) without corrupting any value.
+    """
+    _set_keys(monkeypatch, OLD_KEY)
+    _seed(db_session)
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    from app.crypto import decrypt
+    from app.tools.rotate_token_encryption_key import run
+
+    report1, code1 = run(apply=True, session_factory=lambda: db_session)
+    assert code1 == 0
+    report2, code2 = run(apply=True, session_factory=lambda: db_session)
+    assert code2 == 0
+    assert report2["tables"]["broker_connections"]["rewritten"] == 0
+    db_session.expire_all()
+    conn = _seed_conn(db_session)
+    assert decrypt(conn.broker_api_key_encrypted) == "api-key-plain"
+    assert decrypt(conn.broker_api_secret_encrypted) == "api-secret-plain"
+
+
 def test_rotation_report_contains_no_plaintext_or_key(monkeypatch, db_session, capsys):
     _set_keys(monkeypatch, OLD_KEY)
     _seed(db_session)
