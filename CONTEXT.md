@@ -37,9 +37,9 @@ Root control documents:
 - `TESTING.md`
 - `CHANGELOG.md`
 
-## 3. Current Runtime Topology
+## 3. Accepted Target Runtime Topology (Production Cutover Not Executed)
 
-Production:
+The accepted target topology is Production's intended end state. Production has **not** been cut over to Neon PostgreSQL 16 yet, and the production environment has not yet been qualified for that target. Hosted database certification, production role/privilege verification, application connectivity, backup/recovery qualification, Render configuration and deployment remain separate gates requiring their own evidence and founder authorization:
 
 ```
 Browser
@@ -51,15 +51,15 @@ Vercel
 Render
    |
    v
-CockroachDB
+Neon PostgreSQL 16 (accepted target — ADR-019; cutover not executed)
 ```
 
 - Frontend: Vercel
 - Backend: Render
-- Production database: CockroachDB
+- Production database (accepted target): Neon PostgreSQL 16, fresh and empty (clean slate — no CockroachDB data carry-over, ADR-019). Existence of the Neon production project does not by itself prove schema, roles, app connectivity, backup/restore or cutover readiness.
 - Local/default persistence may use SQLite when the configured database URL is absent.
 
-Do not use historical Railway/PostgreSQL deployment descriptions as the current production topology.
+Do not use historical Railway deployment descriptions, or CockroachDB as the current production target, as the current production topology.
 
 ## 4. Application Stack
 
@@ -122,7 +122,7 @@ SQLAlchemy is the application ORM.
 
 Alembic is the authoritative production schema migration mechanism.
 
-Production persistence is CockroachDB. SQLite is permitted for local/default operation where repository configuration selects it.
+Production persistence is Neon PostgreSQL 16 (accepted target, ADR-019; cutover not yet executed). SQLite is permitted for local/default operation where repository configuration selects it.
 
 Do not use ad-hoc startup table creation as a substitute for production migrations.
 

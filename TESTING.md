@@ -41,7 +41,8 @@ The required layer depends on the risk and scope of the change.
 - pytest-asyncio with asyncio_mode = auto
 - SQLAlchemy test databases where appropriate
 - SQLite/in-memory test setups for isolated tests
-- CockroachDB production integration expectations for persistence-sensitive work; PostgreSQL-compatible behavior may be used only where the specific test/database contract requires it
+- Persistence-sensitive integration tests must exercise PostgreSQL 16 behavior, which is the accepted production database compatibility target (ADR-019). CockroachDB is not an active production testing target; historical CockroachDB test evidence may be kept for traceability but must not be presented as a current production requirement.
+- Neon-specific operational behavior must be qualified in the appropriate environment when required. A disposable PostgreSQL 16 instance may be used to rehearse migrations, roles, ownership, privileges and application integration, but a successful disposable rehearsal does not certify hosted Neon production. Do not imply that hosted Neon testing has already been completed.
 
 ### Frontend
 

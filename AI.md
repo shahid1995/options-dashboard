@@ -62,9 +62,9 @@ If the apparent conflict cannot be resolved from these sources, stop and surface
 - **Tests:** evidence of verified behavior; passing tests do not authorize violating an invariant.
 - **Historical documents/commits:** evidence of what existed previously, not automatically the current specification.
 
-## 5. Current Deployment Facts
+## 5. Accepted Target Architecture (Production Cutover Not Executed)
 
-The current production topology is:
+The accepted target production topology is:
 
     User Browser
          |
@@ -75,9 +75,9 @@ The current production topology is:
        Render
          |
          v
-    CockroachDB
+    Neon PostgreSQL 16 (accepted target; see DECISIONS.md ADR-019)
 
-Do not reintroduce stale assumptions that the current backend is hosted on Railway or that the production database is PostgreSQL.
+Do not reintroduce stale assumptions that the current backend is hosted on Railway. ADR-019 retires CockroachDB as the production target in favour of a fresh, empty Neon PostgreSQL 16 database (clean slate, no data carry-over). The existence of the Neon production project does not by itself prove schema, roles, app connectivity, backup/restore or cutover readiness; see DECISIONS.md and docs/ADR-019-NEON-CLEAN-SLATE.md.
 
 For authoritative details, consult ARCHITECTURE.md.
 

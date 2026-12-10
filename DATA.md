@@ -711,7 +711,7 @@ It does require that:
 - user transactional data and sensitive credential data are included in recovery planning;
 - recovery does not silently violate user ownership.
 
-The production database currently resides on CockroachDB. Backup/restore controls belong to the production database operations environment as well as the application.
+The accepted strategic production database is Neon PostgreSQL 16 (ADR-019, fresh and empty, no CockroachDB data carry-over); production cutover has not been executed. Backup/restore controls belong to the production database operations environment as well as the application.
 
 ---
 
@@ -793,9 +793,9 @@ A data-affecting change should verify, where applicable:
 
 ---
 
-## 26. Current storage topology
+## 26. Accepted target storage topology (production cutover not executed)
 
-The current production architecture is:
+The accepted target production architecture is:
 
 ```text
 Next.js frontend
@@ -804,7 +804,7 @@ Next.js frontend
 FastAPI backend on Render
       |
       ▼
-CockroachDB
+Neon PostgreSQL 16 (accepted target, ADR-019)
       |
       ├── identity / session data
       ├── broker connection metadata and encrypted secrets
@@ -815,7 +815,7 @@ CockroachDB
 
 Local development may use SQLite through the backend configuration when DATABASE_URL is not set.
 
-Production persistence must be treated as the configured CockroachDB environment, not as the local SQLite file.
+Production persistence must be treated as the configured PostgreSQL environment (Neon PostgreSQL 16 accepted target, ADR-019; cutover not yet executed), not as the local SQLite file. CockroachDB is retired and historical only.
 
 ---
 
