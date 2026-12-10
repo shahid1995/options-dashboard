@@ -1,0 +1,9 @@
+{
+  "integration": 118,
+  "regression": 313,
+  "support": 160,
+  "restart": 45,
+  "compatibility": 123,
+  "credentials": 214,
+  "migration-fixtures": 11
+}

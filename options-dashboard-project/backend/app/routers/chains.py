@@ -85,6 +85,21 @@ def _not_connected() -> HTTPException:
     return exc
 
 
+async def require_market_data_token_async(
+    session_id: str | None,
+    db: Session | None = None,
+) -> tuple[MarketDataCredential, str | None]:
+    """Async-boundary offload of :func:`require_market_data_token` (review
+    4853428050): credential resolution decrypts broker tokens, and a
+    cold-cache decrypt costs 480,000 PBKDF2 iterations. ``async def``
+    handlers must await this instead of calling the sync resolver on the
+    event loop. The sync function stays the single authority; this only
+    moves its execution to a worker thread."""
+    import asyncio
+
+    return await asyncio.to_thread(require_market_data_token, session_id, db)
+
+
 def require_market_data_token(
     session_id: str | None, db: Session | None = None
 ) -> tuple[MarketDataCredential, str | None]:
@@ -236,7 +251,7 @@ async def list_expiries(
     db: Session = Depends(get_db),
 ):
     symbol = resolve_symbol(symbol)
-    credential, user_id = require_market_data_token(session_id, db=db)
+    credential, user_id = await require_market_data_token_async(session_id, db=db)
     adapter = gateway.create(BROKER_ID_UPSTOX, access_token=credential.token)
     return await call_upstox(
         adapter.get_option_contracts(symbol),
@@ -256,7 +271,7 @@ async def get_chain(
 ):
     symbol = resolve_symbol(symbol)
     expiry_date = validate_expiry_date(expiry_date)
-    credential, user_id = require_market_data_token(session_id, db=db)
+    credential, user_id = await require_market_data_token_async(session_id, db=db)
     adapter = gateway.create(BROKER_ID_UPSTOX, access_token=credential.token)
     return await call_upstox(
         adapter.get_option_chain(symbol, expiry_date),
@@ -306,7 +321,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
     # the client falls back to HTTP polling, which distinguishes 401 (no
     # platform session) from 403 (market data not connected).
     try:
-        credential, _user_id = require_market_data_token(session_id)
+        credential, _user_id = await require_market_data_token_async(session_id)
     except HTTPException:
         await websocket.close(code=4401)
         return

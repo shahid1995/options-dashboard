@@ -31,6 +31,7 @@ from app.db import Base
 from app.models import (
     ContractSpec,
     IngestionCheckpoint,
+    IngestionCheckpointHistory,
     IngestionLog,
     NiftyCandle,
     OptionCandle,
@@ -693,3 +694,168 @@ class TestLimit:
             )
         ).scalars().all()
         assert len(checkpoints) <= 2
+
+
+class TestCompletionSignal:
+    def test_the_checkpoint_alone_decides_eligibility(self, db):
+        """Review 4817880403: the candle set OR-ed into the filter.
+
+        A COMPLETED checkpoint is the completion signal even when the candle
+        table holds no rows for that instrument, and a durable candle is NOT
+        proof of completion — an instrument with candles but no COMPLETED
+        checkpoint still needs (idempotent) work.
+        """
+        done = "NSE_FO|63935|28-07-2026"
+        unfinished = "NSE_FO|63936|28-07-2026"
+        _add_spec(db, done, "2026-07-28", 24500, "CE")
+        _add_spec(db, unfinished, "2026-07-28", 24500, "PE")
+        db.add(
+            IngestionCheckpoint(
+                pipeline=PIPELINE_OPTIONS,
+                instrument_key=done,
+                status="COMPLETED",
+            )
+        )
+        db.add(
+            OptionCandle(
+                instrument_key=unfinished,
+                interval="3min",
+                open_time=datetime(2026, 7, 28, 3, 45),
+                open=150.5,
+                high=155.0,
+                low=148.0,
+                close=152.3,
+                volume=5000,
+                open_interest=325000,
+                source="UPSTOX_EXPIRED_CANDLE",
+                fetched_at=datetime.now(timezone.utc),
+            )
+        )
+        db.commit()
+
+        orch = BackfillOrchestrator(db, _mock_client(), dry_run=True)
+        loop = __import__("asyncio").new_event_loop()
+        try:
+            result = loop.run_until_complete(orch.run_options())
+        finally:
+            loop.close()
+
+        assert result.status == "DRY_RUN"
+        assert result.metadata["instruments_with_data"] == 1
+        assert result.metadata["instruments_to_process"] == 1
+        assert [s["key"] for s in result.metadata["sample_instruments"]] == [unfinished]
+        assert result.rows_skipped == 1
+
+
+# ---------------------------------------------------------------------------
+# Review 4854721603 — PARTIAL shortfall must reach the queue decision
+# ---------------------------------------------------------------------------
+
+class TestPartialBatchPropagation:
+    def test_partial_batch_marks_result_partial_with_error(self, db):
+        """One valid row + one invalid row => PARTIAL, not SUCCESS.
+
+        The invalid row (zero open) is rejected by validation, so the batch
+        is short. No exception is raised per instrument, so before the fix
+        ``run_options`` reported SUCCESS with an empty error list and the
+        queue completed the job instead of retrying.
+        """
+        _add_spec(db, "NSE_FO|63935|28-07-2026", "2026-07-28", 24500, "CE")
+        client = _mock_client()
+
+        async def _mixed(*args, **kwargs):
+            return [
+                ["2026-07-28T09:15:00+05:30", 150.5, 155.0, 148.0, 152.3, 5000, 325000],
+                ["2026-07-28T09:18:00+05:30", 0, 155.0, 148.0, 152.3, 5000, 325000],
+            ]
+
+        client.get_expired_historical_candles = _mixed
+        orch = BackfillOrchestrator(db, client)
+        loop = __import__("asyncio").new_event_loop()
+        try:
+            result = loop.run_until_complete(orch.run_options())
+        finally:
+            loop.close()
+
+        assert result.status == "PARTIAL", result.status
+        assert result.rows_inserted == 1
+        assert any("PARTIAL" in e for e in result.errors), result.errors
+        cp = db.scalar(
+            select(IngestionCheckpoint).where(
+                IngestionCheckpoint.instrument_key == "NSE_FO|63935|28-07-2026"
+            )
+        )
+        assert cp is not None and cp.status == "PARTIAL"
+
+
+# ---------------------------------------------------------------------------
+# Review 4854721582 — history and checkpoint commit or roll back together
+# ---------------------------------------------------------------------------
+
+class TestHistoryCheckpointAtomicity:
+    def _history(self, db):
+        return db.scalars(select(IngestionCheckpointHistory)).all()
+
+    def test_failed_checkpoint_leaves_no_history_row(self, db):
+        """History insert then rollback => no history, no checkpoint.
+
+        On SQLite a committed nested block is a real COMMIT, so the old
+        ``with db.begin_nested():`` made the history row durable before the
+        checkpoint transaction finished.
+        """
+        from app.services.backfill_orchestrator import _upsert_checkpoint
+
+        _upsert_checkpoint(
+            db, PIPELINE_OPTIONS, "IK-ATOMIC-1", status="RUNNING",
+            run_id="run-atomic", items_processed=0, items_total=10,
+        )
+        db.rollback()
+        db.expire_all()
+        assert db.scalar(select(func.count(IngestionCheckpointHistory.id))) == 0
+        assert db.scalar(select(func.count(IngestionCheckpoint.id))) == 0
+
+    def test_takeover_archive_rolls_back_with_checkpoint(self, db):
+        """A new run archiving the old marker rolls back as one unit."""
+        from app.services.backfill_orchestrator import _upsert_checkpoint
+
+        _upsert_checkpoint(
+            db, PIPELINE_OPTIONS, "IK-ATOMIC-2", status="COMPLETED",
+            run_id="run-old", items_processed=10, items_total=10,
+        )
+        db.commit()
+        db.expire_all()
+
+        _upsert_checkpoint(
+            db, PIPELINE_OPTIONS, "IK-ATOMIC-2", status="RUNNING",
+            run_id="run-new", items_processed=0, items_total=10,
+        )
+        db.rollback()
+        db.expire_all()
+        rows = self._history(db)
+        assert [(r.run_id, r.status) for r in rows] == [("run-old", "COMPLETED")]
+        cp = db.scalar(
+            select(IngestionCheckpoint).where(
+                IngestionCheckpoint.instrument_key == "IK-ATOMIC-2"
+            )
+        )
+        assert cp.status == "COMPLETED" and cp.run_id == "run-old"
+
+    def test_successful_checkpoint_commits_history_together(self, db):
+        from app.services.backfill_orchestrator import _upsert_checkpoint
+
+        _upsert_checkpoint(
+            db, PIPELINE_OPTIONS, "IK-ATOMIC-3", status="COMPLETED",
+            run_id="run-ok", items_processed=10, items_total=10,
+        )
+        db.commit()
+        db.expire_all()
+        rows = self._history(db)
+        assert [(r.run_id, r.status, r.items_processed) for r in rows] == [
+            ("run-ok", "COMPLETED", 10)
+        ]
+        cp = db.scalar(
+            select(IngestionCheckpoint).where(
+                IngestionCheckpoint.instrument_key == "IK-ATOMIC-3"
+            )
+        )
+        assert cp.status == "COMPLETED"

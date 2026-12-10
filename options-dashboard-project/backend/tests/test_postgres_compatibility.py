@@ -1,52 +1,72 @@
 from __future__ import annotations
 
-import os
-import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 
 import pytest
-from alembic import command
-from alembic.config import Config
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.db import Base, normalize_database_url
 from app.identity import BrokerConnection, User
 from app.models import GexSnapshot
-
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def _postgres_test_url() -> str:
-    raw = os.getenv("TEST_DATABASE_URL")
-    if not raw:
-        pytest.skip("TEST_DATABASE_URL is not configured")
-    url = normalize_database_url(raw)
-    if not url.startswith("postgresql+psycopg://"):
-        pytest.fail("TEST_DATABASE_URL must resolve to the psycopg 3 SQLAlchemy dialect")
-    return url
+from tests import issue145_pg_support as support
 
 
-@pytest.fixture(scope="session")
-def postgres_engine():
-    url = _postgres_test_url()
-    engine = create_engine(url, pool_pre_ping=True)
+@pytest.fixture(scope="module")
+def postgres_target():
+    """A disposable PostgreSQL database whose schema was built the supported way.
 
-    with engine.connect() as connection:
-        assert connection.execute(text("SELECT 1")).scalar_one() == 1
-
-    alembic_cfg = Config(str(ROOT / "alembic.ini"))
-    alembic_cfg.set_main_option("script_location", str(ROOT / "alembic"))
-    alembic_cfg.set_main_option("sqlalchemy.url", url)
-    alembic_cfg.attributes["connectable"] = engine
-    command.upgrade(alembic_cfg, "head")
-
+    The schema comes from ``python -m app.migrate upgrade head`` under the
+    migration identity (Topology A): a bare ``alembic upgrade head`` is
+    refused on PostgreSQL and no test may bypass that guard.
+    """
+    if support.admin_url() is None:
+        pytest.skip(f"{support.ADMIN_ENV} is not configured (disposable PostgreSQL 16.16)")
+    prov = support.provision_schema_ready()
     try:
+        yield prov
+    finally:
+        support.drop(prov)
+
+
+@pytest.fixture(scope="module")
+def postgres_engine(postgres_target):
+    engine = support.migrator_engine(postgres_target)
+    try:
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT 1")).scalar_one() == 1
         yield engine
     finally:
         engine.dispose()
+
+
+def test_schema_is_built_by_the_guarded_migration_path(postgres_target, postgres_engine):
+    """The fixture proves the lease and the Alembic chain both ran."""
+    with postgres_engine.connect() as connection:
+        revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar()
+        protocol = connection.execute(
+            text(
+                "SELECT installed_version, bootstrap_state, barrier_state "
+                "FROM migration_internal.lease_protocol"
+            )
+        ).one()
+        owner = connection.execute(
+                text(
+                    "SELECT current_user = :role AS is_creator, "
+                    " (SELECT tableowner FROM pg_tables "
+                    "   WHERE schemaname='public' AND tablename='positions') AS positions_owner"
+                ),
+                {"role": postgres_target.migrator_role},
+            ).one()
+    assert revision
+    assert (protocol.installed_version, protocol.bootstrap_state, protocol.barrier_state) == (
+        1,
+        "ready",
+        "open",
+    )
+    assert owner.is_creator is True
+    assert owner.positions_owner == postgres_target.migrator_role
 
 
 def test_postgres_url_normalization():
@@ -62,38 +82,6 @@ def test_postgres_url_normalization():
     assert normalize_database_url(explicit) == explicit
     sqlite = "sqlite:////tmp/test.db"
     assert normalize_database_url(sqlite) == sqlite
-
-
-def test_migration_lock_bootstrap_uses_postgres_text_column(postgres_engine, monkeypatch):
-    from app import _migration_lock as migration_lock
-
-    # A unique identifier avoids colliding with the application's real lock table.
-    table_name = f"_migration_lock_test_{uuid.uuid4().hex}"
-    monkeypatch.setattr(migration_lock, "LOCK_TABLE", table_name)
-    connection = postgres_engine.raw_connection()
-
-    try:
-        migration_lock._ensure_lock_table(connection)
-
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT data_type FROM information_schema.columns "
-                "WHERE table_schema = current_schema() "
-                "AND table_name = %s AND column_name = %s",
-                (table_name, "locked_by"),
-            )
-            assert cursor.fetchone() == ("text",)
-
-            cursor.execute(f"SELECT _id FROM {table_name}")
-            assert cursor.fetchone() == (True,)
-    finally:
-        try:
-            connection.rollback()
-            with connection.cursor() as cursor:
-                cursor.execute(f"DROP TABLE IF EXISTS {table_name}")
-            connection.commit()
-        finally:
-            connection.close()
 
 
 def test_full_alembic_schema_exists_on_postgres(postgres_engine):
@@ -256,126 +244,33 @@ def test_postgres_unique_constraint_allows_multiple_non_default_connections(post
         session.close()
 
 
-def test_runtime_url_fallback_preserves_credentials_during_real_init_db(
-    postgres_engine, monkeypatch, caplog
+def test_importer_rehearsal_grants_only_what_the_importer_uses(
+    postgres_target, postgres_engine
 ):
-    """A fresh password-protected PostgreSQL DB starts without a migrator URL.
+    """The importer helper must not widen the sequence matrix beyond its needs.
 
-    ADR-016 keeps STRIKENOVA_MIGRATION_DATABASE_URL optional. In that mode,
-    the migration lock must receive the original runtime credentials rather
-    than SQLAlchemy's password-redacted URL string.
+    ``provision_schema_ready`` runs ``grant_importer_write_privileges``. That
+    helper used to grant ``ALL`` on the exposure sequence, which is wider than
+    the importer exercises; it now grants exactly ``USAGE`` (the ``nextval``
+    inside ``INSERT ... RETURNING id``) and ``UPDATE`` (the ``setval`` sequence
+    repair in ``tools/migrate_sqlite_to_postgres.py``), and resolves the
+    sequence from the catalog instead of assuming its physical name.
     """
-    import app.db as db_module
-    from alembic.script import ScriptDirectory
-    from sqlalchemy.engine import make_url
-
-    database_name = f"issue155_startup_{uuid.uuid4().hex[:16]}"
-    admin_engine = create_engine(
-        postgres_engine.url.set(database="postgres"), pool_pre_ping=True
-    )
-    startup_engine = None
-    database_created = False
-
-    try:
-        # CREATE DATABASE runs outside a transaction, on this disposable CI
-        # PostgreSQL service only.
-        with admin_engine.connect() as connection:
-            connection = connection.execution_options(isolation_level="AUTOCOMMIT")
-            connection.exec_driver_sql(f'CREATE DATABASE "{database_name}"')
-        database_created = True
-
-        startup_url = postgres_engine.url.set(database=database_name)
-        startup_engine = create_engine(startup_url, pool_pre_ping=True)
-        monkeypatch.setattr(db_module, "engine", startup_engine)
-        monkeypatch.setattr(
-            db_module, "SessionLocal", sessionmaker(bind=startup_engine)
-        )
-        monkeypatch.setattr(
-            db_module.settings, "STRIKENOVA_MIGRATION_DATABASE_URL", None
-        )
-
-        from app.db import init_db
-
-        # Exercise the real startup path first. Before the fix, the lock
-        # connection fails password authentication because str(engine.url)
-        # replaces the configured password with SQLAlchemy's "***" mask.
-        init_db()
-
-        lock_url = db_module._migration_lock_url()
-        assert make_url(lock_url).password == startup_url.password
-
-        config = Config(str(ROOT / "alembic.ini"))
-        config.set_main_option("script_location", str(ROOT / "alembic"))
-        expected_head = ScriptDirectory.from_config(config).get_current_head()
-
-        with startup_engine.connect() as connection:
-            first_revision = connection.execute(
-                text("SELECT version_num FROM alembic_version")
+    with postgres_engine.connect() as connection:
+        sequence = connection.execute(
+            text("SELECT pg_get_serial_sequence('public.strategy_leg_exposures', 'id')")
+        ).scalar()
+        assert sequence
+        effective = {
+            privilege: connection.execute(
+                text("SELECT has_sequence_privilege(:role, :seq, :priv)"),
+                {
+                    "role": postgres_target.migrator_role,
+                    "seq": sequence,
+                    "priv": privilege,
+                },
             ).scalar_one()
-            lock_type = connection.execute(
-                text(
-                    "SELECT data_type FROM information_schema.columns "
-                    "WHERE table_schema = 'public' "
-                    "AND table_name = '_migration_lock' "
-                    "AND column_name = 'locked_by'"
-                )
-            ).scalar_one()
-            lock_row = connection.execute(
-                text(
-                    "SELECT _id, locked_by, acquired_at, expires_at "
-                    "FROM _migration_lock"
-                )
-            ).one()
-            first_tables = tuple(
-                connection.execute(
-                    text(
-                        "SELECT table_name FROM information_schema.tables "
-                        "WHERE table_schema = 'public' "
-                        "AND table_type = 'BASE TABLE' ORDER BY table_name"
-                    )
-                ).scalars()
-            )
+            for privilege in ("USAGE", "SELECT", "UPDATE")
+        }
 
-        assert first_revision == expected_head
-        assert lock_type == "text"
-        assert tuple(lock_row) == (True, None, None, None)
-        assert len(first_tables) >= 50
-
-        # A second full startup must be safe and leave the schema unchanged.
-        init_db()
-        with startup_engine.connect() as connection:
-            second_revision = connection.execute(
-                text("SELECT version_num FROM alembic_version")
-            ).scalar_one()
-            second_tables = tuple(
-                connection.execute(
-                    text(
-                        "SELECT table_name FROM information_schema.tables "
-                        "WHERE table_schema = 'public' "
-                        "AND table_type = 'BASE TABLE' ORDER BY table_name"
-                    )
-                ).scalars()
-            )
-            second_lock_row = connection.execute(
-                text(
-                    "SELECT _id, locked_by, acquired_at, expires_at "
-                    "FROM _migration_lock"
-                )
-            ).one()
-
-        assert second_revision == expected_head
-        assert second_tables == first_tables
-        assert tuple(second_lock_row) == (True, None, None, None)
-
-        # Credentials are never emitted by the startup/lock diagnostics.
-        assert f":{startup_url.password}@" not in caplog.text
-    finally:
-        if startup_engine is not None:
-            startup_engine.dispose()
-        if database_created:
-            with admin_engine.connect() as connection:
-                connection = connection.execution_options(isolation_level="AUTOCOMMIT")
-                connection.exec_driver_sql(
-                    f'DROP DATABASE IF EXISTS "{database_name}" WITH (FORCE)'
-                )
-        admin_engine.dispose()
+    assert effective == {"USAGE": True, "SELECT": False, "UPDATE": True}

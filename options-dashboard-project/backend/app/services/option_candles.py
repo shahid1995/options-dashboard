@@ -30,6 +30,12 @@ from app.models import OptionCandle
 
 VALID_INTERVALS = {"1min", "3min", "5min", "15min", "30min", "1hour", "1day"}
 
+# Maximum number of simultaneously open per-row savepoints before the
+# chunk is released (review 4854721587 savepoint-lifecycle audit). Normal
+# per-instrument batches are a few hundred candles, so this bounds the
+# safety valve without changing normal all-or-nothing behaviour.
+_SAVEPOINT_CHUNK = 500
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -156,8 +162,38 @@ def record_option_candles(db: Session, candles: list[dict]) -> int:
     Invalid/incomplete candles are skipped.
 
     Timestamps must be naive IST (Phase 7.24.4 convention).
+
+    Transaction ownership (review 4854721587): this function OWNS the
+    transaction it returns in. It commits the batch before returning, so the
+    returned count is published only after the writes are durable: if the
+    commit fails, the exception propagates and no count is returned.
+    Callers must not commit again expecting to own durability, and must not
+    roll back after this returns expecting to undo the batch (the
+    orchestrator's per-instrument path reads the count, then writes the
+    checkpoint in a separate transaction). Per-row savepoints stay OPEN
+    while the batch is in flight and are released in bounded chunks (see
+    ``_SAVEPOINT_CHUNK``): releasing the outermost savepoint early is NOT
+    safe on SQLite, where a SAVEPOINT taken outside an explicit BEGIN
+    starts the transaction itself, so RELEASE of the outermost savepoint
+    is a real COMMIT (proved against sqlite3 directly: the row survives
+    a later rollback). Rows therefore remain undoable by the outer
+    rollback until their chunk is released and, for the final chunk, the
+    batch commit. A failed statement rolls back to its savepoint
+    (on PostgreSQL this clears the aborted-transaction state), so earlier
+    and later rows survive; the failed row alone is skipped.
+
+    Honest reconciliation of the original finding: on the parent
+    implementation the function already committed before returning
+    ``stored``, so the claimed "count published before commit" was not
+    reproduced there. What the parent could not do is row-level recovery:
+    one database-level statement failure aborted the whole batch on
+    PostgreSQL (``stored=0``, no rows persisted). The per-row savepoint
+    is justified by that recovery, proved against a disposable
+    PostgreSQL with a CHECK-constraint failure — not by the original
+    count claim.
     """
     stored = 0
+    open_savepoints: list = []
     for c in candles or []:
         instrument_key = str(c.get("instrument_key", "")).strip()
         interval = str(c.get("interval", "3min")).strip()
@@ -193,8 +229,15 @@ def record_option_candles(db: Session, candles: list[dict]) -> int:
             ohlcv["volume"] = float(c.get("volume", 0) or 0)
             ohlcv["open_interest"] = float(c.get("open_interest", 0) or 0)
 
-            # Idempotent upsert
+            # Idempotent upsert. One savepoint per row, left open until
+            # its chunk fills (see docstring: early RELEASE of the
+            # outermost savepoint commits on SQLite). Committing the
+            # savepoint here unconditionally was tried and REJECTED by
+            # test_released_savepoint_rows_still_undone_by_outer_rollback
+            # on SQLite — the rows survived a failed batch commit.
+            row_sp = None
             try:
+                row_sp = db.begin_nested()
                 db.execute(
                     dialect_insert(db.get_bind(), OptionCandle)
                     .values(
@@ -223,11 +266,37 @@ def record_option_candles(db: Session, candles: list[dict]) -> int:
                         },
                     )
                 )
+                if row_sp is not None:
+                    open_savepoints.append(row_sp)
+                    if len(open_savepoints) >= _SAVEPOINT_CHUNK:
+                        # Bounded lifecycle: release this chunk's
+                        # savepoints (innermost first) so open savepoints
+                        # never grow with batch size. On SQLite releasing
+                        # the outermost savepoint of the chunk commits
+                        # that chunk; per-instrument batches are normally
+                        # far below the chunk size, so this is a safety
+                        # valve for oversized batches, whose earlier
+                        # chunks are durable if the final commit fails
+                        # (the exception still propagates, no count is
+                        # published, and retries are idempotent upserts).
+                        while open_savepoints:
+                            open_savepoints.pop().commit()
                 stored += 1
             except Exception:
-                # Silently skip malformed records
-                pass
+                # One bad row must not lose the rest of the batch: roll back
+                # to this row's savepoint and skip the row. On PostgreSQL a
+                # failed statement aborts the transaction, and this rollback
+                # is what makes the following rows writable again.
+                if row_sp is not None:
+                    try:
+                        row_sp.rollback()
+                    except Exception:
+                        pass
+                continue
 
+    # Publish the count only after the batch is durable. A commit failure
+    # propagates (review 4854721587): returning a stored count for rows that
+    # rolled back would let the caller report them as persisted.
     db.commit()
     return stored
 

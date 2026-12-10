@@ -42,13 +42,15 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
-from typing import Any, Protocol
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Callable, Protocol
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.models import (
+    IngestionCheckpointHistory,
     ContractSpec,
     IngestionCheckpoint,
     IngestionLog,
@@ -153,6 +155,135 @@ def _get_checkpoint(
     ).scalar_one_or_none()
 
 
+def _insert_history_snapshot(
+    db: Session,
+    *,
+    run_id: str,
+    pipeline: str,
+    instrument_key: str,
+    status: str,
+    items_processed: int,
+    items_total: int,
+    error_message: str | None,
+    now_str: str,
+) -> IngestionCheckpointHistory:
+    """Insert one run's snapshot, tolerating a concurrent writer that won.
+
+    Review 4853428070: two runs can archive the SAME legacy marker at once (a
+    regular and a forced options backfill run under different queue keys). Both
+    pass the caller's ``already is None`` check, both add the row, and the
+    unique constraint rejects the loser's next checkpoint commit — that run then
+    records the instrument FAILED without ever reaching the fetch.
+
+    The insert therefore runs in its own SAVEPOINT. A duplicate key from the
+    competing writer rolls back only this insert; the snapshot that won is kept
+    and the caller continues on the normal path.
+    """
+    row_sp = None
+    try:
+        # Per-statement isolation with a savepoint that is left OPEN, never
+        # committed here (review 4854721582). On SQLite — where a committed
+        # nested transaction is a real COMMIT — the old ``with`` block made
+        # this history row durable the moment the block exited, so a later
+        # rollback of the caller's checkpoint transaction left history
+        # evidence for a checkpoint that never committed. Leaving the
+        # savepoint open keeps the row inside the caller's outer transaction:
+        # the checkpoint commit makes both durable, a rollback undoes both,
+        # and a duplicate-key failure still rolls back only this insert (the
+        # IntegrityError handler below, which rolls back to the savepoint).
+        row_sp = db.begin_nested()
+        row = IngestionCheckpointHistory(
+            run_id=run_id,
+            pipeline=pipeline,
+            instrument_key=instrument_key,
+            status=status,
+            items_processed=items_processed,
+            items_total=items_total,
+            error_message=error_message,
+            snapshot_at=now_str,
+        )
+        db.add(row)
+        db.flush()
+        return row
+    except IntegrityError:
+        if row_sp is not None:
+            try:
+                row_sp.rollback()
+            except Exception:
+                pass
+        existing = db.scalar(
+            select(IngestionCheckpointHistory).where(
+                IngestionCheckpointHistory.run_id == run_id,
+                IngestionCheckpointHistory.pipeline == pipeline,
+                IngestionCheckpointHistory.instrument_key == instrument_key,
+            )
+        )
+        if existing is None:  # pragma: no cover - the winner must be visible
+            raise
+        existing.status = status
+        existing.items_processed = items_processed
+        existing.items_total = items_total
+        if error_message:
+            existing.error_message = error_message
+        existing.snapshot_at = now_str
+        return existing
+
+
+def _record_checkpoint_history(
+    db: Session,
+    *,
+    run_id: str,
+    pipeline: str,
+    instrument_key: str,
+    status: str,
+    items_processed: int,
+    items_total: int,
+    error_message: str | None,
+    now_str: str,
+) -> None:
+    """Keep this RUN's own snapshot of a checkpoint, keyed by its run id.
+
+    Review 4841889057: ``ingestion_checkpoint`` is one mutable row per
+    ``(pipeline, instrument_key)``, so two overlapping runs for the same
+    instrument overwrite each other's row. The run that wrote its COMPLETED
+    state first could then be reported as incomplete (its evidence gone), and
+    the run that took the row over could be downgraded when the first run wrote
+    again. Writing the run's OWN snapshot at every transition means each run's
+    expected/observed record survives regardless of who holds the resume marker
+    last. The row is upserted on ``(run_id, pipeline, instrument_key)`` so a
+    run has exactly one snapshot per instrument, ending at its final state.
+    """
+    existing = db.scalar(
+        select(IngestionCheckpointHistory).where(
+            IngestionCheckpointHistory.run_id == run_id,
+            IngestionCheckpointHistory.pipeline == pipeline,
+            IngestionCheckpointHistory.instrument_key == instrument_key,
+        )
+    )
+    if existing is None:
+        _insert_history_snapshot(
+            db,
+            run_id=run_id,
+            pipeline=pipeline,
+            instrument_key=instrument_key,
+            status=status,
+            items_processed=items_processed,
+            items_total=items_total,
+            error_message=error_message,
+            now_str=now_str,
+        )
+        return
+    # The live row is a mutable resume marker; this table is the per-run
+    # evidence ledger, so the same run updating its own row is not an archive
+    # of a different run's work.
+    existing.status = status
+    existing.items_processed = items_processed
+    existing.items_total = items_total
+    if error_message:
+        existing.error_message = error_message
+    existing.snapshot_at = now_str
+
+
 def _upsert_checkpoint(
     db: Session,
     pipeline: str,
@@ -167,7 +298,47 @@ def _upsert_checkpoint(
     now_str = datetime.now(timezone.utc).isoformat()
     existing = _get_checkpoint(db, pipeline, instrument_key)
 
+    if run_id:
+        # The run's own evidence is recorded whatever happens to the shared
+        # resume marker below (review 4841889057).
+        _record_checkpoint_history(
+            db,
+            run_id=run_id,
+            pipeline=pipeline,
+            instrument_key=instrument_key,
+            status=status,
+            items_processed=items_processed,
+            items_total=items_total,
+            error_message=error_message,
+            now_str=now_str,
+        )
+
     if existing:
+        # Reassigning this mutable resume marker to a DIFFERENT run would erase
+        # the earlier run's evidence. Snapshot that run's row first, so its
+        # manifest keeps reporting what it actually produced.
+        if run_id and existing.run_id and existing.run_id != run_id:
+            already = db.scalar(
+                select(IngestionCheckpointHistory.id).where(
+                    IngestionCheckpointHistory.run_id == existing.run_id,
+                    IngestionCheckpointHistory.pipeline == pipeline,
+                    IngestionCheckpointHistory.instrument_key == instrument_key,
+                )
+            )
+            if already is None:
+                # Conflict-safe: a competing run may archive the same legacy
+                # marker first (review 4853428070).
+                _insert_history_snapshot(
+                    db,
+                    run_id=existing.run_id,
+                    pipeline=pipeline,
+                    instrument_key=instrument_key,
+                    status=existing.status,
+                    items_processed=existing.items_processed,
+                    items_total=existing.items_total,
+                    error_message=existing.error_message,
+                    now_str=now_str,
+                )
         existing.status = status
         existing.items_processed = items_processed
         existing.items_total = items_total
@@ -197,6 +368,41 @@ def _upsert_checkpoint(
         db.add(cp)
         db.flush()
         return cp
+
+
+def _declared_progress(
+    fetched: int | None,
+    persisted: int | None,
+) -> dict[str, int]:
+    """Counts an incomplete option checkpoint may authoritatively declare.
+
+    Day 48 Finding 7: ``missing_records`` is the unprocessed remainder of a
+    DECLARED total, so FAILED/PENDING checkpoints must record what the
+    attempt actually knows instead of zeroing the declaration:
+
+    * ``fetched`` — the broker row count, known once the fetch returned;
+    * ``persisted`` — rows this attempt stored, authoritative once
+      persistence completed or provably never started (still 0).
+
+    When either side is unknown (the fetch raised, or persistence failed
+    mid-write), nothing is declared: an instrument that never declared a
+    total has no remainder to report and must contribute nothing rather
+    than an invented number.
+    """
+    if fetched is None or persisted is None:
+        return {}
+    return {"items_processed": persisted, "items_total": fetched}
+
+
+class RejectedCandleBatch(RuntimeError):
+    """The broker returned rows, and none of them survived validation.
+
+    Review 4841889113: this used to fall through to a COMPLETED checkpoint
+    with ``items_processed=0`` of ``items_total=N``, which marks the instrument
+    finished and skips it on every later run until ``--force``. A rejected
+    batch is a failed attempt, not an empty response: it must stay eligible for
+    recovery.
+    """
 
 
 def _log_ingestion(
@@ -244,6 +450,53 @@ def _log_ingestion(
 # Backfill orchestrator
 # ---------------------------------------------------------------------------
 
+def resolve_nifty_window(
+    db: Session,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> tuple[date, date]:
+    """Resolve the effective NIFTY ingestion window (single authority).
+
+    ``run_nifty`` consumes the returned dates for chunk generation, and the
+    background-job governance manifest records the same dates as its
+    coverage window, so the audit window can never diverge from the
+    execution window.
+
+    Rules (unchanged from the historical ``run_nifty`` defaults):
+      * ``end_date`` defaults to today (UTC).
+      * an explicit ``start_date`` is respected as-is.
+      * a ``None`` start resolves to the earliest NIFTY contract expiry
+        minus a 3-day buffer so ATM calculations have candles for every
+        expiry, or 365 days before today when the registry is empty.
+    """
+    if end_date is None:
+        end_date = datetime.now(timezone.utc).date()
+    if start_date is None:
+        earliest_expiry_str = db.scalar(
+            select(func.min(ContractSpec.expiry)).where(
+                ContractSpec.underlying == NIFTY_SYMBOL
+            )
+        )
+        if earliest_expiry_str:
+            earliest_expiry = datetime.strptime(
+                earliest_expiry_str, "%Y-%m-%d"
+            ).date()
+            start_date = earliest_expiry - timedelta(days=3)
+        else:
+            start_date = end_date - timedelta(days=365)
+    elif start_date > end_date:
+        # Review 4841889076: a start after the end produced no chunks, so the
+        # stage reported SUCCESS and the inverted window was recorded as
+        # executed coverage. Reject it where the window is resolved, before any
+        # search or manifest write, and keep a valid same-day range
+        # (``start_date == end_date``) working.
+        raise ValueError(
+            "nifty coverage window is inverted: start "
+            f"{start_date.isoformat()} is after end {end_date.isoformat()}"
+        )
+    return start_date, end_date
+
+
 class BackfillOrchestrator:
     """Unified historical data backfill orchestrator.
 
@@ -271,11 +524,17 @@ class BackfillOrchestrator:
         dry_run: bool = False,
         force: bool = False,
         rate_limiter: GlobalRateLimiter | None = None,
+        session_factory: Callable[[], Session] | None = None,
     ):
         self.db = db
         self.client = client
         self.dry_run = dry_run
         self.force = force
+        # Optional per-task Session factory for the concurrent options path.
+        # When omitted, one is derived from ``db``'s engine inside
+        # ``_run_options_rate_limited``, so every existing direct/CLI caller
+        # gets session isolation without any construction change.
+        self._session_factory = session_factory
         self.run_id = f"backfill_{uuid.uuid4().hex[:12]}"
         self._api_calls = 0
         # Phase 7.24.8C: Global rate limiter (shared across workers)
@@ -352,6 +611,8 @@ class BackfillOrchestrator:
         *,
         stages: list[str] | None = None,
         nifty_start_date: date | None = None,
+        nifty_end_date: date | None = None,
+        options_concurrency: int | None = None,
     ) -> BackfillResult:
         """Run the full backfill pipeline.
 
@@ -361,7 +622,12 @@ class BackfillOrchestrator:
             Which stages to run. Default: ["contracts", "nifty", "options"].
         nifty_start_date:
             Override start date for NIFTY backfill.  When *None*,
-            the default covers the full contract-registry range.
+            the default is resolved AFTER the contracts stage so a freshly
+            discovered registry extends the window (historical behavior).
+        nifty_end_date:
+            Override end date for NIFTY backfill.  When *None*, resolved
+            once (today) together with the start, so the effective window
+            is a single coherent pair.
         """
         if stages is None:
             stages = ["contracts", "nifty", "options"]
@@ -381,14 +647,37 @@ class BackfillOrchestrator:
                 result.errors.extend(contract_result.errors)
 
             if "nifty" in stages:
-                nifty_result = await self.run_nifty(start_date=nifty_start_date)
+                # Resolve the effective NIFTY window HERE — after contract
+                # discovery — so an omitted start derives from the registry
+                # as it exists post-discovery (historical behavior), and the
+                # end is fixed once so it cannot drift past UTC midnight.
+                effective_start, effective_end = resolve_nifty_window(
+                    self.db, start_date=nifty_start_date, end_date=nifty_end_date
+                )
+                nifty_result = await self.run_nifty(
+                    start_date=effective_start, end_date=effective_end
+                )
+                # Expose the actual window for audit consumers (Day 48
+                # governance records exactly these bounds on the manifest).
+                result.metadata["nifty_coverage_start"] = effective_start.isoformat()
+                result.metadata["nifty_coverage_end"] = effective_end.isoformat()
+                result.metadata["chunks"] = nifty_result.metadata.get("chunks", [])
                 result.api_calls += nifty_result.api_calls
                 result.rows_fetched += nifty_result.rows_fetched
                 result.rows_inserted += nifty_result.rows_inserted
                 result.errors.extend(nifty_result.errors)
 
             if "options" in stages:
-                options_result = await self.run_options()
+                # Forward an explicitly requested concurrency so the option
+                # stage's limiter ceiling reflects the caller's request;
+                # when omitted, run_options keeps its own default (existing
+                # CLI behavior is unchanged).
+                if options_concurrency is not None:
+                    options_result = await self.run_options(
+                        concurrency=options_concurrency
+                    )
+                else:
+                    options_result = await self.run_options()
                 result.api_calls += options_result.api_calls
                 result.rows_fetched += options_result.rows_fetched
                 result.rows_inserted += options_result.rows_inserted
@@ -534,27 +823,11 @@ class BackfillOrchestrator:
         start_time = time.time()
 
         try:
-            today = datetime.now(timezone.utc).date()
-            if end_date is None:
-                end_date = today
-
-            # Default start_date: earliest contract expiry date minus 3 day buffer,
-            # so we always have NIFTY candles for ATM calculation of all expiries.
-            # Falls back to 365 days ago if registry is empty.
-            if start_date is None:
-                from datetime import timedelta as _td
-                earliest_expiry_str = self.db.scalar(
-                    select(func.min(ContractSpec.expiry)).where(
-                        ContractSpec.underlying == NIFTY_SYMBOL
-                    )
-                )
-                if earliest_expiry_str:
-                    earliest_expiry = datetime.strptime(
-                        earliest_expiry_str, "%Y-%m-%d"
-                    ).date()
-                    start_date = earliest_expiry - _td(days=3)
-                else:
-                    start_date = today - _td(days=365)
+            # Effective window resolution is owned by the shared resolver so
+            # the governance manifest (Day 48) records exactly this window.
+            start_date, end_date = resolve_nifty_window(
+                self.db, start_date=start_date, end_date=end_date
+            )
 
             # Generate chunks
             chunks = _generate_date_chunks(start_date, end_date, CANDLE_CHUNK_DAYS)
@@ -660,10 +933,12 @@ class BackfillOrchestrator:
         result = BackfillResult(operation="option_candles")
         start_time = time.time()
         concurrency = max(1, min(concurrency, MAX_CONCURRENCY))
-        # Update the rate limiter's concurrency ceiling
-        self._rate_limiter._concurrency = concurrency
-        self._rate_limiter._semaphore = asyncio.Semaphore(concurrency)
-        self._current_concurrency = concurrency
+        # Apply this run's concurrency ceiling through the limiter's single
+        # resizable gate. Never replace the synchronisation object: other
+        # tasks may already hold slots on it (worker-lifetime limiter), and a
+        # replacement would strand them.
+        self._rate_limiter.apply_run_ceiling(concurrency)
+        self._current_concurrency = self._rate_limiter.concurrency
 
         try:
             # Discover instruments from contract_specs
@@ -690,12 +965,42 @@ class BackfillOrchestrator:
                     select(OptionCandle.instrument_key).distinct()
                 ).scalars().all()
             )
+            # Existing candles are NOT proof that an instrument finished: a
+            # task can store 80 of 90 candles and then fail to write its
+            # COMPLETED checkpoint. The checkpoint is the completion signal, so
+            # an instrument whose checkpoint is missing, FAILED or PENDING stays
+            # eligible even when it has durable candles. The candle upsert is
+            # idempotent, so retrying an already-partially-stored instrument is
+            # safe.
+            # A COMPLETED marker only proves completion when it also declares
+            # that every declared row was processed. The base revision could
+            # store COMPLETED with items_processed=0 and items_total=1 after it
+            # rejected a truncated candle, and older rows still carry that
+            # shape. The candle upsert is idempotent, so trusting such a marker
+            # would skip the instrument forever even after the broker recovers
+            # (review 4853428073); it stays eligible instead.
+            completed_checkpoints = set(
+                self.db.execute(
+                    select(IngestionCheckpoint.instrument_key).where(
+                        IngestionCheckpoint.pipeline == PIPELINE_OPTIONS,
+                        IngestionCheckpoint.status == "COMPLETED",
+                        IngestionCheckpoint.items_processed
+                        >= IngestionCheckpoint.items_total,
+                    )
+                ).scalars().all()
+            )
 
-            # Filter to instruments needing work
+            # Filter to instruments needing work. The checkpoint is the ONLY
+            # completion signal: an instrument whose checkpoint is missing,
+            # FAILED or PENDING stays eligible even when durable candles exist,
+            # and a COMPLETED checkpoint means the work is done even if the
+            # candle table is empty. Review 4817880403: the previous condition
+            # OR-ed the candle set in, which re-ran every instrument with a
+            # COMPLETED checkpoint but no candles.
             if not self.force:
                 remaining = [
                     s for s in specs
-                    if s.instrument_key not in instruments_with_data
+                    if s.instrument_key not in completed_checkpoints
                 ]
             else:
                 remaining = list(specs)
@@ -730,6 +1035,24 @@ class BackfillOrchestrator:
             # The rate limiter handles both concurrency and pacing
             await self._run_options_rate_limited(result, remaining)
 
+            # PARTIAL must survive even when the shortfall raised no error
+            # string: any instrument this run checkpointed PARTIAL means
+            # rows are missing, so SUCCESS would tell the queue the work is
+            # done and it would never retry (review 4854721603). The queue
+            # reads only this status and these errors — checkpoint rows are
+            # not read by the retry decision.
+            if not result.errors and remaining:
+                partial_keys = self.db.execute(
+                    select(IngestionCheckpoint.instrument_key).where(
+                        IngestionCheckpoint.pipeline == PIPELINE_OPTIONS,
+                        IngestionCheckpoint.run_id == self.run_id,
+                        IngestionCheckpoint.status == "PARTIAL",
+                    )
+                ).scalars().all()
+                for ik in partial_keys:
+                    result.errors.append(
+                        f"{ik}: PARTIAL checkpoint recorded for this run"
+                    )
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
         except UpstoxAuthenticationError as e:
@@ -878,136 +1201,288 @@ class BackfillOrchestrator:
             ``release()`` after.
           - On 429 the limiter enters global cooldown; on success it
             gradually widens the window.
-          - Each instrument still has an independent DB transaction.
+          - Each instrument task owns its OWN Session (independent
+            transaction boundary): a database failure in one instrument
+            poisons and rolls back only that instrument's work, never
+            another instrument's transaction or the orchestrator's own
+            session used for discovery and the final ingestion log.
         """
         lock = asyncio.Lock()  # Protects shared result counters
         progress = [0]
         total = len(remaining)
         limiter = self._rate_limiter
+        # Session isolation contract: every concurrent instrument task opens
+        # its own Session. An explicit session_factory from the caller wins;
+        # otherwise one is derived from this session's bind so existing
+        # direct/CLI callers get isolation without any code change.
+        task_session_factory = self._session_factory or sessionmaker(
+            bind=self.db.get_bind()
+        )
 
         async def process_one(spec: ContractSpec) -> None:
             ik = spec.instrument_key
-            # Phase 7.24.8C: Wait for rate limiter permission
-            await limiter.acquire()
+            # Day 48 evidence contract (Finding 7): counts are declared on
+            # this attempt's checkpoint only when the attempt genuinely
+            # knows them. `fetched` becomes known once the broker returns
+            # rows; `persisted` starts at 0 (nothing stored yet) and tracks
+            # the stored count once persistence ran. A failure that never
+            # reached the fetch, or whose stored count is unknown, declares
+            # nothing rather than inventing a total or a zero remainder.
+            fetched: int | None = None
+            persisted: int | None = 0
+            # Phase 7.24.8C: take the CONCURRENCY slot first, so no Session
+            # (and no pooled connection) is opened while the task waits for a
+            # turn. The pacing admission itself is taken immediately before the
+            # broker fetch below (review 4841889169): pacing recorded at slot
+            # admission let two instruments fetch closer together than the
+            # interval whenever the RUNNING checkpoint commit in between was
+            # slow. The slot is always released afterwards, even if the
+            # factory below fails.
+            await limiter.acquire_slot()
             try:
-                # Log progress
-                progress[0] += 1
-                if progress[0] % 10 == 0 or progress[0] == total:
-                    limiter.log_status()
-                    logger.info(
-                        "[%d/%d] Progress (%.0f%%)",
-                        progress[0], total,
-                        progress[0] / total * 100,
+                # Session isolation: this task owns its OWN Session end to
+                # end; a database failure below poisons (and is rolled back
+                # on) ONLY this Session, so it can never invalidate another
+                # instrument's transaction or the orchestrator's session. A
+                # Session that is created is always closed by the inner
+                # finally; a factory failure creates none and still releases
+                # the limiter slot via the outer finally.
+                task_db = task_session_factory()
+                try:
+                    # Log progress
+                    progress[0] += 1
+                    if progress[0] % 10 == 0 or progress[0] == total:
+                        limiter.log_status()
+                        logger.info(
+                            "[%d/%d] Progress (%.0f%%)",
+                            progress[0],
+                            total,
+                            progress[0] / total * 100,
+                        )
+
+                    # Set checkpoint
+                    _upsert_checkpoint(
+                        task_db, PIPELINE_OPTIONS, ik,
+                        status="RUNNING", run_id=self.run_id,
+                    )
+                    task_db.commit()
+
+                    # Pacing admission happens HERE, at the moment of the
+                    # fetch (review 4841889169), not when the concurrency slot
+                    # was taken: the RUNNING checkpoint commit above can take
+                    # time, and pacing recorded before it let two instruments
+                    # reach the broker closer together than the interval.
+                    await limiter.pace_before_fetch()
+
+                    # Fetch candles
+                    candles = await self.client.get_expired_historical_candles(
+                        ik, DEFAULT_INTERVAL_API, spec.expiry, spec.expiry,
                     )
 
-                # Set checkpoint
-                _upsert_checkpoint(
-                    self.db, PIPELINE_OPTIONS, ik,
-                    status="RUNNING", run_id=self.run_id,
-                )
-                self.db.commit()
-
-                # Fetch candles
-                candles = await self.client.get_expired_historical_candles(
-                    ik, DEFAULT_INTERVAL_API, spec.expiry, spec.expiry,
-                )
-
-                # Signal success to the rate limiter
-                await limiter.on_success()
-
-                async with lock:
-                    result.api_calls += 1
-                    self._api_calls += 1
-                    result.rows_fetched += len(candles)
-
-                # Normalize and persist
-                if candles:
-                    from app.services.option_candles import (
-                        normalize_option_candles,
-                        record_option_candles,
-                    )
-                    from app.services.candle_validation import validate_candle
-
-                    normalized = normalize_option_candles(
-                        candles, instrument_key=ik,
-                    )
-                    valid = [c for c in normalized if validate_candle(c, 0).is_valid]
-                    inserted = record_option_candles(self.db, valid)
+                    # Signal success to the rate limiter
+                    await limiter.on_success()
 
                     async with lock:
-                        result.rows_inserted += inserted
+                        result.api_calls += 1
+                        self._api_calls += 1
+                        result.rows_fetched += len(candles)
+                    fetched = len(candles)
 
+                    # Normalize and persist
+                    if candles:
+                        from app.services.option_candles import (
+                            normalize_option_candles,
+                            record_option_candles,
+                        )
+                        from app.services.candle_validation import validate_candle
+
+                        normalized = normalize_option_candles(
+                            candles, instrument_key=ik,
+                        )
+                        valid = [c for c in normalized if validate_candle(c, 0).is_valid]
+                        if not valid:
+                            # A non-empty broker batch whose every row was
+                            # rejected is NOT an empty response. Raise so the
+                            # instrument is checkpointed FAILED (with the
+                            # declared total and a zero remainder) instead of
+                            # COMPLETED, and stays eligible for the next run.
+                            raise RejectedCandleBatch(
+                                f"broker returned {len(candles)} candle(s) for "
+                                f"{ik} and none passed validation"
+                            )
+                        try:
+                            inserted = record_option_candles(task_db, valid)
+                        except Exception:
+                            # Rows may have been stored before the failure, so
+                            # the processed count is no longer knowable: declare
+                            # nothing rather than a fabricated zero.
+                            persisted = None
+                            raise
+                        # Durability boundary: ``record_option_candles`` commits
+                        # the batch it stored before returning (see
+                        # app/services/option_candles.py), so these rows are
+                        # already durable here and the checkpoint commit below
+                        # cannot roll them back. That is precisely why the
+                        # stored count is declared before that commit: if the
+                        # COMPLETED checkpoint or its commit fails, the rows are
+                        # still on disk and the FAILED checkpoint reports the
+                        # number actually persisted — never rows that were
+                        # rolled back. (The persistence step's own failure is
+                        # handled below by declaring nothing: a partial batch is
+                        # not knowable.)
+                        persisted = inserted
+
+                        async with lock:
+                            result.rows_inserted += inserted
+
+                        # A batch is complete only when every row the broker
+                        # returned validated AND was stored. The stored rows are
+                        # kept, but a truncated or partly rejected batch used to
+                        # be checkpointed COMPLETED with items_processed <
+                        # items_total, so the manifest reported COMPLETE with no
+                        # missing rows and a normal run skipped the instrument
+                        # (review 4853428080). PARTIAL declares the shortfall and
+                        # keeps the instrument eligible for the next run.
+                        batch_total = len(candles)
+                        shortfall = batch_total - inserted
+                        if shortfall > 0:
+                            # A shortfall is not an exception here, so nothing
+                            # else records it: without this entry the options
+                            # stage reports SUCCESS and the queue marks the
+                            # job complete instead of retrying the missing
+                            # rows (review 4854721603). The checkpoint below
+                            # also declares PARTIAL, so the instrument stays
+                            # eligible on the next run.
+                            async with lock:
+                                result.errors.append(
+                                    f"{ik}: PARTIAL broker batch incomplete: "
+                                    f"{len(valid)} of {batch_total} row(s) "
+                                    f"valid, {inserted} stored"
+                                )
+                        _upsert_checkpoint(
+                            task_db, PIPELINE_OPTIONS, ik,
+                            status="COMPLETED" if shortfall <= 0 else "PARTIAL",
+                            run_id=self.run_id,
+                            items_processed=inserted,
+                            items_total=batch_total,
+                            error_message=(
+                                None
+                                if shortfall <= 0
+                                else (
+                                    "broker batch incomplete: "
+                                    f"{len(valid)} of {batch_total} row(s) "
+                                    f"valid, {inserted} stored"
+                                )
+                            ),
+                        )
+                    else:
+                        _upsert_checkpoint(
+                            task_db, PIPELINE_OPTIONS, ik,
+                            status="COMPLETED", run_id=self.run_id,
+                            items_processed=0,
+                            items_total=0,
+                        )
+
+                    task_db.commit()
+                    await limiter.mark_instrument_done()
+
+                except UpstoxAuthenticationError:
+                    # 401 is never retried; instrument stays FAILED. The fetch
+                    # never returned, so no total is declared unless this
+                    # attempt genuinely learned one. Roll back THIS task's
+                    # session first so its failure checkpoint is writable even
+                    # after a partial write; no other session is touched.
+                    task_db.rollback()
                     _upsert_checkpoint(
-                        self.db, PIPELINE_OPTIONS, ik,
-                        status="COMPLETED", run_id=self.run_id,
-                        items_processed=inserted,
-                        items_total=len(candles),
+                        task_db, PIPELINE_OPTIONS, ik,
+                        status="FAILED", run_id=self.run_id,
+                        error_message="Authentication expired",
+                        **_declared_progress(fetched, persisted),
                     )
-                else:
+                    task_db.commit()
+                    raise
+
+                except UpstoxRateLimitError as e:
+                    # Phase 7.24.8C: 429 goes through the global rate limiter,
+                    # NOT the instrument failure path.  The instrument remains
+                    # PENDING for retry on the next run.
+                    await limiter.on_429(retry_after=e.retry_after)
+
+                    async with lock:
+                        result.errors.append(f"{ik}: 429 rate limit")
+
+                    # Mark as PENDING (not FAILED) so checkpoint/resume retries it
+                    task_db.rollback()
                     _upsert_checkpoint(
-                        self.db, PIPELINE_OPTIONS, ik,
-                        status="COMPLETED", run_id=self.run_id,
-                        items_processed=0,
-                        items_total=0,
+                        task_db, PIPELINE_OPTIONS, ik,
+                        status="PENDING", run_id=self.run_id,
+                        error_message=f"Rate limited (will retry): {e.message}",
+                        **_declared_progress(fetched, persisted),
                     )
+                    task_db.commit()
+                    logger.warning("Instrument %s rate-limited (will retry)", ik)
 
-                self.db.commit()
-                await limiter.mark_instrument_done()
+                except Exception as e:
+                    await limiter.on_error()
 
-            except UpstoxAuthenticationError:
-                # 401 is never retried; instrument stays FAILED
-                _upsert_checkpoint(
-                    self.db, PIPELINE_OPTIONS, ik,
-                    status="FAILED", run_id=self.run_id,
-                    error_message="Authentication expired",
-                )
-                self.db.commit()
-                raise
+                    async with lock:
+                        result.errors.append(f"{ik}: {e}")
 
-            except UpstoxRateLimitError as e:
-                # Phase 7.24.8C: 429 goes through the global rate limiter,
-                # NOT the instrument failure path.  The instrument remains
-                # PENDING for retry on the next run.
-                await limiter.on_429(retry_after=e.retry_after)
+                    # Clear THIS instrument's poisoned transaction first (the
+                    # failure may have been a database error), so its failure
+                    # checkpoint can still be written. Only this task's own
+                    # session is rolled back — other instruments' transactions
+                    # and the orchestrator's session are unaffected.
+                    task_db.rollback()
+                    _upsert_checkpoint(
+                        task_db, PIPELINE_OPTIONS, ik,
+                        status="FAILED", run_id=self.run_id,
+                        error_message=str(e)[:500],
+                        **_declared_progress(fetched, persisted),
+                    )
+                    task_db.commit()
+                    logger.warning("Instrument %s failed: %s", ik, e)
 
-                async with lock:
-                    result.errors.append(f"{ik}: 429 rate limit")
-
-                # Mark as PENDING (not FAILED) so checkpoint/resume retries it
-                _upsert_checkpoint(
-                    self.db, PIPELINE_OPTIONS, ik,
-                    status="PENDING", run_id=self.run_id,
-                    error_message=f"Rate limited (will retry): {e.message}",
-                )
-                self.db.commit()
-                logger.warning("Instrument %s rate-limited (will retry)", ik)
-
-            except Exception as e:
-                await limiter.on_error()
-
-                async with lock:
-                    result.errors.append(f"{ik}: {e}")
-
-                _upsert_checkpoint(
-                    self.db, PIPELINE_OPTIONS, ik,
-                    status="FAILED", run_id=self.run_id,
-                    error_message=str(e)[:500],
-                )
-                self.db.commit()
-                logger.warning("Instrument %s failed: %s", ik, e)
-
+                finally:
+                    # Always close this instrument's Session (rolling back
+                    # anything left open).
+                    task_db.close()
             finally:
-                # Always release the semaphore slot
+                # Always release the semaphore slot acquired above.
                 limiter.release()
 
         # Launch all tasks — rate limiter gates concurrency and pacing
         tasks = [process_one(spec) for spec in remaining]
         gathered = await asyncio.gather(*tasks, return_exceptions=True)
 
-        # Phase 7.24.8C: Re-raise401 so run_options top-level handler catches it
+        # Cancellation must propagate, never be classified as an instrument
+        # failure: the caller's shutdown/cancel semantics are preserved.
+        for exc in gathered:
+            if isinstance(exc, asyncio.CancelledError):
+                raise exc
+
+        # Phase 7.24.8C: Re-raise 401 so run_options top-level handler catches it
         for exc in gathered:
             if isinstance(exc, UpstoxAuthenticationError):
                 raise exc
+
+        # Classify every remaining task outcome against the instrument it
+        # belongs to. A failure that happens BEFORE the per-instrument handler
+        # (session-factory error, limiter error, an exception raised while
+        # acquiring) previously vanished here, so run_options could report
+        # SUCCESS with no instrument having run. Every such outcome is now an
+        # options-stage error, and the limiter slot release is independent of
+        # this accounting (the task's own finally already released it).
+        for spec, exc in zip(remaining, gathered):
+            if isinstance(exc, BaseException):
+                result.errors.append(
+                    f"{spec.instrument_key}: {type(exc).__name__}: {exc}"
+                )
+                logger.warning(
+                    "Instrument %s failed before its per-instrument handler: %s",
+                    spec.instrument_key,
+                    exc,
+                )
 
     # ------------------------------------------------------------------
     # Backward-compat aliases

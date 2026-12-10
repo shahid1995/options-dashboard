@@ -450,8 +450,11 @@ class TestCheckpointResume:
         strikes = [25000, 25050]
         _add_specs_for_expiry(db, "2024-10-03", strikes)
 
-        # Pre-populate data
+        # Pre-populate data AND the completion signal: an instrument is only
+        # finished when its checkpoint is COMPLETED (a durable candle alone can
+        # be a partially-completed batch awaiting retry).
         _add_option_candle(db, "NSE_FO|250000|2024-10-03", datetime(2024, 10, 3, 9, 15))
+        _add_completed_checkpoint(db, "NSE_FO|250000|2024-10-03")
 
         client = _mock_client()
         orch = BackfillOrchestrator(db, client)
@@ -500,12 +503,15 @@ class TestExistingDataSkipping:
         # Pre-populate data for BOTH CE and PE
         _add_option_candle(db, "NSE_FO|250000|2024-10-03", datetime(2024, 10, 3, 9, 15))
         _add_option_candle(db, "NSE_FO|250001|2024-10-03", datetime(2024, 10, 3, 9, 15))
+        _add_completed_checkpoint(db, "NSE_FO|250000|2024-10-03")
+        _add_completed_checkpoint(db, "NSE_FO|250001|2024-10-03")
+
 
         client = _mock_client()
         orch = BackfillOrchestrator(db, client)
         await orch.run_options(concurrency=1)
 
-        # API should not be called — all instruments have data
+        # API should not be called — all instruments are completed
         client.get_expired_historical_candles.assert_not_called()
 
 
@@ -709,3 +715,321 @@ class TestUniverseFilterIntegration:
         ).scalar()
         assert result.metadata["total_instruments"] < total_specs
         assert result.metadata["universe"] == "ATM_5"
+
+
+def _add_completed_checkpoint(db, instrument_key: str) -> None:
+    """Mark an instrument COMPLETED for the options pipeline.
+
+    Completion is the checkpoint contract: existing candles alone do not prove
+    an instrument finished (a failed batch can leave partially durable rows
+    that must be retried).
+    """
+    db.add(
+        IngestionCheckpoint(
+            pipeline=PIPELINE_OPTIONS,
+            instrument_key=instrument_key,
+            status="COMPLETED",
+            items_processed=1,
+            items_total=1,
+        )
+    )
+    db.commit()
+
+
+# ---------------------------------------------------------------------------
+# PR #178 review remediation — retry and failure classification
+# ---------------------------------------------------------------------------
+
+
+class TestPartialDurabilityAndTaskFailures:
+    async def test_partial_durable_instrument_is_retried_until_completed(self, db):
+        """80-of-90 durable candles + FAILED checkpoint must be retried.
+
+        Existing candles are not proof of completion: the checkpoint is. The
+        retry re-fetches and upserts idempotently, then records COMPLETED.
+        """
+        _add_nifty_candles(db, date(2024, 9, 30))
+        _add_specs_for_expiry(db, "2024-10-03", [25000])
+        ik = "NSE_FO|250000|2024-10-03"
+        _add_option_candle(db, ik, datetime(2024, 10, 3, 9, 15))
+        db.add(
+            IngestionCheckpoint(
+                pipeline=PIPELINE_OPTIONS,
+                instrument_key=ik,
+                status="FAILED",
+                items_processed=80,
+                items_total=90,
+                error_message="completion write failed",
+            )
+        )
+        db.commit()
+
+        client = _mock_client()
+        orch = BackfillOrchestrator(db, client)
+        await orch.run_options(concurrency=1)
+
+        assert client.get_expired_historical_candles.call_count >= 1
+        checkpoint = db.scalar(
+            select(IngestionCheckpoint).where(
+                IngestionCheckpoint.instrument_key == ik
+            )
+        )
+        db.refresh(checkpoint)
+        assert checkpoint.status == "COMPLETED"
+        assert checkpoint.items_processed == checkpoint.items_total
+
+    async def test_completed_instrument_with_candles_is_still_skipped(self, db):
+        _add_nifty_candles(db, date(2024, 9, 30))
+        _add_specs_for_expiry(db, "2024-10-03", [25000])
+        ik = "NSE_FO|250000|2024-10-03"
+        _add_option_candle(db, ik, datetime(2024, 10, 3, 9, 15))
+        _add_completed_checkpoint(db, ik)
+
+        client = _mock_client()
+        orch = BackfillOrchestrator(db, client)
+        await orch.run_options(concurrency=1)
+
+        called = {
+            call.args[0]
+            for call in client.get_expired_historical_candles.call_args_list
+        }
+        assert ik not in called
+
+    async def test_task_session_factory_failure_is_an_options_stage_failure(self, db):
+        """A factory error must never produce an options-stage SUCCESS."""
+        _add_nifty_candles(db, date(2024, 9, 30))
+        _add_specs_for_expiry(db, "2024-10-03", [25000, 25050])
+
+        def _broken_factory():
+            raise RuntimeError("session factory down")
+
+        result = await BackfillOrchestrator(
+            db, _mock_client(), session_factory=_broken_factory
+        ).run_options(concurrency=2)
+
+        assert result.status == "PARTIAL"
+        assert any("session factory down" in error for error in result.errors)
+
+    async def test_pacing_is_decided_at_the_fetch_not_at_slot_admission(self, db, monkeypatch):
+        """Review 4841889169: pacing must be taken immediately before the fetch.
+
+        The RUNNING checkpoint commit happens between the concurrency slot and
+        the broker call. Pacing recorded at slot admission let two instruments
+        reach the broker closer together than the interval whenever that commit
+        was slow, so admission now happens after the commit.
+        """
+        import app.services.backfill_orchestrator as bo
+        from app.services.rate_limiter import GlobalRateLimiter, RateLimiterConfig
+
+        _add_nifty_candles(db, date(2024, 9, 30))
+        _add_specs_for_expiry(db, "2024-10-03", [25000])
+
+        order = []
+        limiter = GlobalRateLimiter(
+            config=RateLimiterConfig(
+                initial_concurrency=1,
+                min_concurrency=1,
+                max_concurrency=6,
+                initial_interval=0.0,
+            )
+        )
+
+        original_upsert = bo._upsert_checkpoint
+
+        def upsert(session, pipeline, key, status, **kwargs):
+            if status == "RUNNING":
+                order.append("checkpoint")
+            return original_upsert(session, pipeline, key, status, **kwargs)
+
+        monkeypatch.setattr(bo, "_upsert_checkpoint", upsert)
+
+        original_pace = limiter.pace_before_fetch
+
+        async def pace():
+            order.append("pace")
+            return await original_pace()
+
+        monkeypatch.setattr(limiter, "pace_before_fetch", pace)
+
+        client = _mock_client()
+
+        async def fetch(*_a, **_k):
+            order.append("fetch")
+            return []
+
+        client.get_expired_historical_candles = fetch
+
+        await BackfillOrchestrator(
+            db, client, rate_limiter=limiter
+        ).run_options(concurrency=1)
+
+        assert order[:3] == ["checkpoint", "pace", "fetch"], order
+
+    async def test_task_session_factory_failure_releases_every_slot(self, db):
+        """Grant/factory/release pairing is per instrument, not a global count."""
+        _add_nifty_candles(db, date(2024, 9, 30))
+        _add_specs_for_expiry(db, "2024-10-03", [25000, 25050])
+        from app.services.rate_limiter import GlobalRateLimiter, RateLimiterConfig
+
+        limiter = GlobalRateLimiter(config=RateLimiterConfig(
+            initial_concurrency=2, min_concurrency=1, max_concurrency=4,
+            initial_interval=0.0,
+        ))
+
+        grants = []
+        releases = []
+        # The option stage takes the concurrency slot first and the pacing
+        # admission only at the fetch (review 4841889169), so the slot grant to
+        # observe is ``acquire_slot``, not the combined ``acquire``.
+        original_acquire_slot = limiter.acquire_slot
+        original_release = limiter.release
+
+        async def _acquire_slot():
+            grants.append(True)
+            return await original_acquire_slot()
+
+        def _release():
+            releases.append(True)
+            return original_release()
+
+        limiter.acquire_slot = _acquire_slot
+        limiter.release = _release
+
+        def _broken_factory():
+            raise RuntimeError("factory down")
+
+        await BackfillOrchestrator(
+            db, _mock_client(), rate_limiter=limiter, session_factory=_broken_factory
+        ).run_options(concurrency=2)
+
+        assert len(grants) == len(releases) == 4
+        assert limiter._gate.active == 0
+
+
+class TestReview4853428CheckpointHistory:
+    def test_a_duplicate_history_snapshot_is_absorbed_not_raised(self, db):
+        """Review 4853428070: a competing archive must not break the run.
+
+        Two runs can archive the SAME legacy marker at once. Both pass the
+        caller's ``already is None`` check, both insert, and the unique
+        constraint rejects the loser's next checkpoint commit — that run then
+        records the instrument FAILED without fetching.
+        """
+        import app.services.backfill_orchestrator as bo
+
+        bo._insert_history_snapshot(
+            db,
+            run_id="legacy",
+            pipeline=PIPELINE_OPTIONS,
+            instrument_key="NSE_FO|250000|2024-10-03",
+            status="FAILED",
+            items_processed=0,
+            items_total=1,
+            error_message="old failure",
+            now_str="2026-12-09T00:00:00+00:00",
+        )
+        db.commit()
+
+        # The "other" run archives the same key after this session's read.
+        bo._insert_history_snapshot(
+            db,
+            run_id="legacy",
+            pipeline=PIPELINE_OPTIONS,
+            instrument_key="NSE_FO|250000|2024-10-03",
+            status="FAILED",
+            items_processed=1,
+            items_total=1,
+            error_message="old failure",
+            now_str="2026-12-09T00:00:01+00:00",
+        )
+        db.commit()
+
+        from app.models import IngestionCheckpointHistory
+
+        rows = db.scalars(
+            select(IngestionCheckpointHistory).where(
+                IngestionCheckpointHistory.run_id == "legacy"
+            )
+        ).all()
+        assert len(rows) == 1
+        assert rows[0].items_processed == 1
+
+    def test_archiving_a_legacy_checkpoint_keeps_one_snapshot(self, db):
+        import app.services.backfill_orchestrator as bo
+        from app.models import IngestionCheckpointHistory
+
+        ik = "NSE_FO|250000|2024-10-03"
+        db.add(
+            IngestionCheckpoint(
+                pipeline=PIPELINE_OPTIONS,
+                instrument_key=ik,
+                run_id="legacy",
+                status="FAILED",
+                items_processed=0,
+                items_total=1,
+                error_message="legacy failure",
+            )
+        )
+        db.commit()
+
+        bo._upsert_checkpoint(
+            db, PIPELINE_OPTIONS, ik, "RUNNING", run_id="run-a", items_total=1
+        )
+        db.commit()
+        bo._upsert_checkpoint(
+            db, PIPELINE_OPTIONS, ik, "RUNNING", run_id="run-b", items_total=1
+        )
+        db.commit()
+
+        legacy = db.scalars(
+            select(IngestionCheckpointHistory).where(
+                IngestionCheckpointHistory.run_id == "legacy"
+            )
+        ).all()
+        assert len(legacy) == 1
+        assert legacy[0].status == "FAILED"
+        live = db.scalar(
+            select(IngestionCheckpoint).where(
+                IngestionCheckpoint.instrument_key == ik
+            )
+        )
+        assert live.run_id == "run-b"
+
+
+class TestReview4841889BatchOutcome:
+    async def test_a_rejected_non_empty_batch_is_not_marked_completed(self, db, monkeypatch):
+        """Review 4841889113: a rejected batch is not an empty response.
+
+        Every broker row failing validation used to write a COMPLETED
+        checkpoint with 0 of N processed, which marks the instrument finished
+        and skips it until ``--force``. It is a failed attempt and must stay
+        eligible for the next run.
+        """
+        import app.services.candle_validation as validation
+
+        _add_nifty_candles(db, date(2024, 9, 30))
+        _add_specs_for_expiry(db, "2024-10-03", [25000])
+
+        class _Verdict:
+            is_valid = False
+
+        monkeypatch.setattr(validation, "validate_candle", lambda *a, **k: _Verdict())
+
+        result = await BackfillOrchestrator(db, _mock_client()).run_options(
+            concurrency=1
+        )
+
+        checkpoint = db.scalar(
+            select(IngestionCheckpoint).where(
+                IngestionCheckpoint.pipeline == PIPELINE_OPTIONS
+            )
+        )
+        assert checkpoint is not None
+        assert checkpoint.status == "FAILED", (
+            "a non-empty rejected batch must not be recorded as COMPLETED"
+        )
+        assert checkpoint.items_total == 100
+        assert checkpoint.items_processed == 0
+        assert "none passed validation" in (checkpoint.error_message or "")
+        assert result.status == "PARTIAL"
+        assert any("none passed validation" in e for e in result.errors)

@@ -21,6 +21,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.models import IVObservation
+from app.utils.market_time import IST, to_ist_naive
 
 VALID_OPTION_TYPES = {"call", "put"}
 DEFAULT_SOURCE = "upstox"
@@ -28,6 +29,19 @@ DEFAULT_SOURCE = "upstox"
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _serialise_observed_at(value: datetime) -> str:
+    """Render a stored observation time with its zone (decision 4810123914).
+
+    Stored values are naive IST by contract, so a naive value is labelled
+    ``+05:30`` without moving the wall clock. An aware value is converted to
+    IST first, which preserves the instant. The result names one instant
+    unambiguously on every read path.
+    """
+    if value.tzinfo is None:
+        return value.replace(tzinfo=IST).isoformat()
+    return value.astimezone(IST).isoformat()
 
 
 def record_iv_observations(db: Session, observations: list[dict]) -> int:
@@ -65,7 +79,19 @@ def record_iv_observations(db: Session, observations: list[dict]) -> int:
         if observed_at is None:
             observed_at = _utcnow()
         elif isinstance(observed_at, str):
-            observed_at = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
+            # Review 4810123905: one unparseable upstream timestamp must skip
+            # that observation, not abort the whole batch (the caller stores
+            # nothing at all when this raises). Batch isolation is the contract
+            # the other per-row validations above already follow.
+            try:
+                observed_at = datetime.fromisoformat(
+                    observed_at.replace("Z", "+00:00")
+                )
+            except ValueError:
+                continue
+        normalized_observed_at = to_ist_naive(observed_at)
+        if normalized_observed_at is None:
+            continue
         rows.append(
             IVObservation(
                 symbol=symbol,
@@ -75,7 +101,7 @@ def record_iv_observations(db: Session, observations: list[dict]) -> int:
                 iv=float(iv),  # canonical decimal
                 spot=spot_f,
                 source=str(o.get("source", DEFAULT_SOURCE))[:32] or DEFAULT_SOURCE,
-                observed_at=observed_at,
+                observed_at=normalized_observed_at,
             )
         )
     if not rows:
@@ -103,7 +129,13 @@ def get_iv_observations(
     return [
         {
             "id": row.id,
-            "timestamp": row.observed_at.isoformat(),
+            # Storage contract (decision 4810123914): ``observed_at`` is naive
+            # IST (``to_ist_naive`` at write time, d49 normalization for legacy
+            # rows). Serialise it with its +05:30 offset so no consumer can
+            # re-read the wall clock as UTC and shift it a second time. An
+            # aware value (only possible from a direct ORM insert) keeps the
+            # instant it names.
+            "timestamp": _serialise_observed_at(row.observed_at),
             "symbol": row.symbol,
             "expiry": row.expiry,
             "strike": row.strike,
@@ -118,7 +150,7 @@ def get_iv_observations(
 
 def prune_iv_observations(db: Session, retention_days: int = 90) -> int:
     """Delete observations older than `retention_days`; return rows deleted."""
-    cutoff = _utcnow() - timedelta(days=max(1, retention_days))
+    cutoff = to_ist_naive(_utcnow()) - timedelta(days=max(1, retention_days))
     result = db.execute(delete(IVObservation).where(IVObservation.observed_at < cutoff))
     db.commit()
     return result.rowcount or 0

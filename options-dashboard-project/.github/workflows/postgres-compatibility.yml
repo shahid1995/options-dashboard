@@ -22,8 +22,13 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: strikenova_test
+        # Loopback-only publication (review 4810262911): never bind the
+        # ephemeral service on 0.0.0.0. This copy is not executed by GitHub
+        # (only the repository-root ``.github/workflows`` is), but it is kept
+        # in step so a repository-wide scan for bare service port bindings
+        # does not have to special-case it.
         ports:
-          - 5432:5432
+          - 127.0.0.1:5432:5432
         options: >-
           --health-cmd "pg_isready -U postgres -d strikenova_test"
           --health-interval 5s

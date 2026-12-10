@@ -7,6 +7,10 @@ os.environ.setdefault("UPSTOX_REDIRECT_URI", "http://localhost:8000/auth/callbac
 os.environ.setdefault("FRONTEND_URL", "http://localhost:3000")
 os.environ.setdefault("TOKEN_ENCRYPTION_KEY", "test-encryption-key-for-dev-only")
 
+# There is deliberately no unleased-Alembic opt-in: PostgreSQL schemas in
+# tests are built through ``python -m app.migrate upgrade head`` under the
+# ADR-017 lease (see tests/issue145_pg_support.py).
+
 import pytest
 
 from app.services import token_store
@@ -86,6 +90,21 @@ def hermetic_init_db(monkeypatch, tmp_path):
     )
     monkeypatch.setattr("app.db.engine", engine)
     monkeypatch.setattr("app.db.SessionLocal", sessionmaker(bind=engine))
+    # Review 4853428160: pin app.db.settings to this same disposable DB.
+    # The engine swap alone leaves db.settings (imported from app.config)
+    # pointing at whatever DATABASE_URL the environment carries, so a
+    # stray env value could send init_db's Alembic run at a real database.
+    # STRIKENOVA_MIGRATION_DATABASE_URL is cleared for the same reason:
+    # SQLite needs no separate migrator identity.
+    from app.config import Settings
+
+    monkeypatch.setattr(
+        "app.db.settings",
+        Settings(
+            DATABASE_URL=f"sqlite:///{db_path}",
+            STRIKENOVA_MIGRATION_DATABASE_URL="",
+        ),
+    )
 
     from app.db import init_db
 

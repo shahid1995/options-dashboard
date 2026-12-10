@@ -42,6 +42,7 @@ from app.services.rate_limiter import (
     GlobalRateLimiter,
     RateLimiterConfig,
     RateLimiterMetrics,
+    _CapacityGate,
 )
 from app.services.backfill_orchestrator import (
     BackfillOrchestrator,
@@ -541,8 +542,9 @@ class TestCheckpointResume:
         strikes = [25000, 25050]
         _add_specs_for_expiry(db, "2024-10-03", strikes)
 
-        # Pre-populate one instrument
+        # Pre-populate one instrument and its completion signal
         _add_option_candle(db, "NSE_FO|250000|2024-10-03", datetime(2024, 10, 3, 9, 15))
+        _add_completed_checkpoint(db, "NSE_FO|250000|2024-10-03")
 
         client = _mock_client()
         cfg = _fast_config()
@@ -668,6 +670,8 @@ class TestExistingDataNeverRedownloaded:
         _add_specs_for_expiry(db, "2024-10-03", strikes)
         _add_option_candle(db, "NSE_FO|250000|2024-10-03", datetime(2024, 10, 3, 9, 15))
         _add_option_candle(db, "NSE_FO|250001|2024-10-03", datetime(2024, 10, 3, 9, 15))
+        _add_completed_checkpoint(db, "NSE_FO|250000|2024-10-03")
+        _add_completed_checkpoint(db, "NSE_FO|250001|2024-10-03")
 
         client = _mock_client()
         cfg = _fast_config()
@@ -987,3 +991,612 @@ class TestRateLimiterOrchestratorIntegration:
         with patch("app.services.upstox_client.UpstoxClient") as MockCls:
             hermetic_init_db()
             MockCls.assert_not_called()
+
+
+# ===========================================================================
+# Session isolation for concurrent instrument tasks
+# ===========================================================================
+
+
+class TestConcurrentInstrumentSessionIsolation:
+    """Each concurrent ``process_one`` task must own its OWN Session.
+
+    One instrument's database failure may poison only (and roll back only)
+    that instrument's transaction — never another instrument's transaction
+    nor the orchestrator's own session used for discovery and the final
+    ingestion log.
+    """
+
+    @pytest.mark.asyncio
+    async def test_concurrent_tasks_never_use_the_shared_session(
+        self, db, monkeypatch
+    ):
+        import app.services.backfill_orchestrator as bo
+
+        _add_nifty_candles(db, date(2024, 9, 30))
+        _add_specs_for_expiry(db, "2024-10-03", [25000, 25050])  # 4 instruments
+
+        real_upsert = bo._upsert_checkpoint
+        used: list = []  # strong refs keep object identity stable
+
+        def recording_upsert(the_db, pipeline, instrument_key, status, **kwargs):
+            used.append((instrument_key, the_db))
+            return real_upsert(the_db, pipeline, instrument_key, status, **kwargs)
+
+        monkeypatch.setattr(bo, "_upsert_checkpoint", recording_upsert)
+
+        client = _mock_client()
+        orch = BackfillOrchestrator(
+            db, client, rate_limiter=GlobalRateLimiter(config=_fast_config())
+        )
+        result = await orch.run_options(concurrency=4)
+
+        assert result.status == "SUCCESS"
+        n = result.metadata["instruments_to_process"]
+        assert n == 4
+        # RUNNING + COMPLETED checkpoint per instrument at minimum.
+        assert len(used) >= 2 * n
+        # Exactly one distinct Session object per concurrent instrument ...
+        assert len({id(the_db) for _ik, the_db in used}) == n
+        # ... and NEVER the orchestrator's own session.
+        assert all(the_db is not orch.db for _ik, the_db in used)
+        # Each instrument's transaction committed independently: all rows
+        # are visible from the orchestrator's session afterwards. The mock
+        # client returns 100 candles per instrument but only 2 unique
+        # timestamps, and the idempotent upsert dedups them.
+        assert (
+            db.execute(select(func.count(OptionCandle.id))).scalar() == 2 * n
+        )
+
+    @pytest.mark.asyncio
+    async def test_instrument_db_failure_is_rolled_back_in_isolation(
+        self, db, monkeypatch
+    ):
+        import app.services.option_candles as option_candles_mod
+
+        _add_nifty_candles(db, date(2024, 9, 30))
+        _add_specs_for_expiry(db, "2024-10-03", [25000])  # 2 instruments
+
+        real_record = option_candles_mod.record_option_candles
+        state = {"poisoned": False}
+
+        def poisoning_record(the_db, candles):
+            if not state["poisoned"]:
+                state["poisoned"] = True
+                # A failed ORM FLUSH (NOT NULL violation here) is the class
+                # of database failure that marks a Session's transaction
+                # rollback-only: every later operation on THAT Session
+                # raises PendingRollbackError until it is rolled back.
+                the_db.add(ContractSpec(instrument_key=None, underlying="NIFTY"))
+                the_db.flush()
+            return real_record(the_db, candles)
+
+        monkeypatch.setattr(
+            option_candles_mod, "record_option_candles", poisoning_record
+        )
+
+        client = _mock_client()
+        orch = BackfillOrchestrator(
+            db, client, rate_limiter=GlobalRateLimiter(config=_fast_config())
+        )
+        # run_options must RETURN, not raise: the poison stays inside the
+        # failing instrument's own session and is rolled back there — it
+        # must never cascade into another instrument's transaction or the
+        # orchestrator's final ingestion log.
+        result = await orch.run_options(concurrency=2)
+
+        assert result.status == "PARTIAL"
+        assert len(result.errors) == 1
+
+        checkpoints = db.execute(
+            select(IngestionCheckpoint).where(
+                IngestionCheckpoint.pipeline == PIPELINE_OPTIONS
+            )
+        ).scalars().all()
+        statuses = sorted(cp.status for cp in checkpoints)
+        assert statuses.count("FAILED") == 1
+        assert statuses.count("COMPLETED") == 1
+        # The healthy instrument persisted via its own session: 100 candles
+        # processed (2 unique timestamps after idempotent upsert).
+        assert result.rows_inserted == 100
+        assert db.execute(select(func.count(OptionCandle.id))).scalar() == 2
+
+    @pytest.mark.asyncio
+    async def test_direct_construction_without_session_factory_still_works(self, db):
+        """Backward compatibility: existing callers construct the
+        orchestrator exactly as before — no session_factory argument — and
+        still get a correct run (isolation is derived internally)."""
+        _add_nifty_candles(db, date(2024, 9, 30))
+        _add_specs_for_expiry(db, "2024-10-03", [25000])
+
+        client = _mock_client()
+        orch = BackfillOrchestrator(
+            db, client, rate_limiter=GlobalRateLimiter(config=_fast_config())
+        )
+        result = await orch.run_options(concurrency=2)
+
+        assert result.status == "SUCCESS"
+        checkpoints = db.execute(
+            select(IngestionCheckpoint).where(
+                IngestionCheckpoint.pipeline == PIPELINE_OPTIONS
+            )
+        ).scalars().all()
+        assert checkpoints
+        assert all(cp.status == "COMPLETED" for cp in checkpoints)
+
+
+class TestSessionFactoryLifecycleOrdering:
+    """The per-task Session is created only AFTER the rate limiter grants
+    the slot: no Session (and no pooled connection) is held while a task
+    waits for its turn. A factory failure still releases the slot, and a
+    created Session is always closed. Event ordering is recorded, never
+    timed."""
+
+    @staticmethod
+    def _record_limiter(limiter, events):
+        # The option stage takes the concurrency slot first (``acquire_slot``)
+        # and the pacing admission only at the fetch (review 4841889169). The
+        # invariant here is about the SLOT, so that is what is recorded.
+        real_acquire = limiter.acquire_slot
+        real_release = limiter.release
+
+        async def recording_acquire():
+            events.append("acquire")
+            await real_acquire()
+            events.append("granted")
+
+        def recording_release():
+            events.append("release")
+            return real_release()
+
+        limiter.acquire_slot = recording_acquire
+        limiter.release = recording_release
+        return limiter
+
+    @pytest.mark.asyncio
+    async def test_session_factory_runs_only_after_slot_granted(self, db):
+        events: list[str] = []
+        _add_nifty_candles(db, date(2024, 9, 30))
+        _add_specs_for_expiry(db, "2024-10-03", [25000])  # 2 instruments
+
+        factory = sessionmaker(bind=db.get_bind())
+
+        def recording_factory():
+            events.append("factory")
+            return factory()
+
+        limiter = self._record_limiter(
+            GlobalRateLimiter(config=_fast_config()), events
+        )
+        client = _mock_client()
+        orch = BackfillOrchestrator(
+            db,
+            client,
+            rate_limiter=limiter,
+            session_factory=recording_factory,
+        )
+        result = await orch.run_options(concurrency=2)
+
+        assert result.status == "SUCCESS"
+        # Prefix invariant (deterministic happens-before, not timing): a
+        # factory call never appears before enough slots have been granted.
+        grants = factories = 0
+        for event in events:
+            if event == "granted":
+                grants += 1
+            elif event == "factory":
+                factories += 1
+                assert grants >= factories, (
+                    "session factory invoked before the rate limiter "
+                    f"granted the slot: {events}"
+                )
+        assert factories == 2
+        # Every granted slot is released exactly once.
+        assert events.count("release") == grants == 2
+
+    @pytest.mark.asyncio
+    async def test_factory_failure_releases_the_limiter_slot(self, db):
+        events: list[str] = []
+        _add_nifty_candles(db, date(2024, 9, 30))
+        _add_specs_for_expiry(db, "2024-10-03", [25000])  # 2 instruments
+
+        def raising_factory():
+            events.append("factory")
+            raise RuntimeError("synthetic session-factory failure")
+
+        limiter = self._record_limiter(
+            GlobalRateLimiter(config=_fast_config()), events
+        )
+        client = _mock_client()
+        orch = BackfillOrchestrator(
+            db,
+            client,
+            rate_limiter=limiter,
+            session_factory=raising_factory,
+        )
+        # Per-task failures are collected by gather (return_exceptions=True);
+        # aggregation and exception handling are unchanged by this ordering
+        # fix, so run_options itself completes.
+        result = await orch.run_options(concurrency=2)
+
+        assert result is not None
+        # The factory ran only after its slot was granted ...
+        assert events.index("factory") > events.index("granted"), (
+            f"factory invoked before slot grant: {events}"
+        )
+        # ... and the slots that could not be used were still released —
+        # for BOTH tasks, so no semaphore slot leaks.
+        assert events.count("factory") == 2
+        assert events.count("release") == events.count("granted") == 2
+
+
+def _add_completed_checkpoint(db, instrument_key: str) -> None:
+    """Mark an instrument COMPLETED for the options pipeline.
+
+    Completion is the checkpoint contract; durable candles alone are not proof
+    that an instrument finished.
+    """
+    db.add(
+        IngestionCheckpoint(
+            pipeline=PIPELINE_OPTIONS,
+            instrument_key=instrument_key,
+            status="COMPLETED",
+            items_processed=1,
+            items_total=1,
+        )
+    )
+    db.commit()
+
+
+# ---------------------------------------------------------------------------
+# PR #178 review remediation — resizable gate liveness
+# ---------------------------------------------------------------------------
+
+
+class TestResizableGateLiveness:
+    """A concurrency change must never strand a waiter on a dead object."""
+
+    async def test_429_resize_does_not_strand_a_blocked_waiter(self):
+        cfg = RateLimiterConfig(
+            initial_concurrency=2,
+            min_concurrency=1,
+            max_concurrency=4,
+            reduce_concurrency_threshold=1,
+            initial_interval=0.0,
+            min_interval=0.0,
+            cooldown_base=0.2,
+            cooldown_max=5.0,
+        )
+        limiter = GlobalRateLimiter(config=cfg)
+        await limiter.acquire()
+        await limiter.acquire()
+
+        waiter = asyncio.create_task(limiter.acquire())
+        await asyncio.sleep(0)
+        assert not waiter.done()
+
+        # A 429 shrinks concurrency to 1 while two slots are held.
+        await limiter.on_429(retry_after=0.0)
+        assert limiter.concurrency == 1
+        assert limiter.gate_limit == 1
+
+        # The first release only shrinks the over-committed count back to the
+        # new limit; the second hands the slot to the waiter. Before the gate
+        # fix, the waiter was left on a replaced semaphore and never finished.
+        limiter.release()
+        assert not waiter.done()
+        released_at = time.monotonic()
+        limiter.release()
+        await asyncio.wait_for(waiter, timeout=3.0)
+        # The waiter is admitted -- never stranded -- but it must honour the
+        # cooldown the 429 established while it was queued, instead of being
+        # admitted the instant capacity arrived.
+        assert time.monotonic() - released_at >= 0.15
+        limiter.release()
+
+        assert limiter.gate_limit == 1
+
+    async def test_success_increase_does_not_replace_the_gate(self):
+        cfg = RateLimiterConfig(
+            initial_concurrency=4,
+            min_concurrency=1,
+            max_concurrency=4,
+            initial_interval=0.0,
+        )
+        limiter = GlobalRateLimiter(config=cfg)
+        gate = limiter._gate
+        limiter._set_concurrency(1)
+        await limiter._maybe_increase_concurrency()
+        assert limiter.concurrency == 2
+        assert limiter._gate is gate
+
+    def test_run_ceiling_never_raises_an_adaptively_reduced_concurrency(self):
+        cfg = RateLimiterConfig(
+            initial_concurrency=4, min_concurrency=1, max_concurrency=6
+        )
+        limiter = GlobalRateLimiter(config=cfg)
+        limiter._set_concurrency(1)
+
+        limiter.apply_run_ceiling(4)
+
+        # Adaptive safety state survives the job boundary...
+        assert limiter.concurrency == 1
+        assert limiter.gate_limit == 1
+        # ...while the recovery ceiling is the new job's request.
+        assert limiter.config.initial_concurrency == 4
+
+    def test_a_fresh_limiter_adopts_the_run_ceiling(self):
+        limiter = GlobalRateLimiter()
+        limiter.apply_run_ceiling(3)
+        assert limiter.concurrency == 3
+        assert limiter.gate_limit == 3
+
+
+# ---------------------------------------------------------------------------
+# Review 4799841301: a run ceiling above ``max_concurrency`` must raise the
+# worker-lifetime ceiling instead of being silently clamped to the default 6.
+# ---------------------------------------------------------------------------
+
+
+class TestRunCeilingAboveConfiguredMaximum:
+    def test_a_request_above_the_default_maximum_raises_the_ceiling(self):
+        limiter = GlobalRateLimiter()  # RateLimiterConfig.max_concurrency == 6
+        assert limiter.config.max_concurrency == 6
+
+        limiter.apply_run_ceiling(12)
+
+        # The operator's request is not silently downscaled...
+        assert limiter.config.max_concurrency == 12
+        assert limiter.config.initial_concurrency == 12
+        # ...and the adaptive recovery ceiling can reach it.
+        assert min(limiter.config.initial_concurrency, limiter.config.max_concurrency) == 12
+
+    @pytest.mark.asyncio
+    async def test_adaptive_recovery_reaches_the_requested_ceiling(self):
+        limiter = GlobalRateLimiter(config=RateLimiterConfig(initial_interval=0.0))
+        limiter.apply_run_ceiling(9)
+        for _ in range(20):
+            await limiter.on_success()
+        assert limiter.concurrency == 9
+        assert limiter.gate_limit == 9
+
+
+# ---------------------------------------------------------------------------
+# Review 4810123930: each job runs in a fresh ``asyncio.run()``, so capacity
+# state left behind by a closed loop must not block the next job forever.
+# ---------------------------------------------------------------------------
+
+
+class TestCapacityGateLoopRebinding:
+    def test_a_slot_leaked_by_a_closed_loop_is_reclaimed(self):
+        gate = _CapacityGate(1)
+
+        async def first_job():
+            await gate.acquire()
+            # The job is cancelled before its ``finally: release()`` runs.
+            assert gate.active == 1
+
+        asyncio.run(first_job())
+        assert gate.active == 1  # the slot leaked with the closed loop
+
+        async def next_job():
+            await asyncio.wait_for(gate.acquire(), 1.0)
+            assert gate.active == 1
+            gate.release()
+            assert gate.active == 0
+
+        asyncio.run(next_job())
+
+
+# ---------------------------------------------------------------------------
+# Review 4810123924: cancellation after a slot has been transferred must not
+# leak capacity, and a queued (untransferred) cancellation must not consume it.
+# ---------------------------------------------------------------------------
+
+
+class TestCapacityGateCancellation:
+    """Deterministic proofs for the cancellation handoff of ``_CapacityGate``."""
+
+    @pytest.mark.asyncio
+    async def test_cancelled_after_slot_transfer_returns_the_slot(self):
+        gate = _CapacityGate(1)
+        await gate.acquire()  # the only slot is now held
+        assert gate.active == 1
+
+        waiter = asyncio.create_task(gate.acquire())
+        await asyncio.sleep(0)  # waiter is registered, still pending
+
+        # Transfer the slot to the waiter, then cancel it BEFORE it resumes.
+        gate.release()
+        assert gate.active == 1  # the slot now belongs to the waiter
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        # The transferred slot was handed back: capacity was not lost.
+        assert gate.active == 0
+        assert gate._waiters == []
+
+        # And the gate still admits a new acquirer.
+        await gate.acquire()
+        assert gate.active == 1
+
+    @pytest.mark.asyncio
+    async def test_cancelled_while_queued_does_not_consume_a_slot(self):
+        gate = _CapacityGate(1)
+        await gate.acquire()
+
+        waiter = asyncio.create_task(gate.acquire())
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        # The holder still owns its slot; the cancelled waiter took nothing.
+        assert gate.active == 1
+
+        gate.release()
+        assert gate.active == 0  # the cancelled waiter was never handed it
+
+    @pytest.mark.asyncio
+    async def test_resize_after_cancelled_waiter_admits_real_waiters(self):
+        gate = _CapacityGate(1)
+        await gate.acquire()
+
+        cancelled = asyncio.create_task(gate.acquire())
+        await asyncio.sleep(0)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+
+        gate.resize(3)
+        assert gate.active == 1  # resize never revived the cancelled waiter
+        await gate.acquire()
+        await gate.acquire()
+        assert gate.active == 3
+
+
+class TestAdmissionContract:
+    """Capacity AND current pacing/cooldown are required before admission."""
+
+    @staticmethod
+    def _cfg(**overrides):
+        base = dict(
+            initial_concurrency=1,
+            min_concurrency=1,
+            max_concurrency=4,
+            initial_interval=0.0,
+            min_interval=0.0,
+            max_interval=5.0,
+            cooldown_base=0.2,
+            cooldown_max=5.0,
+            reduce_concurrency_threshold=1,
+        )
+        base.update(overrides)
+        return RateLimiterConfig(**base)
+
+    @pytest.mark.asyncio
+    async def test_waiter_cannot_bypass_a_cooldown_set_while_it_waited(self):
+        limiter = GlobalRateLimiter(config=self._cfg())
+        await limiter.acquire()  # the only slot, held while a waiter queues
+        waiter = asyncio.create_task(limiter.acquire())
+        await asyncio.sleep(0)
+        assert not waiter.done()
+
+        await limiter.on_429(retry_after=0.3)  # cooldown while it is queued
+        started = time.monotonic()
+        limiter.release()
+        await asyncio.wait_for(waiter, timeout=3.0)
+        assert time.monotonic() - started >= 0.25
+        limiter.release()
+
+    @pytest.mark.asyncio
+    async def test_admitted_requests_respect_the_configured_interval(self):
+        limiter = GlobalRateLimiter(
+            config=self._cfg(
+                initial_concurrency=4, initial_interval=0.1, min_interval=0.1
+            )
+        )
+        stamps = []
+        for _ in range(3):
+            await limiter.acquire()
+            stamps.append(time.monotonic())
+            limiter.release()
+        gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+        assert all(gap >= 0.09 for gap in gaps), gaps
+
+    @pytest.mark.asyncio
+    async def test_saturated_gate_does_not_burst_after_release(self):
+        limiter = GlobalRateLimiter(
+            config=self._cfg(
+                initial_concurrency=1, initial_interval=0.1, min_interval=0.1
+            )
+        )
+        await limiter.acquire()
+        stamps = []
+
+        async def worker():
+            await limiter.acquire()
+            stamps.append(time.monotonic())
+            limiter.release()
+
+        tasks = [asyncio.create_task(worker()) for _ in range(3)]
+        await asyncio.sleep(0)
+        limiter.release()  # capacity returns while three tasks are queued
+        await asyncio.gather(*tasks)
+
+        gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+        assert len(gaps) == 2
+        assert all(gap >= 0.09 for gap in gaps), gaps
+
+    @pytest.mark.asyncio
+    async def test_reduction_does_not_strand_queued_waiters(self):
+        limiter = GlobalRateLimiter(config=self._cfg(initial_concurrency=2))
+        await limiter.acquire()
+        await limiter.acquire()
+
+        async def worker():
+            await limiter.acquire()
+            limiter.release()
+
+        tasks = [asyncio.create_task(worker()) for _ in range(3)]
+        await asyncio.sleep(0)
+        await limiter.on_429(retry_after=0.05)  # reduces concurrency to 1
+        limiter.release()
+        limiter.release()
+        await asyncio.gather(*[asyncio.wait_for(t, 5.0) for t in tasks])
+        assert limiter.gate_limit == limiter.concurrency
+        assert limiter.concurrency >= limiter.config.min_concurrency
+
+    @pytest.mark.asyncio
+    async def test_cancellation_while_waiting_for_capacity_leaks_nothing(self):
+        limiter = GlobalRateLimiter(config=self._cfg())
+        await limiter.acquire()
+        task = asyncio.create_task(limiter.acquire())
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        limiter.release()
+        assert limiter._gate.active == 0
+        await asyncio.wait_for(limiter.acquire(), 2.0)
+        limiter.release()
+
+    @pytest.mark.asyncio
+    async def test_cancellation_after_capacity_transfer_returns_the_slot(self):
+        gate = _CapacityGate(1)
+        await gate.acquire()
+        task = asyncio.create_task(gate.acquire())
+        await asyncio.sleep(0)
+        gate.release()  # the slot is transferred to the waiter
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert gate.active == 0  # returned, not lost
+
+    @pytest.mark.asyncio
+    async def test_concurrency_never_exceeds_the_gate_limit(self):
+        limiter = GlobalRateLimiter(config=self._cfg(initial_concurrency=2))
+        state = {"active": 0, "peak": 0}
+
+        async def worker():
+            await limiter.acquire()
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+            await asyncio.sleep(0.01)
+            state["active"] -= 1
+            limiter.release()
+
+        await asyncio.gather(*[worker() for _ in range(6)])
+        assert state["peak"] <= limiter.gate_limit
+
+    @pytest.mark.asyncio
+    async def test_adaptive_recovery_never_exceeds_the_run_ceiling(self):
+        limiter = GlobalRateLimiter(
+            config=self._cfg(initial_concurrency=4, max_concurrency=6)
+        )
+        limiter.apply_run_ceiling(2)
+        for _ in range(10):
+            await limiter.on_success()
+        assert limiter.concurrency <= 2
+        assert limiter.gate_limit <= 2

@@ -38,7 +38,12 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 DEFAULT_RISK_FREE_RATE = 0.065       # 6.5% — Indian government bond proxy
-DEFAULT_CALC_VERSION = "1.0.0"
+# Shared producer/consumer default (review 4854721638): the daily-ingestion
+# writer and every PIT read default to this one version. Rows written under
+# older explicit versions stay readable through an explicit override.
+from app.services.point_in_time import DEFAULT_GREEKS_CALC_VERSION
+
+DEFAULT_CALC_VERSION = DEFAULT_GREEKS_CALC_VERSION
 DEFAULT_CALC_MODEL = "BLACK_SCHOLES_EUROPEAN"
 
 # IV solver bounds

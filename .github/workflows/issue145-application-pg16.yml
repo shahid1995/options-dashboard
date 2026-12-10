@@ -1,0 +1,604 @@
+name: Issue #145 - ADR-017/018 application integration (PostgreSQL 16.16)
+
+# Runs the REAL application migration path against a disposable, isolated
+# PostgreSQL 16.16 service container:
+#   * app.db.init_db() / concurrent startup, Alembic under the lease
+#   * per-user backfill as the migration identity, kill and failure recovery
+#   * python -m app.migrate upgrade / bootstrap-lease / barrier / protocol
+#   * ADR-018 privilege boundary (runtime vs migrator vs owner)
+#
+# No persistent volume, no provider credential, no Neon connection and no
+# production or staging database is contacted. The suite provisions and drops
+# its own uniquely named databases and roles.
+#
+# The job fails when any assertion fails or any test is skipped: pytest's exit
+# status and log are preserved in a side file and validated by
+# scripts/pytest_gate.py for BOTH suites (integration and regression). The
+# disposable-provisioning unit tests run in their own database-less job below
+# and are gated the same way.
+
+# PR #146 targets ``feat/strikenova-day35-portfolio-intelligence``, so that base
+# branch is listed explicitly: a pull_request workflow filtered on ``main``
+# never runs for this PR. ``main`` is listed as well because it is the intended
+# release branch: once this work is merged there, a pull request against it must
+# keep running the same proof instead of silently losing the gate. Pushes to the
+# implementation branches, the feature base and ``main`` run the same job, so the
+# proof also survives the merge itself: a push to
+# ``feat/strikenova-day35-portfolio-intelligence`` -- the base branch this work
+# merges into -- keeps the gate running there instead of waiting for the next
+# pull request (Issue #173).
+#
+# ``issue-145-fix`` and ``test/issue145-application-pg16`` are transient: they
+# only exist while Issue #145 is in review. Delete both entries (push branch
+# list) in the change that deletes those branches, so the filter does not rot
+# into dead configuration. ``main`` and the feature base must stay.
+#
+# Branch-filter decisions (review 4810401153 push / 4809714510 pull request):
+# every release line (``release/**``) is included on push, not only the named
+# integration branches, so this gate cannot go silent on the next release
+# branch. Pull requests run against ``main``, the feature base, and every
+# ``release/**`` base; ``release/**`` is a base-side glob here, so any release
+# line receives the same proof. Unrelated bases do not run this expensive
+# three-job suite.
+on:
+  push:
+    branches:
+      - issue-145-fix
+      - test/issue145-application-pg16
+      - feat/strikenova-day35-portfolio-intelligence
+      - main
+      - release/**
+  pull_request:
+    branches:
+      - feat/strikenova-day35-portfolio-intelligence
+      - main
+      # Issue #176: the release candidate targets the production release
+      # branch, so its pull request must get the same PostgreSQL 16.16
+      # evidence as integration. This only widens which pull request bases
+      # run the workflow; push triggers, jobs, permissions, seeds and test
+      # selections are unchanged.
+      - release/**
+  workflow_dispatch:
+
+concurrency:
+  # One run per workflow + ref: a newer push to the same branch or PR cancels
+  # the stale run instead of stacking another PostgreSQL service container.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# The disposable PostgreSQL superuser password is derived in place from the
+# ``github`` context, and there is deliberately no workflow-level ``env:``: that
+# scope injects the value into *every* job — including ``pg-support-unit``,
+# which must never need a server, and ``restart-runtime-reconnect``, which runs
+# its own ``initdb``. A ``jobs.<job_id>.env`` entry cannot be used either,
+# because ``services.*.env`` does not receive the ``env`` context; it receives
+# ``github``. Both consumers (the service container's ``POSTGRES_PASSWORD`` and
+# the step that builds the admin URL) therefore derive the same value from the
+# same supported expressions, so the two cannot drift apart, and no static
+# password is stored anywhere. The value is disposable and predictable: it
+# guards an ephemeral localhost container for one run attempt and cannot reach
+# Neon, Render, staging or production.
+
+jobs:
+  application-integration:
+    name: PostgreSQL 16.16 application lease integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    services:
+      postgres:
+        # Pinned digest of postgres:16.16 (the acceptance version).
+        image: postgres@sha256:3950ad7c3148ca2175ef1b6c36c9efbf78957ae8fbe8b3a5d7c35af50500382f
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
+          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-issue145
+        # Loopback-only publication (review 4810262908). A bare ``5432:5432``
+        # binds the service on every runner interface; all steps connect over
+        # 127.0.0.1 and the health check runs inside the container, so the host
+        # side is bound to the loopback address instead.
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    defaults:
+      run:
+        working-directory: options-dashboard-project/backend
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          # Key the pip cache on both dependency declarations so a changed
+          # requirement invalidates it; no secrets or database state are cached.
+          cache: pip
+          cache-dependency-path: |
+            options-dashboard-project/backend/requirements.lock
+            options-dashboard-project/backend/requirements-py313.lock
+            options-dashboard-project/backend/requirements.txt
+            options-dashboard-project/backend/requirements-dev.txt
+
+      - name: Install backend dependencies
+        run: |
+          # Binary-only installs (no sdist build scripts run) and an exact pip
+          # pin: the workflow never executes package build code, and the
+          # installer version is reproducible.
+          python -m pip install --upgrade --only-binary :all: "pip==26.3"
+          # requirements.lock is the full resolved closure of requirements.txt
+          # + requirements-dev.txt for CPython 3.12/Linux x86_64, with every
+          # version pinned and every file of that version hashed. Hash-checking
+          # mode makes pip refuse any artifact it did not verify, and it fails
+          # closed if the lock and the requirements files ever diverge.
+          python -m pip install --only-binary :all: --require-hashes \
+            -r requirements.lock
+
+      - name: Configure disposable PostgreSQL connection
+        # The first step that holds the value, and the only one besides the
+        # service container: an ``add-mask`` call only affects log output
+        # produced after it, so masking here is accurate — checkout, setup and
+        # dependency installation never receive the value at all. No step prints
+        # the environment.
+        env:
+          PG_SERVICE_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-issue145
+        run: |
+          echo "::add-mask::$PG_SERVICE_PASSWORD"
+          printf 'ISSUE145_PG_ADMIN_URL=postgresql://postgres:%s@127.0.0.1:5432/postgres\n' "$PG_SERVICE_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Wait for the PostgreSQL service to accept connections
+        # ``pg_isready`` in the container's health check does not guarantee the
+        # job's mapped port is reachable when this step starts. A bounded retry
+        # keeps that race from turning into a red job before pytest runs (and
+        # therefore before any ``.rc`` or JUnit report exists). Only transient
+        # connection failures are retried; a credential/configuration error
+        # fails immediately and prints no DSN.
+        run: python scripts/wait_for_postgres.py
+
+      - name: Require PostgreSQL 16.16 exactly
+        run: |
+          python - <<'PY'
+          import os
+          import psycopg
+
+          with psycopg.connect(os.environ["ISSUE145_PG_ADMIN_URL"]) as conn:
+              banner = conn.execute("SHOW server_version").fetchone()[0]
+              num = int(conn.execute("SHOW server_version_num").fetchone()[0])
+              sysid = conn.execute(
+                  "SELECT system_identifier FROM pg_control_system()"
+              ).fetchone()[0]
+          print("server_version:", banner)
+          print("server_version_num:", num)
+          print("system_identifier:", sysid)
+          if num != 160016:
+              raise SystemExit(f"expected PostgreSQL 16.16 (160016), got {num}")
+          PY
+
+      - name: ADR-017/018 application integration tests
+        env:
+          STRIKENOVA_ENV: ""
+        run: |
+          set +e
+          python -m pytest -q -rs \
+              tests/test_issue145_application_integration.py \
+              --junitxml=issue145-application.xml > issue145-application.log 2>&1
+          rc=$?
+          echo "$rc" > issue145-application.rc
+          exit 0
+
+      # ``regression: 313`` in ``scripts/pytest_floors.json`` is one number for
+      # all eight modules in this invocation, not a per-module minimum (review
+      # 4810123852). The gate still fails on any failure or error, and on any
+      # skip, so a module cannot silently stop running: what a summed floor
+      # cannot see is one module losing parametrized cases while another gains
+      # them, because only the total is compared. A per-module floor would need
+      # a schema change to ``pytest_floors.json`` and a matching change in
+      # ``scripts/pytest_gate.py`` (both gated by ``tests/test_pytest_gate.py``),
+      # so it stays a reviewed follow-up rather than an unrequested change here.
+      - name: Migration and SQLite regression suite
+        env:
+          STRIKENOVA_ENV: ""
+        run: |
+          set +e
+          python -m pytest -q -rs \
+              tests/test_migration_serialization.py \
+              tests/test_db_migration.py \
+              tests/test_migration_identity_separation.py \
+              tests/test_alembic_migrations.py \
+              tests/test_alembic_single_head.py \
+              tests/test_alembic_env_resolution.py \
+              tests/test_day5_alembic_authority.py \
+              tests/test_leg_exposure.py \
+              --junitxml=issue145-regression.xml > issue145-regression.log 2>&1
+          rc=$?
+          echo "$rc" > issue145-regression.rc
+          exit 0
+
+      # Issue #176 / PR #178: the two migration fixtures repaired in a1c7bc86
+      # (CodeRabbit #4799888626 and #4799888643) are gated here, in their own
+      # invocation and with their own JUnit/rc/log, so their evidence and
+      # failure state are attributable and cannot be confused with the
+      # integration or regression suites above or with the support job below.
+      #
+      # Selection: the whole Day41.1 migration-reality module (it shares one
+      # migrated database, so it is provisioned once) plus exactly the one
+      # repaired Alembic-chain test in the background-jobs module. The rest of
+      # ``test_background_jobs_integration.py`` is intentionally NOT selected:
+      # its queue/race classes need ``TEST_DATABASE_URL`` and its CockroachDB
+      # classes would only skip without a CockroachDB service, and a skip fails
+      # the gate. Selecting a single node id keeps the collected population
+      # deterministic: 11 tests, 0 skips, floor 11 in
+      # ``scripts/pytest_floors.json``.
+      #
+      # No second service container and no second credential are introduced:
+      # both fixtures use the same disposable ``ISSUE145_PG_ADMIN_URL`` server
+      # and provision/drop their own uniquely named databases and roles.
+      - name: ADR-017 leased migration-fixture tests (day41.1 reality + background jobs)
+        env:
+          STRIKENOVA_ENV: ""
+        run: |
+          set +e
+          python -m pytest -q -rs \
+              tests/test_day41_1_migration_reality.py \
+              tests/test_background_jobs_integration.py::test_alembic_chain_creates_working_background_jobs \
+              --junitxml=issue145-migration-fixtures.xml > issue145-migration-fixtures.log 2>&1
+          rc=$?
+          echo "$rc" > issue145-migration-fixtures.rc
+          exit 0
+
+      - name: Gate on the actual test results
+        if: always()
+        run: |
+          set -uo pipefail
+          for stem in issue145-application issue145-regression issue145-migration-fixtures; do
+            rc=$(cat "$stem.rc" 2>/dev/null || echo "missing")
+            echo "===== $stem (exit $rc) ====="
+            tail -n 60 "$stem.log" 2>/dev/null || echo "no log produced"
+          done
+          # Both suites are gated independently and fail closed on a missing
+          # or non-zero exit code, a missing/malformed/inconsistent JUnit
+          # report, a failed/errored/skipped test, or fewer passes than the
+          # declared minimum. The JUnit XML is the only count source; the text
+          # logs above are diagnostics and cannot override it.
+          #
+          # The floors are not repeated here. Each suite's minimum lives in
+          # exactly one version-controlled file, ``scripts/pytest_floors.json``,
+          # which ``pytest_gate.py`` reads by suite label; this invocation names
+          # the suites and their artifacts only. A floor is the suite's complete
+          # collected population including parametrized cases
+          # (``pytest --collect-only <selection> | tail -1``), committed by hand
+          # and never derived from a test run, so a run whose tests disappeared
+          # cannot lower its own acceptance threshold.
+          #
+          # ``tests/test_pytest_gate.py`` is deliberately NOT in this suite. It
+          # unit-tests ``scripts/pytest_gate.py`` and needs no database, so it
+          # lives in the database-less ``pg-support-unit`` job. Keeping it here
+          # made a change to the gate's own coverage compete with migration
+          # coverage for one floor, and made gate-mechanism coverage impossible
+          # to run without the shared PostgreSQL service.
+          #
+          # Re-run the matching command and update the number together with the
+          # test that added or removed coverage; never lower it to make a run
+          # pass.
+          #
+          # ``migration-fixtures`` is the Issue #176 gate over
+          # ``tests/test_day41_1_migration_reality.py`` and the repaired
+          # ``test_alembic_chain_creates_working_background_jobs``. Its floor
+          # is that selection's complete collected population (11), so a test
+          # that disappears or starts skipping fails this gate instead of
+          # quietly reducing the proof.
+          python scripts/pytest_gate.py \
+            --suite "integration|issue145-application.xml|issue145-application.rc" \
+            --suite "regression|issue145-regression.xml|issue145-regression.rc" \
+            --suite "migration-fixtures|issue145-migration-fixtures.xml|issue145-migration-fixtures.rc"
+
+      - name: Drop leftover test databases and roles
+        if: always()
+        # One shared definition (scripts/drop_sn145_leftovers.py) instead of a
+        # copy of the same heredoc per workflow: the sn145_ prefix filter,
+        # backend termination and best-effort error handling cannot drift
+        # between jobs. It only targets names matching sn145\_%, and it can
+        # never fail the job (cleanup must not mask a test result).
+        run: python scripts/drop_sn145_leftovers.py
+
+      - name: Upload sanitized evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: issue145-application-pg16-evidence
+          path: |
+            options-dashboard-project/backend/issue145-application.log
+            options-dashboard-project/backend/issue145-application.xml
+            options-dashboard-project/backend/issue145-regression.log
+            options-dashboard-project/backend/issue145-regression.xml
+            options-dashboard-project/backend/issue145-application.rc
+            options-dashboard-project/backend/issue145-regression.rc
+            options-dashboard-project/backend/issue145-migration-fixtures.log
+            options-dashboard-project/backend/issue145-migration-fixtures.xml
+            options-dashboard-project/backend/issue145-migration-fixtures.rc
+            options-dashboard-project/backend/scripts/pytest_gate.py
+            options-dashboard-project/backend/scripts/pytest_floors.json
+          # ``error``, not ``warn``: a run that fails before writing its log,
+          # XML or .rc must surface the missing evidence instead of silently
+          # uploading nothing. The gate step runs before this one and prints the
+          # diagnostics, so the original failure is never concealed; this only
+          # makes its missing evidence visible too.
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload migration-fixture evidence
+        if: always()
+        # A dedicated artifact for the Issue #176 gate: its XML, log and exit
+        # code are the evidence for exactly these two fixtures and are never
+        # mixed with the integration/regression files above, so a green run here
+        # cannot be confused with a green integration or regression suite.
+        uses: actions/upload-artifact@v4
+        with:
+          name: issue145-migration-fixtures-pg16-evidence
+          path: |
+            options-dashboard-project/backend/issue145-migration-fixtures.xml
+            options-dashboard-project/backend/issue145-migration-fixtures.log
+            options-dashboard-project/backend/issue145-migration-fixtures.rc
+            options-dashboard-project/backend/scripts/pytest_floors.json
+          if-no-files-found: error
+          retention-days: 14
+
+  # Connection-string contract for the disposable fixture. This job has no
+  # ``services:`` block and the admin URL is deliberately empty: the module
+  # mocks every connection, so a pass cannot depend on a database the tests
+  # happened to find. It is gated separately, and the gate fails on a failure,
+  # an error or any skip, so this coverage cannot silently disappear.
+  pg-support-unit:
+    name: Disposable PostgreSQL support unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        working-directory: options-dashboard-project/backend
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          # The same dependency declarations as the job above, so a lock or
+          # requirement change invalidates this cache too. The 3.13 lock is
+          # never installed here, but listing it keeps the key identical across
+          # jobs instead of silently drifting if this job's version changes.
+          cache-dependency-path: |
+            options-dashboard-project/backend/requirements.lock
+            options-dashboard-project/backend/requirements-py313.lock
+            options-dashboard-project/backend/requirements.txt
+            options-dashboard-project/backend/requirements-dev.txt
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade --only-binary :all: "pip==26.3"
+          python -m pip install --only-binary :all: --require-hashes \
+            -r requirements.lock
+
+      - name: Disposable PostgreSQL support and URL validation tests
+        env:
+          STRIKENOVA_ENV: ""
+          # Unset on purpose: no test in this module may need a real server.
+          ISSUE145_PG_ADMIN_URL: ""
+        run: |
+          set +e
+          python -m pytest -q -rs \
+              tests/test_issue145_pg_support.py \
+              tests/test_pytest_gate.py \
+              tests/test_workflow_sn145_cleanup.py \
+              tests/test_wait_for_postgres.py \
+              tests/test_workflow_service_ports.py \
+              tests/test_standalone_cli_targets.py \
+              --junitxml=issue145-support.xml > issue145-support.log 2>&1
+          rc=$?
+          echo "$rc" > issue145-support.rc
+          exit 0
+
+      - name: Gate on the support results
+        if: always()
+        run: |
+          set -uo pipefail
+          rc=$(cat issue145-support.rc 2>/dev/null || echo "missing")
+          echo "===== issue145-support (exit $rc) ====="
+          tail -n 60 issue145-support.log 2>/dev/null || echo "no log produced"
+          # The floor lives in ``scripts/pytest_floors.json`` (single source,
+          # keyed by suite label), never here. The gate fails closed on a
+          # missing/non-zero exit status, a failure or error, ANY skip, or
+          # fewer passing tests than the configured floor.
+          # ``tests/test_pytest_gate.py`` is here rather than in the
+          # PostgreSQL-backed regression suite because it exercises the gate
+          # script itself and has no database dependency,
+          # ``tests/test_workflow_sn145_cleanup.py`` covers the shared cleanup
+          # script the workflows call, and ``tests/test_wait_for_postgres.py``
+          # covers the readiness helper: none of them needs a server.
+          python scripts/pytest_gate.py \
+            --suite "support|issue145-support.xml|issue145-support.rc"
+
+      - name: Upload sanitized evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: issue145-support-evidence
+          path: |
+            options-dashboard-project/backend/issue145-support.log
+            options-dashboard-project/backend/issue145-support.xml
+            options-dashboard-project/backend/issue145-support.rc
+          if-no-files-found: error
+          retention-days: 14
+
+  # Isolated restart job. It deliberately has NO ``services:`` block: it must
+  # own the PostgreSQL binaries and the data directory it restarts, and must
+  # never restart or mutate the service container the three suites above share.
+  #
+  # The binaries are the exact 16.16 PGDG build for Ubuntu 24.04 (the same
+  # build the local proof used), fetched from the PGDG historical archive
+  # (apt-archive.postgresql.org), which retains superseded builds that the main
+  # pool eventually drops, and pinned by SHA-256. The archive serves this exact
+  # file with the pinned digest, so the checksum and version checks below stay
+  # exactly as strict as before. The job also asserts the exact server version,
+  # so a different build fails instead of being silently accepted, and the gate
+  # below fails on any skip — an unset ISSUE145_PG_BINDIR can never turn the
+  # required restart proof into a skipped test.
+  restart-runtime-reconnect:
+    name: PostgreSQL 16.16 restart and runtime-pool reconnection
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    env:
+      PG16_DEB_URL: https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/postgresql-16/postgresql-16_16.16-1.pgdg24.04+1_amd64.deb
+      PG16_DEB_SHA256: 5f5d9933de23e7501bb484c8ae6d3bbef787b1fa3692529055b90280443deffa
+      # decision 4810123859: the client library is pinned the same way as the
+      # server package (exact version + SHA-256), never the floating apt index.
+      LIBPQ5_DEB_URL: https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/postgresql-18/libpq5_18.7-1.pgdg24.04+2_amd64.deb
+      LIBPQ5_DEB_SHA256: c982d16d81c3dacba5b85797af37c5e6b34a73e20ddbbf41a61098276db53a3d
+
+    defaults:
+      run:
+        working-directory: options-dashboard-project/backend
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          # The same dependency declarations as the sibling jobs, so the cache
+          # key stays identical across them (the 3.13 lock is listed, never
+          # installed here).
+          cache-dependency-path: |
+            options-dashboard-project/backend/requirements.lock
+            options-dashboard-project/backend/requirements-py313.lock
+            options-dashboard-project/backend/requirements.txt
+            options-dashboard-project/backend/requirements-dev.txt
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade --only-binary :all: "pip==26.3"
+          python -m pip install --only-binary :all: --require-hashes \
+            -r requirements.lock
+
+      - name: Fetch exact PostgreSQL 16.16 binaries
+        run: |
+          set -euo pipefail
+          deb="$RUNNER_TEMP/postgresql-16.deb"
+          # --proto/--proto-redir pin the transfer to HTTPS: the URL is already
+          # https, but a redirect must not be able to downgrade the pinned .deb
+          # to clear text (SonarCloud githubactions:S6506).
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 -o "$deb" "$PG16_DEB_URL"
+          echo "$PG16_DEB_SHA256  $deb" | sha256sum --check --strict -
+          root="$RUNNER_TEMP/pg16"
+          mkdir -p "$root"
+          dpkg-deb -x "$deb" "$root"
+          # Decision 4810123859 (libpq5 reproducibility): postgres, initdb and
+          # pg_ctl all live in the pinned server package above; libpq5 is the
+          # only runtime dependency a stock ubuntu-24.04 image may lack. It is
+          # fetched from the same PGDG historical archive, pinned by exact
+          # version and SHA-256, and installed from the local file -- never
+          # from the runner's floating apt index, so a library change cannot
+          # silently alter the proof. The server package needs libpq5 >= 16;
+          # the pinned build is 18.7-1.pgdg24.04+2, and the job still asserts
+          # the exact ``postgres --version`` below.
+          libpq_deb="$RUNNER_TEMP/libpq5.deb"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 -o "$libpq_deb" "$LIBPQ5_DEB_URL"
+          echo "$LIBPQ5_DEB_SHA256  $libpq_deb" | sha256sum --check --strict -
+          sudo dpkg -i "$libpq_deb"
+          bindir="$root/usr/lib/postgresql/16/bin"
+          for tool in postgres initdb pg_ctl; do
+            test -x "$bindir/$tool" || { echo "::error::missing $tool in $bindir"; exit 1; }
+          done
+          version="$("$bindir/postgres" --version)"
+          echo "$version"
+          if ! printf '%s\n' "$version" |
+              grep -Eq '^postgres \(PostgreSQL\) 16\.16([[:space:]]|$)'; then
+            echo "::error::expected PostgreSQL 16.16, got: $version"
+            exit 1
+          fi
+          echo "ISSUE145_PG_BINDIR=$bindir" >> "$GITHUB_ENV"
+
+      - name: Require the restart binary directory
+        run: |
+          # A missing value would make the module skip; fail before pytest can.
+          : "${ISSUE145_PG_BINDIR:?ISSUE145_PG_BINDIR must be set; the restart proof must not be skipped}"
+
+      - name: Real restart and runtime-pool reconnection tests
+        env:
+          STRIKENOVA_ENV: ""
+        run: |
+          set +e
+          python -m pytest -q -rs \
+              tests/test_issue145_pg_restart.py \
+              --junitxml=issue145-restart.xml > issue145-restart.log 2>&1
+          rc=$?
+          echo "$rc" > issue145-restart.rc
+          exit 0
+
+      - name: Gate on the actual restart results
+        if: always()
+        run: |
+          set -uo pipefail
+          rc=$(cat issue145-restart.rc 2>/dev/null || echo "missing")
+          echo "===== issue145-restart (exit $rc) ====="
+          tail -n 60 issue145-restart.log 2>/dev/null || echo "no log produced"
+          # The floor lives in ``scripts/pytest_floors.json`` (single source,
+          # keyed by suite label); this invocation names the suite and its
+          # artifacts only. The floor is the module's complete collected
+          # population with ``ISSUE145_PG_BINDIR`` set, including the
+          # parametrized pidfd cleanup regressions and the cleanup
+          # fault-injection tests, which do not need a server. The gate fails
+          # closed on a missing/non-zero exit status, a failure, an error, ANY
+          # skip, or fewer passing tests than the configured floor; a deleted or
+          # silently skipped restart test lowers the count below it.
+          #
+          # Runtime requirement: this floor assumes the runner provides Linux
+          # pidfds (``os.pidfd_open`` and ``signal.pidfd_send_signal``) and a
+          # readable ``/proc``, which ``ubuntu-24.04`` does. Cleanup signals a
+          # postmaster only through a pidfd and fails closed without one, so a
+          # future runner image that dropped pidfd support would fail these
+          # tests rather than skip them - correctly, because the safe cleanup
+          # path could not be proven. Diagnose that as a runner-change, not as
+          # lost coverage.
+          python scripts/pytest_gate.py \
+            --suite "restart|issue145-restart.xml|issue145-restart.rc"
+
+      - name: Clean up leftover restart clusters
+        if: always()
+        # A failed or cancelled restart test can leave its own ``i145pg*``
+        # scratch root behind. The shared script removes a root only when
+        # ``pg_ctl status`` proves no server owns that exact data directory;
+        # it never signals a process (review 4867522829 replaced a
+        # substring kill here). It always exits 0, so cleanup cannot mask
+        # the test result.
+        env:
+          ISSUE145_PG_BINDIR: ${{ env.ISSUE145_PG_BINDIR }}
+        run: python scripts/clean_restart_scratch.py
+
+      - name: Upload sanitized evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: issue145-restart-pg16-evidence
+          path: |
+            options-dashboard-project/backend/issue145-restart.log
+            options-dashboard-project/backend/issue145-restart.xml
+            options-dashboard-project/backend/issue145-restart.rc
+          if-no-files-found: error
+          retention-days: 14

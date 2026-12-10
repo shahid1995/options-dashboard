@@ -1,6 +1,6 @@
 # StrikeNova — Invariants
 
-**Status:** Canonical · **Owner:** Founder · **Last reviewed:** 2026-09-18
+**Status:** Canonical · **Owner:** Founder · **Last reviewed:** 2026-09-26
 
 Invariants are properties that must never regress. Any change that violates one
 requires an explicit decision record ([`DECISIONS.md`](DECISIONS.md)) and
@@ -24,12 +24,23 @@ Founder acceptance.
 
 ## Runtime topology
 
-5. **Production topology is Vercel (frontend) → Render (backend) →
-   CockroachDB (production database).** Railway references are historical and
-   must not be presented as current production truth.
+5. **Production topology is Vercel (frontend) → Render (backend) → Neon
+   PostgreSQL (accepted strategic production database, ADR-019).** The
+   `strikenova-production` project and its Neon provisioning-membership
+   artifacts are recorded as observed in the ADR-017/018 amendment in
+   `DECISIONS.md`. Project-level provisioning evidence does not certify that
+   the production application database has completed guarded bootstrap,
+   role/privilege verification, data carry-over or cutover. Those readiness
+   steps, Render changes and production cutover remain separately
+   founder-controlled; no document may infer completion from project
+   existence. CockroachDB is retired (ADR-019); CockroachDB evidence in
+   historical documents is historical record, never current target
+   configuration, and Railway references are historical too.
 6. **Database portability is preserved.** Local development on SQLite,
-   PostgreSQL-compatible CI, CockroachDB-validated production target. No code
-   path may depend on a single vendor dialect where portability exists today.
+   PostgreSQL-compatible CI, and a PostgreSQL 16 production target (Neon).
+   No code path may depend on a single vendor dialect where portability exists
+   today; the ADR-017 lease is deliberately PostgreSQL-only and a CockroachDB
+   migration path is refused rather than run unguarded.
 6a. **Production database configuration is fail-closed.** The
    provider-neutral production signal is `STRIKENOVA_ENV=production`. The
    legacy Railway-era markers (`RAILWAY_ENVIRONMENT`,
@@ -90,13 +101,62 @@ Founder acceptance.
     explicitly authorizes them.
 20. **Credentials are invisible to agents.** Never read, print, copy, decode,
     or expose credential files (including `.strikenova_gh_token`).
-6c. **Runtime and migration database identities are separable.** Alembic
-   runs under the identity from `STRIKENOVA_MIGRATION_DATABASE_URL` when
-   set; otherwise under the runtime credential (legacy behavior). The
-   runtime identity must never require cluster administration, and the
-   migration identity must never be the normal serving credential (ADR-016).
+6c. **Runtime and migration database identities are distinct and both are
+   mandatory on PostgreSQL.** Alembic and the startup backfill run under the
+   identity from `STRIKENOVA_MIGRATION_DATABASE_URL`; there is **no fallback**
+   to the runtime credential. On PostgreSQL a missing migration URL, or one
+   that resolves to the same database identity as `DATABASE_URL`, fails closed
+   (`45004`). The runtime identity must never require cluster administration,
+   and the migration identity must never be the normal serving credential
+   (ADR-016/ADR-017/ADR-018). SQLite keeps its single-identity local path.
 6d. **Migrations are serialized.** Only one process may execute the Alembic
    chain at a time; concurrent application startups must wait, take over an
    expired lease, or fail closed — never execute the same DDL concurrently.
    The lock must work on an empty database and under the migration identity,
-   and must never require runtime DDL/owner privileges (ADR-017).
+   and must never require runtime DDL/owner privileges (ADR-017/018). The
+   implemented lease has no renewal thread: ownership is the lease row lock
+   itself, so a live owner cannot lose the lease while its transaction is
+   open, and a dead owner's transaction is aborted by the server. The lease
+   TTL only bounds how long another process waits before it may take over an
+   abandoned row. `MIGRATION_LEASE_TTL_SECONDS`, `MIGRATION_LEASE_WAIT_SECONDS`
+   and `MIGRATION_LEASE_LOCK_TIMEOUT_MS` are validated at the configuration
+   boundary, and the TTL is derived from measured backfill timing
+   (runbook §7), not guessed.
+6e. **The migration path is guarded, and the guard is verified.** On
+   PostgreSQL the lease and the Alembic DDL share one physical connection and
+   one transaction; `alembic/env.py` refuses a PostgreSQL connection that did
+   not arrive through the lease. A bare `alembic upgrade head` fails closed,
+   and `python -m app.migrate upgrade head` is the only supported path. The
+   migration URL must exist and must differ from the runtime URL; equal or
+   missing identities fail closed (`45004`). Verification
+   (`python -m app.migrate bootstrap-lease --verify`) checks protocol state and
+   never changes the installed protocol version; upgrades use
+   `--upgrade-protocol N`, never a direct `UPDATE installed_version`.
+   However, `--verify` is not a read-only barrier-inspection command: when
+   the barrier is closed it may reopen admission. Use
+   `python -m app.migrate status` for read-only inspection, and use
+   `--verify` to reopen only deliberately, after quiescence and completion
+   of the protected change (runbook §§5.3 and 5.5).
+6f. **Future application tables carry runtime DML by default.** Default
+   privileges are bound to the role that actually creates application objects
+   and are **schema-scoped** (`... IN SCHEMA public`), never global: in
+   Topology B that creator is `strikenova_prod_ddl_owner` (distinct from the Neon provisioning identity `strikenova_prod_owner`), in Topology A it is the
+   migrator itself. They grant the runtime role
+   `strikenova_production_app` SELECT / INSERT / UPDATE / DELETE on future
+   tables and USAGE on future sequences, so a migration that creates
+   objects never requires a follow-up manual grant for the serving
+   credential to work. Through this mechanism the runtime identity never
+   receives CREATE, ALTER, DROP, TRUNCATE, ownership, admin, or
+   role-management privileges. The mechanism is scoped to the named creator
+   role in this database only — it does not apply to objects created by
+   arbitrary roles, other schemas, or other databases. **Operational
+   dependency:** the contract is coupled to the creator role; if migrations
+   ever run under a different creator/owner role, the default-privilege
+   configuration MUST be re-applied for that role as part of the role
+   change — it does not follow automatically (ADR-018).
+
+21. **ChatGPT is Markdown-only for repository file changes.** ChatGPT may
+    plan, research, review, verify, supervise coding agents, write prompts, and
+    author Markdown documentation, but it must not create or modify non-`.md`
+    repository files. The enforceable boundary and delegation workflow live in
+    [`AGENTS.md`](AGENTS.md) under the ChatGPT engineering-supervisor boundary.
