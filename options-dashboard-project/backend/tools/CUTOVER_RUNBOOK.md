@@ -187,6 +187,14 @@ and diagnose — do not widen privileges to make it pass.
   before declaring the gate passed. Because this cutover is clean-slate,
   the pre-cutover backup that matters is the post-migration schema +
   minimal seed state (§10 note on seeding), not any CockroachDB data.
+- **Hosted state note (historical accuracy):** an earlier read-only
+  preflight did run read-only SQL against hosted production Neon and
+  observed PostgreSQL 16, role metadata, memberships, database ownership,
+  and an empty `public` schema. Those queries modified nothing but did
+  wake the idle compute. They were partial — not a complete privilege
+  certification. Agent A's later tasks made no hosted SQL. No further
+  hosted inspection is proposed here; full certification happens at
+  cutover under approval (§11.2), with the exact §8.2 query.
 - **Branch protection:** protect the production Neon branch (`main`)
   against accidental deletion/reset per the plan's controls; record who
   may unprotect it.
@@ -242,7 +250,35 @@ tests fail before the new service accepts real writes:
 4. If the new database has accepted writes, do not blindly switch back;
    escalate to the founder with the §8 evidence.
 
-## 13. Evidence to record at cutover
+## 13. Secret exposure note and rotation plan (record only — no rotation in this task)
+
+An earlier Render env-var tool response returned secret **values**
+alongside key names (production and staging). The agent did not copy,
+save or repeat any value. Treat the following variable **names** as
+potentially exposed. Never record values in tickets, chat or this
+runbook.
+
+| Variable name | Service | Depends on it |
+|---------------|---------|---------------|
+| `DATABASE_URL` | production + staging | Runtime DB access (production currently a retired CockroachDB endpoint; staging a staging Neon endpoint) |
+| `STRIKENOVA_MIGRATION_DATABASE_URL` | production + staging | Migration identity DB access |
+| `TOKEN_ENCRYPTION_KEY` | production + staging | Encryption of stored broker tokens at rest |
+| `BACKEND_URL`, `FRONTEND_URL`, `EMAIL_BASE_URL` | production + staging | URLs only; no credential strength, but confirm no path secrets |
+| Email/broker keys (staging list) | staging | Broker/email provider access |
+
+Rotation plan (requires a separate founder approval — not executed here):
+
+1. Rotate the database credentials first on the target systems
+   (password change / new credential per role), in staging, then
+   production during the approved cutover window — never rotate a
+   production credential without its replacement already provisioned.
+2. Rotate `TOKEN_ENCRYPTION_KEY` only with a re-encryption plan for
+   stored tokens; a bare key change orphans existing ciphertext.
+3. Rotate email/broker keys in the provider consoles and update Render.
+4. Re-verify: `/health`, authenticated smoke test, guarded `status`, and
+   confirm old credentials fail. Record names and timestamps only.
+
+## 14. Evidence to record at cutover
 
 Release SHA; Alembic head before/after; `bootstrap-lease`, `upgrade head`
 and `status` outputs (secret-free); the §8.2 membership-query result;

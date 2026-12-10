@@ -25,8 +25,13 @@ production-qualified; the Neon cutover is not executed by this entry.**
 
 Outstanding qualifications: production Render service still references the
 retired CockroachDB endpoint (both database URLs) — repointing to Neon
-requires separate founder approval; hosted Neon role state is unverified
-(by design — no SQL against hosted production in this task); staging
+requires separate founder approval; hosted Neon role state is only
+partially observed: an earlier read-only preflight inspected hosted
+production Neon catalogs (PostgreSQL 16, role metadata, memberships,
+database ownership, empty `public` schema) and woke the idle compute;
+Agent A's later tasks ran no hosted SQL. No DDL, role change, grant or
+migration was performed on hosted production. A complete privilege
+certification remains a cutover step under approval. Staging
 qualification of the exact release head against the separate staging Neon
 project is still required before any production cutover; Render capacity
 and Neon plan limits are recorded as recommendations, not upgrades.
