@@ -465,7 +465,7 @@ jobs:
       PG16_DEB_SHA256: 5f5d9933de23e7501bb484c8ae6d3bbef787b1fa3692529055b90280443deffa
       # decision 4810123859: the client library is pinned the same way as the
       # server package (exact version + SHA-256), never the floating apt index.
-      LIBPQ5_DEB_URL: https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/postgresql-16/libpq5_18.7-1.pgdg24.04+2_amd64.deb
+      LIBPQ5_DEB_URL: https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/postgresql-18/libpq5_18.7-1.pgdg24.04+2_amd64.deb
       LIBPQ5_DEB_SHA256: c982d16d81c3dacba5b85797af37c5e6b34a73e20ddbbf41a61098276db53a3d
 
     defaults:

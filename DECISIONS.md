@@ -613,7 +613,8 @@ Decision `4810123859`. Evidence: `.github/workflows/issue145-application-pg16.ym
 (`restart-runtime-reconnect` job), `tests/test_workflow_service_ports.py`.
 
 * The restart job fetches `libpq5_18.7-1.pgdg24.04+2_amd64.deb` from the same
-  PGDG historical archive as the server package, verifies its SHA-256
+  PGDG historical archive as the server package (pool directory
+  `postgresql-18`, the source package that build comes from), verifies its SHA-256
   (`c982d16d…`), and installs the local file with `dpkg -i`.
 * The floating `apt-get install libpq5` line is removed: the runner apt index
   can move between runs, which made the client-library half of the proof
