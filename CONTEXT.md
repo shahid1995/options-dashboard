@@ -37,9 +37,9 @@ Root control documents:
 - `TESTING.md`
 - `CHANGELOG.md`
 
-## 3. Current Runtime Topology
+## 3. Accepted Target Runtime Topology (Production Cutover Not Executed)
 
-Production:
+The accepted target topology is Production's intended end state. Production has **not** been cut over to Neon PostgreSQL 16 yet, and the production environment has not yet been qualified for that target. Hosted database certification, production role/privilege verification, application connectivity, backup/recovery qualification, Render configuration and deployment remain separate gates requiring their own evidence and founder authorization:
 
 ```
 Browser
@@ -51,7 +51,7 @@ Vercel
 Render
    |
    v
-Neon PostgreSQL 16 (accepted target — ADR-019)
+Neon PostgreSQL 16 (accepted target — ADR-019; cutover not executed)
 ```
 
 - Frontend: Vercel

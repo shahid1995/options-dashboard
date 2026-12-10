@@ -652,7 +652,7 @@ Secrets belong in environment/configuration infrastructure, never source-control
 
 ## 13. Runtime and deployment architecture
 
-The current runtime topology is:
+The accepted target runtime topology is shown below. Production cutover to Neon PostgreSQL 16 has not been executed, and the production environment has not yet been qualified for that target. Hosted database certification, production role/privilege verification, application connectivity, backup/recovery qualification, Render configuration and deployment remain separate gates requiring their own evidence and founder authorization:
 
 ```text
 GitHub
@@ -666,13 +666,13 @@ GitHub
                          └── Neon PostgreSQL 16 (accepted target, ADR-019)
 ```
 
-### Current hosting responsibilities
+### Accepted target hosting responsibilities
 
-| Layer | Current platform | Responsibility |
+| Layer | Accepted target platform | Responsibility |
 |---|---|---|
 | Frontend | Vercel | Next.js public website and authenticated web application |
 | Backend | Render | FastAPI application, authentication, broker integration, business logic, paper execution, analytics APIs |
-| Database | Neon PostgreSQL 16 (accepted target, ADR-019) | Durable application database used by the backend; cutover not yet executed |
+| Database | Neon PostgreSQL 16 (accepted target, ADR-019) | Intended durable application database for the backend; production cutover not yet executed and not yet qualified |
 
 The backend connects to the configured database through its database connection rather than relying on platform-local database storage. CockroachDB was the retired historical production database.
 

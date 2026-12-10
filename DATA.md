@@ -793,9 +793,9 @@ A data-affecting change should verify, where applicable:
 
 ---
 
-## 26. Current storage topology
+## 26. Accepted target storage topology (production cutover not executed)
 
-The current production architecture is:
+The accepted target production architecture is:
 
 ```text
 Next.js frontend

@@ -62,9 +62,9 @@ If the apparent conflict cannot be resolved from these sources, stop and surface
 - **Tests:** evidence of verified behavior; passing tests do not authorize violating an invariant.
 - **Historical documents/commits:** evidence of what existed previously, not automatically the current specification.
 
-## 5. Current Deployment Facts
+## 5. Accepted Target Architecture (Production Cutover Not Executed)
 
-The current production topology is:
+The accepted target production topology is:
 
     User Browser
          |
