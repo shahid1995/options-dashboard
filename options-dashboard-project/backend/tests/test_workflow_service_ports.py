@@ -283,8 +283,8 @@ def test_intended_groups_collect_the_asserted_counts():
             text=True,
             check=False,
         )
-        marker = args[0].rsplit("/", 1)[-1]
-        found = sum(1 for line in done.stdout.splitlines() if marker in line and "::" in line)
+        match = re.search(r"(\d+)(?:/\d+)? tests? collected", done.stdout)
+        found = int(match.group(1)) if match else -1
         assert found == expected, (args, done.stdout[-500:], done.stderr[-500:])
 
 
