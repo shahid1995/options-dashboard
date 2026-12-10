@@ -109,10 +109,11 @@ jobs:
               )
               # -q collect-only lists one test id per line; counting lines is
               # exact even when a -k filter reports "3/21 tests collected".
+              marker = args[0].rsplit("/", 1)[-1]
               found = sum(
                   1
                   for line in done.stdout.splitlines()
-                  if line.startswith(("tests/", "tests\\"))
+                  if marker in line and "::" in line
               )
               print(f"{args[0]}: collected={found} expected={expected}")
               if done.returncode not in (0, 5) or found != expected:
