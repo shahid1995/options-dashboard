@@ -112,7 +112,7 @@ jobs:
               found = sum(
                   1
                   for line in done.stdout.splitlines()
-                  if line.startswith("tests/")
+                  if line.startswith(("tests/", "tests\\"))
               )
               print(f"{args[0]}: collected={found} expected={expected}")
               if done.returncode not in (0, 5) or found != expected:

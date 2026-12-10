@@ -283,7 +283,7 @@ def test_intended_groups_collect_the_asserted_counts():
             text=True,
             check=False,
         )
-        found = sum(1 for line in done.stdout.splitlines() if line.startswith("tests/"))
+        found = sum(1 for line in done.stdout.splitlines() if line.startswith(("tests/", "tests\\")))
         assert found == expected, (args, done.stdout[-500:], done.stderr[-500:])
 
 
