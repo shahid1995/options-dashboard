@@ -34,18 +34,11 @@ CRITICAL RULES:
 
 from __future__ import annotations
 
-from typing import Any
-
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Position, StrategyExecution, StrategyLegExposure
-from app.services.execution_intent import (
-    ExecutionError,
-    ExecutionErrorCode,
-    ExecutionTarget,
-    exit_side_for,
-)
+from app.services.execution_intent import ExecutionTarget, exit_side_for
 
 
 # ---------------------------------------------------------------------------

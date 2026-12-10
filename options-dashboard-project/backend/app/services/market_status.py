@@ -43,7 +43,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime
 from typing import Literal
 
 from app.brokers.domain.enums import BROKER_ID_UPSTOX
@@ -333,7 +333,7 @@ async def get_market_status(
                 "orders are blocked.",
                 segment=segment, session_state=session_state,
             )
-        except Exception as exc:  # canonical BrokerError, network timeouts, ...
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # broker status is advisory; ANY failure falls back to the local calendar
             logger.warning(
                 "Upstox market status unavailable (%s); falling back to local calendar", exc
             )

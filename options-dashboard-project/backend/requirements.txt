@@ -7,3 +7,4 @@ sqlalchemy==2.0.43
 alembic==1.15.2
 cryptography>=44.0.0
 PyJWT>=2.8.0
+upstox-python-sdk==2.23.0

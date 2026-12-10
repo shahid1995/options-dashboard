@@ -19,9 +19,8 @@ This module is completely independent of:
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any
 
-from sqlalchemy import select, func
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from app.utils.db_dialect import dialect_insert
 
@@ -224,7 +223,7 @@ def record_option_candles(db: Session, candles: list[dict]) -> int:
                     )
                 )
                 stored += 1
-            except Exception:
+            except Exception:  # pylint: disable=broad-exception-caught  # per-record isolation: malformed payloads (any parser failure) must be skipped, not abort the batch
                 # Silently skip malformed records
                 pass
 

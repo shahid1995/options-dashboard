@@ -32,7 +32,7 @@ from __future__ import annotations
 import logging
 import random
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Protocol
 
@@ -322,10 +322,10 @@ class UpstoxClient:
                     self._log_request(method, path, resp.status_code, elapsed, attempt)
                     try:
                         data = resp.json()
-                    except ValueError:
+                    except ValueError as exc:
                         raise UpstoxResponseError(
                             f"Non-JSON response from {method} {path}"
-                        )
+                        ) from exc
                     return _validate_upstox_envelope(data, method, path)
 
                 # --- 401: Authentication failure (never retry) ---
@@ -413,12 +413,11 @@ class UpstoxClient:
                     self._sleep(delay)
                     continue
 
+            # UpstoxResponseError is a subclass of UpstoxClientError, so the
+            # single clause below already covers it.
             except (UpstoxAuthenticationError, UpstoxValidationError,
                     UpstoxNotFoundError, UpstoxClientError) as e:
                 raise  # Already structured, propagate immediately
-
-            except UpstoxResponseError:
-                raise
 
             except Exception as e:
                 self.metrics.failed_requests += 1

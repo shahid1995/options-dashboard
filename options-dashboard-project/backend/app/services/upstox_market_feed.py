@@ -54,12 +54,10 @@ Architecture::
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import math
 import random
 import time
-from datetime import datetime, timezone
 from enum import Enum
 from typing import Callable, Optional
 
@@ -319,7 +317,7 @@ class UpstoxMarketFeed:
             from app.services.market_status import calendar_status, INDEX_DERIVATIVES
             status = calendar_status(segment=INDEX_DERIVATIVES)
             return status.status == "open"
-        except Exception:
+        except Exception:  # pylint: disable=broad-exception-caught  # advisory probe: unknown market status must not block the connection
             return True  # if we can't determine, allow connection attempt
 
     async def connect(
@@ -412,7 +410,7 @@ class UpstoxMarketFeed:
                 extra={"event": f"{EVENT_PREFIX}.auth_failed", "error": str(e)},
             )
             self._state = FeedState.AUTH_FAILED
-        except Exception as e:
+        except Exception as e:  # pylint: disable=broad-exception-caught  # connection boundary: SDK/websocket failures are not enumerable
             logger.error(
                 "Upstox feed unexpected error",
                 extra={"event": f"{EVENT_PREFIX}.error", "error": str(e)},
@@ -426,7 +424,7 @@ class UpstoxMarketFeed:
         if self._streamer:
             try:
                 self._streamer.disconnect()
-            except Exception:
+            except Exception:  # pylint: disable=broad-exception-caught  # teardown: never mask the disconnect path
                 pass
         self._state = FeedState.DISCONNECTED
         self._reconnect_attempts = 0
@@ -466,7 +464,7 @@ class UpstoxMarketFeed:
             # Unknown message type — ignore gracefully
             logger.debug("Unknown feed message type", extra={"type": msg_type})
 
-        except Exception as e:
+        except Exception as e:  # pylint: disable=broad-exception-caught  # tick boundary: a malformed message must never crash the feed
             # Never let a malformed tick crash the feed
             logger.warning(
                 "Error processing feed message",
@@ -518,7 +516,7 @@ class UpstoxMarketFeed:
         for cb in self._on_tick_callbacks:
             try:
                 cb(feeds)
-            except Exception as e:
+            except Exception as e:  # pylint: disable=broad-exception-caught  # callback isolation: one bad consumer must not stop tick delivery
                 logger.warning(
                     "Tick callback error",
                     extra={"event": f"{EVENT_PREFIX}.callback_error", "error": str(e)},

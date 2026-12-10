@@ -142,14 +142,14 @@ class ResolverResult:
 # Chain helpers (pure, operating on the canonical transform_chain shape)
 # ============================================================================
 
-def sorted_strikes(chain_rows: list[dict]) -> list[float]:
+def sorted_strikes(rows: list[dict]) -> list[float]:
     """Extract and sort strike prices from canonical chain rows."""
-    return sorted(r["strike"] for r in chain_rows)
+    return sorted(r["strike"] for r in rows)
 
 
-def chain_row_by_strike(chain_rows: list[dict]) -> dict[float, dict]:
+def chain_row_by_strike(rows: list[dict]) -> dict[float, dict]:
     """Map strike → chain row for O(1) lookups."""
-    return {r["strike"]: r for r in chain_rows}
+    return {r["strike"]: r for r in rows}
 
 
 def spot_price(chain_response: dict) -> float | None:
@@ -308,7 +308,7 @@ def resolve_spot_offset(
 
 
 def resolve_delta_target(
-    chain_rows: list[dict],
+    rows: list[dict],
     option_type: str,
     target_delta: float,
     spot: float | None = None,
@@ -327,7 +327,7 @@ def resolve_delta_target(
 
     Raises ValueError when no chain rows have a usable delta.
     """
-    if not chain_rows:
+    if not rows:
         raise ValueError("Cannot resolve delta target: chain has no rows.")
     if target_delta is None:
         raise ValueError("Target delta is required.")
@@ -340,7 +340,7 @@ def resolve_delta_target(
     side = option_type
     candidates: list[dict] = []
 
-    for row in chain_rows:
+    for row in rows:
         quote = row.get(side) or {}
         delta = quote.get("delta")
         if delta is None:
@@ -359,7 +359,7 @@ def resolve_delta_target(
 
     # Sort by delta distance, then by closeness to ATM as tiebreaker
     if spot is not None and candidates:
-        atm_strike = resolve_atm(sorted_strikes(chain_rows), spot)
+        atm_strike = resolve_atm(sorted_strikes(rows), spot)
         for c in candidates:
             c["atm_distance"] = abs(c["row"]["strike"] - atm_strike)
     else:

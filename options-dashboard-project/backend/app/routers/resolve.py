@@ -5,10 +5,8 @@ against live broker chain data. Returns resolved strikes, expiries, and
 current market prices WITHOUT creating any execution records.
 """
 
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
+from fastapi import APIRouter, Depends
 
-from app.db import get_db
 from app.routers.deps import AuthenticatedUser, CurrentUser
 from app.routers.paper import require_session
 from app.schemas import (
@@ -37,7 +35,7 @@ async def resolve_inline(
     """
     from app.services.template_resolution import resolve_legs
 
-    user_id, access_token = require_session(user)
+    _user_id, access_token = require_session(user)
 
     # Convert schema legs to dicts
     legs = []

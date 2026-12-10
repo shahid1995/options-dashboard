@@ -23,11 +23,9 @@ from typing import Any
 from app.brokers.domain.enums import (
     ExecutionPolicy,
     InstrumentType,
-    OptionType,
     OrderStatus,
     OrderType,
     Product,
-    Segment,
     Side,
     Validity,
 )

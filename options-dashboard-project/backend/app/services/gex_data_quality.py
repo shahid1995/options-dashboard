@@ -21,13 +21,12 @@ Design rules
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional
 
-from sqlalchemy import case, func, Integer, select
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.models import (

@@ -1,0 +1,17 @@
+[MAIN]
+
+# `app/` is a PEP 420 namespace package (no __init__.py), so astroid can only
+# resolve `app.*` when the backend directory is importable. Run the gate from
+# options-dashboard-project/backend (see TESTING.md §2).
+init-hook=import sys; sys.path.insert(0, ".")
+
+[MESSAGES CONTROL]
+
+# Pylint contract (TESTING.md §2):
+#   * Errors (E) and warnings (W) are enforced and must stay at zero.
+#   * Convention (C), refactor (R) and information (I) messages are out of
+#     scope for this gate; they are tracked in issue #172 as follow-up work.
+#   * Findings are fixed individually. Narrow suppressions are allowed only
+#     with an inline reason and are justified in review.
+disable=all
+enable=E,W

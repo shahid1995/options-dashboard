@@ -263,7 +263,7 @@ def main():
             spot = spots[i]
             pairs = ts_straddle[ts]
             # Find closest to spot
-            closest = min(pairs, key=lambda p: abs(p["strike"] - spot))
+            closest = min(pairs, key=lambda p, target=spot: abs(p["strike"] - target))
             if abs(closest["strike"] - spot) / spot * 100 < 1.0:  # Within 1% of spot
                 atm_straddles.append({
                     "timestamp": ts, "spot": spot, "idx": i,
@@ -311,7 +311,7 @@ def main():
                 range_pts = avg_range_15 / 100 * avg_spot
                 cost_pts = avg_prem * 0.0015  # 0.15% round-trip
 
-                print(f"  High GEX short straddle:")
+                print("  High GEX short straddle:")
                 print(f"    Avg premium: {avg_prem:.2f} pts")
                 print(f"    Avg 15m range: {avg_range_15:.4f}% = {range_pts:.2f} pts")
                 print(f"    Gross P&L (if range < premium): {avg_prem - range_pts:.2f} pts")

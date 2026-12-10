@@ -18,12 +18,16 @@ Security properties:
 """
 
 import base64
+import binascii
 import hashlib
 import hmac
 import json
 import logging
 import secrets
 import time
+
+from cryptography.fernet import InvalidToken
+from sqlalchemy.exc import SQLAlchemyError
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +53,7 @@ _state_hmac_key: bytes | None = None
 
 def _get_state_hmac_key() -> bytes:
     """Derive an HMAC signing key from TOKEN_ENCRYPTION_KEY."""
-    global _state_hmac_key
+    global _state_hmac_key  # pylint: disable=global-statement  # lazy one-time key cache
     if _state_hmac_key is not None:
         return _state_hmac_key
     from app.config import settings
@@ -103,7 +107,7 @@ def set_token(token: str, *, connection_id: str | None = None, expires_at=None, 
     if persist_to_db:
         try:
             _persist_token_to_db(session_id, token, connection_id, expires_at)
-        except Exception:
+        except SQLAlchemyError:
             logger.warning(
                 "Failed to persist token to DB (non-critical)",
                 extra={"event": "auth.token.persist_failed", "session_prefix": session_id[:8]},
@@ -168,7 +172,7 @@ def clear_token(session_id: str | None = None) -> None:
         # DB cleanup is best-effort for emergency clear
         try:
             _clear_all_tokens_in_db()
-        except Exception:
+        except SQLAlchemyError:
             logger.warning("Failed to clear all tokens in DB", extra={"event": "auth.token.clear_all_db_failed"})
     else:
         removed = _sessions.pop(session_id, None)
@@ -180,7 +184,7 @@ def clear_token(session_id: str | None = None) -> None:
         # DB cleanup
         try:
             _clear_token_in_db(session_id)
-        except Exception:
+        except SQLAlchemyError:
             logger.warning(
                 "Failed to clear token in DB",
                 extra={"event": "auth.token.clear_db_failed", "session_prefix": session_id[:8]},
@@ -248,7 +252,7 @@ def startup_db_check() -> int:
             )
         finally:
             db.close()
-    except Exception:
+    except SQLAlchemyError:
         logger.warning(
             "DB token health check failed (non-critical)",
             extra={"event": "auth.startup.db_check_failed"},
@@ -333,7 +337,7 @@ def consume_oauth_state(state: str | None) -> dict | None:
                 "session_id": payload.get("sid", ""),
                 "broker": payload.get("brk", "UPSTOX"),
             }
-        except Exception:
+        except (AttributeError, binascii.Error, TypeError, ValueError):
             # Corrupted signed state — reject, do NOT fall through to legacy
             return None
 
@@ -383,7 +387,7 @@ def peek_google_oauth_nonce(state: str) -> str | None:
             return None
         payload = json.loads(base64.urlsafe_b64decode(b64))
         return payload.get("nonce")
-    except Exception:
+    except (AttributeError, binascii.Error, TypeError, ValueError):
         return None
 
 
@@ -431,7 +435,7 @@ def consume_google_oauth_state(state: str | None) -> str | None:
         if created_at is None:
             return None  # Already consumed or not from us
         return payload.get("nonce")
-    except Exception:
+    except (AttributeError, binascii.Error, TypeError, ValueError):
         return None
 
 
@@ -498,7 +502,7 @@ def _load_token_from_db(session_id: str) -> str | None:
             .first()
         )
         if row is not None:
-            bt, us = row
+            bt, _us = row
             return decrypt(bt.broker_token_encrypted)
 
         # Path 2: Platform-only session (UserSession exists, no BrokerToken)
@@ -506,7 +510,7 @@ def _load_token_from_db(session_id: str) -> str | None:
         # Use has_platform_session() for platform identity checks.
 
         return None
-    except Exception:
+    except (InvalidToken, SQLAlchemyError):
         return None
     finally:
         db.close()
@@ -543,7 +547,7 @@ def has_platform_session(session_id: str | None) -> bool:
             return us is not None
         finally:
             db.close()
-    except Exception:
+    except SQLAlchemyError:
         return False
 
 
@@ -559,7 +563,7 @@ def _clear_token_in_db(session_id: str) -> None:
         if bt is not None:
             bt.broker_token_encrypted = None
             db.commit()
-    except Exception:
+    except SQLAlchemyError:
         db.rollback()
     finally:
         db.close()
@@ -574,7 +578,7 @@ def _clear_all_tokens_in_db() -> None:
     try:
         db.query(BrokerToken).update({"broker_token_encrypted": None})
         db.commit()
-    except Exception:
+    except SQLAlchemyError:
         db.rollback()
     finally:
         db.close()
