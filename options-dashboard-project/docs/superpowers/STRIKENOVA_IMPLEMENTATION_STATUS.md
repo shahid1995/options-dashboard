@@ -1,7 +1,8 @@
 # StrikeNova Implementation Status Tracker
 
 > **Master Plan SHA:** `0a244c0` (docs: add StrikeNova master day-wise implementation plan)
-> **Last Updated:** 2026-11-26 (Issue #145 migration-lease/startup-backfill remediation recorded below; under review on PR #151, not merged, not deployed, not production-qualified)
+> **Last Updated:** 2026-12-10 (Issue #177 reconciliation: PR #151 merged as `c585582f`, PR #161 as `9fae1621`, PR #174 as `ebdf49f0`; post-merge Issue #145 workflow run 47300669871 success on `ebdf49f0`, 558 floor-gated tests. Production cutover to Neon is **not** executed and not authorised by this entry.)
+> **Previous update:** 2026-11-26 (Issue #145 migration-lease/startup-backfill remediation recorded below; at that time under review on PR #151, not merged, not deployed, not production-qualified — superseded by the merged-state correction below)
 > **Previous update:** 2026-10-06 (Day-48 fallback terminal-status correctness fix pushed as `a0a17ac` together with its regression coverage - that fix is included on this branch as a cherry-pick; earlier review corrections retained - known limitation (2) names the real CLI entry point `backend/run_backfill.py`; this branch is the isolated Day-48-only reconstruction off base `e880b62` and carries no Day-49/Day-50 stacked lineage; Day 48 governance gate still passed; no merge, no deployment, no production database action)
 
 ## 2026-12-10 — Issue #177 integration-branch reconciliation; production readiness NO-GO
@@ -16,7 +17,9 @@
 
 ## 2026-11-26 — Issue #145: migration lease, startup backfill and Neon compute-endpoint identity (PR #151)
 
-**Status:** **IMPLEMENTED — PR OPEN / DRAFT / UNMERGED (under review; no self-declared PASS, no merge, no deployment, no production database action).** Branch `review/issue145-final-2026-11-25`, PR #151 against `feat/strikenova-day35-portfolio-intelligence` (base `9dc6e15`). The migration-lease and startup-backfill implementation on this branch is unchanged by this entry and remains under review; its static Neon compute-endpoint guard is implemented. No live Neon qualification, production cutover or merge authorization exists, and the migration project is **not** complete or production-ready.
+**Status (historical snapshot, 2026-11-26):** **IMPLEMENTED — PR OPEN / DRAFT / UNMERGED (under review; no self-declared PASS, no merge, no deployment, no production database action).**
+
+> **Superseding correction (2026-12-10):** PR #151 later **merged** as `c585582f6461e4f288c4752241ab7d2d766129fe` (2026-12-03) into `feat/strikenova-day35-portfolio-intelligence`. PR #161 merged as `9fae1621ec5ac0111fd6f966deadee553c80a037` (2026-12-04). PR #174 merged as `ebdf49f053dc6141698139ffa29ae3267683a998` (2026-12-04). The post-merge Issue #145 workflow run [47300669871](https://github.com/shahid1995/options-dashboard/actions/runs/47300669871) ran on push to the integration branch at head `ebdf49f0` and completed success: 3 jobs (application lease integration, restart/runtime-pool, support unit tests), all steps success. Test evidence is floor-gated actuals: integration 115 + regression 287 + support 111 + restart 45 = **558 tests**, matching `pytest_floors.json` at `ebdf49f0`. PR #178 merged as `b0d5493ac1e9fa285a08fe5717cc677e00f6b78e` and PR #185 as `89f9f52a405eb98420e84d883d36d3432385931d` on the release branch. The paragraph below is preserved unchanged as the 2026-11-26 record of what was true then. Branch `review/issue145-final-2026-11-25`, PR #151 against `feat/strikenova-day35-portfolio-intelligence` (base `9dc6e15`). The migration-lease and startup-backfill implementation on this branch is unchanged by this entry and remains under review; its static Neon compute-endpoint guard is implemented. No live Neon qualification, production cutover or merge authorization exists, and the migration project is **not** complete or production-ready.
 
 | Item | Resolution | Evidence |
 |------|------------|----------|

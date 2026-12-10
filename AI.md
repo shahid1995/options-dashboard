@@ -45,8 +45,8 @@ Neon PostgreSQL 16  (accepted strategic production database;
 
 - **Vercel** hosts the frontend; **Render** hosts the backend; the accepted
   strategic production database is **Neon PostgreSQL 16**
-  ([ADR-019](docs/ADR-019-NEON-CLEAN-SLATE.md)). A fresh, empty Neon
-  PostgreSQL schema is provisioned for cutover; no retired CockroachDB data
+  ([ADR-019](docs/ADR-019-NEON-CLEAN-SLATE.md)). The intended target is a
+  fresh, empty Neon PostgreSQL schema for cutover; no retired CockroachDB data
   is carried forward. The existence of a Neon project does **not** establish
   provisioning, schema, role, connectivity, backup, restore, or cutover
   readiness. Staging deployments follow the same shape
