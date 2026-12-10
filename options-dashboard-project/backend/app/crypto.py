@@ -21,26 +21,40 @@ Versioned ciphertext envelope (SonarCloud python:S2053):
 
   Decryption dispatches on the version prefix: a ``v2`` envelope uses its
   own salt, a bare token uses the legacy fixed salt, and an unknown version
-  or a malformed envelope fails closed with ``InvalidToken``. Nothing is
-  re-encrypted automatically and no key is rotated: existing rows stay
-  readable in place, and a row is only rewritten when its owning code path
-  writes it again.
+  or a malformed envelope fails closed with ``InvalidToken``. ``decrypt``
+  does not rewrite values, so old rows stay readable in place and a row is
+  only rewritten when its owning code path writes it again. The
+  ``app.tools.rotate_token_encryption_key`` job rewrites every stored value
+  explicitly; ``decrypt`` itself never writes.
 
 Key rotation:
-  Changing TOKEN_ENCRYPTION_KEY invalidates ALL previously encrypted
-  ciphertext, legacy and v2 alike. Rotation requires: (1) set the new key,
-  (2) re-encrypt every row in broker_connections and broker_tokens, (3)
-  deploy. There is no automatic key rotation — TOKEN_ENCRYPTION_KEY is stable
-  for the lifetime of the deployment. A per-ciphertext salt changes only the
-  derivation input; it does not change the encryption secret or the rotation
-  contract above.
+  Rotation to a new TOKEN_ENCRYPTION_KEY is a supported, multi-step
+  procedure, not a bare key swap. During the transition window the
+  deployment sets TOKEN_ENCRYPTION_KEY to the new key and
+  TOKEN_ENCRYPTION_KEY_PREVIOUS to a comma-separated list containing the
+  old key(s). ``decrypt`` then accepts values written under the new key
+  and under each listed previous key (legacy and v2 alike), while every
+  new ``encrypt`` uses only the new key. The rotation job
+  (``app.tools.rotate_token_encryption_key``) then re-encrypts every
+  stored value under the new key and verifies each one; only when it
+  reports no stale values may an operator clear
+  TOKEN_ENCRYPTION_KEY_PREVIOUS. Removing a previous key while values
+  written under it still exist makes those values unreadable, exactly as
+  before; the job's zero-stale report is the guard that prevents that.
+  OAuth state signing keys are derived the same way, so a state signed
+  under the previous key stays verifiable during the window and expires
+  within its normal 10-minute lifetime; in-flight logins otherwise
+  simply restart. A per-ciphertext salt changes only the derivation
+  input; it does not change the encryption secret.
 
 Security properties:
   - Tokens are never logged, repr'd, or returned in error messages.
   - The legacy Fernet instance is cached per process (key derivation is
     expensive); v2 derivation results are cached in a bounded LRU keyed by a
-    fingerprint of the current secret and the salt, so a key change cannot
-    reuse a stale entry and salts cannot be mixed.
+    fingerprint of the secret and the salt, so a key change cannot
+    reuse a stale entry and salts cannot be mixed. Previous-key entries
+    share the same bounded cache. Cached Fernet objects hold derived key
+    material only, never a secret string, and never enter an error.
   - TOKEN_ENCRYPTION_KEY must be set; empty string raises ValueError.
 """
 
@@ -94,8 +108,15 @@ _SALT_BYTES = 16
 _PBKDF2_ITERATIONS = 480_000
 
 
-def _configured_key() -> str:
-    """Return TOKEN_ENCRYPTION_KEY or raise a value-free ValueError."""
+def _configured_keys() -> list[str]:
+    """Return [current key, *previous keys], each distinct and non-empty.
+
+    The current key is first and is the only key ``encrypt`` writes with.
+    Previous keys are read from TOKEN_ENCRYPTION_KEY_PREVIOUS as a
+    comma-separated list; blank entries and duplicates (including a repeat
+    of the current key) are dropped. Raises ValueError, value-free, when
+    the current key is unset.
+    """
     from app.config import settings
 
     key = getattr(settings, "TOKEN_ENCRYPTION_KEY", "")
@@ -104,7 +125,22 @@ def _configured_key() -> str:
             "TOKEN_ENCRYPTION_KEY must be set for broker credential encryption. "
             "Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(32))\""
         )
-    return key
+    keys = [key]
+    previous = getattr(settings, "TOKEN_ENCRYPTION_KEY_PREVIOUS", "") or ""
+    for candidate in previous.split(","):
+        candidate = candidate.strip()
+        if candidate and candidate not in keys:
+            keys.append(candidate)
+    return keys
+
+
+def _configured_previous_keys() -> list[str]:
+    """Return the previous keys only (empty outside a rotation window)."""
+    return _configured_keys()[1:]
+
+
+def _secret_fingerprint(secret: str) -> bytes:
+    return hashlib.sha256(secret.encode("utf-8")).digest()[:16]
 
 
 def _derive_fernet(secret: str, salt: bytes) -> Fernet:
@@ -117,6 +153,22 @@ def _derive_fernet(secret: str, salt: bytes) -> Fernet:
     )
     derived = kdf.derive(secret.encode("utf-8"))
     return Fernet(base64.urlsafe_b64encode(derived))
+
+
+def _legacy_fernet_for(secret: str) -> Fernet:
+    """Return the legacy-format Fernet for one secret, bounded-cached."""
+    cache_key = (_secret_fingerprint(secret), _FIXED_SALT)
+    with _derived_key_lock:
+        cached = _derived_key_cache.get(cache_key)
+        if cached is not None:
+            _derived_key_cache.move_to_end(cache_key)
+            return cached
+    fernet = _derive_fernet(secret, _FIXED_SALT)
+    with _derived_key_lock:
+        _derived_key_cache[cache_key] = fernet
+        while len(_derived_key_cache) > _MAX_DERIVED_KEYS:
+            _derived_key_cache.popitem(last=False)
+    return fernet
 
 
 def get_fernet() -> Fernet:
@@ -135,15 +187,20 @@ def get_fernet() -> Fernet:
     if _fernet_instance is not None:
         return _fernet_instance
 
-    _fernet_instance = _derive_fernet(_configured_key(), _FIXED_SALT)
+    _fernet_instance = _legacy_fernet_for(_configured_keys()[0])
     return _fernet_instance
 
 
-def _envelope_fernet(salt: bytes) -> Fernet:
-    """Return the Fernet for one v2 salt, bounded-cached per (secret, salt)."""
-    secret = _configured_key()
-    secret_fingerprint = hashlib.sha256(secret.encode("utf-8")).digest()[:16]
-    cache_key = (secret_fingerprint, salt)
+def _envelope_fernet(salt: bytes, secret: str | None = None) -> Fernet:
+    """Return the Fernet for one v2 salt under ``secret`` (default: current).
+
+    Bounded-cached per (secret fingerprint, salt). ``secret`` is an
+    internal parameter used by the multi-key read path; public callers
+    never pass it, and it is never logged or returned.
+    """
+    if secret is None:
+        secret = _configured_keys()[0]
+    cache_key = (_secret_fingerprint(secret), salt)
     with _derived_key_lock:
         cached = _derived_key_cache.get(cache_key)
         if cached is not None:
@@ -215,17 +272,77 @@ def decrypt(encrypted: str) -> str:
         never carry the input, a salt or any derived key material.
     """
     version, separator, remainder = encrypted.partition(":")
+    keys = _configured_keys()
+    last_error: InvalidToken | None = None
     if separator and version.startswith("v") and version[1:].isdigit():
         if version != _CURRENT_VERSION:
             raise InvalidToken("unsupported credential ciphertext version")
         salt_text, salt_separator, token = remainder.partition(":")
         if not salt_separator or not token:
             raise InvalidToken("malformed credential ciphertext envelope")
-        fernet = _envelope_fernet(_decode_salt(salt_text))
-        return fernet.decrypt(token.encode("utf-8")).decode("utf-8")
+        salt = _decode_salt(salt_text)
+        for secret in keys:
+            try:
+                return _envelope_fernet(salt, secret).decrypt(
+                    token.encode("utf-8")
+                ).decode("utf-8")
+            except InvalidToken as exc:
+                last_error = exc
+        raise InvalidToken("credential ciphertext does not match any configured key") from last_error
 
-    # Legacy format: a bare Fernet token derived with the fixed salt.
-    return get_fernet().decrypt(encrypted.encode("utf-8")).decode("utf-8")
+    # Legacy format: a bare Fernet token derived with the fixed salt. Try
+    # the current key first, then each previous key during rotation.
+    for secret in keys:
+        try:
+            return _legacy_fernet_for(secret).decrypt(
+                encrypted.encode("utf-8")
+            ).decode("utf-8")
+        except InvalidToken as exc:
+            last_error = exc
+    raise InvalidToken("credential ciphertext does not match any configured key") from last_error
+
+
+def fingerprint(encrypted: str) -> str:
+    """Return a value-free identity for one stored ciphertext.
+
+    A SHA-256 hex digest over the exact stored string. Two stored values
+    are byte-identical only when their digests match, so the rotation job
+    can detect "this row was rewritten" and "this row is unchanged"
+    without ever holding, logging or comparing plaintext. The digest of a
+    ciphertext leaks nothing about the plaintext or the key.
+    """
+    return hashlib.sha256(encrypted.encode("utf-8")).hexdigest()
+
+
+def is_current_key_value(encrypted: str) -> bool:
+    """True only when ``encrypted`` decrypts under the current key alone.
+
+    The rotation job uses this to count stale values: a value that needs a
+    previous key (or fails every key) is stale. Failures are reported as
+    False, never raised, and no plaintext or key material is exposed.
+    """
+    if not encrypted:
+        return False
+    try:
+        current = _configured_keys()[0]
+    except ValueError:
+        return False
+    version, separator, remainder = encrypted.partition(":")
+    try:
+        if separator and version.startswith("v") and version[1:].isdigit():
+            if version != _CURRENT_VERSION:
+                return False
+            salt_text, salt_separator, token = remainder.partition(":")
+            if not salt_separator or not token:
+                return False
+            _envelope_fernet(_decode_salt(salt_text), current).decrypt(
+                token.encode("utf-8")
+            )
+            return True
+        _legacy_fernet_for(current).decrypt(encrypted.encode("utf-8"))
+        return True
+    except InvalidToken:
+        return False
 
 
 async def decrypt_in_thread(encrypted: str) -> str:

@@ -43,24 +43,70 @@ _SESSION_TTL_SECONDS = 60 * 60 * 24
 
 _STATE_TTL_SECONDS = 600  # 10 minutes
 
-# HMAC signing secret (derived from TOKEN_ENCRYPTION_KEY on first use)
+# HMAC signing keys (derived from TOKEN_ENCRYPTION_KEY on first use).
+# During a key-rotation window the previous key stays in the verify set,
+# so an OAuth state signed just before rotation still verifies; it expires
+# within _STATE_TTL_SECONDS anyway. Signing always uses the current key.
+_state_hmac_keys: tuple[bytes, ...] | None = None
+# Backwards-compatible alias kept for existing tests that reset/inspect it.
 _state_hmac_key: bytes | None = None
 
 
+def _derive_state_hmac_key(secret: str) -> bytes:
+    return hashlib.sha256(secret.encode("utf-8")).digest()
+
+
+def _configured_state_hmac_keys() -> list[bytes]:
+    """[current, *previous] HMAC keys for OAuth state verify (sign=current).
+
+    Falls back to the single current key when the crypto helper is
+    unavailable. Never logs key material.
+    """
+    try:
+        from app.crypto import _configured_keys
+
+        secrets_list = _configured_keys()
+    except Exception:
+        from app.config import settings
+
+        key = getattr(settings, "TOKEN_ENCRYPTION_KEY", "")
+        if not key:
+            raise ValueError(
+                "TOKEN_ENCRYPTION_KEY must be set for OAuth state signing. "
+                "Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(32))\""
+            ) from None
+        secrets_list = [key]
+    return [_derive_state_hmac_key(s) for s in secrets_list]
+
+
+def _get_state_hmac_keys() -> tuple[bytes, ...]:
+    global _state_hmac_keys, _state_hmac_key
+    if _state_hmac_keys is None:
+        keys = tuple(_configured_state_hmac_keys())
+        _state_hmac_keys = keys
+        _state_hmac_key = keys[0]
+    return _state_hmac_keys
+
+
+def _sign_state(b64: str) -> str:
+    return hmac.new(_get_state_hmac_keys()[0], b64.encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def _verify_state(b64: str, sig: str) -> bool:
+    """Constant-time verify against current, then previous, signing keys."""
+    for key in _get_state_hmac_keys():
+        expected = hmac.new(key, b64.encode(), hashlib.sha256).hexdigest()[:32]
+        if hmac.compare_digest(sig, expected):
+            return True
+    return False
+
+
 def _get_state_hmac_key() -> bytes:
-    """Derive an HMAC signing key from TOKEN_ENCRYPTION_KEY."""
+    """Current signing key (first of the verify set; kept for existing callers)."""
     global _state_hmac_key
-    if _state_hmac_key is not None:
-        return _state_hmac_key
-    from app.config import settings
-    key = getattr(settings, "TOKEN_ENCRYPTION_KEY", "")
-    if not key:
-        raise ValueError(
-            "TOKEN_ENCRYPTION_KEY must be set for OAuth state signing. "
-            "Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(32))\""
-        )
-    _state_hmac_key = hashlib.sha256(key.encode("utf-8")).digest()
-    return _state_hmac_key
+    keys = _get_state_hmac_keys()
+    _state_hmac_key = keys[0]
+    return keys[0]
 
 
 # ---------------------------------------------------------------------------
@@ -396,7 +442,7 @@ def create_oauth_state(
         separators=(",", ":"),
     )
     b64 = base64.urlsafe_b64encode(payload.encode()).decode()
-    sig = hmac.new(_get_state_hmac_key(), b64.encode(), hashlib.sha256).hexdigest()[:32]
+    sig = _sign_state(b64)
     state = f"{b64}.{sig}"
 
     _pending_states[state] = now
@@ -422,10 +468,7 @@ def consume_oauth_state(state: str | None) -> dict | None:
 
     b64, sig = state.rsplit(".", 1)
     try:
-        expected_sig = hmac.new(
-            _get_state_hmac_key(), b64.encode(), hashlib.sha256
-        ).hexdigest()[:32]
-        if not hmac.compare_digest(sig, expected_sig):
+        if not _verify_state(b64, sig):
             return None  # Tampered — reject
         payload = json.loads(base64.urlsafe_b64decode(b64))
         if time.time() - payload.get("ts", 0) > _STATE_TTL_SECONDS:
@@ -475,10 +518,7 @@ def peek_google_oauth_nonce(state: str) -> str | None:
         return None
     b64, sig = state.rsplit(".", 1)
     try:
-        expected_sig = hmac.new(
-            _get_state_hmac_key(), b64.encode(), hashlib.sha256
-        ).hexdigest()[:32]
-        if not hmac.compare_digest(sig, expected_sig):
+        if not _verify_state(b64, sig):
             return None
         payload = json.loads(base64.urlsafe_b64decode(b64))
         return payload.get("nonce")
@@ -502,7 +542,7 @@ def create_google_oauth_state(nonce: str | None = None) -> str:
         separators=(",", ":"),
     )
     b64 = base64.urlsafe_b64encode(payload.encode()).decode()
-    sig = hmac.new(_get_state_hmac_key(), b64.encode(), hashlib.sha256).hexdigest()[:32]
+    sig = _sign_state(b64)
     state = f"{b64}.{sig}"
     _pending_states[state] = now
     return state
@@ -518,10 +558,7 @@ def consume_google_oauth_state(state: str | None) -> str | None:
         return None
     b64, sig = state.rsplit(".", 1)
     try:
-        expected_sig = hmac.new(
-            _get_state_hmac_key(), b64.encode(), hashlib.sha256
-        ).hexdigest()[:32]
-        if not hmac.compare_digest(sig, expected_sig):
+        if not _verify_state(b64, sig):
             return None
         payload = json.loads(base64.urlsafe_b64decode(b64))
         if time.time() - payload.get("ts", 0) > _STATE_TTL_SECONDS:
