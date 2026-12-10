@@ -83,6 +83,9 @@ jobs:
       # match (2 of 3) would still exit 0, so the exact intended counts are
       # asserted: 4 Windows spawn tests, 3 portable cases.
       - name: Assert intended test counts are collected
+        # PowerShell (the Windows default shell) has no bash heredoc; run this
+        # heredoc step under bash, which windows-latest provides.
+        shell: bash
         run: |
           python - <<'PY'
           import re
