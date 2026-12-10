@@ -21,7 +21,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.models import IVObservation
-from app.utils.market_time import to_ist_naive
+from app.utils.market_time import IST, to_ist_naive
 
 VALID_OPTION_TYPES = {"call", "put"}
 DEFAULT_SOURCE = "upstox"
@@ -29,6 +29,19 @@ DEFAULT_SOURCE = "upstox"
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _serialise_observed_at(value: datetime) -> str:
+    """Render a stored observation time with its zone (decision 4810123914).
+
+    Stored values are naive IST by contract, so a naive value is labelled
+    ``+05:30`` without moving the wall clock. An aware value is converted to
+    IST first, which preserves the instant. The result names one instant
+    unambiguously on every read path.
+    """
+    if value.tzinfo is None:
+        return value.replace(tzinfo=IST).isoformat()
+    return value.astimezone(IST).isoformat()
 
 
 def record_iv_observations(db: Session, observations: list[dict]) -> int:
@@ -116,7 +129,13 @@ def get_iv_observations(
     return [
         {
             "id": row.id,
-            "timestamp": row.observed_at.isoformat(),
+            # Storage contract (decision 4810123914): ``observed_at`` is naive
+            # IST (``to_ist_naive`` at write time, d49 normalization for legacy
+            # rows). Serialise it with its +05:30 offset so no consumer can
+            # re-read the wall clock as UTC and shift it a second time. An
+            # aware value (only possible from a direct ORM insert) keeps the
+            # instant it names.
+            "timestamp": _serialise_observed_at(row.observed_at),
             "symbol": row.symbol,
             "expiry": row.expiry,
             "strike": row.strike,

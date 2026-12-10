@@ -32,6 +32,14 @@ name: Issue #145 - ADR-017/018 application integration (PostgreSQL 16.16)
 # only exist while Issue #145 is in review. Delete both entries (push branch
 # list) in the change that deletes those branches, so the filter does not rot
 # into dead configuration. ``main`` and the feature base must stay.
+#
+# Branch-filter decisions (review 4810401153 push / 4809714510 pull request):
+# every release line (``release/**``) is included on push, not only the named
+# integration branches, so this gate cannot go silent on the next release
+# branch. Pull requests run against ``main``, the feature base, and every
+# ``release/**`` base; ``release/**`` is a base-side glob here, so any release
+# line receives the same proof. Unrelated bases do not run this expensive
+# three-job suite.
 on:
   push:
     branches:
@@ -39,6 +47,7 @@ on:
       - test/issue145-application-pg16
       - feat/strikenova-day35-portfolio-intelligence
       - main
+      - release/**
   pull_request:
     branches:
       - feat/strikenova-day35-portfolio-intelligence
@@ -48,7 +57,7 @@ on:
       # evidence as integration. This only widens which pull request bases
       # run the workflow; push triggers, jobs, permissions, seeds and test
       # selections are unchanged.
-      - release/production-paper-exit-hotfix-2026-11-25
+      - release/**
   workflow_dispatch:
 
 concurrency:
@@ -186,7 +195,7 @@ jobs:
           echo "$rc" > issue145-application.rc
           exit 0
 
-      # ``regression: 288`` in ``scripts/pytest_floors.json`` is one number for
+      # ``regression: 313`` in ``scripts/pytest_floors.json`` is one number for
       # all eight modules in this invocation, not a per-module minimum (review
       # 4810123852). The gate still fails on any failure or error, and on any
       # skip, so a module cannot silently stop running: what a summed floor
@@ -454,6 +463,10 @@ jobs:
     env:
       PG16_DEB_URL: https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/postgresql-16/postgresql-16_16.16-1.pgdg24.04+1_amd64.deb
       PG16_DEB_SHA256: 5f5d9933de23e7501bb484c8ae6d3bbef787b1fa3692529055b90280443deffa
+      # decision 4810123859: the client library is pinned the same way as the
+      # server package (exact version + SHA-256), never the floating apt index.
+      LIBPQ5_DEB_URL: https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/postgresql-16/libpq5_18.7-1.pgdg24.04+2_amd64.deb
+      LIBPQ5_DEB_SHA256: c982d16d81c3dacba5b85797af37c5e6b34a73e20ddbbf41a61098276db53a3d
 
     defaults:
       run:
@@ -495,16 +508,19 @@ jobs:
           root="$RUNNER_TEMP/pg16"
           mkdir -p "$root"
           dpkg-deb -x "$deb" "$root"
-          # postgres, initdb and pg_ctl all live in this one package; libpq5 is
-          # the only runtime dependency a stock ubuntu-24.04 image may lack.
-          # Residual, documented non-determinism: libpq5 comes from the
-          # runner's floating apt index and cannot be pinned to a version the
-          # image is guaranteed to carry (a hard pin would fail every run once
-          # the index moves). It is a client library the server binaries load,
-          # not part of the 16.16 proof itself: the server is the pinned .deb
-          # above and the job asserts its exact ``postgres --version``, so a
-          # libpq5 change cannot silently substitute a different server.
-          sudo apt-get install -y --no-install-recommends libpq5
+          # Decision 4810123859 (libpq5 reproducibility): postgres, initdb and
+          # pg_ctl all live in the pinned server package above; libpq5 is the
+          # only runtime dependency a stock ubuntu-24.04 image may lack. It is
+          # fetched from the same PGDG historical archive, pinned by exact
+          # version and SHA-256, and installed from the local file -- never
+          # from the runner's floating apt index, so a library change cannot
+          # silently alter the proof. The server package needs libpq5 >= 16;
+          # the pinned build is 18.7-1.pgdg24.04+2, and the job still asserts
+          # the exact ``postgres --version`` below.
+          libpq_deb="$RUNNER_TEMP/libpq5.deb"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 -o "$libpq_deb" "$LIBPQ5_DEB_URL"
+          echo "$LIBPQ5_DEB_SHA256  $libpq_deb" | sha256sum --check --strict -
+          sudo dpkg -i "$libpq_deb"
           bindir="$root/usr/lib/postgresql/16/bin"
           for tool in postgres initdb pg_ctl; do
             test -x "$bindir/$tool" || { echo "::error::missing $tool in $bindir"; exit 1; }

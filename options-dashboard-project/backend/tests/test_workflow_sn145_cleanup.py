@@ -497,3 +497,27 @@ def test_workflow_cleanup_invokes_the_script_not_a_substring_kill():
     for forbidden in ("SIGKILL", "os.kill", "cmdline"):
         assert forbidden not in step, forbidden
 
+
+
+def test_a_root_still_being_initialised_is_kept(tmp_path, monkeypatch):
+    """A cancelled job can leave initdb writing PG_VERSION while pg_ctl
+    already reports not-running. The second idle proof must keep the root."""
+    import os as _os
+
+    root = _make_root(tmp_path, "i145pg-initdb-active", initialised=True)
+    monkeypatch.setattr(
+        scratch_cleanup, "pg_ctl_status", lambda pg_ctl, datadir: 3
+    )
+    original_stamp = scratch_cleanup._pg_version_stamp
+    calls = {"n": 0}
+
+    def _changing_stamp(path):
+        calls["n"] += 1
+        value = original_stamp(path)
+        return (value or 0) + calls["n"]
+
+    monkeypatch.setattr(scratch_cleanup, "_pg_version_stamp", _changing_stamp)
+    removed, kept = scratch_cleanup.clean_scratch_roots(tmp_path, "pg_ctl")
+    assert root in kept
+    assert root.exists()
+    assert removed == []

@@ -47,6 +47,12 @@ Required operator checks before applying it to a shared database:
       replicas), so sequencing is by construction rather than by hope;
   (3) a pre-migration backup exists, because the downgrade is deliberately
       unsupported.
+
+Fresh-install contract (decision 4810123914): on a database created by this
+chain from empty, ``iv_observations`` is empty when this step runs, so the
+rewrite touches zero rows and can never double-shift a row. The empty case
+needs no operator check and no backfill; only a database that already holds
+pre-candidate rows takes the legacy path above.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -132,6 +138,15 @@ def upgrade() -> None:
         sa.column("id", sa.Integer),
         sa.column("observed_at", sa.DateTime),
     )
+    # Fresh-install fast path (decision 4810123914): an empty table has no
+    # legacy rows to convert. Numbered probes, not a guessed count: 0 rows
+    # provably skips every write, so a chain-from-empty run can never shift
+    # a canonical row. ``_upgrade_batched`` stays the legacy-row path.
+    remaining = bind.execute(
+        sa.select(sa.func.count()).select_from(table)
+    ).scalar_one()
+    if not remaining:
+        return
     _upgrade_batched(bind, table)
 
 

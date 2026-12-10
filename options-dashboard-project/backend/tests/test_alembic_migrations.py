@@ -511,3 +511,17 @@ def test_day49_migration_never_reexecutes_over_post_day49_rows(temp_db):
     # (no +5:30 double shift).
     assert str(stored).startswith("2026-09-30 10:00:00")
     assert str(stored) != "2026-09-30 15:30:00"  # the +5:30 double shift
+
+
+def test_day49_upgrade_skips_the_rewrite_on_an_empty_table(temp_db):
+    """Decision 4810123914: a fresh-install chain holds zero IV rows when d49
+    runs, so the rewrite must touch nothing (count probe returns early)."""
+    values = _run_d49_migration(temp_db, [])
+    assert values == []
+    migration_path = os.path.join(
+        os.path.dirname(__file__), "..", "alembic", "versions",
+        "d49aa0000001_normalize_iv_observation_timestamps_to_ist.py",
+    )
+    with open(migration_path, encoding="utf-8") as handle:
+        source = handle.read()
+    assert "sa.func.count()" in source

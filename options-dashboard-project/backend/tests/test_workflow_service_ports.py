@@ -329,3 +329,75 @@ def test_compatibility_comment_counts_nine_files_and_floor_is_123():
     floors = json.loads((BACKEND / "scripts" / "pytest_floors.json").read_text())
     assert floors["compatibility"] == 123
 
+
+
+# --- Release-line triggers and pinned libpq5 (decisions 4810401153, 4809714510, 4810123859) ---
+
+PG16_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "issue145-application-pg16.yml"
+
+
+def _pg16_document():
+    return yaml.safe_load(PG16_WORKFLOW.read_text(encoding="utf-8"))
+
+
+def _pg16_on(document):
+    on = document.get("on") or document.get(True) or {}
+    return on
+
+
+def test_pg16_push_covers_every_release_line():
+    """4810401153: push runs on release/**, not only named integration branches."""
+    branches = (_pg16_on(_pg16_document()).get("push") or {}).get("branches") or []
+    assert "release/**" in branches, branches
+    for required in ("main", "feat/strikenova-day35-portfolio-intelligence"):
+        assert required in branches, branches
+
+
+def test_pg16_pull_request_covers_every_release_base():
+    """4809714510: PR bases are main, the feature base, and every release/**."""
+    branches = (_pg16_on(_pg16_document()).get("pull_request") or {}).get("branches") or []
+    assert "release/**" in branches, branches
+    assert "release/production-paper-exit-hotfix-2026-11-25" not in branches, branches
+    for required in ("main", "feat/strikenova-day35-portfolio-intelligence"):
+        assert required in branches, branches
+
+
+def test_pg16_libpq5_is_pinned_from_the_archive_not_apt():
+    """4810123859: libpq5 comes from the pinned archive file, never floating apt."""
+    text = PG16_WORKFLOW.read_text(encoding="utf-8")
+    assert "LIBPQ5_DEB_SHA256" in text
+    assert "libpq5_18.7-1.pgdg24.04+2_amd64.deb" in text
+    assert "apt-get install -y --no-install-recommends libpq5" not in text
+    assert "sudo dpkg -i \"$libpq_deb\"" in text
+
+
+def test_regression_floor_equals_the_collected_eight_file_population():
+    """The floor is the exact eight-file collection (312), never a guess."""
+    import json
+    import subprocess
+    import sys
+
+    selection = (
+        "tests/test_migration_serialization.py",
+        "tests/test_db_migration.py",
+        "tests/test_migration_identity_separation.py",
+        "tests/test_alembic_migrations.py",
+        "tests/test_alembic_single_head.py",
+        "tests/test_alembic_env_resolution.py",
+        "tests/test_day5_alembic_authority.py",
+        "tests/test_leg_exposure.py",
+    )
+    floors = json.loads((BACKEND / "scripts" / "pytest_floors.json").read_text())
+    # 313 = the 312 pre-existing cases plus the one empty-table d49 case this
+    # decision added to test_alembic_migrations.py; the floor follows the
+    # collection, never the other way round.
+    assert floors["regression"] == 313
+    done = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", *selection],
+        cwd=BACKEND,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    match = re.search(r"(\d+) tests collected", done.stdout)
+    assert match and int(match.group(1)) == floors["regression"], done.stdout[-500:]

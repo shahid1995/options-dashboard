@@ -78,11 +78,35 @@ def root_is_removable(root: pathlib.Path, pg_ctl: str) -> bool:
     have started from it. Otherwise the proof is ``pg_ctl status`` exit code
     3 for that exact data directory -- the same scoped classification the
     restart fixture itself uses -- and nothing else.
+
+    Race guard: a cancelled job can leave an ``initdb`` still writing the
+    data directory while its ``PG_VERSION`` file already exists but the
+    postmaster has not started, so ``pg_ctl status`` reports "not running"
+    for a directory that is still in use. The caller therefore proves the
+    root idle twice (see :func:`clean_scratch_roots`): a second probe plus
+    an unchanged ``PG_VERSION`` modification time between probes. Any
+    change keeps the root.
     """
     datadir = root / "data"
     if not (datadir / "PG_VERSION").is_file():
         return True
     return pg_ctl_status(pg_ctl, datadir) == PG_CTL_NOT_RUNNING
+
+
+def _pg_version_stamp(root: pathlib.Path) -> float | None:
+    """Modification time of ``<root>/data/PG_VERSION``, or ``None`` if absent."""
+    try:
+        return (root / "data" / "PG_VERSION").stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _root_still_idle(root: pathlib.Path, pg_ctl: str) -> bool:
+    """Second idle proof for one root (see :func:`root_is_removable`)."""
+    before = _pg_version_stamp(root)
+    if not root_is_removable(root, pg_ctl):
+        return False
+    return _pg_version_stamp(root) == before
 
 
 def clean_scratch_roots(
@@ -100,7 +124,7 @@ def clean_scratch_roots(
     removed: list[pathlib.Path] = []
     kept: list[pathlib.Path] = []
     for root in find_scratch_roots(temp_dir):
-        if not root_is_removable(root, pg_ctl):
+        if not _root_still_idle(root, pg_ctl):
             kept.append(root)
             continue
         try:

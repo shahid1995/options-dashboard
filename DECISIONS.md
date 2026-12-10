@@ -567,3 +567,59 @@ Evidence: PR #115,
 `options-dashboard-project/backend/app/services/background_jobs.py`,
 `options-dashboard-project/backend/tests/test_historical_data_governance.py`,
 [`ARCHITECTURE.md`](ARCHITECTURE.md) §2.2, [`DATA.md`](DATA.md).
+
+
+## ADR-021 · IV observation timestamps: naive IST storage, labelled on read · Accepted
+
+Decision `4810123914`. Evidence: `app/services/iv_history.py`,
+`app/utils/market_time.py`, `alembic/versions/d49aa0000001_*.py`.
+
+* **Storage.** `iv_observations.observed_at` is naive IST in every database:
+  writes go through `to_ist_naive()`, and the d49 one-time rewrite converts
+  legacy naive-UTC rows to naive IST. A fresh empty Neon PostgreSQL 16
+  database holds zero IV rows when d49 runs, so the rewrite touches nothing.
+* **Wire.** `get_iv_observations` labels the stored wall clock with its
+  `+05:30` offset (`_serialise_observed_at`). The instant is identical on
+  write, storage, and read; nothing is shifted twice, and no reader can
+  mistake the value for UTC. Aware values are converted to IST, preserving
+  the instant.
+* **Alternatives rejected.** Storing aware UTC would break the repository's
+  single naive-IST market clock (`app/utils/market_time.py`) and force every
+  comparison to convert. A speculative backfill of historical rows is not
+  performed: d49 is the only conversion, it runs once per database, and its
+  downgrade stays refused by design.
+* **Tests.** `test_iv_history.py` (offset label and instant preservation),
+  `test_alembic_migrations.py` (empty-table skip, legacy conversion,
+  downgrade refusal).
+
+## ADR-022 · PostgreSQL 16 gate branch filters · Accepted
+
+Decisions `4810401153` (push) and `4809714510` (pull request). Evidence:
+`.github/workflows/issue145-application-pg16.yml`.
+
+* **Push.** Runs on `main`, the feature base, the two transient Issue #145
+  branches, and every `release/**` branch. A release line can no longer go
+  silent when a new `release/<date>` branch is cut.
+* **Pull request.** Runs against `main`, the feature base, and every
+  `release/**` base (a base-side glob). Unrelated bases skip this expensive
+  three-job suite instead of wasting runners.
+* **Concurrency.** Unchanged: one run per workflow + ref, a newer push
+  cancels the stale run.
+* **Tests.** `test_workflow_service_ports.py` parses both trigger lists.
+
+## ADR-023 · libpq5 pinned from the PGDG archive · Accepted
+
+Decision `4810123859`. Evidence: `.github/workflows/issue145-application-pg16.yml`
+(`restart-runtime-reconnect` job), `tests/test_workflow_service_ports.py`.
+
+* The restart job fetches `libpq5_18.7-1.pgdg24.04+2_amd64.deb` from the same
+  PGDG historical archive as the server package, verifies its SHA-256
+  (`c982d16d…`), and installs the local file with `dpkg -i`.
+* The floating `apt-get install libpq5` line is removed: the runner apt index
+  can move between runs, which made the client-library half of the proof
+  non-reproducible. The server package requires `libpq5 (>= 16)`; the pinned
+  build satisfies it, and the job still asserts the exact `postgres
+  --version` (16.16) before any test runs.
+* **Platform assumption.** Ubuntu 24.04 amd64 (`ubuntu-24.04` runner), the
+  same target as the server `.deb`. A different platform needs its own
+  pinned pair.

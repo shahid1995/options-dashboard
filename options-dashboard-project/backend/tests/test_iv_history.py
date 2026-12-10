@@ -100,9 +100,11 @@ def test_prune_removes_old_observations_only(db_session):
     assert iv_history.prune_iv_observations(db_session, retention_days=90) == 1
     rows = iv_history.get_iv_observations(db_session, "NIFTY")
     assert len(rows) == 2
-    # SQLite stores naive datetimes, so compare against a naive now.
-    naive_now = now.replace(tzinfo=None)
-    assert all((datetime.fromisoformat(r["timestamp"]) - naive_now).days > -90 for r in rows)
+    # Serialised timestamps now carry their +05:30 zone (decision 4810123914);
+    # compare instants against the aware UTC now.
+    assert all(
+        (datetime.fromisoformat(r["timestamp"]) - now).days > -90 for r in rows
+    )
 
 
 def test_prune_uses_canonical_ist_clock(db_session, monkeypatch):
@@ -144,3 +146,26 @@ def test_an_unparseable_timestamp_skips_only_that_observation(db_session):
     assert iv_history.record_iv_observations(db_session, [bad, obs()]) == 1
     rows = iv_history.get_iv_observations(db_session, "NIFTY")
     assert [r["strike"] for r in rows] == [25000]
+
+
+def test_get_iv_observations_labels_naive_ist_with_its_offset(db_session):
+    """Decision 4810123914: stored naive IST is serialised with +05:30.
+
+    09:00 UTC is 14:30 IST. The stored wall clock (14:30, no zone) must come
+    back labelled +05:30 so a reader cannot shift it a second time.
+    """
+    iv_history.record_iv_observations(
+        db_session, [obs(timestamp="2026-08-16T09:00:00+00:00")]
+    )
+    rows = iv_history.get_iv_observations(db_session, "NIFTY")
+    assert rows[0]["timestamp"] == "2026-08-16T14:30:00+05:30"
+
+
+def test_get_iv_observations_preserves_the_instant(db_session):
+    """Decision 4810123914: round-trip through the API names the same instant."""
+    iv_history.record_iv_observations(
+        db_session, [obs(timestamp="2026-08-16T09:00:00+00:00")]
+    )
+    rows = iv_history.get_iv_observations(db_session, "NIFTY")
+    parsed = datetime.fromisoformat(rows[0]["timestamp"])
+    assert parsed == datetime(2026, 8, 16, 9, 0, tzinfo=timezone.utc)
