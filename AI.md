@@ -1,6 +1,6 @@
 # StrikeNova — Project Control
 
-**Status:** Canonical · **Owner:** Founder · **Last reviewed:** 2026-09-18
+**Status:** Canonical · **Owner:** Founder · **Last reviewed:** 2026-12-10
 
 ---
 
@@ -11,9 +11,12 @@ StrikeNova. It defines who decides what, how work flows, and which documents are
 authoritative. It does not restate the other control documents — each owns its
 own scope.
 
-If any other document disagrees with this one on **authority**, **scope**,
-**workflow**, or **runtime topology**, this document wins and the other document
-must be corrected. If it disagrees on **technical detail**, the code and its
+This document is an entry and navigation point only. It does not override the
+Founder's decisions, [`INVARIANTS.md`](INVARIANTS.md) or
+[`DECISIONS.md`](DECISIONS.md). Authority, scope, workflow and topology
+conflicts are resolved in that order — Founder decision first, then the
+invariants and accepted decision records, then this document. The other
+document is corrected to match. On **technical detail**, the code and its
 tests win.
 
 ## 2. Authority hierarchy
@@ -37,17 +40,24 @@ Vercel  (frontend — Next.js)
    ↓  HTTPS REST + cookie-authenticated WebSocket
 Render  (backend — FastAPI/uvicorn)
    ↓
-CockroachDB  (production database; Alembic is the schema authority)
+Neon PostgreSQL 16  (accepted production target — ADR-019; Alembic is the
+                      schema authority. Cutover is not yet executed: the
+                      production Render service still references the retired
+                      CockroachDB endpoint, so production is not yet on Neon)
 ```
 
-- **Vercel** hosts the frontend; **Render** hosts the backend; **CockroachDB
-  Cloud** is the production database. Staging deployments follow the same shape
+- **Vercel** hosts the frontend; **Render** hosts the backend; **Neon
+  PostgreSQL 16** is the accepted production database target (ADR-019,
+  clean-slate; no CockroachDB data is carried over). The production cutover
+  itself is a separately founder-controlled step and has **not** been
+  executed — do not describe production as migrated until it is verified.
+  Staging deployments follow the same shape on a separate Neon project
   (see `options-dashboard-project/docs/architecture/VERCEL_STAGING_DEPLOYMENT.md`
   and `RENDER_STAGING_DEPLOYMENT.md`).
 - **Railway was a historical/staging experiment and is not current production
   truth.** Do not document Railway as the production platform.
-- The backend remains portable (SQLite for local dev, PostgreSQL-compatible,
-  CockroachDB-validated), but the **production** database is CockroachDB.
+- The backend remains portable (SQLite for local dev, PostgreSQL-compatible
+  CI), but the **production** database target is Neon PostgreSQL 16.
 - **Broker OAuth (BYOB) is separate from StrikeNova platform identity.**
   Broker credentials never authenticate the platform; platform sessions are
   carried by the HttpOnly cookie only.
@@ -90,7 +100,7 @@ Founder-approved decision → GitHub Issue → Project Board → implementation
 3. Broker OAuth (BYOB) stays separate from platform identity.
 4. Platform session transport = HttpOnly `strikenova_session` cookie only.
 5. Server-authoritative paper trading; the client never computes balances.
-6. Preserve existing SQLite/PostgreSQL/CockroachDB compatibility.
+6. Preserve existing SQLite/PostgreSQL compatibility; CockroachDB is retired as a migration target (ADR-019).
 7. Never modify production databases or deploy without explicit authorization.
 8. Never read, print, or copy credential files (e.g. `.strikenova_gh_token`).
 9. ChatGPT authors or modifies repository files only when they are Markdown; code implementation is delegated to an authorised coding agent.
