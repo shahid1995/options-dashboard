@@ -1,8 +1,40 @@
 # StrikeNova Implementation Status Tracker
 
 > **Master Plan SHA:** `0a244c0` (docs: add StrikeNova master day-wise implementation plan)
-> **Last Updated:** 2026-11-26 (Issue #145 migration-lease/startup-backfill remediation recorded below; under review on PR #151, not merged, not deployed, not production-qualified)
+> **Last Updated:** 2026-12-10 (release head `89f9f52a`; PR #151 merged as `c585582f`, PR #161 as `9fae1621`, PR #174 as `ebdf49f0`, PR #178 as `b0d5493a`, PR #185 as `89f9f52a`; workflow run [47300669871](https://github.com/shahid1995/options-dashboard/actions/runs/47300669871) on ancestor commit `ebdf49f0` — JUnit XML: 558 run, 558 passed, 0 failed, 0 errors, 0 skipped (historical ancestor-commit evidence, not a claim for `89f9f52a` or the PR head). Production cutover to Neon is **not** executed and not authorised by this entry.)
 > **Previous update:** 2026-10-06 (Day-48 fallback terminal-status correctness fix pushed as `a0a17ac` together with its regression coverage - that fix is included on this branch as a cherry-pick; earlier review corrections retained - known limitation (2) names the real CLI entry point `backend/run_backfill.py`; this branch is the isolated Day-48-only reconstruction off base `e880b62` and carries no Day-49/Day-50 stacked lineage; Day 48 governance gate still passed; no merge, no deployment, no production database action)
+
+---
+
+## 2026-12-10 — Release head verified; production Neon cutover readiness (Issue #177 reconciliation)
+
+**Status:** **RELEASE HEAD `89f9f52a405eb98420e84d883d36d3432385931d` on
+`release/production-paper-exit-hotfix-2026-11-25`. PR #151 merged
+(`c585582f6461e4f288c4752241ab7d2d766129fe`), PR #161 merged
+(`9fae1621ec5ac0111fd6f966deadee553c80a037`), PR #174 merged
+(`ebdf49f053dc6141698139ffa29ae3267683a998`), PR #178 merged (`b0d5493a`),
+PR #185 merged (`89f9f52a`). Workflow run [47300669871](https://github.com/shahid1995/options-dashboard/actions/runs/47300669871) tested ancestor commit `ebdf49f0` (`ebdf49f053dc6141698139ffa29ae3267683a998`): JUnit XML shows 558 run, 558 passed, 0 failed, 0 errors, 0 skipped. `89f9f52a` is a descendant of `ebdf49f0`; this is historical ancestor-commit evidence, **not** a claim that 558 tests ran on `89f9f52a` or the PR head, and it does not certify hosted Neon or production readiness.
+This supersedes the 2026-11-26 entry's "PR #151 open/draft" status below;
+the earlier entry is retained as history. NOT deployed to production; NOT
+production-qualified; the Neon cutover is not executed by this entry.**
+
+| Item | Resolution | Evidence |
+|------|------------|----------|
+| Documentation reconciliation (Issue #177) | `AI.md` authority hierarchy corrected (entry/navigation document, subordinate to Founder decisions / `INVARIANTS.md` / `DECISIONS.md`); `AI.md` §3 and `CONTEXT.md` §2 now name Neon PostgreSQL 16 as the accepted target with the not-yet-cutover caveat; ADR-019 standalone record added unchanged from `main`; ADR-019 section added to `DECISIONS.md`; this tracker updated. | This docs PR against the release branch |
+| Migration head | Alembic head `d50aa0000001`. Empty-database guarded bootstrap + upgrade proof recorded in the cutover readiness report (disposable PG 16.16, Topology B). | Workflow run [47300669871](https://github.com/shahid1995/options-dashboard/actions/runs/47300669871) on `ebdf49f0` (JUnit XML above); readiness report |
+
+Outstanding qualifications: production Render service still references the
+retired CockroachDB endpoint (both database URLs) — repointing to Neon
+requires separate founder approval; hosted Neon role state is only
+partially observed: an earlier read-only preflight inspected hosted
+production Neon catalogs (PostgreSQL 16, role metadata, memberships,
+database ownership, empty `public` schema) and woke the idle compute;
+Agent A's later tasks ran no hosted SQL. No DDL, role change, grant or
+migration was performed on hosted production. A complete privilege
+certification remains a cutover step under approval. Staging
+qualification of the exact release head against the separate staging Neon
+project is still required before any production cutover; Render capacity
+and Neon plan limits are recorded as recommendations, not upgrades.
 
 ---
 

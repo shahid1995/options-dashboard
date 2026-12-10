@@ -1,372 +1,286 @@
-# StrikeNova SQLite → PostgreSQL Production Cutover Runbook
+# StrikeNova Production Cutover Runbook — Clean-Slate Neon PostgreSQL 16
 
-**Status:** REHEARSAL COMPLETE — DO NOT EXECUTE UNTIL EXPLICITLY APPROVED
-**Tool:** `backend/tools/migrate_sqlite_to_postgres.py`
-**Production state:** SQLite remains the production database. This document is a future operator runbook only.
+**Status:** Operator procedure for a future, separately founder-authorised
+cutover. **This document does not authorise the cutover.** Production
+migration, Render configuration changes and deployment are separate
+founder-approved steps (see §11).
 
----
+**Target:** Neon PostgreSQL 16, project `strikenova-production`
+(`round-glade-08354110`), branch `main` (`br-still-dawn-bi12oyop`), database
+`strikenova` — fresh and empty.
 
-## 0. Non-negotiable safety rules
+**Out of scope, always:** retrieving, inspecting, exporting, restoring,
+copying or migrating CockroachDB data; any data-only carry-over from any old
+database; any SQLite import. This is a clean-slate procedure (ADR-019):
+the approved Alembic chain builds the schema on an empty Neon database.
 
-1. Do not execute this runbook without explicit approval for the production cutover window.
-2. Never migrate directly from the live SQLite database. Always create and verify a final online backup first.
-3. Never expose, commit, log, paste, or store PostgreSQL credentials in repository files.
-4. Never use `--skip-verify` for a production migration.
-5. Never proceed after a failed gate. Stop, preserve evidence, and investigate.
-6. Do not delete the final SQLite backup until the PostgreSQL deployment has passed post-cutover validation and the rollback-retention period has been approved.
-7. The migration tool must not change Railway/Vercel routing automatically. The `DATABASE_URL` change is a separate, explicit operator action.
-8. The final migration window must prevent writes to the SQLite source. Otherwise PostgreSQL cannot be guaranteed to contain the final production state.
-9. If PostgreSQL has accepted writes after cutover, do not blindly switch back to the old SQLite copy; follow the rollback decision tree below.
-
----
-
-## 1. Preconditions — GO / NO-GO
-
-All of these must be **GO** before entering the maintenance window:
-
-| Gate | Required evidence | Decision |
-|---|---|---|
-| Production backup access | Operator can read the live SQLite database through an approved controlled environment | GO / NO-GO |
-| PostgreSQL target | Correct PostgreSQL service/database identified; target credentials available securely | GO / NO-GO |
-| Target capacity | Current PostgreSQL storage capacity and free space measured; sufficient margin remains after rehearsal | GO / NO-GO |
-| Rehearsal | Latest PostgreSQL compatibility workflow is green | GO / NO-GO |
-| Schema | Target is at the current Alembic head | GO / NO-GO |
-| Rollback | Final SQLite backup can be restored/reused and prior routing configuration is documented | GO / NO-GO |
-| Maintenance window | No application/data writes will occur during final backup + migration + validation | GO / NO-GO |
-| Monitoring | Production logs/health checks are available during and after cutover | GO / NO-GO |
-
-If any item is NO-GO: **STOP.**
+**Migration commands — guarded only.** The only supported migration entry
+points are `python -m app.migrate bootstrap-lease`, `python -m app.migrate
+upgrade head` and `python -m app.migrate status`. **Never** run bare
+`alembic upgrade head` against PostgreSQL — it bypasses the lease, the
+identity separation and the privilege verification, and fails closed by
+design. See `docs/ADR-017-018-IMPLEMENTATION-RUNBOOK.md` for the protocol.
 
 ---
 
-## 2. Stage A — Enter maintenance / freeze writes
+## 1. Non-negotiables
 
-Before taking the final backup:
-
-- Put the application in maintenance/read-only mode.
-- Stop scheduled jobs that write to SQLite.
-- Stop GEX capture/ingestion.
-- Stop administrative jobs that can modify database state.
-- Ensure no broker/session workflow can create database writes.
-- Record the maintenance start timestamp.
-
-**GO gate:** confirmed zero-write window.
-
-Do not continue if writes are still occurring.
+1. Never migrate, bootstrap or verify directly against a database whose
+   contents you have not proven empty for a first bootstrap (see §4).
+2. The runtime identity (`strikenova_production_app`) never executes DDL and
+   must never be used for migrations. Migrations run only as
+   `strikenova_prod_migrator`.
+3. The provisioning identity `strikenova_prod_owner` is **never** an
+   application or migration credential. Its credential never goes into
+   Render. It is operator-held only.
+4. No old database data is carried over. Do not export, restore or copy
+   CockroachDB (or SQLite, or staging) data into production.
+5. If any verification step fails closed (`45004`), stop. No automatic
+   repair is performed by design; a refusal means the catalog state does
+   not match the approved contract.
+6. A database previously migrated by bare Alembic is **not adoptable** in
+   place (`bootstrap-lease` refuses with 45004). The supported route is a
+   new empty database — which is the Neon production target here.
+7. Production Render changes, the hosted bootstrap and any deployment each
+   require their own explicit founder approval (§11). This runbook prepares
+   the procedure; it does not grant the approvals.
 
 ---
 
-## 3. Stage B — Create and verify the final SQLite backup
+## 2. Preconditions (GO / NO-GO gate — all must pass before Stage B)
 
-Create the backup from the controlled environment:
+| # | Check | Pass condition |
+|---|-------|----------------|
+| 1 | Release head | Exact approved release SHA checked out; Alembic head recorded (`d50aa0000001` at release `89f9f52a`) |
+| 2 | Staging qualification | The exact release head has passed against the separate staging Neon project (§10) |
+| 3 | Empty target proven | The target database has been verified empty (no application tables, no `alembic_version`, no `migration_internal` schema) by an operator with an admin identity — outside the application |
+| 4 | Founder approvals | Separate approvals held for (a) hosted database migration and (b) production deployment (§11) |
+| 5 | Role contract provisioned | §5 roles, memberships and default privileges match the approved contract exactly |
+| 6 | Render variable plan approved | §6 mapping approved (keys and identities only — never secret values in tickets or chat) |
+| 7 | Capacity / recovery | §9 recommendations accepted (backup/PITR retention, branch protection, network access, monitoring, Render plan) |
+| 8 | Maintenance window | Writes frozen / traffic plan agreed for the cutover window; rollback decision owner named |
 
-```bash
-cd options-dashboard-project/backend
-python tools/migrate_sqlite_to_postgres.py backup \
-  --source /path/to/live/paper_journal.db \
-  --backup /path/to/backups/strikenova-final-YYYYMMDD-HHMM.db
+If any row is not proven, the gate is **NO-GO**. Do not proceed on
+assumption.
+
+---
+
+## 3. Stage A — Freeze and record (no writes to production target yet)
+
+1. Confirm the release head SHA and the Alembic head; record both.
+2. Confirm the founder approvals in §2 row 4 are in hand.
+3. Announce the maintenance window; stop scheduled writers that would
+   target the old production configuration. (There is no data migration,
+   so there is no data-freeze conflict — but do not leave two services
+   writing to different databases.)
+
+## 4. Stage B — Prove the target is empty
+
+Using an operator admin identity (never the application credentials),
+confirm on the Neon production database:
+
+- no application tables in `public`;
+- no `alembic_version` table;
+- no `migration_internal` schema.
+
+If any object exists, **stop**: this procedure is for a fresh empty
+database only.
+
+## 5. Stage C — Provision roles and privileges (operator identity only)
+
+Provision exactly the ADR-017/018 contract (Topology B). Detail and the
+verification queries are in `docs/ADR-017-018-IMPLEMENTATION-RUNBOOK.md`
+§§5.1, 8.1, 8.2. Summary:
+
+| Role | Attributes | Purpose |
+|------|-----------|---------|
+| `cloud_admin` | project superuser | Grantor of the bootstrap membership rows; the only role that may revoke them |
+| `strikenova_prod_owner` | `LOGIN`, `CREATEROLE`, `CREATEDB`, `REPLICATION`, `BYPASSRLS`; database owner | Provisioning identity only — **never** an application/migration credential |
+| `strikenova_prod_ddl_owner` | `NOLOGIN`, no elevated attributes | Topology B object owner |
+| `strikenova_prod_migrator` | `LOGIN` | Guarded migrations, `bootstrap-lease`, startup backfill |
+| `strikenova_production_app` | `LOGIN` | Runtime serving identity; DML only |
+
+Memberships (exactly these, nothing else):
+
+- Neon bootstrap rows, grantor `cloud_admin`:
+  `strikenova_prod_owner` → `strikenova_prod_ddl_owner`,
+  → `strikenova_prod_migrator`, → `strikenova_production_app`, each
+  `ADMIN TRUE, SET FALSE, INHERIT FALSE`.
+- Migrator's owner window:
+  `GRANT strikenova_prod_ddl_owner TO strikenova_prod_migrator WITH INHERIT FALSE, SET TRUE, ADMIN FALSE`.
+
+Schema-scoped default privileges (for the actual creator, Topology B):
+
+```sql
+ALTER DEFAULT PRIVILEGES FOR ROLE strikenova_prod_ddl_owner IN SCHEMA public
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO strikenova_production_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE strikenova_prod_ddl_owner IN SCHEMA public
+    GRANT USAGE ON SEQUENCES TO strikenova_production_app;
 ```
 
-The backup workflow uses SQLite's online backup API and verifies SQLite integrity.
+Prerequisites: migrator holds `CREATE` on the database (so
+`bootstrap-lease` can create `migration_internal`); the DDL owner holds
+`CREATE, USAGE` on schema `public`; the runtime holds `USAGE` on `public`
+and **no** `CREATE` (effective privilege including anything via `PUBLIC`
+must be false). Never create global (non-schema-scoped) default privileges.
 
-Record:
+Then run the §8.2 operator query and confirm exactly four membership rows
+exist. Any additional row is a refusal.
 
-- source path
-- backup path
-- creation timestamp
-- backup file size
-- SHA-256 checksum
+## 6. Stage D — Render variable mapping (keys and identities only)
 
-```bash
-sha256sum /path/to/backups/strikenova-final-YYYYMMDD-HHMM.db
-```
+| Variable | Value / identity | Notes |
+|----------|------------------|-------|
+| `DATABASE_URL` | `strikenova_production_app` on the Neon production endpoint | Runtime identity only |
+| `STRIKENOVA_MIGRATION_DATABASE_URL` | `strikenova_prod_migrator` on the **same** Neon database and compute endpoint | Required on PostgreSQL; must differ from the runtime login |
+| `STRIKENOVA_OWNER_ROLE` | `strikenova_prod_ddl_owner` | Selects Topology B; empty selects Topology A |
+| `STRIKENOVA_MIGRATOR_ROLE` | `strikenova_prod_migrator` | Default |
+| `STRIKENOVA_RUNTIME_ROLE` | `strikenova_production_app` | Mandatory on PostgreSQL processes |
+| `STRIKENOVA_ENV` | `production` | Provider-neutral production signal |
 
-**GO gate:** backup integrity = `ok`, checksum recorded, backup readable.
+Both URLs must name the same compute endpoint (a pooled/direct pair for one
+endpoint is accepted only when declared via
+`STRIKENOVA_MIGRATION_TARGET_ALIASES`). The provisioning owner credential
+(`strikenova_prod_owner`) must appear in **neither** URL.
 
-If backup creation or integrity verification fails: **STOP.**
+## 7. Stage E — Guarded bootstrap and migration (operator-run, migration identity)
 
----
-
-## 4. Stage C — Prepare and preflight PostgreSQL
-
-Apply the current Alembic schema to the intended PostgreSQL target in the controlled environment:
-
-```bash
-DATABASE_URL='postgresql+psycopg://...' python -m alembic upgrade head
-```
-
-Do not place the real credential in a committed file.
-
-Run read-only preflight against the final backup and target:
+Run from the backend directory with the §6 variables set, **in this order**:
 
 ```bash
-python tools/migrate_sqlite_to_postgres.py preflight \
-  --source sqlite:////path/to/backups/strikenova-final-YYYYMMDD-HHMM.db \
-  --target 'postgresql+psycopg://...' \
-  --target-budget-mib <verified-target-capacity-mib>
+python -m app.migrate bootstrap-lease   # creates migration_internal, verifies catalog shape/ACLs
+python -m app.migrate upgrade head      # lease + full Alembic chain in one transaction
+python -m app.migrate status            # read-only confirmation at head
 ```
 
-Preflight must confirm:
-
-- source is file-backed SQLite
-- target is PostgreSQL
-- target is reachable
-- every source application table exists on target
-- every source column exists on target
-- source size is within the configured safety budget
-- target is suitable for a clean import
-
-**GO gate:** all preflight checks pass.
-
-If any check fails: **STOP.**
-
----
-
-## 5. Stage D — Confirm target is disposable/empty
-
-The production import target must contain no unrelated application data.
-
-Do not merge the final production dataset into an unknown or previously used database.
-
-**GO gate:** target emptiness/ownership is explicitly verified.
-
-If the target contains unexpected rows: **STOP.**
-
----
-
-## 6. Stage E — Import the final backup
-
-Run the migration against the verified backup:
-
-```bash
-python tools/migrate_sqlite_to_postgres.py migrate \
-  --source sqlite:////path/to/backups/strikenova-final-YYYYMMDD-HHMM.db \
-  --target 'postgresql+psycopg://...' \
-  --batch-size 1000 \
-  --target-budget-mib <verified-target-capacity-mib>
-```
-
-The migration must:
-
-1. validate source/target compatibility
-2. refuse an unexpected non-empty target
-3. copy in foreign-key dependency order
-4. use bounded batches
-5. remain inside one PostgreSQL transaction
-6. repair sequence state
-7. commit only after import/sequence operations succeed
-8. run verification
-
-If migration fails before commit, PostgreSQL must roll back completely.
-
-**GO gate:** migration exits successfully and verification reports `ok=true`.
-
-If migration fails: **STOP. Do not switch production routing.**
-
----
-
-## 7. Stage F — Independent post-import verification
-
-Run verification separately and archive the sanitized JSON report:
-
-```bash
-python tools/migrate_sqlite_to_postgres.py verify \
-  --source sqlite:////path/to/backups/strikenova-final-YYYYMMDD-HHMM.db \
-  --target 'postgresql+psycopg://...' \
-  > /path/to/reports/strikenova-postgres-verify-YYYYMMDD-HHMM.json
-```
-
-Required gates:
-
-1. SQLite backup integrity = `ok`
-2. Alembic head matches current expected head
-3. every source application table exists on target
-4. every source table row count matches
-5. deterministic fingerprints match
-6. primary-key uniqueness passes
-7. foreign-key integrity passes
-8. NOT NULL integrity passes
-9. PostgreSQL sequences are at least the imported maximum
-10. encrypted credential fields are preserved
-11. GEX provenance is preserved
-12. user/session/broker ownership is preserved
-13. cross-user violation count = `0`
-14. target storage remains within the approved capacity budget
-
-**GO gate:** every required gate passes.
-
----
-
-## 8. Stage G — Application validation before routing switch
-
-Run the backend against PostgreSQL in a non-production/staging environment first whenever possible.
-
-Validate at minimum:
-
-- application startup
-- Alembic startup path
-- authentication/login/logout
-- session persistence
-- broker connection storage/retrieval
-- encrypted credential retrieval/decryption path
-- paper trading persistence
-- GEX snapshot reads/writes and provenance
-- historical-data reads
-- WebSocket/session authorization
-- core dashboard API requests
-
-**GO gate:** all critical flows pass against PostgreSQL.
-
-Do not switch production routing if the application falls back to SQLite or any critical PostgreSQL flow fails.
-
----
-
-## 9. Stage H — Production DATABASE_URL switch
-
-Only after all previous gates are green:
-
-1. Preserve the final SQLite backup.
-2. Record the current production database configuration so it can be restored.
-3. Change the production backend `DATABASE_URL` to the approved PostgreSQL connection/service reference using the platform's secure configuration mechanism.
-4. Explicitly restart/redeploy the backend as approved for the maintenance window.
-
-**Important:** the migration repository code does not perform this routing change automatically.
-
-**GO gate:** backend starts successfully against PostgreSQL and does not initialize/fall back to SQLite.
-
----
-
-## 10. Stage I — Post-cutover smoke tests
-
-Immediately after startup, verify:
-
-- health endpoint
-- `/auth/status`
-- login/logout
-- existing user session behavior
-- broker connection retrieval
-- GEX data loading
-- paper-trading state
-- core dashboard pages/API calls
-- background jobs are pointed at PostgreSQL
-- no database connection errors in logs
-
-Record timestamp and result for each check.
-
-**GO gate:** all critical smoke tests pass.
-
----
-
-## 11. Stage J — Observation period
-
-For the approved observation period:
-
-- monitor backend logs
-- monitor PostgreSQL connections/errors
-- monitor database size
-- monitor application latency/error rates
-- monitor authentication/session failures
-- monitor GEX ingestion and paper-trading persistence
-
-Keep the final SQLite backup untouched throughout the rollback-retention period.
-
-Only after the observation period passes should the migration be considered operationally complete.
-
----
-
-# Rollback decision tree
-
-## A. Failure before DATABASE_URL switch
-
-**Action:** do not switch production routing.
-
-- Leave production on SQLite.
-- Preserve the failed PostgreSQL target for investigation if useful.
-- Preserve the final SQLite backup.
-- Fix the issue and rehearse again.
-
-**Expected production impact:** none.
-
----
-
-## B. Failure immediately after switch, before any PostgreSQL writes
-
-**Action:**
-
-1. Stop/restrict the PostgreSQL-backed application.
-2. Confirm no production writes were accepted by PostgreSQL.
-3. Restore the previous SQLite `DATABASE_URL` configuration.
-4. Restart the backend.
-5. Run health/auth/core smoke tests.
-6. Keep the final SQLite backup.
-
-**GO gate for rollback:** confirmed zero PostgreSQL production writes after the switch.
-
----
-
-## C. PostgreSQL accepted production writes after cutover
-
-**Do NOT blindly switch back to SQLite.**
-
-The old SQLite backup does not contain those PostgreSQL writes and reverting immediately can lose user data.
-
-Instead:
-
-1. Stop/restrict further writes.
-2. Preserve PostgreSQL state.
-3. Determine exactly what writes occurred after cutover.
-4. Decide whether the issue can be fixed forward on PostgreSQL.
-5. If reverting is mandatory, define and execute an explicit data-reconciliation/export plan before restoring SQLite routing.
-6. Validate the reconciled SQLite state independently.
-7. Only then restore SQLite routing.
-
-This is a controlled recovery procedure, not an automatic rollback.
-
----
-
-## D. Data-integrity problem discovered after cutover
-
-Treat as a **SEV-1 migration integrity incident**:
-
-1. Freeze writes.
-2. Preserve both SQLite backup and PostgreSQL state.
-3. Do not destroy evidence.
-4. Compare archived verification report with live PostgreSQL state.
-5. Determine whether the issue is migration-only, application behavior, or post-cutover writes.
-6. Prefer forward correction when safe.
-7. Use SQLite rollback only after data reconciliation is understood.
-
----
-
-# Final production Go/No-Go checklist
-
-The operator should not declare cutover successful unless every item below is checked:
-
-- [ ] Approved maintenance window active
-- [ ] SQLite writes frozen
-- [ ] Final SQLite backup created
-- [ ] Backup integrity = `ok`
-- [ ] Backup SHA-256 recorded
-- [ ] PostgreSQL target identified and secured
-- [ ] PostgreSQL capacity verified
-- [ ] Alembic schema at current head
-- [ ] Target empty/approved
-- [ ] Preflight passed
-- [ ] Migration completed
-- [ ] Migration verification `ok=true`
-- [ ] Counts match
-- [ ] Fingerprints match
-- [ ] PK/FK/NOT NULL checks pass
-- [ ] Sequences pass
-- [ ] Security/ownership checks pass
-- [ ] Cross-user violations = 0
-- [ ] Application PostgreSQL smoke tests pass
-- [ ] Production DATABASE_URL change explicitly approved
-- [ ] Backend restarted/redeployed explicitly
-- [ ] Post-cutover smoke tests pass
-- [ ] Monitoring active
-- [ ] Final SQLite backup retained
-
-**Any unchecked item = NO-GO.**
-
-**No automatic cutover is implemented by this repository.**
+Expected: `bootstrap-lease` reports the installation `ready`;
+`upgrade head` applies the full chain under the lease (Topology B DDL runs
+inside the verified `SET ROLE strikenova_prod_ddl_owner` window) with the
+§8.3 privilege verification before commit; `status` reports the barrier
+open at the recorded head. Any `45004` refusal: stop, preserve the logs,
+and diagnose — do not widen privileges to make it pass.
+
+## 8. Stage F — Application start and smoke tests
+
+1. Start/redeploy the production service (separate founder approval, §11)
+   with the §6 variables. Startup runs the guarded path itself
+   (`init_db()` → migrations under lease → startup backfill) and fails
+   closed on any mismatch.
+2. Confirm `GET /health` succeeds.
+3. Smoke-test representative flows: sign-in, read paths, a paper-trade
+   write, and a background-job cycle — all against the new Neon database.
+4. Confirm the runtime identity performed no DDL (catalog ownership check:
+   application objects owned by `strikenova_prod_ddl_owner`).
+
+## 9. Capacity, backup and access recommendations (record, do not silently apply)
+
+- **Render:** the production service must not remain on the free plan for
+  production traffic; approve a paid production plan with adequate CPU/RAM
+  and always-on semantics before cutover. Staging may remain free.
+- **Neon:** move `strikenova-production` off the free tier before cutover;
+  confirm compute autoscaling/autosuspend settings suit an always-served
+  API (autosuspend introduces cold-start latency on first request after
+  idle), storage and transfer quotas, and the branch logical-size limit.
+- **Backup / restore:** confirm the plan's point-in-time-recovery window
+  and history retention are recorded and meet the recovery objective;
+  rehearse a restore to a **separate** branch (never over production)
+  before declaring the gate passed. Because this cutover is clean-slate,
+  the pre-cutover backup that matters is the post-migration schema +
+  minimal seed state (§10 note on seeding), not any CockroachDB data.
+- **Hosted state note (historical accuracy):** an earlier read-only
+  preflight did run read-only SQL against hosted production Neon and
+  observed PostgreSQL 16, role metadata, memberships, database ownership,
+  and an empty `public` schema. Those queries modified nothing but did
+  wake the idle compute. They were partial — not a complete privilege
+  certification. Agent A's later tasks made no hosted SQL. No further
+  hosted inspection is proposed here; full certification happens at
+  cutover under approval (§11.2), with the exact §8.2 query.
+- **Branch protection:** protect the production Neon branch (`main`)
+  against accidental deletion/reset per the plan's controls; record who
+  may unprotect it.
+- **Network access:** decide the IP allow-list policy for the production
+  branch (Render egress is dynamic; prefer the plan's supported controls
+  and record the decision). Do not change allow-lists without approval.
+- **Monitoring:** health-check alerting on `/health`, Neon compute/storage
+  quota alerts, and a named owner for the first-hour watch after cutover.
+
+## 10. Staging qualification (before production — separate project, separate approval)
+
+The exact release head must be qualified against the separate staging Neon
+project before any production step:
+
+1. Deploy the exact release SHA to the staging Render service pointed at
+   the **staging** Neon project (staging roles/URLs only — production
+   credentials never enter staging configuration).
+2. Run the guarded sequence (§7) against the staging database from empty,
+   then repeat the §8 smoke tests.
+3. Record timings, refusals (if any) and the resulting migration head.
+4. Only after staging passes may the §2 gate be marked green for production.
+
+Note on initial data: a clean-slate database starts empty. Any required
+initial reference/configuration data must be identified and seeded through
+an approved process; it must not be copied implicitly from staging or from
+any old database (ADR-019).
+
+## 11. Required founder approvals (each separate)
+
+1. **Hosted role provisioning** on the production Neon project (§5).
+2. **Hosted guarded migration** — `bootstrap-lease` + `upgrade head`
+   against production Neon (§7).
+3. **Render configuration change** — production environment variables,
+   plan and branch settings (§6).
+4. **Production deployment** of the approved release SHA (§8).
+5. **Access-control changes** — Neon branch protection, IP allow-lists,
+   retention/plan changes (§9).
+
+No approval implies another. This runbook must not be read as permission
+for any of them.
+
+## 12. Rollback posture
+
+Because the cutover is clean-slate with no data carry-over, rollback does
+not mean restoring old data into the new database. If post-cutover smoke
+tests fail before the new service accepts real writes:
+
+1. Stop the new production service.
+2. Leave the Neon schema untouched (do not hand-edit objects).
+3. Revert Render to the pre-cutover configuration only under a separate
+   founder decision, recognising the retired CockroachDB endpoint may not
+   be reachable.
+4. If the new database has accepted writes, do not blindly switch back;
+   escalate to the founder with the §8 evidence.
+
+## 13. Secret exposure note and rotation plan (record only — no rotation in this task)
+
+An earlier Render env-var tool response returned secret **values**
+alongside key names (production and staging). The agent did not copy,
+save or repeat any value. Treat the following variable **names** as
+potentially exposed. Never record values in tickets, chat or this
+runbook.
+
+| Variable name | Service | Depends on it |
+|---------------|---------|---------------|
+| `DATABASE_URL` | production + staging | Runtime DB access (production currently a retired CockroachDB endpoint; staging a staging Neon endpoint) |
+| `STRIKENOVA_MIGRATION_DATABASE_URL` | production + staging | Migration identity DB access |
+| `TOKEN_ENCRYPTION_KEY` | production + staging | Encryption of stored broker tokens at rest |
+| `BACKEND_URL`, `FRONTEND_URL`, `EMAIL_BASE_URL` | production + staging | URLs only; no credential strength, but confirm no path secrets |
+| Email/broker keys (staging list) | staging | Broker/email provider access |
+
+Rotation plan (requires a separate founder approval — not executed here):
+
+1. Rotate the database credentials first on the target systems
+   (password change / new credential per role), in staging, then
+   production during the approved cutover window — never rotate a
+   production credential without its replacement already provisioned.
+2. Rotate `TOKEN_ENCRYPTION_KEY` only with a re-encryption plan for
+   stored tokens; a bare key change orphans existing ciphertext.
+3. Rotate email/broker keys in the provider consoles and update Render.
+4. Re-verify: `/health`, authenticated smoke test, guarded `status`, and
+   confirm old credentials fail. Record names and timestamps only.
+
+## 14. Evidence to record at cutover
+
+Release SHA; Alembic head before/after; `bootstrap-lease`, `upgrade head`
+and `status` outputs (secret-free); the §8.2 membership-query result;
+object-ownership check; `/health` and smoke-test results; Render deploy
+ID; and the approvals used (§11). File them with the cutover issue.

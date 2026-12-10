@@ -1,6 +1,6 @@
 # StrikeNova — Context
 
-**Status:** Canonical · **Owner:** Founder · **Last reviewed:** 2026-09-18
+**Status:** Canonical · **Owner:** Founder · **Last reviewed:** 2026-12-10
 
 ---
 
@@ -17,7 +17,7 @@ StrikeNova is an options trading intelligence platform for Indian index options
    (Upstox first) via OAuth; broker credentials authorize broker API calls only
    and never authenticate the StrikeNova platform.
 
-## 2. Runtime topology (current truth)
+## 2. Accepted target architecture and current project status
 
 ```text
 Browser
@@ -26,14 +26,17 @@ Vercel (frontend — Next.js, options-dashboard-project/frontend)
    ↓  HTTPS REST + cookie-authenticated WebSocket
 Render (backend — FastAPI/uvicorn, options-dashboard-project/backend)
    ↓
-CockroachDB Cloud (production database)
+Neon PostgreSQL 16 (accepted production target — ADR-019, clean-slate.
+Cutover not yet executed; see AI.md §3)
 ```
 
-- Frontend deploys on **Vercel**; backend deploys on **Render**; production
-  data lives in **CockroachDB Cloud**.
+- Frontend deploys on **Vercel**; backend deploys on **Render**; the accepted
+  production database target is **Neon PostgreSQL 16** (ADR-019 — clean
+  slate, no CockroachDB data carried over). The cutover has not yet been
+  executed and must not be described as complete until verified.
 - Local development uses SQLite with no external services.
 - The backend is deliberately portable: SQLite (local), PostgreSQL-compatible
-  CI, CockroachDB (validated runtime, production target).
+  CI, Neon PostgreSQL 16 (production target). CockroachDB is retired.
 - **Railway** references in historical documents describe a superseded
   staging experiment — not current production topology.
 

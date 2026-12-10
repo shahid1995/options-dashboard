@@ -514,6 +514,30 @@ before a first deployment; a new row or a changed option is a refusal, not
 something to repair by widening this exception. If Neon ever stops creating
 the rows, the verifier still accepts an installation without them.
 
+## ADR-019 · Adopt Neon PostgreSQL as the clean-slate production database target · Accepted (2026-11-20)
+
+> Standalone record: [`docs/ADR-019-NEON-CLEAN-SLATE.md`](docs/ADR-019-NEON-CLEAN-SLATE.md),
+> added unchanged from `main` (PR #148). This entry summarises it without
+> changing its accepted decision. ADR-019 supersedes the CockroachDB
+> production-target direction recorded in ADR-003 and the database-target
+> part of ADR-004.
+
+Decision: Neon PostgreSQL is the strategic production database target on a
+**clean slate** — the approved Alembic chain is applied to a fresh, empty
+Neon PostgreSQL database. No historical CockroachDB data is restored,
+exported, copied or migrated, and no data-only carry-over from any old
+database is performed. Neon staging remains a separate project and is never
+repurposed as production. ADR-019 does **not** authorise provisioning,
+role/credential creation, Render changes, deployment or cutover: each of
+those is separate founder-controlled work, and production readiness
+evidence (endpoint isolation, migration-chain compatibility, roles /
+ownership / grants / default privileges, startup and representative
+functionality, backup/recovery configuration, and the approved Render
+connection-variable plan) is required before cutover. Historical documents
+that name CockroachDB as the production target remain historical record of
+the prior direction. ADR-017/ADR-018 remain separate; ADR-019 does not
+approve or implement the migration-lease protocol.
+
 ## ADR-020 · Historical acquisition rights gate for unresolved entitlement · Accepted
 
 The Day 48 dataset catalog seeds every Upstox market-data dataset with
