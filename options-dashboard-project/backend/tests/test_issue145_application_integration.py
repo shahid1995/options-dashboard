@@ -4660,34 +4660,80 @@ def _claimed_job_with_manifest(prov, worker: str = "worker-A"):
 
 
 
-def _wait_for_blocked_backend(engine, description, timeout=10.0):
-    """Wait until some backend is blocked on a row lock (review 4853428138).
+def _wait_for_blocked_backend(engine, description, timeout=10.0, *, backend_pid=None):
+    """Wait until a backend is blocked on a row lock (review 4853428138).
 
     Observes PostgreSQL itself (``pg_stat_activity.wait_event_type =
     'Lock'``) instead of inferring the block from a thread still being
     alive after a fixed sleep — a thread can be alive for many reasons
     (slow start, scheduling) without ever having reached the lock.
+
+    Every poll must observe FRESH activity. PostgreSQL keeps the
+    statistics snapshot of a transaction fixed until the transaction ends
+    or ``pg_stat_clear_snapshot()`` is called: polling one connection
+    inside one transaction can therefore keep returning a snapshot taken
+    before the takeover backend started waiting and never see it block
+    (proven on PostgreSQL 16.16 with a holder/waiter pair: a pre-waiter
+    poll returned 0 forever, and ``pg_stat_clear_snapshot()`` returned 1
+    on the next poll; an explicit commit between polls did the same).
+    The snapshot is cleared before each poll, and each poll runs in its
+    own short transaction, so no poll can reuse a stale snapshot.
+
+    ``backend_pid`` scopes the observation to the actual takeover
+    backend; without it, any lock wait in this database counts. The
+    observer and both workers connect as the same application role, so
+    the takeover backend's ``wait_event_type`` is visible without any
+    extra monitoring grant.
     """
     import time
 
     from sqlalchemy import text
 
     deadline = time.monotonic() + timeout
-    statement = (
-        "SELECT count(*) FROM pg_stat_activity "
-        "WHERE wait_event_type = 'Lock' AND state <> 'idle' "
-        "AND datname = current_database()"
-    )
-    with engine.connect() as conn:
-        while time.monotonic() < deadline:
-            count = conn.execute(text(statement)).scalar()
-            if count and count >= 1:
-                return True
-            time.sleep(0.05)
+    if backend_pid is not None:
+        statement = (
+            "SELECT count(*) FROM pg_stat_activity "
+            "WHERE wait_event_type = 'Lock' AND state <> 'idle' "
+            "AND datname = current_database() AND pid = :pid"
+        )
+        params = {"pid": backend_pid}
+    else:
+        statement = (
+            "SELECT count(*) FROM pg_stat_activity "
+            "WHERE wait_event_type = 'Lock' AND state <> 'idle' "
+            "AND datname = current_database()"
+        )
+        params = {}
+    while time.monotonic() < deadline:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT pg_stat_clear_snapshot()"))
+            count = conn.execute(text(statement), params).scalar()
+            conn.commit()
+        if count and count >= 1:
+            return True
+        time.sleep(0.05)
     raise AssertionError(
         f"no backend observed blocked on a lock ({description}): "
         "the takeover write was never queued behind the holder"
     )
+
+
+def _record_thread_errors(store, key):
+    """Capture a worker-thread exception for the main thread to re-raise.
+
+    A thread that dies with an exception otherwise only prints to stderr;
+    the test then asserts on a missing outcome key and reports a cause
+    that hides the real failure. Recording the exception keeps the
+    original failure visible and first.
+    """
+    def _wrap(fn):
+        def _run():
+            try:
+                fn()
+            except BaseException as exc:  # noqa: BLE001 - re-raised in main thread
+                store[key] = exc
+        return _run
+    return _wrap
 
 def test_finalization_holds_the_queue_row_until_the_manifest_commits(pg_ready):
     """PG 16.16: SELECT ... FOR UPDATE closes the reclaim window.
@@ -4717,6 +4763,8 @@ def test_finalization_holds_the_queue_row_until_the_manifest_commits(pg_ready):
     real_refresh = hdg.refresh_ingestion_run_metrics
     outcome = {}
     takeover = {}
+    errors = {}
+    record = _record_thread_errors(errors, "thread")
 
     def gated_refresh(db, run, *, commit=True):
         locked.set()
@@ -4724,6 +4772,7 @@ def test_finalization_holds_the_queue_row_until_the_manifest_commits(pg_ready):
             raise AssertionError("test did not release the finalization gate")
         return real_refresh(db, run, commit=commit)
 
+    @record
     def finalize():
         db = Session()
         try:
@@ -4737,9 +4786,16 @@ def test_finalization_holds_the_queue_row_until_the_manifest_commits(pg_ready):
         finally:
             db.close()
 
+    checked_in = threading.Event()
+
+    @record
     def steal():
         db = Session()
         try:
+            takeover["pid"] = db.execute(
+                text("SELECT pg_backend_pid()")
+            ).scalar()
+            checked_in.set()
             db.execute(
                 text(
                     "UPDATE background_jobs SET lease_owner = :owner WHERE id = :jid"
@@ -4752,28 +4808,44 @@ def test_finalization_holds_the_queue_row_until_the_manifest_commits(pg_ready):
             db.close()
 
     hdg.refresh_ingestion_run_metrics = gated_refresh
+    finisher = threading.Thread(target=finalize, daemon=True)
+    thief = None
     try:
-        finisher = threading.Thread(target=finalize, daemon=True)
         finisher.start()
         assert locked.wait(60), "finalization never reached the manifest write"
 
         thief = threading.Thread(target=steal, daemon=True)
         thief.start()
         # Review 4853428138: prove the block in PostgreSQL, not by thread
-        # liveness after a sleep.
+        # liveness after a sleep. Scope the observation to the thief's own
+        # backend once it has checked in its pid, so an unrelated lock wait
+        # cannot pass this test.
+        assert checked_in.wait(10), "takeover thread never connected"
         _wait_for_blocked_backend(
-            engine, "takeover write behind finalization row lock"
+            engine,
+            "takeover write behind finalization row lock",
+            timeout=10.0,
+            backend_pid=takeover["pid"],
         )
         assert thief.is_alive(), (
             "takeover thread finished before the gate released: the write "
             "was not held by the ownership row lock"
         )
-
+    finally:
+        # Unconditional cleanup: the gate opens on every path, both threads
+        # are joined before the engine is disposed, and a worker exception
+        # is re-raised here instead of being lost in a thread.
         release.set()
         finisher.join(timeout=60)
-        thief.join(timeout=60)
-    finally:
+        if thief is not None:
+            thief.join(timeout=60)
         hdg.refresh_ingestion_run_metrics = real_refresh
+        assert not finisher.is_alive(), "finalizer thread survived test cleanup"
+        assert thief is None or not thief.is_alive(), (
+            "takeover thread survived test cleanup"
+        )
+        if "thread" in errors:
+            raise errors["thread"]
 
     assert outcome["run"].status == "SUCCEEDED"
     assert takeover.get("done") is True
@@ -4893,6 +4965,8 @@ def test_the_dead_letter_holds_the_queue_row_until_its_manifest_is_terminal(
     real_terminalize = bj.terminalize_manifests_for_job
     outcome = {}
     takeover = {}
+    errors = {}
+    record = _record_thread_errors(errors, "thread")
 
     def gated_terminalize(db, background_job_id, *, error_message, now=None):
         locked.set()
@@ -4902,6 +4976,7 @@ def test_the_dead_letter_holds_the_queue_row_until_its_manifest_is_terminal(
             db, background_job_id, error_message=error_message, now=now
         )
 
+    @record
     def dead_letter() -> None:
         db = Session()
         try:
@@ -4918,9 +4993,16 @@ def test_the_dead_letter_holds_the_queue_row_until_its_manifest_is_terminal(
         finally:
             db.close()
 
+    checked_in = threading.Event()
+
+    @record
     def steal() -> None:
         db = Session()
         try:
+            takeover["pid"] = db.execute(
+                text("SELECT pg_backend_pid()")
+            ).scalar()
+            checked_in.set()
             db.execute(
                 text(
                     "UPDATE background_jobs SET lease_owner = :owner WHERE id = :jid"
@@ -4933,27 +5015,42 @@ def test_the_dead_letter_holds_the_queue_row_until_its_manifest_is_terminal(
             db.close()
 
     bj.terminalize_manifests_for_job = gated_terminalize
+    dead_letterer = threading.Thread(target=dead_letter, daemon=True)
+    thief = None
     try:
-        dead_letterer = threading.Thread(target=dead_letter, daemon=True)
         dead_letterer.start()
         assert locked.wait(60), "the dead letter never reached its manifest write"
 
         thief = threading.Thread(target=steal, daemon=True)
         thief.start()
-        # Review 4853428152: same observation fix as 4853428138.
+        # Review 4853428152: same observation fix as 4853428138 — fresh
+        # statistics snapshot per poll, scoped to the thief's own backend.
+        assert checked_in.wait(10), "takeover thread never connected"
         _wait_for_blocked_backend(
-            engine, "takeover write behind dead-letter row lock"
+            engine,
+            "takeover write behind dead-letter row lock",
+            timeout=10.0,
+            backend_pid=takeover["pid"],
         )
         assert thief.is_alive(), (
             "takeover thread finished before the gate released: the write "
             "was not held by the queue row lock"
         )
-
+    finally:
+        # Unconditional cleanup: the gate opens on every path, both threads
+        # are joined before the engine is disposed, and a worker exception
+        # is re-raised here instead of being lost in a thread.
         release.set()
         dead_letterer.join(timeout=60)
-        thief.join(timeout=60)
-    finally:
+        if thief is not None:
+            thief.join(timeout=60)
         bj.terminalize_manifests_for_job = real_terminalize
+        assert not dead_letterer.is_alive(), "dead-letter thread survived test cleanup"
+        assert thief is None or not thief.is_alive(), (
+            "takeover thread survived test cleanup"
+        )
+        if "thread" in errors:
+            raise errors["thread"]
 
     assert outcome["verdict"] == bj.FAIL_DEAD_LETTERED
     assert takeover.get("done") is True
