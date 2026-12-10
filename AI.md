@@ -11,10 +11,12 @@ StrikeNova. It defines who decides what, how work flows, and which documents are
 authoritative. It does not restate the other control documents — each owns its
 own scope.
 
-If any other document disagrees with this one on **authority**, **scope**,
-**workflow**, or **runtime topology**, this document wins and the other document
-must be corrected. If it disagrees on **technical detail**, the code and its
-tests win.
+This document is an **entry and navigation document**. It does not override
+Founder decisions, [`INVARIANTS.md`](INVARIANTS.md), or
+[`DECISIONS.md`](DECISIONS.md). Where this document and those records
+conflict, the Founder decision and the invariant/decision record win and this
+document must be corrected. If this document disagrees with the code and its
+tests on **technical detail**, the code and its tests win.
 
 ## 2. Authority hierarchy
 
@@ -37,17 +39,24 @@ Vercel  (frontend — Next.js)
    ↓  HTTPS REST + cookie-authenticated WebSocket
 Render  (backend — FastAPI/uvicorn)
    ↓
-CockroachDB  (production database; Alembic is the schema authority)
+Neon PostgreSQL 16  (accepted strategic production database;
+                      Alembic is the schema authority)
 ```
 
-- **Vercel** hosts the frontend; **Render** hosts the backend; **CockroachDB
-  Cloud** is the production database. Staging deployments follow the same shape
+- **Vercel** hosts the frontend; **Render** hosts the backend; the accepted
+  strategic production database is **Neon PostgreSQL 16**
+  ([ADR-019](docs/ADR-019-NEON-CLEAN-SLATE.md)). The intended target is a
+  fresh, empty Neon PostgreSQL schema for cutover; no retired CockroachDB data
+  is carried forward. The existence of a Neon project does **not** establish
+  provisioning, schema, role, connectivity, backup, restore, or cutover
+  readiness. Staging deployments follow the same shape
   (see `options-dashboard-project/docs/architecture/VERCEL_STAGING_DEPLOYMENT.md`
   and `RENDER_STAGING_DEPLOYMENT.md`).
 - **Railway was a historical/staging experiment and is not current production
   truth.** Do not document Railway as the production platform.
-- The backend remains portable (SQLite for local dev, PostgreSQL-compatible,
-  CockroachDB-validated), but the **production** database is CockroachDB.
+- The backend remains portable (SQLite for local dev, PostgreSQL-compatible
+  CI). CockroachDB was the retired historical production database; its
+  evidence is retained as historical record only.
 - **Broker OAuth (BYOB) is separate from StrikeNova platform identity.**
   Broker credentials never authenticate the platform; platform sessions are
   carried by the HttpOnly cookie only.
@@ -90,7 +99,8 @@ Founder-approved decision → GitHub Issue → Project Board → implementation
 3. Broker OAuth (BYOB) stays separate from platform identity.
 4. Platform session transport = HttpOnly `strikenova_session` cookie only.
 5. Server-authoritative paper trading; the client never computes balances.
-6. Preserve existing SQLite/PostgreSQL/CockroachDB compatibility.
+6. Preserve existing SQLite/PostgreSQL compatibility; CockroachDB is retired
+   (ADR-019) and its evidence is historical only.
 7. Never modify production databases or deploy without explicit authorization.
 8. Never read, print, or copy credential files (e.g. `.strikenova_gh_token`).
 9. ChatGPT authors or modifies repository files only when they are Markdown; code implementation is delegated to an authorised coding agent.

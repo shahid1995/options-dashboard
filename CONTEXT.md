@@ -26,14 +26,19 @@ Vercel (frontend — Next.js, options-dashboard-project/frontend)
    ↓  HTTPS REST + cookie-authenticated WebSocket
 Render (backend — FastAPI/uvicorn, options-dashboard-project/backend)
    ↓
-CockroachDB Cloud (production database)
+Neon PostgreSQL 16 (accepted strategic production database)
 ```
 
-- Frontend deploys on **Vercel**; backend deploys on **Render**; production
-  data lives in **CockroachDB Cloud**.
+- Frontend deploys on **Vercel**; backend deploys on **Render**; the accepted
+  strategic production database is **Neon PostgreSQL 16** (ADR-019). The
+  intended target is a fresh, empty Neon PostgreSQL schema for cutover; no retired
+  CockroachDB data is carried forward. The existence of a Neon project does
+  **not** establish provisioning, schema, role, connectivity, backup,
+  restore, or cutover readiness.
 - Local development uses SQLite with no external services.
-- The backend is deliberately portable: SQLite (local), PostgreSQL-compatible
-  CI, CockroachDB (validated runtime, production target).
+- The backend is deliberately portable: SQLite (local), PostgreSQL 16
+  (accepted strategic production target and CI-validated). CockroachDB was
+  the retired historical production database and is historical record only.
 - **Railway** references in historical documents describe a superseded
   staging experiment — not current production topology.
 
