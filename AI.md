@@ -75,9 +75,9 @@ The current production topology is:
        Render
          |
          v
-    CockroachDB
+    Neon PostgreSQL 16 (accepted target; see DECISIONS.md ADR-019)
 
-Do not reintroduce stale assumptions that the current backend is hosted on Railway or that the production database is PostgreSQL.
+Do not reintroduce stale assumptions that the current backend is hosted on Railway. ADR-019 retires CockroachDB as the production target in favour of a fresh, empty Neon PostgreSQL 16 database (clean slate, no data carry-over). The existence of the Neon production project does not by itself prove schema, roles, app connectivity, backup/restore or cutover readiness; see DECISIONS.md and docs/ADR-019-NEON-CLEAN-SLATE.md.
 
 For authoritative details, consult ARCHITECTURE.md.
 
