@@ -4,6 +4,14 @@
 > **Last Updated:** 2026-11-26 (Issue #145 migration-lease/startup-backfill remediation recorded below; under review on PR #151, not merged, not deployed, not production-qualified)
 > **Previous update:** 2026-10-06 (Day-48 fallback terminal-status correctness fix pushed as `a0a17ac` together with its regression coverage - that fix is included on this branch as a cherry-pick; earlier review corrections retained - known limitation (2) names the real CLI entry point `backend/run_backfill.py`; this branch is the isolated Day-48-only reconstruction off base `e880b62` and carries no Day-49/Day-50 stacked lineage; Day 48 governance gate still passed; no merge, no deployment, no production database action)
 
+## 2026-12-10 — Issue #177 integration-branch reconciliation; production readiness NO-GO
+
+> **Release candidate:** `89f9f52a405eb98420e84d883d36d3432385931d` (release `release/production-paper-exit-hotfix-2026-11-25`, PR #185 merged). PR #178 merged `b0d5493a`. This entry is carried on the integration branch (`feat/strikenova-day35-portfolio-intelligence` @ `bf6cbf5b`) by the Issue #177 integration documentation PR; it changes no application code.
+>
+> **Decision: NO-GO for production cutover.** Code contracts and the guarded migration path are ready on disposable PostgreSQL 16.16; hosted configuration, staging qualification of the exact release head, and founder approvals are not. Production Neon is a fresh, empty database; no CockroachDB data is carried forward. An earlier ChatGPT preflight ran partial read-only SQL on hosted production Neon and woke its compute; that inspection was not a certification. Agent A ran no hosted SQL. Historical Render deploy `dep-dc392qe8bjmc73f0bnpg` failed (`update_failed`, 2026-11-25); its exact cause is unproven (logs unavailable; startup code unchanged in the diff). Staging runs integration `bf6cbf5b` live but has never run the release candidate. Secrets reported exposed by an earlier env tool are recorded by name only in the runbook rotation plan; no value-returning tool was used in this task and no rotation was executed.
+>
+> **Branch status:** `main` `aa7f1aaf`; release `89f9f52a`; integration `bf6cbf5b` (all diverged; not merged here). PR #186 (release docs, Draft, head `0b596d73`, CI green), PR #187 (main docs, Draft, head `2c6b336e`), this PR (integration docs, Draft). Issue #177 remains open until all three merges are accepted.
+
 ---
 
 ## 2026-11-26 — Issue #145: migration lease, startup backfill and Neon compute-endpoint identity (PR #151)
