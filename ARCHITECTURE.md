@@ -423,11 +423,11 @@ Unknown market state is not treated as open.
 The application uses SQLAlchemy ORM with:
 
 - SQLite for local/default operation;
-- CockroachDB when `DATABASE_URL` is configured for production; SQLite remains available for local/default operation.
+- Neon PostgreSQL 16 as the accepted strategic production target (ADR-019); SQLite remains available for local/default operation. Production cutover has not been executed.
 
 SQLite is configured with WAL behavior for local resilience.
 
-CockroachDB connections use the configured SQLAlchemy database URL and health-oriented connection settings.
+PostgreSQL connections use the configured SQLAlchemy database URL and health-oriented connection settings. CockroachDB is retired (ADR-019); its evidence is historical only.
 
 ### 7.2 Schema authority
 
@@ -663,7 +663,7 @@ GitHub
   └──────────────▶ Render
                     └── FastAPI backend
                          │
-                         └── CockroachDB
+                         └── Neon PostgreSQL 16 (accepted target, ADR-019)
 ```
 
 ### Current hosting responsibilities
@@ -672,9 +672,9 @@ GitHub
 |---|---|---|
 | Frontend | Vercel | Next.js public website and authenticated web application |
 | Backend | Render | FastAPI application, authentication, broker integration, business logic, paper execution, analytics APIs |
-| Database | CockroachDB | Durable application database used by the backend |
+| Database | Neon PostgreSQL 16 (accepted target, ADR-019) | Durable application database used by the backend; cutover not yet executed |
 
-The backend connects to CockroachDB through the configured database connection rather than relying on platform-local database storage.
+The backend connects to the configured database through its database connection rather than relying on platform-local database storage. CockroachDB was the retired historical production database.
 
 The public website and authenticated application have separate frontend/deployment concerns within the product architecture.
 

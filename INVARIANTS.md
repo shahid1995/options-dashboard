@@ -280,7 +280,7 @@ Schema changes must consider:
 - indexes and constraints;
 - rollback/forward-compatibility;
 - SQLite development/test behavior;
-- CockroachDB production behavior.
+- PostgreSQL production behavior (Neon PostgreSQL 16 accepted target, ADR-019); CockroachDB is retired and historical only.
 
 A migration is incomplete until the affected existing-data path has been verified.
 
