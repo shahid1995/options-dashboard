@@ -93,12 +93,21 @@ def _sign_state(b64: str) -> str:
 
 
 def _verify_state(b64: str, sig: str) -> bool:
-    """Constant-time verify against current, then previous, signing keys."""
+    """Verify against every configured key without early exit.
+
+    Each expected signature is compared with ``hmac.compare_digest`` and
+    the result is accumulated, so every configured key is checked on
+    every call. The work done does not depend on which key (if any)
+    matches, which is what makes the comparison timing independent of
+    the match position. (The number of configured keys is deployment
+    configuration, not a secret.)
+    """
+    matched = False
     for key in _get_state_hmac_keys():
         expected = hmac.new(key, b64.encode(), hashlib.sha256).hexdigest()[:32]
         if hmac.compare_digest(sig, expected):
-            return True
-    return False
+            matched = True
+    return matched
 
 
 def _get_state_hmac_key() -> bytes:

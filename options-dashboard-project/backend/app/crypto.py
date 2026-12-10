@@ -47,6 +47,19 @@ Key rotation:
   simply restart. A per-ciphertext salt changes only the derivation
   input; it does not change the encryption secret.
 
+  Rollback and the compromised-key rule: if the previous key was
+  exposed, it is compromised and must NEVER again be configured as
+  TOKEN_ENCRYPTION_KEY (the current, encrypting key). Application
+  rollback after a rotation is always FORWARD to a fresh fallback key:
+  configure the fallback as current, list every key that may still
+  encrypt stored values (compromised key included, decrypt-only) as
+  previous, and run the rotation job until it exits 0. The full
+  procedure, including interruption recovery, session handling, and
+  the point after which downgrade to an older single-key build is
+  prohibited, is documented in app/tools/rotate_token_encryption_key.py.
+  A previous key leaves the list only after the job exits 0 with that
+  key still listed and no running instance can write under it.
+
 Security properties:
   - Tokens are never logged, repr'd, or returned in error messages.
   - The legacy Fernet instance is cached per process (key derivation is
@@ -307,9 +320,12 @@ def fingerprint(encrypted: str) -> str:
 
     A SHA-256 hex digest over the exact stored string. Two stored values
     are byte-identical only when their digests match, so the rotation job
-    can detect "this row was rewritten" and "this row is unchanged"
-    without ever holding, logging or comparing plaintext. The digest of a
-    ciphertext leaks nothing about the plaintext or the key.
+    can in principle detect "this row was rewritten" without ever
+    holding, logging or comparing plaintext. The job report deliberately
+    does NOT include fingerprints: counts only, so a report cannot be
+    used to correlate stored values across runs. This helper is kept
+    for internal tests/diagnostics; never print its output into an
+    operator report.
     """
     return hashlib.sha256(encrypted.encode("utf-8")).hexdigest()
 

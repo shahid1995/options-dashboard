@@ -49,10 +49,18 @@ This version prevents the loss with a conditional update per value::
 The database applies the write only if the stored value is still the
 exact value the job read. If a user changed the credential in between,
 the stored value differs, zero rows match, and the job counts the
-value as ``conflicts`` without touching it. The newer credential is
+value as     ``conflicts`` without touching it. The newer credential is
 never overwritten. This works the same on PostgreSQL and SQLite: in
 both, one UPDATE is atomic and the compare-and-swap happens inside
 the statement, not between two reads.
+
+Memory bound: snapshot and recount reads are paged (LIMIT/OFFSET
+ordered by primary key, ``_BATCH_SIZE`` rows at a time; the recount
+streams with ``yield_per``), so memory stays bounded by one batch of
+ciphertexts regardless of table size. A row inserted behind the page
+cursor during a run is missed by that run's rewrite pass but counted
+by the recount and finished by the required re-run; it is never
+corrupted, because every rewrite still pins the exact value read.
 
 Per-value commits also bound the damage of a crash: each successful
 rewrite is durable before the next value is processed. A crash loses
@@ -85,6 +93,63 @@ list before clearing the previous key. Empty/NULL values are not stale.
 
 Idempotent: values already under the current key are skipped, so
 re-running after a partial failure finishes only what remains.
+
+Rollback after the rotation was applied (read before operating)
+----------------------------------------------------------------
+The previous key was EXPOSED. It is treated as compromised and must
+NEVER be restored as the current encrypting key, for any reason. To
+roll back the application after values were rewritten under the new
+key, roll forward to a fresh fallback key instead:
+
+1. Stop writes. Take every instance out of service (or make it refuse
+   new broker-credential writes). Note in-flight sessions and OAuth
+   states: an instance restart drops in-memory sessions and unsigned
+   memory caches; signed OAuth state expires within its 10-minute
+   lifetime. Users simply sign in again. Never try to preserve a
+   session across a key change by keeping the compromised key live.
+2. Generate a FRESH fallback key (F). Configure every instance with
+   TOKEN_ENCRYPTION_KEY=F and TOKEN_ENCRYPTION_KEY_PREVIOUS listing
+   BOTH keys that may still encrypt stored values (the compromised old
+   key and the new key from the failed rotation). The compromised key
+   appears ONLY in the previous (decrypt-only) slot. Restart every
+   instance; new writes go out under F.
+3. Run this job (dry-run, then --apply). It rewrites every value not
+   under F (values under either previous key included) under F, one
+   conditional update per value, commit per value. A crash or a failed
+   verification leaves some values stale; the exit code is 1 and the
+   previous keys stay configured. Fix the cause and re-run. Nothing is
+   half-rewritten in a way that loses a newer user value: a conflict
+   means the stored value changed, the update matched zero rows, and
+   the newer value stays.
+4. Run --apply again after any interruption. Exit 0 (zero stale,
+   zero undecryptable, zero conflicts) proves every stored value
+   decrypts under F alone.
+5. Verify with the F key alone (clear the previous list in a test
+   configuration first, or rely on the job's is-current check): every
+   credential must decrypt under F. Only then remove keys from
+   TOKEN_ENCRYPTION_KEY_PREVIOUS, one at a time, starting with the
+   compromised key. A key may be removed only when the job has exited
+   0 with that key still listed and no instance can write under it
+   any more (old-code instances write under their own configured
+   current key: confirm none remains before removing the last
+   previous key that such an instance could use).
+6. Point of no application downgrade: once any value has been
+   rewritten under a key that an older application version does not
+   know as its current key, that older version cannot read it. There
+   is no supported downgrade to a build whose single key differs
+   from the current key, and no code path may resurrect the
+   compromised key as current. Recovery after that point is always
+   forward: pick the next fresh key, run the steps above, deploy a
+   multi-key-aware build. An older build may be redeployed only if
+   every stored value still decrypts under its key, which the job
+   with that build's key set as current must prove first (zero
+   stale, exit 0). Never assume it.
+
+Ordering rule for removing a previous key: a key may leave the
+previous list only after the job exits 0 with that key still listed
+AND every instance that could write under it is stopped or already
+switched. Removing it earlier makes values written under it
+unreadable, and no later step can recover them.
 
 Usage::
 
@@ -157,6 +222,14 @@ def _reencrypt_value(value: str) -> str | None:
     return rewritten
 
 
+#: Row count per batch. Snapshot reads are paged with LIMIT/OFFSET
+#: ordered by primary key, so a large table is processed in bounded
+#: memory (one batch of ciphertexts at a time) instead of one full-table
+#: snapshot. A row inserted after its batch position is missed by this
+#: run and found by the recount/re-run; it is never corrupted.
+_BATCH_SIZE = 500
+
+
 def _scan(session_factory, *, apply: bool) -> dict:
     """Walk the rotation surface once. Returns the value-free report rows.
 
@@ -193,61 +266,77 @@ def _scan(session_factory, *, apply: bool) -> dict:
                 "conflicts": 0,
                 "rewritten": 0,
             }
-            # Snapshot phase: read (pk, columns...) only. No ORM objects
-            # are held or mutated, so nothing stale can be flushed back.
-            snapshot = (
-                db.query(pk_attr, *[getattr(model, name) for name in columns])
-                .all()
-            )
-            stats["rows"] = len(snapshot)
-
-            for pk_value, *values in snapshot:
-                for column, value in zip(columns, values):
-                    if not value:
-                        continue
-                    stats["values"] += 1
-                    if is_current_key_value(value):
-                        stats["already_current"] += 1
-                        continue
-                    stats["stale"] += 1
-                    if not apply:
-                        continue
-                    rewritten = _reencrypt_value(value)
-                    if rewritten is None:
-                        stats["undecryptable"] += 1
-                        continue
-                    column_attr = getattr(model, column)
-                    result = db.execute(
-                        update(model.__table__)
-                        .where(pk_attr == pk_value)
-                        .where(column_attr == value)
-                        .values({column: rewritten})
-                    )
-                    if result.rowcount == 1:
-                        db.commit()
-                        stats["rewritten"] += 1
-                    elif result.rowcount == 0:
-                        # Zero matched rows: a competing writer changed
-                        # this value after the snapshot read. Do not
-                        # retry blindly; the newer credential stays.
-                        db.rollback()
-                        stats["conflicts"] += 1
-                    else:  # pragma: no cover - pk is unique by schema
-                        db.rollback()
-                        stats["conflicts"] += 1
-                        stats["undecryptable"] += 1
+            # Paged snapshot: read (pk, columns...) in bounded batches
+            # ordered by primary key. No ORM objects are held or
+            # mutated, so nothing stale can be flushed back. Rows
+            # inserted behind the page cursor are caught by the recount
+            # below and by the required re-run; rows inserted ahead of
+            # it are processed in this run like any other.
+            offset = 0
+            while True:
+                batch = (
+                    db.query(pk_attr, *[getattr(model, name) for name in columns])
+                    .order_by(pk_attr)
+                    .limit(_BATCH_SIZE)
+                    .offset(offset)
+                    .all()
+                )
+                if not batch:
+                    break
+                stats["rows"] += len(batch)
+                offset += len(batch)
+                for pk_value, *values in batch:
+                    for column, value in zip(columns, values):
+                        if not value:
+                            continue
+                        stats["values"] += 1
+                        if is_current_key_value(value):
+                            stats["already_current"] += 1
+                            continue
+                        stats["stale"] += 1
+                        if not apply:
+                            continue
+                        rewritten = _reencrypt_value(value)
+                        if rewritten is None:
+                            stats["undecryptable"] += 1
+                            continue
+                        column_attr = getattr(model, column)
+                        result = db.execute(
+                            update(model.__table__)
+                            .where(pk_attr == pk_value)
+                            .where(column_attr == value)
+                            .values({column: rewritten})
+                        )
+                        if result.rowcount == 1:
+                            db.commit()
+                            stats["rewritten"] += 1
+                        elif result.rowcount == 0:
+                            # Zero matched rows: a competing writer changed
+                            # this value after the snapshot read. Do not
+                            # retry blindly; the newer credential stays.
+                            db.rollback()
+                            stats["conflicts"] += 1
+                        else:  # pragma: no cover - pk is unique by schema
+                            db.rollback()
+                            stats["conflicts"] += 1
+                            stats["undecryptable"] += 1
+                if len(batch) < _BATCH_SIZE:
+                    break
 
             # Recount from stored state in a fresh read, so the report
             # proves what the database holds now, including any competing
-            # write that landed during this run.
+            # write or newly inserted row that landed during this run.
+            # Streaming iteration keeps this recount in bounded memory
+            # too; a stale value inserted after its page is still counted.
             db.close()
             db = session_factory()
-            remaining_rows = (
-                db.query(pk_attr, *[getattr(model, name) for name in columns])
-                .all()
-            )
             remaining = 0
-            for _pk, *values_after in remaining_rows:
+            recount = (
+                db.query(pk_attr, *[getattr(model, name) for name in columns])
+                .order_by(pk_attr)
+                .yield_per(_BATCH_SIZE)
+            )
+            for _pk, *values_after in recount:
                 for value_after in values_after:
                     if value_after and not is_current_key_value(value_after):
                         remaining += 1

@@ -42,6 +42,7 @@ def db_session():
 
 OLD_KEY = "old-rotation-key-for-tests"
 NEW_KEY = "new-rotation-key-for-tests"
+FALLBACK_KEY = "fresh-fallback-key-for-tests"
 LEGACY_SALT = b"strike-nova-10.2b-credential-encryption-v1"
 
 
@@ -485,6 +486,179 @@ def test_concurrent_job_invocations_do_not_corrupt(monkeypatch, db_session):
     conn = _seed_conn(db_session)
     assert decrypt(conn.broker_api_key_encrypted) == "api-key-plain"
     assert decrypt(conn.broker_api_secret_encrypted) == "api-secret-plain"
+
+
+def test_reverse_rotation_to_fresh_fallback_key(monkeypatch, db_session):
+    """Rollback path: never the compromised key; always a fresh fallback.
+
+    Scenario: values were rewritten under NEW_KEY by a rotation that
+    must be abandoned. The operator generates a FRESH fallback key F,
+    sets F as current and lists BOTH the failed-rotation key and the
+    compromised old key as previous (decrypt-only). The job rewrites
+    every value under F; verified + exit 0. The compromised key is
+    never the current key at any point.
+    """
+    _set_keys(monkeypatch, OLD_KEY)
+    _seed(db_session)
+    from app.crypto import decrypt, encrypt, is_current_key_value
+    from app.tools.rotate_token_encryption_key import run
+
+    # Forward rotation OLD -> NEW completes (the run being abandoned).
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    report, code = run(apply=True, session_factory=lambda: db_session)
+    assert code == 0
+
+    # Rollback: fresh fallback as current; NEW and compromised OLD both
+    # previous (decrypt-only). OLD appears only in the previous slot.
+    _set_keys(monkeypatch, FALLBACK_KEY, previous=f"{NEW_KEY},{OLD_KEY}")
+    report, code = run(apply=True, session_factory=lambda: db_session)
+    assert code == 0, report
+    assert report["stale_remaining"] == 0
+    assert report["safe_to_clear_previous_key"] is True
+    db_session.expire_all()
+    conn = _seed_conn(db_session)
+    assert decrypt(conn.broker_api_key_encrypted) == "api-key-plain"
+    assert decrypt(conn.broker_api_secret_encrypted) == "api-secret-plain"
+    assert decrypt(conn.broker_analytics_token_encrypted) == "analytics-plain"
+    assert is_current_key_value(conn.broker_api_key_encrypted) is True
+
+    # Values now read under the fallback key ALONE: neither the failed
+    # rotation key nor the compromised key is needed any more.
+    _set_keys(monkeypatch, FALLBACK_KEY, previous="")
+    assert decrypt(conn.broker_api_key_encrypted) == "api-key-plain"
+
+    # And a bare restore of the compromised key (old rollback text)
+    # can no longer read anything: fail closed, never silently OK.
+    _set_keys(monkeypatch, OLD_KEY, previous="")
+    with pytest.raises(InvalidToken):
+        decrypt(conn.broker_api_key_encrypted)
+
+
+def test_reverse_rotation_recovers_after_interruption(monkeypatch, db_session):
+    """Interrupted fallback re-encryption resumes; nothing is lost."""
+    import app.tools.rotate_token_encryption_key as job
+
+    _set_keys(monkeypatch, OLD_KEY)
+    _seed(db_session)
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    from app.crypto import decrypt
+    from app.tools.rotate_token_encryption_key import run
+
+    report, code = run(apply=True, session_factory=lambda: db_session)
+    assert code == 0
+
+    _set_keys(monkeypatch, FALLBACK_KEY, previous=f"{NEW_KEY},{OLD_KEY}")
+    original_reencrypt = job._reencrypt_value
+    calls = {"n": 0}
+
+    class _Boom(Exception):
+        pass
+
+    def crashing(value):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise _Boom()
+        return original_reencrypt(value)
+
+    monkeypatch.setattr(job, "_reencrypt_value", crashing)
+    with pytest.raises(_Boom):
+        run(apply=True, session_factory=lambda: db_session)
+    db_session.rollback()
+    monkeypatch.setattr(job, "_reencrypt_value", original_reencrypt)
+    # Partial state: some under NEW, some under FALLBACK. Re-run finishes.
+    report, code = run(apply=True, session_factory=lambda: db_session)
+    assert code == 0, report
+    assert report["stale_remaining"] == 0
+    db_session.expire_all()
+    conn = _seed_conn(db_session)
+    assert decrypt(conn.broker_api_key_encrypted) == "api-key-plain"
+    assert decrypt(conn.broker_api_secret_encrypted) == "api-secret-plain"
+
+
+def test_verify_state_checks_every_key(monkeypatch):
+    """Timing: _verify_state must not stop at the first matching key.
+
+    With two previous keys configured, a state signed under the LAST
+    key still verifies, and the comparison for every key runs (counted
+    via a wrapped compare_digest). An early-exit implementation would
+    do fewer comparisons for a current-key match than for a miss;
+    this implementation does the same number for match and miss.
+    """
+    import hashlib
+    import hmac as hmac_mod
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    token_store._state_hmac_keys = None
+    token_store._state_hmac_key = None
+    old_state = token_store.create_oauth_state(session_id="s9", broker="UPSTOX")
+    b64_old, sig_old = old_state.rsplit(".", 1)
+
+    _set_keys(monkeypatch, NEW_KEY, previous=f"{FALLBACK_KEY},{OLD_KEY}")
+    token_store._state_hmac_keys = None
+    token_store._state_hmac_key = None
+
+    real_compare = hmac_mod.compare_digest
+    calls = {"n": 0}
+
+    def counting_compare(a, b):
+        calls["n"] += 1
+        return real_compare(a, b)
+
+    monkeypatch.setattr(token_store.hmac, "compare_digest", counting_compare)
+    # State signed under the LAST key verifies.
+    assert token_store._verify_state(b64_old, sig_old) is True
+    match_calls = calls["n"]
+    calls["n"] = 0
+    # A miss performs the same number of comparisons (no early exit).
+    assert token_store._verify_state(b64_old, "0" * 32) is False
+    assert calls["n"] == match_calls == 3
+
+
+def test_rotation_job_handles_more_rows_than_one_batch(monkeypatch, db_session):
+    """Paged scan: more seeded rows than one batch are all rewritten."""
+    import app.tools.rotate_token_encryption_key as job
+    from app.crypto import encrypt as _enc
+    from app.identity import BrokerConnection, User
+    from app.tools.rotate_token_encryption_key import run as _run
+
+    _set_keys(monkeypatch, OLD_KEY)
+    user = User(
+        id="user-batch-1", email="batch@example.com", password_hash="x",
+        identity_source="email",
+    )
+    db_session.add(user)
+    db_session.flush()
+    monkeypatch.setattr(job, "_BATCH_SIZE", 2)
+    for i in range(5):
+        db_session.add(
+            BrokerConnection(
+                id=f"conn-batch-{i}",
+                user_id=user.id,
+                broker="UPSTOX",
+                broker_account_id=f"pending-{i}",
+                broker_api_key_encrypted=_enc(f"key-{i}"),
+                broker_api_secret_encrypted=None,
+                broker_analytics_token_encrypted=None,
+            )
+        )
+    db_session.commit()
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    report, code = _run(apply=True, session_factory=lambda: db_session)
+    assert code == 0, report
+    assert report["tables"]["broker_connections"]["rows"] == 5
+    assert report["tables"]["broker_connections"]["rewritten"] == 5
+    from app.crypto import decrypt as _dec
+
+    db_session.expire_all()
+    for i in range(5):
+        conn = (
+            db_session.query(BrokerConnection)
+            .filter(BrokerConnection.id == f"conn-batch-{i}")
+            .one()
+        )
+        assert _dec(conn.broker_api_key_encrypted) == f"key-{i}"
 
 
 def test_rotation_report_contains_no_plaintext_or_key(monkeypatch, db_session, capsys):
