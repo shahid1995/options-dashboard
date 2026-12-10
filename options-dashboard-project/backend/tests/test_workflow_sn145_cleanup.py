@@ -359,3 +359,141 @@ def test_main_is_skipped_without_an_admin_url(monkeypatch, capsys):
 
     assert attempts == []
     assert f"cleanup skipped: {cleanup.ADMIN_ENV} is not set" in capsys.readouterr().out
+
+import os
+import signal
+import subprocess
+import sys
+import time
+RESTART_SCRIPT_PATH = (pathlib.Path(__file__).resolve().parents[1] / "scripts" / "clean_restart_scratch.py")
+
+def _load_scratch_cleanup():
+    spec = importlib.util.spec_from_file_location(
+        "clean_restart_scratch_under_test", RESTART_SCRIPT_PATH
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+scratch_cleanup = _load_scratch_cleanup()
+
+
+
+# --- Restart scratch cleanup (review 4867522829) -----------------------
+
+
+
+def _make_root(base: pathlib.Path, name: str, *, initialised: bool) -> pathlib.Path:
+    root = base / name
+    data = root / "data"
+    data.mkdir(parents=True)
+    (root / "server.log").write_text("log\n", encoding="utf-8")
+    if initialised:
+        (data / "PG_VERSION").write_text("16\n", encoding="utf-8")
+    return root
+
+
+def _fake_pg_ctl(codes: dict[str, int]):
+    """A ``pg_ctl`` stand-in returning a fixed exit code per data directory."""
+
+    def _status(pg_ctl: str, datadir: pathlib.Path) -> int:
+        return codes[datadir.name if False else str(datadir)]
+
+    return _status
+
+
+def test_unrelated_process_referencing_scratch_path_is_never_signalled(tmp_path):
+    """A live unrelated process naming the scratch root must survive scratch_cleanup.
+
+    The child is a plain Python process whose command line contains the exact
+    scratch-root path -- the old substring rule would have ``SIGKILL``ed it.
+    Cleanup must leave it running, remove the uninitialised root it names,
+    and keep every root whose server state is still running.
+    """
+    uninitialised = _make_root(tmp_path, "i145pg-uninitialised", initialised=False)
+    running = _make_root(tmp_path, "i145pg-running", initialised=True)
+    stale = _make_root(tmp_path, "i145pg-stopped", initialised=True)
+    other = _make_root(tmp_path, "other-root", initialised=False)
+
+    codes = {
+        str(running / "data"): scratch_cleanup.PG_CTL_RUNNING,
+        str(stale / "data"): scratch_cleanup.PG_CTL_NOT_RUNNING,
+    }
+    original_status = scratch_cleanup.pg_ctl_status
+    scratch_cleanup.pg_ctl_status = _fake_pg_ctl(codes)
+    # A shell command line that mentions the scratch root, like a log
+    # collector or a diagnostic shell would. It sleeps, so only a signal
+    # from cleanup could end it.
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import time; time.sleep(60)  # " + str(uninitialised),
+        ]
+    )
+    try:
+        removed, kept = scratch_cleanup.clean_scratch_roots(tmp_path, "pg_ctl")
+    finally:
+        scratch_cleanup.pg_ctl_status = original_status
+    try:
+        assert child.poll() is None, "cleanup terminated an unrelated process"
+        assert set(removed) == {uninitialised, stale}
+        assert not uninitialised.exists()
+        assert not stale.exists()
+        assert running.exists()
+        assert other.exists()
+        assert running in kept
+    finally:
+        child.send_signal(signal.SIGTERM)
+        child.wait(timeout=10)
+
+
+def test_unproven_server_state_keeps_the_root(tmp_path):
+    """Unknown, error and running answers all keep the scratch root."""
+    for label, code in (
+        ("running", scratch_cleanup.PG_CTL_RUNNING),
+        ("unreadable", 4),
+        ("unknown", None),
+    ):
+        root = _make_root(tmp_path, f"i145pg-{label}", initialised=True)
+        original_status = scratch_cleanup.pg_ctl_status
+        scratch_cleanup.pg_ctl_status = lambda pg_ctl, datadir, _c=code: _c
+        try:
+            removed, kept = scratch_cleanup.clean_scratch_roots(tmp_path, "pg_ctl")
+        finally:
+            scratch_cleanup.pg_ctl_status = original_status
+        assert root in kept, label
+        assert root.exists(), label
+        assert root in kept
+
+
+def test_cleanup_script_contains_no_process_signalling():
+    """The script source must carry no kill/signal machinery at all.
+
+    This is the durable guard for review 4867522829: reintroducing a
+    substring scan or an ``os.kill`` call fails here even before any process
+    is at risk.
+    """
+    source = RESTART_SCRIPT_PATH.read_text(encoding="utf-8")
+    for forbidden in ("os.kill", "SIGKILL", "SIGTERM", "SIGINT", "/proc", "cmdline"):
+        assert forbidden not in source, forbidden
+
+
+def test_workflow_cleanup_invokes_the_script_not_a_substring_kill():
+    """The restart job must call the script and must not scan ``/proc``."""
+    workflow = (
+        pathlib.Path(__file__).resolve().parents[3]
+        / ".github"
+        / "workflows"
+        / "issue145-application-pg16.yml"
+    )
+    text = workflow.read_text(encoding="utf-8")
+    assert "scripts/clean_restart_scratch.py" in text
+    # Scope the ban to the cleanup step itself: the gate comment elsewhere
+    # in this file legitimately discusses ``/proc`` for pidfd support.
+    step = text.split("Clean up leftover restart clusters", 1)[1]
+    step = step.split("- name:", 1)[0]
+    for forbidden in ("SIGKILL", "os.kill", "cmdline"):
+        assert forbidden not in step, forbidden
+

@@ -17,6 +17,7 @@ credential is involved.
 from __future__ import annotations
 
 import pathlib
+import re
 
 import yaml
 
@@ -146,3 +147,184 @@ def test_a_loopback_binding_is_accepted(tmp_path):
     ]
 
     assert _non_loopback_mappings(ports) == []
+
+
+# --- Windows readiness workflow (reviews 4867522850/72/78/88/95, 4867522841) ---
+WIN_REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+WORKFLOW = WIN_REPO_ROOT / ".github" / "workflows" / "windows-readiness.yml"
+COMPAT_WORKFLOW = WIN_REPO_ROOT / ".github" / "workflows" / "postgres-compatibility.yml"
+BACKEND = WIN_REPO_ROOT / "options-dashboard-project" / "backend"
+
+HELPER = "options-dashboard-project/backend/scripts/wait_for_postgres.py"
+TESTS_PORTABLE = "options-dashboard-project/backend/tests/test_wait_for_postgres.py"
+TESTS_WINDOWS = "options-dashboard-project/backend/tests/test_wait_for_postgres_windows.py"
+REQUIREMENTS = "options-dashboard-project/backend/requirements.txt"
+REQUIREMENTS_DEV = "options-dashboard-project/backend/requirements-dev.txt"
+WORKFLOW_REL = ".github/workflows/windows-readiness.yml"
+
+
+def _win_document():
+    return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+
+
+def _win_on(document):
+    # YAML 1.1 parses a bare ``on:`` key as boolean True.
+    return document.get("on", document.get(True))
+
+
+def _win_job(document):
+    return document["jobs"]["readiness-windows"]
+
+
+def _win_step_runs(document):
+    return "\n".join(str(step.get("run", "")) for step in _win_job(document)["steps"])
+
+
+# --- Trigger scope (4867522850) -------------------------------------------
+
+
+def test_pull_request_trigger_is_scoped_to_helper_and_its_tests():
+    triggers = _win_on(_win_document())["pull_request"]
+    paths = triggers.get("paths") or []
+    for expected in (HELPER, TESTS_PORTABLE, TESTS_WINDOWS, WORKFLOW_REL):
+        assert expected in paths, expected
+    # The dependency files the job installs are included, so an install
+    # change re-proves the job instead of silently changing it.
+    assert REQUIREMENTS in paths
+    assert REQUIREMENTS_DEV in paths
+
+
+def test_push_trigger_stays_on_release_branches_with_same_paths():
+    """4867522872: release-only push is deliberate; PRs cover other branches.
+
+    No repository policy names a feature/integration branch for this job's
+    push trigger, and the pull_request trigger already runs it for changes
+    proposed from any head branch. Widening push branches without that
+    evidence would be guesswork, so the current design is kept and locked.
+    """
+    triggers = _win_on(_win_document())["push"]
+    assert triggers.get("branches") == ["release/**"]
+    paths = triggers.get("paths") or []
+    assert HELPER in paths
+    assert TESTS_WINDOWS in paths
+
+
+# --- Bounded runner use (4867522878) ----------------------------------------
+
+
+def test_job_has_timeout_and_concurrency():
+    document = _win_document()
+    timeout = _win_job(document).get("timeout-minutes")
+    assert isinstance(timeout, int) and 0 < timeout <= 60, timeout
+    concurrency = document.get("concurrency") or {}
+    assert "group" in concurrency
+    # A superseded revision's run may be cancelled; siblings use the same
+    # group scheme (workflow + ref).
+    assert concurrency.get("cancel-in-progress") is True
+    assert "${{" in str(concurrency["group"])
+
+
+# --- Pinned installs (4867522888) -------------------------------------------
+
+
+def test_installs_use_exact_pins_not_bare_package_names():
+    runs = _win_step_runs(_win_document())
+    assert "psycopg[binary]" not in runs.replace("==3.3.9", "")
+    assert '"psycopg[binary]"' not in runs
+    assert "'psycopg[binary]'" not in runs
+    assert "requirements.txt" in runs
+    assert "requirements-dev.txt" in runs
+    for line in runs.splitlines():
+        stripped = line.strip()
+        if "pip install" in stripped and "pytest" in stripped:
+            # Any explicit pytest install must be an exact pin.
+            assert "pytest==" in stripped, stripped
+
+
+def test_pinned_versions_match_the_requirements_files():
+    runs = _win_step_runs(_win_document())
+    assert 'psycopg[binary]==3.3.9' not in runs  # the exact pin lives in requirements.txt
+    requirements = (BACKEND / "requirements.txt").read_text(encoding="utf-8")
+    assert "psycopg[binary]==3.3.9" in requirements
+    dev = (BACKEND / "requirements-dev.txt").read_text(encoding="utf-8")
+    assert "pytest==9.1.1" in dev
+
+
+# --- Collection-count guard (4867522895) --------------------------------------
+
+
+def test_workflow_asserts_exact_collection_counts():
+    runs = _win_step_runs(_win_document())
+    assert "--collect-only" in runs
+    assert "test_wait_for_postgres_windows.py" in runs
+    assert "without_fork or without_any_process" in runs
+    # The intended counts: 4 real-spawn tests, 3 portable cases.
+    assert re.search(r"test_wait_for_postgres_windows\.py.{0,80}\b4\b", runs, re.S)
+    assert re.search(r"without_fork or without_any_process.{0,80}\b3\b", runs, re.S)
+
+
+def test_intended_groups_collect_the_asserted_counts():
+    """Mirror the workflow guard against the real files (any platform)."""
+    import subprocess
+    import sys
+
+    cases = (
+        (["tests/test_wait_for_postgres_windows.py"], 4),
+        (
+            ["tests/test_wait_for_postgres.py", "-k", "without_fork or without_any_process"],
+            3,
+        ),
+    )
+    for args, expected in cases:
+        done = subprocess.run(
+            [sys.executable, "-m", "pytest", "--collect-only", "-q", *args],
+            cwd=BACKEND,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        found = sum(1 for line in done.stdout.splitlines() if line.startswith("tests/"))
+        assert found == expected, (args, done.stdout[-500:], done.stderr[-500:])
+
+
+def test_workflow_still_runs_both_suites():
+    runs = _win_step_runs(_win_document())
+    assert "tests/test_wait_for_postgres_windows.py" in runs
+    assert "tests/test_wait_for_postgres.py" in runs
+    assert "without_fork or without_any_process" in runs
+    assert "windows-latest" in str(_win_job(_win_document()).get("runs-on"))
+
+
+# --- Compatibility floor comment (4867522841) ---------------------------------
+
+COMPAT_SELECTION = (
+    "tests/test_postgres_compatibility.py",
+    "tests/test_sqlite_postgres_migration.py",
+    "tests/test_migrate_sqlite_to_postgres.py",
+    "tests/test_rehearsal_ci_database.py",
+    "tests/test_migration_hardening.py",
+    "tests/test_migration_failure_injection.py",
+    "tests/test_migration_large_rehearsal.py",
+    "tests/test_day5_alembic_authority.py",
+    "tests/test_day6_performance_baseline.py",
+)
+
+
+def test_compatibility_comment_counts_nine_files_and_floor_is_123():
+    """4867522841: verify, do not assume.
+
+    The workflow lists nine test files, its gate comment says nine, and the
+    floor for the ``compatibility`` suite is 123 -- the exact ``--collect-only``
+    population of those nine files (verified by collection in the review;
+    the floor itself is a founder-protected value and is not changed here).
+    """
+    import json
+
+    text = COMPAT_WORKFLOW.read_text(encoding="utf-8")
+    for name in COMPAT_SELECTION:
+        assert name in text, name
+    assert len(COMPAT_SELECTION) == 9
+    assert "nine files" in text
+    floors = json.loads((BACKEND / "scripts" / "pytest_floors.json").read_text())
+    assert floors["compatibility"] == 123
+

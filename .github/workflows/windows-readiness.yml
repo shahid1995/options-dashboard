@@ -5,12 +5,40 @@ name: Windows readiness
 # `spawn` path, its deadline accounting and its cleanup must be proven on a
 # real Windows runner. Scoped to the helper only: no deployment step, and no
 # existing gate is changed.
+#
+# Trigger scope (reviews 4867522850/4867522872): runs only when the helper,
+# its tests, the dependency files it installs, or this workflow change. The
+# push branch list stays ``release/**`` on purpose: pull requests already
+# cover feature/integration branches through the pull_request trigger, and
+# no repository policy names another push branch for this job.
 
 on:
   pull_request:
+    paths:
+      - "options-dashboard-project/backend/scripts/wait_for_postgres.py"
+      - "options-dashboard-project/backend/tests/test_wait_for_postgres.py"
+      - "options-dashboard-project/backend/tests/test_wait_for_postgres_windows.py"
+      - "options-dashboard-project/backend/requirements.txt"
+      - "options-dashboard-project/backend/requirements-dev.txt"
+      - ".github/workflows/windows-readiness.yml"
   push:
     branches: [release/**]
+    paths:
+      - "options-dashboard-project/backend/scripts/wait_for_postgres.py"
+      - "options-dashboard-project/backend/tests/test_wait_for_postgres.py"
+      - "options-dashboard-project/backend/tests/test_wait_for_postgres_windows.py"
+      - "options-dashboard-project/backend/requirements.txt"
+      - "options-dashboard-project/backend/requirements-dev.txt"
+      - ".github/workflows/windows-readiness.yml"
   workflow_dispatch:
+
+concurrency:
+  # One run per workflow + ref: a newer push to the same branch or PR
+  # cancels the stale run instead of stacking another Windows runner
+  # (sibling-workflow convention; a superseded revision's result is not
+  # required once a newer revision exists).
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -19,6 +47,7 @@ jobs:
   readiness-windows:
     name: Readiness helper (Windows)
     runs-on: windows-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: options-dashboard-project/backend
@@ -32,15 +61,65 @@ jobs:
       - name: Install test dependencies
         # tests/conftest.py imports the application package, so the helper is
         # tested in the same environment CI uses on Linux, not in isolation.
+        # Exact pins only (review 4867522888): requirements.txt pins
+        # psycopg[binary]==3.3.9 and requirements-dev.txt pins pytest==9.1.1.
+        # The hash-locked closures (requirements.lock / requirements-py313.lock)
+        # were generated for Linux x86_64 wheels and carry no win_amd64 hashes,
+        # so --require-hashes cannot be used on windows-latest without a
+        # regenerated Windows lock; exact pins are the reproducible subset
+        # available here and no lock file is changed.
         run: |
-          pip install -r requirements.txt
-          pip install pytest "psycopg[binary]"
+          pip install -r requirements.txt -r requirements-dev.txt
 
       - name: Report the real process model
         run: python -c "import multiprocessing as m, platform, sys; print(sys.platform, platform.platform()); print('start method:', m.get_start_method())"
 
       - name: Assert Windows uses spawn
         run: python -c "import multiprocessing as m; assert m.get_start_method() == 'spawn', m.get_start_method()"
+
+      # Collection guard (review 4867522895): a renamed or narrowed -k filter
+      # must fail here, loudly, instead of running fewer tests than intended.
+      # pytest already exits 5 when a filter matches nothing, but a partial
+      # match (2 of 3) would still exit 0, so the exact intended counts are
+      # asserted: 4 Windows spawn tests, 3 portable cases.
+      - name: Assert intended test counts are collected
+        run: |
+          python - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          cases = (
+              (["tests/test_wait_for_postgres_windows.py"], 4),
+              (
+                  [
+                      "tests/test_wait_for_postgres.py",
+                      "-k",
+                      "without_fork or without_any_process",
+                  ],
+                  3,
+              ),
+          )
+          for args, expected in cases:
+              done = subprocess.run(
+                  [sys.executable, "-m", "pytest", "--collect-only", "-q", *args],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              # -q collect-only lists one test id per line; counting lines is
+              # exact even when a -k filter reports "3/21 tests collected".
+              found = sum(
+                  1
+                  for line in done.stdout.splitlines()
+                  if line.startswith("tests/")
+              )
+              print(f"{args[0]}: collected={found} expected={expected}")
+              if done.returncode not in (0, 5) or found != expected:
+                  print(done.stdout[-2000:])
+                  print(done.stderr[-2000:])
+                  raise SystemExit(f"collection guard failed for {args[0]}")
+          PY
 
       # Real driver, real start method, no test double: proves the deadline,
       # the kill of a blocked child and the reap on this platform.
