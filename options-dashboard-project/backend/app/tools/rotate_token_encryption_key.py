@@ -55,8 +55,7 @@ both, one UPDATE is atomic and the compare-and-swap happens inside
 the statement, not between two reads.
 
 Memory bound: snapshot and recount reads are paged (LIMIT/OFFSET
-ordered by primary key, ``_BATCH_SIZE`` rows at a time; the recount
-streams with ``yield_per``), so memory stays bounded by one batch of
+ordered by primary key, ``_BATCH_SIZE`` rows at a time), so memory stays bounded by one batch of
 ciphertexts regardless of table size. A row inserted behind the page
 cursor during a run is missed by that run's rewrite pass but counted
 by the recount and finished by the required re-run; it is never
