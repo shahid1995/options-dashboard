@@ -255,13 +255,19 @@ def _encode_salt(salt: bytes) -> str:
 def _decode_salt(encoded: str) -> bytes:
     """Decode a v2 salt, refusing anything that is not exactly 16 bytes.
 
+    The salt text must be the exact canonical encoding ``_encode_salt``
+    emits: a stray character decoded away by the base64 decoder (for
+    example a leading ``!``) would otherwise make two different salt
+    texts equivalent. The 16-byte check alone is not enough, so the
+    decoded bytes must re-encode to the input text exactly.
+
     The error message deliberately contains none of the input.
     """
     try:
         salt = base64.urlsafe_b64decode(encoded.encode("ascii"))
     except (binascii.Error, UnicodeEncodeError, ValueError):
         raise InvalidToken("malformed credential ciphertext envelope") from None
-    if len(salt) != _SALT_BYTES:
+    if len(salt) != _SALT_BYTES or _encode_salt(salt) != encoded:
         raise InvalidToken("malformed credential ciphertext envelope")
     return salt
 
@@ -329,22 +335,37 @@ def decrypt(encrypted: str) -> str:
         salt = _decode_salt(salt_text)
         for secret in keys:
             try:
-                return _envelope_fernet(salt, secret).decrypt(
+                plaintext_bytes = _envelope_fernet(salt, secret).decrypt(
                     token.encode("utf-8")
-                ).decode("utf-8")
+                )
             except InvalidToken as exc:
                 last_error = exc
+                continue
+            # The key authenticated the payload, so it is not a bad-key
+            # failure. A non-UTF-8 payload is not a stored credential
+            # text value; report it through the same InvalidToken
+            # contract instead of leaking a codec error that callers
+            # do not handle.
+            try:
+                return plaintext_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                raise InvalidToken("credential ciphertext is not text") from None
         raise InvalidToken("credential ciphertext does not match any configured key") from last_error
 
     # Legacy format: a bare Fernet token derived with the fixed salt. Try
     # the current key first, then each previous key during rotation.
     for secret in keys:
         try:
-            return _legacy_fernet_for(secret).decrypt(
+            plaintext_bytes = _legacy_fernet_for(secret).decrypt(
                 encrypted_bytes
-            ).decode("utf-8")
+            )
         except InvalidToken as exc:
             last_error = exc
+            continue
+        try:
+            return plaintext_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            raise InvalidToken("credential ciphertext is not text") from None
     raise InvalidToken("credential ciphertext does not match any configured key") from last_error
 
 
@@ -378,15 +399,20 @@ def is_current_key_value(encrypted: str) -> bool:
                 return False
             _envelope_fernet(_decode_salt(salt_text), current).decrypt(
                 token.encode("utf-8")
-            )
+            ).decode("utf-8")
             return True
-        _legacy_fernet_for(current).decrypt(encrypted.encode("utf-8"))
+        _legacy_fernet_for(current).decrypt(encrypted.encode("utf-8")).decode("utf-8")
         return True
-    except (InvalidToken, TypeError, AttributeError, ValueError):
+    except (InvalidToken, UnicodeDecodeError, UnicodeEncodeError, TypeError, AttributeError, ValueError):
         # InvalidToken: no match under the current key / malformed envelope.
+        # UnicodeDecodeError: the key authenticated bytes that are not
+        # text; decrypt() rejects those as InvalidToken, so the job must
+        # count them stale/undecryptable, never certify them current.
+        # UnicodeEncodeError: a stored value that is not utf-8 encodable
+        # (e.g. lone surrogates); decrypt() rejects those the same way.
         # TypeError/AttributeError/ValueError: an unexpected stored value
-        # shape (e.g. undecodable text). All are per-value data problems,
-        # counted by the caller; nothing infrastructural can raise here.
+        # shape. All are per-value data problems, counted by the caller;
+        # nothing infrastructural can raise here.
         return False
 
 

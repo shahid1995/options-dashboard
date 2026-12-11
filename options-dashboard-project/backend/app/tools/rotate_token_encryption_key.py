@@ -232,6 +232,9 @@ def _reencrypt_value(value: str) -> str | None:
     try:
         plaintext = decrypt(value)
     except InvalidToken:
+        # Includes values whose payload is not text: decrypt() reports
+        # those as InvalidToken, so one such row is counted
+        # undecryptable here instead of aborting the whole scan.
         return None
     rewritten = encrypt(plaintext)
     if not is_current_key_value(rewritten):

@@ -1111,8 +1111,6 @@ def test_oauth_state_crypto_helper_unavailable_fails_closed(monkeypatch):
     dropping previous-key verification. The fallback is removed, so an
     unavailable helper must raise instead of degrading to single-key.
     """
-    import sys
-
     import app.services.token_store as token_store
 
     _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
@@ -1130,7 +1128,82 @@ def test_oauth_state_crypto_helper_unavailable_fails_closed(monkeypatch):
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", blocked_import)
-    sys.modules.pop("app.crypto", None) if False else None
     with pytest.raises(ImportError):
         token_store._configured_state_hmac_keys()
     assert token_store._state_hmac_keys is None
+
+
+def _v2_bytes_token(payload: bytes, key: str) -> str:
+    import app.crypto as crypto_mod
+
+    salt = b"0123456789abcdef"
+    token = crypto_mod._derive_fernet(key, salt).encrypt(payload).decode("utf-8")
+    return f"v2:{crypto_mod._encode_salt(salt)}:{token}"
+
+
+def _legacy_bytes_token(payload: bytes, key: str) -> str:
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(), length=32, salt=LEGACY_SALT, iterations=480_000
+    )
+    derived = base64.urlsafe_b64encode(kdf.derive(key.encode("utf-8")))
+    return Fernet(derived).encrypt(payload).decode("utf-8")
+
+
+def test_decrypt_rejects_noncanonical_salt_text(monkeypatch):
+    """A stray character the base64 decoder ignores must not be accepted.
+
+    ``base64.urlsafe_b64decode`` tolerates a leading ``!`` and decodes to
+    the same salt bytes; the pre-fix 16-byte check therefore accepted an
+    altered envelope. The salt text must re-encode to itself exactly.
+    """
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    from app.crypto import decrypt, encrypt, is_current_key_value
+
+    value = encrypt("canonical-salt")
+    assert decrypt(value) == "canonical-salt"
+    version, salt_text, token = value.split(":", 2)
+    altered = f"{version}:!{salt_text}:{token}"
+    with pytest.raises(InvalidToken):
+        decrypt(altered)
+    assert is_current_key_value(altered) is False
+
+
+def test_non_utf8_payload_is_not_current_and_decrypt_fails_closed(monkeypatch):
+    """A key-authenticated non-text payload is never certified current.
+
+    Fernet authenticates arbitrary bytes; a ``0xff`` payload under the
+    current key used to make ``is_current_key_value`` return True while
+    ``decrypt`` raised UnicodeDecodeError, so the rotation job could
+    certify a value it could not read as text.
+    """
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    from app.crypto import decrypt, is_current_key_value
+    from app.tools.rotate_token_encryption_key import _reencrypt_value
+
+    for value in (
+        _v2_bytes_token(b"\xff", NEW_KEY),
+        _legacy_bytes_token(b"\xff", NEW_KEY),
+        _v2_bytes_token(b"\xff", OLD_KEY),
+        _legacy_bytes_token(b"\xff", OLD_KEY),
+    ):
+        assert is_current_key_value(value) is False
+        with pytest.raises(InvalidToken):
+            decrypt(value)
+        # The job counts it undecryptable instead of aborting the scan.
+        assert _reencrypt_value(value) is None
+
+    # Valid text under each key still works.
+    assert decrypt(_v2_bytes_token(b"text", NEW_KEY)) == "text"
+    assert decrypt(_legacy_bytes_token(b"text", OLD_KEY)) == "text"
+    assert is_current_key_value(_v2_bytes_token(b"text", NEW_KEY)) is True
+
+
+def test_lone_surrogate_value_fails_closed(monkeypatch):
+    """A stored value that is not utf-8 encodable is counted, not raised."""
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    from app.crypto import decrypt, is_current_key_value
+
+    value = "\udcff lone surrogate"
+    assert is_current_key_value(value) is False
+    with pytest.raises(InvalidToken):
+        decrypt(value)
