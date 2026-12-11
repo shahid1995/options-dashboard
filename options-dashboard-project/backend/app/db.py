@@ -2155,6 +2155,27 @@ def _migration_engine():
     return engine_
 
 
+def prove_runtime_target() -> None:
+    """Prove the PostgreSQL target so the runtime engine may serve queries.
+
+    Public entry point for out-of-process operators (e.g. the credential
+    rotation job) that connect with the RUNTIME identity through
+    :data:`engine`/`SessionLocal` in a fresh process: on PostgreSQL the
+    runtime identity guard refuses connections until a logical target has
+    been proven in this process, and the proof happens here by building
+    (and immediately disposing) a migration-identity engine, whose
+    construction installs and verifies the target side effect. On SQLite
+    there is no proof to make and this is a no-op. Raises fail-closed on
+    any identity/configuration problem; nothing about the target (and no
+    credential) appears in the exception beyond the existing guarded
+    messages. This job path still serves only runtime-identity
+    connections afterwards — it never assumes the migrator/owner role.
+    """
+    if getattr(engine.dialect, "name", "") == "sqlite":
+        return
+    _migration_engine().dispose()
+
+
 def _quote_role(role: str) -> str:
     return '"' + role.replace('"', '""') + '"'
 

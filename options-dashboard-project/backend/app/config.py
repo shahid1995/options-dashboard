@@ -46,10 +46,16 @@ class Settings(BaseSettings):
 
     # Phase 10.2B-1: Broker credential encryption key.
     # Generate with: python -c "import secrets; print(secrets.token_urlsafe(32))"
-    # Changing this key invalidates all existing encrypted ciphertext —
-    # rotation requires re-encrypting every row in broker_connections
-    # and broker_tokens before deployment.
+    # Changing this key invalidates all existing encrypted ciphertext unless
+    # the previous key is also supplied (TOKEN_ENCRYPTION_KEY_PREVIOUS) and
+    # the re-encryption job (app.tools.rotate_token_encryption_key) rewrites
+    # every stored value under the new key. See app/crypto.py.
     TOKEN_ENCRYPTION_KEY: str = ""
+    # Previous encryption key(s) accepted for decryption only during a
+    # rotation window. Comma-separated; normally one entry. New ciphertext
+    # is always written under TOKEN_ENCRYPTION_KEY. Clear this setting only
+    # after the re-encryption job reports zero stale values everywhere.
+    TOKEN_ENCRYPTION_KEY_PREVIOUS: str = ""
 
     # Phase A: Google OAuth
 

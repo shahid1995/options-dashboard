@@ -615,8 +615,15 @@ class TestEncryptionAtRest:
 
             assert raw[0] is not None
             assert raw[0] != "plaintext-check-token"
-            # Fernet tokens start with "gAAAAA"
-            assert raw[0].startswith("gAAAAA"), f"Token not Fernet-encrypted: {raw[0][:20]}..."
+            # Legacy Fernet tokens start with "gAAAAA"; values written by the
+            # current code use the versioned v2 envelope. Either way the stored
+            # value must decrypt back to the original plaintext.
+            assert raw[0].startswith(("gAAAAA", "v2:")), (
+                f"Token not encrypted: {raw[0][:20]}..."
+            )
+            from app.crypto import decrypt
+
+            assert decrypt(raw[0]) == "plaintext-check-token"
         finally:
             db.close()
 
