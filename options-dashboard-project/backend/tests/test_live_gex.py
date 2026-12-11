@@ -646,6 +646,7 @@ class TestLiveGexApi:
         """Expired broker token should return 401 with session clear."""
         from app.brokers.domain.errors import BrokerError, BrokerErrorCode
         mock_token_store.get_token_in_thread = AsyncMock(return_value="expired-token")
+        mock_token_store.clear_token_in_thread = AsyncMock()
         mock_token_store.has_platform_session.return_value = False
 
         mock_adapter = MagicMock()

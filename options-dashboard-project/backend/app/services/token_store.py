@@ -369,27 +369,46 @@ def get_token(session_id: str | None) -> str | None:
 
 
 async def get_token_in_thread(session_id: str | None) -> str | None:
-    """Async-safe token lookup (finding C): no crypto on the event loop.
+    """Async-safe token lookup (finding C / PR #190 round-2 finding A).
 
-    The in-memory fast path is checked directly (no derivation). On a
-    cache miss the WHOLE lookup — including its own short-lived DB
-    session, created and closed inside the worker thread — runs via
-    ``asyncio.to_thread``. No caller-owned session or transaction is
-    ever moved across threads: the worker thread opens, uses and
-    closes its own session, exactly like the synchronous caller path
-    in :func:`get_token`, and only the resolved plaintext string
-    crosses back. Synchronous callers keep using :func:`get_token`.
+    The event loop must NEVER wait synchronously on ``_sessions_lock``:
+    a worker thread can hold that lock for the whole slow-path DB load
+    (see :func:`get_token`), so a blocking ``with _sessions_lock`` here
+    would freeze the loop behind a contended lock. Two paths instead:
+
+    1. Non-blocking fast path: ``acquire(blocking=False)`` on the
+       event-loop thread. A cache hit returns immediately; anything
+       else (miss, expired, or a contended lock) falls through to
+       path 2. The uncontended grab costs only a dict read and a
+       timestamp comparison, so it cannot stall the loop meaningfully.
+    2. Worker path: the WHOLE lookup — lock acquisition, load, and
+       publish — runs via ``asyncio.to_thread``. The worker creates,
+       uses, and closes its own short-lived DB session; no
+       caller-owned session, connection, or transaction crosses
+       threads, and only the resolved plaintext string crosses back.
+
+    The load-vs-clear race protection is unchanged: ``get_token``
+    still holds the lock across load-and-publish and ``clear_token``
+    still holds it across memory+DB invalidation, so a cleared token
+    can never be republished. Synchronous callers keep using
+    :func:`get_token`.
     """
     import asyncio
 
     if not session_id:
         return None
-    with _sessions_lock:
-        entry = _sessions.get(session_id)
-        if entry is not None and time.time() - entry["created_at"] <= _SESSION_TTL_SECONDS:
-            return entry["access_token"]
-    token = await asyncio.to_thread(get_token, session_id)
-    return token
+    if _sessions_lock.acquire(blocking=False):
+        try:
+            entry = _sessions.get(session_id)
+            if entry is not None and time.time() - entry["created_at"] <= _SESSION_TTL_SECONDS:
+                return entry["access_token"]
+            if entry is not None:
+                # Expired: drop it here (same semantics as get_token's
+                # fast path) so the worker path does not re-decide.
+                _sessions.pop(session_id, None)
+        finally:
+            _sessions_lock.release()
+    return await asyncio.to_thread(get_token, session_id)
 
 
 def clear_token(session_id: str | None = None) -> None:
@@ -432,6 +451,25 @@ def clear_token(session_id: str | None = None) -> None:
                 "Session cleared",
                 extra={"event": "auth.session.cleared", "session_prefix": session_id[:8]},
             )
+
+
+async def clear_token_in_thread(session_id: str | None = None) -> None:
+    """Async-safe :func:`clear_token` (round-2 finding A companion).
+
+    ``clear_token`` holds ``_sessions_lock`` across memory+DB work;
+    calling it directly from an async handler would wait
+    synchronously on the event-loop thread while a worker holds the
+    lock, and would run DB cleanup on the loop. Async callers await
+    this wrapper instead: the whole invalidation — lock acquisition,
+    memory removal, DB cleanup — runs in a worker thread via
+    ``asyncio.to_thread``. Invalidation semantics are unchanged:
+    memory and DB are still cleared under one lock window, so no
+    in-flight load can republish a cleared token (see
+    :func:`get_token`).
+    """
+    import asyncio
+
+    await asyncio.to_thread(clear_token, session_id)
 
 
 def get_session_count() -> int:

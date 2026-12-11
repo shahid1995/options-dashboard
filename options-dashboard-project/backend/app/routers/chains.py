@@ -267,7 +267,7 @@ async def call_upstox(
                 # Platform session tokens must survive broker failures.
                 existing_token = await token_store.get_token_in_thread(session_id)
                 if not is_platform_session_token(existing_token):
-                    token_store.clear_token(session_id)
+                    await token_store.clear_token_in_thread(session_id)
             raise HTTPException(status_code=401, detail="Upstox session expired. Please log in again.") from e
         raise HTTPException(status_code=502, detail=f"Upstox API error ({e.status_code}): {e.message}") from e
 
@@ -497,7 +497,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                             if credential.source == LEGACY_SESSION_SOURCE:
                                 existing = await token_store.get_token_in_thread(session_id)
                                 if not is_platform_session_token(existing):
-                                    token_store.clear_token(session_id)
+                                    await token_store.clear_token_in_thread(session_id)
                             await websocket.close(code=4401)
                             return
                         # Transient upstream failure during recovery: keep
@@ -531,7 +531,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                             # Defense-in-depth: only clear real broker tokens.
                             existing = await token_store.get_token_in_thread(session_id)
                             if not is_platform_session_token(existing):
-                                token_store.clear_token(session_id)
+                                await token_store.clear_token_in_thread(session_id)
                             await websocket.close(code=4401)
                         else:
                             await websocket.close(code=4401)

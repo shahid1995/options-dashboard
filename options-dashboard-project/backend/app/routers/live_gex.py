@@ -89,7 +89,7 @@ async def _fetch_chain(symbol: str, expiry_date: str, token: str, session_id: st
             # Platform session tokens (email:..., google:...) must survive broker failures.
             existing = await token_store.get_token_in_thread(session_id)
             if not is_platform_session_token(existing):
-                token_store.clear_token(session_id)
+                await token_store.clear_token_in_thread(session_id)
             raise HTTPException(
                 status_code=401,
                 detail="Upstox session expired. Please log in again.",

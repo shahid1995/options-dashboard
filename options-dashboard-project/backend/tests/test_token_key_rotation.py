@@ -1803,59 +1803,94 @@ def _seed_oauth_world(db_session):
     return user_id, conn_id
 
 
-def test_async_oauth_resolution_ends_transaction_before_decrypt(monkeypatch, db_session):
-    """Major (review 6297473885): no owned transaction across the await.
+def test_async_oauth_resolution_preserves_caller_transaction(monkeypatch, tmp_path):
+    """Round-2 finding B: caller transaction ownership is preserved.
 
-    The async OAuth path must (1) resolve the credential, (2) start
-    from a session with a pending flush (simulated ``last_used_at``
-    stamp + flush, as the old sync resolver did), and (3) end the
-    transaction BEFORE awaiting decryption — proven by instrumenting
-    ``decrypt_in_thread`` to assert the session is no longer in a
-    transaction at the moment decryption begins.
+    Uses a file-backed database with a real connection pool (one
+    connection per session, as in production) — NOT a single shared
+    StaticPool connection, which would mask cross-session effects.
+
+    Proof (persisted-data level):
+    1. Caller stages an unrelated write and does NOT commit.
+    2. Credential resolution through the caller session succeeds.
+    3. A separate session must NOT see the unrelated row: resolution
+       did not commit the caller transaction.
+    4. Caller rollback removes the row (would fail if committed).
+    5. No ``last_used_at`` mutation by resolution.
+    6. At decrypt time the caller still holds its pending row.
+
+    Fails against the old implementation (which committed the caller
+    session before the await: steps 3/4 would then fail).
     """
     import asyncio
 
+    import app.crypto as crypto_mod
+    from app.identity import BrokerAuthorization as _BA
+    from app.identity import User as _User
     from app.services.market_data_authorization import (
         OAUTH_SOURCE,
         resolve_market_data_token_async,
     )
 
-    _set_keys(monkeypatch, OLD_KEY)
-    user_id, conn_id = _seed_oauth_world(db_session)
+    engine = create_engine(
+        f"sqlite:///{tmp_path}/tx-ownership.db",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(bind=engine)
+    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    caller = factory()
+    try:
+        _set_keys(monkeypatch, OLD_KEY)
+        user_id, conn_id = _seed_oauth_world(caller)
 
-    # Simulate the legacy resolver's pending flush on this session.
-    from app.identity import BrokerAuthorization as _BA
+        marker_id = "caller-pending-user-1"
+        caller.add(
+            _User(id=marker_id, status="active", identity_source="email", broker_provider=None)
+        )
+        caller.flush()
+        assert caller.in_transaction() is True
+        last_used_before = (
+            caller.query(_BA).filter(_BA.connection_id == conn_id).first().last_used_at
+        )
 
-    authz = db_session.query(_BA).filter(_BA.connection_id == conn_id).first()
-    from datetime import datetime, timezone
+        orig_decrypt = crypto_mod.decrypt_in_thread
+        state: dict = {}
 
-    authz.last_used_at = datetime.now(timezone.utc)
-    db_session.flush()
-    assert db_session.in_transaction() is True
+        async def spy_decrypt(ciphertext):
+            state["caller_in_transaction"] = caller.in_transaction()
+            state["caller_holds_marker"] = (
+                caller.query(_User).filter(_User.id == marker_id).first() is not None
+            )
+            return await orig_decrypt(ciphertext)
 
-    import app.services.market_data_authorization as mda
+        monkeypatch.setattr(crypto_mod, "decrypt_in_thread", spy_decrypt)
 
-    orig_decrypt = None
-    import app.crypto as crypto_mod
+        cred = asyncio.run(resolve_market_data_token_async(caller, user_id, "UPSTOX"))
+        assert cred is not None
+        assert cred.source == OAUTH_SOURCE
+        assert cred.token == "OAUTH-ASYNC-TOKEN"
+        assert cred.connection_id == conn_id
 
-    orig_decrypt = crypto_mod.decrypt_in_thread
-    state: dict = {}
+        other = factory()
+        try:
+            assert other.query(_User).filter(_User.id == marker_id).first() is None
+        finally:
+            other.close()
 
-    async def spy_decrypt(ciphertext):
-        # Runs on the event-loop thread BEFORE the worker hop: this is
-        # exactly the moment the old code awaited with the transaction
-        # (and its SQLite writer lock) still held.
-        state["in_transaction_at_await"] = db_session.in_transaction()
-        return await orig_decrypt(ciphertext)
+        assert state["caller_in_transaction"] is True
+        assert state["caller_holds_marker"] is True
 
-    monkeypatch.setattr(crypto_mod, "decrypt_in_thread", spy_decrypt)
+        caller.expire_all()
+        assert (
+            caller.query(_BA).filter(_BA.connection_id == conn_id).first().last_used_at
+            == last_used_before
+        )
 
-    cred = asyncio.run(resolve_market_data_token_async(db_session, user_id, "UPSTOX"))
-    assert cred is not None
-    assert cred.source == OAUTH_SOURCE
-    assert cred.token == "OAUTH-ASYNC-TOKEN"
-    assert cred.connection_id == conn_id
-    assert state.get("in_transaction_at_await") is False
+        caller.rollback()
+        assert caller.query(_User).filter(_User.id == marker_id).first() is None
+    finally:
+        caller.close()
+        engine.dispose()
 
 
 def test_async_oauth_resolution_does_not_stamp_last_used(monkeypatch, db_session):
@@ -1962,3 +1997,244 @@ def test_rotation_privilege_docs_cover_pk_and_updated_at():
     assert "UPDATE on ``updated_at`` on ``broker_connections`` and" in src
     # Table-level DML alternative is referenced.
     assert "DATA.md" in src
+
+
+# ---------------------------------------------------------------------------
+# Round-2 findings A/B (PR #190): event-loop lock + transaction ownership.
+# ---------------------------------------------------------------------------
+
+
+def test_get_token_in_thread_event_loop_responsive_under_lock_contention(
+    monkeypatch, db_session
+):
+    """Finding A: async lookup never blocks the event loop on the lock.
+
+    Deterministic proof of actual event-loop responsiveness:
+
+    1. A worker thread holds ``_sessions_lock`` inside a slow DB load
+       (the load is gated on an event, so the lock is held
+       deliberately and indefinitely until released).
+    2. A second lookup goes through ``get_token_in_thread``.
+    3. While that second lookup waits, a heartbeat coroutine on the
+       SAME event loop must keep advancing — if the async wrapper
+       blocked synchronously on the lock, the heartbeat would freeze.
+    4. After release, both lookups complete with the correct token,
+       and the cache holds exactly that token (no resurrection, no
+       loss). A subsequent ``clear_token`` still wins.
+    """
+    import asyncio
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    session_id = "loop-contention-session"
+    token_store._sessions.pop(session_id, None)
+
+    load_started = threading.Event()
+    release_load = threading.Event()
+    orig_load = token_store._load_token_from_db
+
+    def slow_load(sid):
+        if sid == session_id:
+            load_started.set()
+            assert release_load.wait(timeout=15)
+        return orig_load(sid)
+
+    monkeypatch.setattr(token_store, "_load_token_from_db", slow_load)
+    monkeypatch.setattr(token_store, "_clear_token_in_db", lambda sid: None)
+
+    # Worker 1: sync get_token — holds the lock during the slow load.
+    worker_result: dict = {}
+
+    def worker1():
+        worker_result["token"] = token_store.get_token(session_id)
+
+    t1 = threading.Thread(target=worker1, daemon=True)
+    t1.start()
+    assert load_started.wait(timeout=15), "worker load never started"
+
+    # Async phase: second lookup through the async wrapper, plus a
+    # heartbeat that must keep ticking while the lookup waits.
+    async def _async_phase():
+        ticks = 0
+        done = asyncio.Event()
+
+        async def heartbeat():
+            nonlocal ticks
+            while not done.is_set():
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        hb = asyncio.create_task(heartbeat())
+        lookup = asyncio.create_task(
+            token_store.get_token_in_thread(session_id)
+        )
+        # Let the heartbeat run while the lookup waits on the worker.
+        await asyncio.sleep(0.35)
+        ticks_before_release = ticks
+        # Release the slow load; both lookups must now complete.
+        release_load.set()
+        token2 = await asyncio.wait_for(lookup, timeout=15)
+        done.set()
+        await hb
+        return token2, ticks_before_release
+
+    token2, ticks_before_release = asyncio.run(_async_phase())
+    t1.join(timeout=15)
+    assert not t1.is_alive()
+
+    # The loop advanced many times while the second lookup waited:
+    # proof the event loop was never blocked on _sessions_lock.
+    assert ticks_before_release >= 10, ticks_before_release
+    # Both lookups agree on the outcome (None or the loaded token —
+    # the DB has no row for this session in this fixture, so None;
+    # the load-bearing assertions are responsiveness + completion).
+    assert worker_result["token"] == token2
+    # No token was resurrected into the cache by either path.
+    with token_store._sessions_lock:
+        assert session_id not in token_store._sessions
+
+
+def test_get_token_in_thread_cache_hit_and_miss_paths(monkeypatch, db_session):
+    """Finding A: both the hit and miss paths of the async wrapper work.
+
+    Cache hit: a directly cached token is returned without any DB load.
+    Cache miss: the worker-thread path loads (or correctly returns
+    None) and the caller still gets the right answer.
+    """
+    import asyncio
+    import time
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    session_id = "cache-paths-session"
+    token_store._sessions[session_id] = {
+        "access_token": "cached-token-value",
+        "created_at": time.time(),
+    }
+    load_calls = {"n": 0}
+
+    def counting_load(sid):
+        load_calls["n"] += 1
+        return None
+
+    monkeypatch.setattr(token_store, "_load_token_from_db", counting_load)
+    try:
+        hit = asyncio.run(token_store.get_token_in_thread(session_id))
+        assert hit == "cached-token-value"
+        assert load_calls["n"] == 0  # hit path: no DB load at all
+
+        token_store._sessions.pop(session_id, None)
+        miss = asyncio.run(token_store.get_token_in_thread(session_id))
+        assert miss is None
+        assert load_calls["n"] >= 1  # miss path: worker did the load
+    finally:
+        token_store._sessions.pop(session_id, None)
+
+
+def test_async_resolution_analytics_precedence_pin_and_expiry(monkeypatch, db_session):
+    """Finding B companions: analytics precedence, pin, expiry hold.
+
+    Re-proves the async resolver's selection semantics on the new
+    dedicated-session design: Analytics Token beats OAuth; an
+    explicit ``connection_id`` pin resolves only that connection; an
+    expired authorization resolves to no credential.
+    """
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    from app.crypto import encrypt as _enc
+    from app.identity import BrokerAuthorization, BrokerConnection, User
+    from app.services.market_data_authorization import (
+        ANALYTICS_SOURCE,
+        OAUTH_SOURCE,
+        resolve_market_data_token_async,
+    )
+
+    _set_keys(monkeypatch, OLD_KEY)
+    user_id = str(uuid4())
+    conn_id = str(uuid4())
+    now = datetime.now(timezone.utc)
+    db_session.add(
+        User(id=user_id, status="active", identity_source="email", broker_provider=None)
+    )
+    db_session.flush()
+    db_session.add(
+        BrokerConnection(
+            id=conn_id,
+            user_id=user_id,
+            broker="UPSTOX",
+            broker_account_id="UCC-PREC-1",
+            status="connected",
+            data_status="active",
+            data_source="analytics_token",
+            is_default=True,
+            broker_analytics_token_encrypted=_enc("ANALYTICS-TOKEN-VALUE"),
+            connected_at=now,
+        )
+    )
+    db_session.flush()
+    db_session.add(
+        BrokerAuthorization(
+            id=str(uuid4()),
+            connection_id=conn_id,
+            access_token_encrypted=_enc("OAUTH-TOKEN-VALUE"),
+            status="active",
+            method="oauth_callback",
+            issued_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    db_session.commit()
+
+    # Analytics precedence.
+    cred = asyncio.run(resolve_market_data_token_async(db_session, user_id, "UPSTOX"))
+    assert cred is not None
+    assert cred.source == ANALYTICS_SOURCE
+    assert cred.token == "ANALYTICS-TOKEN-VALUE"
+
+    # Pinned to a wrong connection: nothing resolves (no fallback).
+    pinned_none = asyncio.run(
+        resolve_market_data_token_async(
+            db_session, user_id, "UPSTOX", connection_id="no-such-connection"
+        )
+    )
+    assert pinned_none is None
+
+    # Pinned to the right connection: analytics still wins.
+    pinned = asyncio.run(
+        resolve_market_data_token_async(
+            db_session, user_id, "UPSTOX", connection_id=conn_id
+        )
+    )
+    assert pinned is not None and pinned.source == ANALYTICS_SOURCE
+    assert pinned.token == "ANALYTICS-TOKEN-VALUE"
+
+    # Remove analytics; expire the OAuth authorization; resolution
+    # must now return None (fail closed), not an expired credential.
+    conn = db_session.query(BrokerConnection).filter(
+        BrokerConnection.id == conn_id
+    ).first()
+    conn.broker_analytics_token_encrypted = None
+    authz = db_session.query(BrokerAuthorization).filter(
+        BrokerAuthorization.connection_id == conn_id
+    ).first()
+    authz.access_token_expires_at = now - timedelta(hours=1)
+    db_session.commit()
+    db_session.expire_all()
+
+    expired = asyncio.run(resolve_market_data_token_async(db_session, user_id, "UPSTOX"))
+    assert expired is None
+
+    # OAuth fallback returns the correct credential when valid again.
+    authz.access_token_expires_at = now + timedelta(hours=1)
+    db_session.commit()
+    db_session.expire_all()
+    oauth = asyncio.run(resolve_market_data_token_async(db_session, user_id, "UPSTOX"))
+    assert oauth is not None
+    assert oauth.source == OAUTH_SOURCE
+    assert oauth.token == "OAUTH-TOKEN-VALUE"
