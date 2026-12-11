@@ -10,7 +10,9 @@ is O(1) by session ID via in-memory cache, with DB fallback on cache miss.
 Security properties:
 - One session's login never overwrites another session's token.
 - ``clear_token(session_id)`` only clears the specified session.
-- Session IDs are compared with constant-time ``secrets.compare_digest``.
+- Session IDs are opaque random values; no timing claim is made for
+  their comparison. OAuth state signatures are compared with
+  ``hmac.compare_digest`` (see ``_verify_state``).
 - Expired/revoked sessions cannot access broker tokens.
 - Tokens encrypted at rest via Fernet (app.crypto).
 - Security-relevant events are logged without exposing secrets.
@@ -93,7 +95,7 @@ def _sign_state(b64: str) -> str:
 
 
 def _verify_state(b64: str, sig: str) -> bool:
-    """Verify against every configured key without early exit.
+    """Verify against every configured key; never exit early.
 
     Each expected signature is compared with ``hmac.compare_digest`` and
     the result is accumulated, so every configured key is checked on
@@ -101,12 +103,15 @@ def _verify_state(b64: str, sig: str) -> bool:
     matches, which is what makes the comparison timing independent of
     the match position. (The number of configured keys is deployment
     configuration, not a secret.)
+
+    This fixes the comparison count across the configured keys. It is
+    not a promise that the Python runtime takes the same wall-clock
+    time for every call.
     """
     matched = False
     for key in _get_state_hmac_keys():
         expected = hmac.new(key, b64.encode(), hashlib.sha256).hexdigest()[:32]
-        if hmac.compare_digest(sig, expected):
-            matched = True
+        matched = hmac.compare_digest(sig, expected) or matched
     return matched
 
 

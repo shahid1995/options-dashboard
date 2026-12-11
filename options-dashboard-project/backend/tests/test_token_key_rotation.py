@@ -607,6 +607,13 @@ def test_verify_state_checks_every_key(monkeypatch):
         return real_compare(a, b)
 
     monkeypatch.setattr(token_store.hmac, "compare_digest", counting_compare)
+    # A state signed under the current key also verifies, with the same
+    # number of comparisons (no early exit on the first match).
+    current_state = token_store.create_oauth_state(session_id="s9", broker="UPSTOX")
+    b64_cur, sig_cur = current_state.rsplit(".", 1)
+    assert token_store._verify_state(b64_cur, sig_cur) is True
+    assert calls["n"] == 3
+    calls["n"] = 0
     # State signed under the LAST key verifies.
     assert token_store._verify_state(b64_old, sig_old) is True
     match_calls = calls["n"]
