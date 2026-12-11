@@ -49,18 +49,28 @@ Key rotation:
   are configured. Run the rotation job promptly after configuring the
   previous key so the window (and its per-read penalty) stays short.
   OAuth state signing keys are derived the same way, so a state signed
-  under the previous key stays verifiable during the window and expires
-  within its normal 10-minute lifetime; in-flight logins otherwise
-  simply restart. A per-ciphertext salt changes only the derivation
+  under the previous key stays *cryptographically verifiable* during
+  the window and expires within its normal 10-minute lifetime. That is
+  NOT the same as an in-flight login surviving: ``_pending_states`` in
+  ``app.services.token_store`` is process-local and is empty after a
+  restart, so a callback whose state was issued before the restart is
+  still rejected by the pending-state (CSRF/replay) check even though
+  its HMAC signature verifies and it is within TTL. Signature
+  verification proves integrity; the pending entry proves this process
+  initiated the flow. The user simply starts OAuth again. Do not
+  persist pending states to work around this without a full design.
+  A per-ciphertext salt changes only the derivation
   input; it does not change the encryption secret.
 
   TOKEN_ENCRYPTION_KEY_PREVIOUS accepts two forms (see
   :func:`_parse_previous_keys`): the legacy comma-separated list for
   ordinary URL-safe keys (entries stripped, as before), and a JSON
-  array of strings whose entries are used EXACTLY as written (whitespace
-  and commas inside a key preserved). Malformed JSON fails closed.
-  Only genuinely identical values are deduplicated; the current key
-  always takes precedence and is used alone for ``encrypt``.
+  array of strings whose entries are used EXACTLY as written (  whitespace and commas inside a key preserved). Any structured-looking
+  value (leading ``[`` or ``{``) that is not a valid JSON array of
+  strings — including a JSON object — fails closed with a value-free
+  error and is never reinterpreted as comma-separated. Only genuinely
+  identical values are deduplicated; the current key always takes
+  precedence and is used alone for ``encrypt``.
 
   Rollback and the compromised-key rule: if the previous key was
   exposed, it is compromised and must NEVER again be configured as
@@ -164,6 +174,12 @@ def _parse_previous_keys(raw: str) -> list[str]:
       a non-array, or a non-string element fails closed with a
       value-free ``ValueError`` — never a silent fallback to comma
       parsing a structured-looking value.
+    * Any other structured-looking value (leading ``{`` — e.g. a JSON
+      object): also parsed as JSON and rejected. A JSON object, a
+      malformed object, or any non-array JSON fails closed with the
+      same value-free ``ValueError``. It must never fall through to
+      legacy comma parsing, where braces/colons/commas inside it would
+      be silently reinterpreted as different keys.
     * Anything else: the legacy comma-separated list. Entries are
       stripped of surrounding whitespace and blanks dropped, exactly as
       before, so existing comma-separated URL-safe configuration keeps
@@ -174,7 +190,7 @@ def _parse_previous_keys(raw: str) -> list[str]:
     text = raw or ""
     if not text.strip():
         return []
-    if text.lstrip().startswith("["):
+    if text.lstrip().startswith(("[", "{")):
         try:
             parsed = json.loads(text)
         except (ValueError, TypeError):

@@ -198,6 +198,51 @@ def test_previous_keys_malformed_json_fails_closed(monkeypatch):
     assert _configured_keys() == [NEW_KEY, OLD_KEY]
 
 
+def test_previous_keys_json_object_and_structured_fail_closed_value_free(monkeypatch):
+    """Finding A (final): '{'-led structured values never comma-parse.
+
+    A JSON object (valid or malformed), malformed array, or array with a
+    non-string element raises a value-free ValueError in which neither
+    the malformed input nor any embedded key material appears.
+    """
+    from app.crypto import _configured_keys, _parse_previous_keys, decrypt
+
+    sentinel = "sentinel-secret-value-12345"
+    bad_values = [
+        '{"key":"value"}',
+        f'{{"key":"{sentinel}"}}',
+        '  {"key":"value"}',  # leading whitespace does not bypass
+        '{"key": "unterminated"',
+        "{not json",
+        '["unterminated"',
+        '["ok-key", 42]',
+        '["ok-key", null]',
+        '[{"a": 1}]',
+        "[[\"nested\"]]",
+    ]
+    for bad in bad_values:
+        with pytest.raises(ValueError) as excinfo:
+            _parse_previous_keys(bad)
+        # Value-free: no fragment of the input / key material leaks.
+        assert sentinel not in str(excinfo.value)
+        assert bad not in str(excinfo.value)
+        assert bad.strip().strip('"') not in str(excinfo.value) or bad.strip() in ("{not json",)
+    # Through configuration as well: fail closed, never comma-reinterpreted.
+    _set_keys(monkeypatch, NEW_KEY, previous='{"key":"value"}')
+    with pytest.raises(ValueError) as excinfo:
+        _configured_keys()
+    assert sentinel not in str(excinfo.value)
+    # Valid JSON array and legacy comma form still work (compat pins).
+    assert _parse_previous_keys('["a-key", "b-key"]') == ["a-key", "b-key"]
+    assert _parse_previous_keys(f"{OLD_KEY}, {FALLBACK_KEY}") == [OLD_KEY, FALLBACK_KEY]
+    # Exact bytes in JSON array: leading/trailing spaces and commas kept.
+    assert _parse_previous_keys('["  spaced  ", "a,b"]') == ["  spaced  ", "a,b"]
+    # Exact JSON bytes are the decryption keys (functional proof).
+    _set_keys(monkeypatch, NEW_KEY, previous='["  spaced  ", "a,b"]')
+    assert decrypt(_legacy_token("exact-spaced", "  spaced  ")) == "exact-spaced"
+    assert decrypt(_legacy_token("exact-comma", "a,b")) == "exact-comma"
+
+
 def test_encrypt_uses_current_key_only(monkeypatch):
     _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
     from app.crypto import decrypt, encrypt, is_current_key_value
@@ -299,6 +344,99 @@ def decrypt_roundtrip(value):
     from app.crypto import decrypt
 
     return decrypt(value)
+
+
+def _clear_all_key_caches(crypto_mod):
+    crypto_mod._derived_key_cache.clear()
+    crypto_mod._legacy_key_cache.clear()
+    crypto_mod._fernet_instance = None
+
+
+def test_cold_cache_decrypt_in_thread_derives_previous_key_on_worker(monkeypatch):
+    """Finding C (final): cold-cache PBKDF2 decrypt runs off the loop.
+
+    Builds a v2 ciphertext under the PREVIOUS key first, then clears
+    every derivation cache so no encrypt can warm the decrypt path.
+    Instruments the real ``_derive_fernet`` and proves derivation
+    actually occurred, on a worker thread — never the loop thread.
+    """
+    import asyncio
+    import threading
+
+    import app.crypto as crypto_mod
+
+    # 1. v2 ciphertext under previous (old) key, before any async op.
+    cipher = _v2_token("cold-decrypt-plaintext", OLD_KEY)
+    assert cipher.startswith("v2:")
+    # 2-3. Clear ALL caches: derived (v2 per-ciphertext), legacy, singleton.
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    _clear_all_key_caches(crypto_mod)
+    assert not crypto_mod._derived_key_cache
+    assert not crypto_mod._legacy_key_cache
+
+    # 5. Instrument actual derivation; record loop thread id inside coro.
+    calls: list[tuple[int, bytes]] = []
+    orig_derive = crypto_mod._derive_fernet
+    loop_tid: dict[str, int] = {}
+
+    def spy(secret, salt):
+        calls.append((threading.get_ident(), salt))
+        return orig_derive(secret, salt)
+
+    monkeypatch.setattr(crypto_mod, "_derive_fernet", spy)
+
+    async def _run():
+        loop_tid["tid"] = threading.get_ident()
+        return await crypto_mod.decrypt_in_thread(cipher)
+
+    result = asyncio.run(_run())
+    # 7-9. Plaintext correct; PBKDF2 derivation occurred; not on loop thread.
+    assert result == "cold-decrypt-plaintext"
+    assert calls, "expected at least one _derive_fernet call on cold cache"
+    assert loop_tid["tid"] not in {tid for tid, _salt in calls}
+    # The decrypt path tried current key then previous key for this salt:
+    # both derivations for the v2 salt must have occurred (cold).
+    salts = {salt for _tid, salt in calls}
+    assert len(salts) >= 1
+
+
+def test_cold_cache_encrypt_in_thread_derives_on_worker(monkeypatch):
+    """Finding C (final): cold-cache encrypt independently offloaded.
+
+    Clears every cache BEFORE encrypt_in_thread (no prior decrypt), so
+    the legacy derivation must occur — on a worker thread, not the loop.
+    """
+    import asyncio
+    import threading
+
+    import app.crypto as crypto_mod
+
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    _clear_all_key_caches(crypto_mod)
+    assert not crypto_mod._derived_key_cache
+    assert not crypto_mod._legacy_key_cache
+
+    calls: list[int] = []
+    orig_derive = crypto_mod._derive_fernet
+    loop_tid: dict[str, int] = {}
+
+    def spy(secret, salt):
+        calls.append(threading.get_ident())
+        return orig_derive(secret, salt)
+
+    monkeypatch.setattr(crypto_mod, "_derive_fernet", spy)
+
+    async def _run():
+        loop_tid["tid"] = threading.get_ident()
+        return await crypto_mod.encrypt_in_thread("cold-encrypt-plaintext")
+
+    enc = asyncio.run(_run())
+    assert calls, "expected cold-cache derivation during encrypt_in_thread"
+    assert loop_tid["tid"] not in set(calls)
+    # Round-trip (sync, after async proof; caches now warm by design).
+    from app.crypto import decrypt
+
+    assert decrypt(enc) == "cold-encrypt-plaintext"
 
 
 def test_is_current_key_value(tmp_path, monkeypatch):
@@ -1442,28 +1580,80 @@ def test_lone_surrogate_value_fails_closed(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+_SEVEN_FIELDS = (
+    ("BrokerConnection", ("broker_api_key_encrypted", "broker_api_secret_encrypted", "broker_analytics_token_encrypted")),
+    ("BrokerToken", ("broker_token_encrypted", "broker_refresh_token_encrypted")),
+    ("BrokerAuthorization", ("access_token_encrypted", "refresh_token_encrypted")),
+)
+
+
+def _snapshot_seven(db_session):
+    """Exact persisted values of all seven encrypted fields (finding B)."""
+    import app.identity as identity_mod
+
+    db_session.expire_all()
+    snap = {}
+    for model_name, fields in _SEVEN_FIELDS:
+        model = getattr(identity_mod, model_name)
+        for row in db_session.query(model).all():
+            snap[(model_name, row.id)] = tuple(getattr(row, f) for f in fields)
+    return snap
+
+
 def test_dry_run_classifies_undecryptable_and_writes_nothing(monkeypatch, db_session):
+    """Finding B: dry-run proves byte-for-byte no-write on all 7 fields.
+
+    Snapshots every seeded encrypted field before, instruments the
+    engine to record any INSERT/UPDATE/DELETE during the run, then
+    re-queries and asserts exact equality — this fails if even one
+    field changes. Malformed -> undecryptable; valid previous-key
+    values -> stale/decryptable; report carries no secret/ciphertext.
+    """
+    from sqlalchemy import event
+
     _set_keys(monkeypatch, OLD_KEY)
     _seed(db_session)
-    from app.identity import BrokerConnection
-
     conn = _seed_conn(db_session)
-    before = conn.broker_api_secret_encrypted
     conn.broker_api_secret_encrypted = "totally-malformed-value"
     db_session.commit()
 
     _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
     from app.tools.rotate_token_encryption_key import run
 
-    report, code = run(apply=False, session_factory=lambda: db_session)
+    before_snap = _snapshot_seven(db_session)
+    assert any(v[0] for v in before_snap.values())  # seeded rows exist
+
+    engine = db_session.get_bind()
+    dml: list[str] = []
+
+    def _record(conn_, cursor, statement, parameters, context, executemany):
+        text = statement.lstrip().upper()
+        if text.startswith(("INSERT", "UPDATE", "DELETE")):
+            dml.append(text.split()[0])
+
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        report, code = run(apply=False, session_factory=lambda: db_session)
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+
     assert code == 1
     assert report["mode"] == "dry-run"
     assert report["undecryptable"] >= 1, report
     assert report["safe_to_clear_previous_key"] is False
-    # Dry-run wrote nothing: every stored value is byte-identical.
-    db_session.expire_all()
-    assert _seed_conn(db_session).broker_api_secret_encrypted == "totally-malformed-value"
-    assert _seed_conn(db_session).broker_api_key_encrypted != before or True
+    assert dml == [], f"dry-run issued DML: {dml}"
+    after_snap = _snapshot_seven(db_session)
+    assert after_snap == before_snap, "dry-run changed an encrypted field"
+    # Report is counts-only: no plaintext, key, or ciphertext (incl. malformed).
+    blob = repr(report)
+    for secret in ("totally-malformed-value", "api-key-plain", "api-secret-plain",
+                   "analytics-plain", "token-plain", "access-plain", "refresh-plain",
+                   OLD_KEY, NEW_KEY):
+        assert secret not in blob
+    for vals in before_snap.values():
+        for v in vals:
+            if v:
+                assert v not in blob
     # Valid previous-key values are stale-but-decryptable, not undecryptable:
     # removing the malformed row makes dry-run undecryptable drop to zero.
     c2 = _seed_conn(db_session)

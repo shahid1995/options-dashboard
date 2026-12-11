@@ -58,8 +58,10 @@ class Settings(BaseSettings):
     # (b) a JSON array of strings, e.g. '["key-a", " key-b "]', in which
     # each string is used EXACTLY as written (leading/trailing whitespace
     # and commas preserved). Use the JSON form for any historical key
-    # whose exact bytes contain whitespace or commas. Malformed JSON
-    # fails closed. New ciphertext is always written under
+    # whose exact bytes contain whitespace or commas. Any
+    # structured-looking JSON value that is not a JSON array of strings
+    # (including a JSON object) fails closed; it is never reinterpreted
+    # as a comma-separated list. New ciphertext is always written under
     # TOKEN_ENCRYPTION_KEY. Clear this setting only after the
     # re-encryption job reports zero stale values everywhere.
     TOKEN_ENCRYPTION_KEY_PREVIOUS: str = ""

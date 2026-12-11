@@ -57,6 +57,17 @@ _STATE_TTL_SECONDS = 600  # 10 minutes
 # so an OAuth state signed just before rotation still verifies; it expires
 # within _STATE_TTL_SECONDS anyway. Signing always uses the current key.
 #
+# SIGNATURE VERIFICATION != CONTINUING AN IN-FLIGHT LOGIN (restart):
+# a previous-key signature can still verify after a process restart
+# and the state can still be within its TTL, but ``_pending_states``
+# is process-local and empty after a restart. ``consume_oauth_state``
+# and ``consume_google_oauth_state`` therefore still reject such a
+# callback at the pending-state check: the signature proves integrity,
+# the pending entry proves this process initiated the flow (CSRF/
+# replay protection). The user must start OAuth again. Do not weaken
+# the pending check, and do not persist pending states to work around
+# this without a full design.
+#
 # Cache/restart contract: the derived tuple is cached on first use, like
 # the Fernet caches in app.crypto. An in-process change to
 # TOKEN_ENCRYPTION_KEY / TOKEN_ENCRYPTION_KEY_PREVIOUS therefore does NOT
