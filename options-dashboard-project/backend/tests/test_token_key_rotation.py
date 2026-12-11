@@ -2238,3 +2238,261 @@ def test_async_resolution_analytics_precedence_pin_and_expiry(monkeypatch, db_se
     assert oauth is not None
     assert oauth.source == OAUTH_SOURCE
     assert oauth.token == "OAUTH-TOKEN-VALUE"
+
+
+# ---------------------------------------------------------------------------
+# Round-3 autoflush: the async resolver must not flush caller work.
+#
+# The maintained SessionLocal factory uses autoflush=False, but this
+# service accepts any caller Session. With autoflush=True, an
+# ORM-enabled mapped-attribute SELECT autoflushes pending objects
+# (measured on SQLAlchemy 2.0.43): unrelated caller rows land in the
+# transaction — and SQLite takes a write lock — as a side effect of
+# credential resolution, which then sits across the decrypt await.
+# The contract is now structural: genuinely Core-only table-column
+# SELECTs inside a no_autoflush boundary, inside the caller's own
+# transaction. Documented visibility: persisted state only — pending
+# (unflushed) changes are neither flushed nor visible.
+# ---------------------------------------------------------------------------
+
+
+def _file_factory(tmp_path, name, *, autoflush):
+    engine = create_engine(
+        f"sqlite:///{tmp_path}/{name}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(bind=engine)
+    factory = sessionmaker(bind=engine, autocommit=False, autoflush=autoflush)
+    return engine, factory
+
+
+def test_async_resolution_autoflush_caller_pending_row_not_flushed(
+    monkeypatch, tmp_path
+):
+    """Test A: an autoflush=True caller Session keeps its pending work.
+
+    Resolution returns the credential; the unrelated pending row is
+    NOT flushed by the resolver (a fresh session cannot see it),
+    the caller still owns the transaction, and rollback removes it
+    for good. Fails against the pre-fix mapped-attribute selects
+    (autoflush wrote the row into the transaction and into a
+    second session's read view).
+    """
+    import asyncio
+
+    from app.identity import User as _User
+    from app.services.market_data_authorization import (
+        OAUTH_SOURCE,
+        resolve_market_data_token_async,
+    )
+
+    engine, factory = _file_factory(tmp_path, "autoflush.db", autoflush=True)
+    caller = factory()
+    try:
+        _set_keys(monkeypatch, OLD_KEY)
+        user_id, _conn_id = _seed_oauth_world(caller)
+
+        marker_id = "autoflush-pending-user"
+        caller.add(
+            _User(id=marker_id, status="active", identity_source="email", broker_provider=None)
+        )
+        # Deliberately NOT flushed.
+        assert caller.new
+        cred = asyncio.run(resolve_market_data_token_async(caller, user_id, "UPSTOX"))
+        assert cred is not None and cred.source == OAUTH_SOURCE
+        assert cred.token == "OAUTH-ASYNC-TOKEN"
+        # The pending row was not flushed into the transaction.
+        assert [u.id for u in caller.new] == [marker_id]
+        other = factory(autoflush=False)
+        try:
+            assert other.query(_User).filter(_User.id == marker_id).first() is None
+        finally:
+            other.close()
+        # Caller keeps ownership: rollback discards the pending row.
+        caller.rollback()
+        other2 = factory(autoflush=False)
+        try:
+            assert other2.query(_User).filter(_User.id == marker_id).first() is None
+        finally:
+            other2.close()
+    finally:
+        caller.close()
+        engine.dispose()
+
+
+def test_async_resolution_autoflush_issues_no_dml(monkeypatch, tmp_path):
+    """Test B: extraction issues no INSERT/UPDATE/DELETE of its own."""
+    import asyncio
+
+    from sqlalchemy import event
+
+    from app.identity import User as _User
+    from app.services.market_data_authorization import resolve_market_data_token_async
+
+    engine, factory = _file_factory(tmp_path, "nodml.db", autoflush=True)
+    caller = factory()
+    try:
+        _set_keys(monkeypatch, OLD_KEY)
+        user_id, _conn_id = _seed_oauth_world(caller)
+        caller.add(
+            _User(id="nodml-pending", status="active", identity_source="email", broker_provider=None)
+        )
+        statements: list[str] = []
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def _capture(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        cred = asyncio.run(resolve_market_data_token_async(caller, user_id, "UPSTOX"))
+        assert cred is not None and cred.token == "OAUTH-ASYNC-TOKEN"
+        dml = [
+            s
+            for s in statements
+            if s.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+        ]
+        assert dml == [], dml
+        assert statements, "extraction must have issued reads"
+        caller.rollback()
+    finally:
+        caller.close()
+        engine.dispose()
+
+
+def test_async_resolution_pending_credential_change_not_visible(
+    monkeypatch, tmp_path
+):
+    """Test C: the persisted-state contract, made explicit.
+
+    A pending (unflushed) change to a relevant credential row is
+    neither flushed nor read by the async resolver: resolution
+    returns the persisted credential (or None), and the caller's
+    pending change stays under caller control. After the caller
+    flushes its own change, a re-resolution sees it — caller-owned
+    visibility, never resolver-driven flushing.
+    """
+    import asyncio
+
+    from app.crypto import encrypt as _enc
+    from app.identity import BrokerConnection as _BC
+    from app.services.market_data_authorization import resolve_market_data_token_async
+
+    engine, factory = _file_factory(tmp_path, "pending-cred.db", autoflush=True)
+    caller = factory()
+    try:
+        _set_keys(monkeypatch, OLD_KEY)
+        user_id, conn_id = _seed_oauth_world(caller)  # OAuth world, no analytics
+        conn = caller.query(_BC).filter(_BC.id == conn_id).first()
+        # Stage a NEW analytics token WITHOUT flushing. The seeded
+        # OAuth-world connection is data_status="inactive", so also
+        # activate it — this pending change must stay invisible to
+        # resolution until the caller flushes it.
+        conn.broker_analytics_token_encrypted = _enc("PENDING-ANALYTICS")
+        conn.data_status = "active"
+        assert conn in caller.dirty
+        cred = asyncio.run(resolve_market_data_token_async(caller, user_id, "UPSTOX"))
+        # Not flushed (still dirty), and the read saw persisted state:
+        # the OAuth credential, not the pending analytics value.
+        assert conn in caller.dirty
+        assert cred is not None and cred.token == "OAUTH-ASYNC-TOKEN"
+        # Caller flushes its own change: now it is persisted-state
+        # and the next resolution (the caller's decision) sees it.
+        caller.flush()
+        cred2 = asyncio.run(resolve_market_data_token_async(caller, user_id, "UPSTOX"))
+        assert cred2 is not None, "flushed analytics credential must resolve"
+        assert cred2.source == "analytics_token"
+        assert cred2.token == "PENDING-ANALYTICS"
+        caller.rollback()
+    finally:
+        caller.close()
+        engine.dispose()
+
+
+def test_async_resolution_autoflush_no_write_lock_blocks_writer(
+    monkeypatch, tmp_path
+):
+    """Test D: an autoflush caller holding pending work must not
+    write-lock the database across the decrypt await.
+
+    File-backed SQLite, separate connections. Request A resolves
+    with an autoflush=True session and pends an unrelated row;
+    while A is parked at the decrypt await (deterministic gate —
+    the worker thread blocks until B is done), request B performs
+    an independent committed write. B must not block, fail with
+    'database is locked', or wait for A. A finishes; the pending
+    row remains caller-owned and rollback discards it.
+
+    Fails against the pre-fix code: autoflush flushed A's pending
+    row at the first SELECT, taking SQLite's write lock, so B's
+    write blocked until lock timeout ('database is locked').
+    """
+    import asyncio
+    import threading
+
+    import app.crypto as crypto_mod
+    from app.identity import User as _User
+    from app.services.market_data_authorization import resolve_market_data_token_async
+
+    engine, factory = _file_factory(tmp_path, "writer.db", autoflush=True)
+    caller_a = factory()
+    try:
+        _set_keys(monkeypatch, OLD_KEY)
+        user_id, _conn_id = _seed_oauth_world(caller_a)
+        marker_id = "writer-a-pending"
+        caller_a.add(
+            _User(id=marker_id, status="active", identity_source="email", broker_provider=None)
+        )
+        orig_decrypt = crypto_mod.decrypt_in_thread
+        at_await = threading.Event()
+        release = threading.Event()
+
+        async def gated_decrypt(ciphertext):
+            at_await.set()
+            await asyncio.to_thread(release.wait)
+            return await orig_decrypt(ciphertext)
+
+        monkeypatch.setattr(crypto_mod, "decrypt_in_thread", gated_decrypt)
+
+        async def _run_a():
+            return await resolve_market_data_token_async(caller_a, user_id, "UPSTOX")
+
+        async def _scenario():
+            task = asyncio.create_task(_run_a())
+            # A is parked at the decryption await (gate, not a sleep).
+            assert await asyncio.to_thread(at_await.wait, 10)
+            # Request B: independent committed write, separate session.
+            def _writer_b():
+                b = factory(autoflush=False)
+                try:
+                    b.add(
+                        _User(
+                            id="writer-b-row", status="active",
+                            identity_source="email", broker_provider=None,
+                        )
+                    )
+                    b.commit()
+                finally:
+                    b.close()
+
+            await asyncio.to_thread(_writer_b)
+            release.set()
+            return await task
+
+        cred = asyncio.run(_scenario())
+        assert cred is not None and cred.token == "OAUTH-ASYNC-TOKEN"
+        # B's row is durable; A's pending row is still caller-owned.
+        assert [u.id for u in caller_a.new] == [marker_id]
+        fresh = factory(autoflush=False)
+        try:
+            assert fresh.query(_User).filter(_User.id == "writer-b-row").first() is not None
+            assert fresh.query(_User).filter(_User.id == marker_id).first() is None
+        finally:
+            fresh.close()
+        caller_a.rollback()
+        fresh2 = factory(autoflush=False)
+        try:
+            assert fresh2.query(_User).filter(_User.id == marker_id).first() is None
+        finally:
+            fresh2.close()
+    finally:
+        caller_a.close()
+        engine.dispose()

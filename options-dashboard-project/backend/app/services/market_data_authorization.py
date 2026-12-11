@@ -220,24 +220,40 @@ async def resolve_market_data_token_async(
       write lock) and populates the identity map — leaks the
       extraction into caller state.
 
-    Plain Core selects avoid all three failure modes: they never
-    autoflush, never take a write lock, leave the caller's session
-    and transaction exactly as found, and draw no second
-    connection. Selection mirrors the synchronous helpers exactly
-    (analytics first via the same filters/ordering; OAuth via the
-    same connection pick + latest active authorization + expiry
-    check, minus the ``last_used_at`` stamp/expire mutations the
-    sync resolver performs). No caller-owned session, connection,
-    transaction, or ORM object crosses into a worker thread. The
-    caller's own transaction remains open across the await exactly
-    as it would for any other awaited work in the caller's handler
-    — it is the caller's transaction to manage, and at every
-    current call site resolution happens before the caller stages
-    writes, so it is a read transaction at that point.
+    Genuinely Core-only selects (``Model.__table__.c`` columns, not
+    mapped attributes) avoid all three failure modes and one more
+    measured defect: ORM-enabled selects of mapped attributes
+    autoflush pending ORM changes when the caller's Session has
+    ``autoflush=True`` (verified against SQLAlchemy 2.0.43; the
+    standard ``SessionLocal`` uses ``autoflush=False``, but this
+    service accepts any caller Session). A ``no_autoflush`` block
+    alone would also suppress that flush; both together make the
+    contract structural rather than configured by the caller.
+    Core selects never autoflush, never take a write lock, leave
+    the caller's session and transaction exactly as found, and
+    draw no second connection. Selection mirrors the synchronous
+    helpers exactly (analytics first via the same filters/ordering;
+    OAuth via the same connection pick + latest active
+    authorization + expiry check, minus the ``last_used_at``
+    stamp/expire mutations the sync resolver performs). No
+    caller-owned session, connection, transaction, or ORM object
+    crosses into a worker thread. The caller's own transaction
+    remains open across the await exactly as it would for any
+    other awaited work in the caller's handler — it is the
+    caller's transaction to manage, and at every current call
+    site resolution happens before the caller stages writes, so
+    it is a read transaction at that point.
 
-    Reads see committed state plus the caller's own flushed
-    (uncommitted) writes on the same connection — the same
-    visibility the synchronous resolver has.
+    Contract (explicit): reads see **persisted** state — committed
+    rows plus the caller's own already-flushed (uncommitted)
+    writes on the same connection. Pending (unflushed) ORM
+    changes are NOT flushed as a side effect and are NOT visible
+    to this resolver, even when they touch
+    ``BrokerConnection``/``BrokerAuthorization``; the caller must
+    flush (and only the caller commits or rolls back) work it
+    wants this read to see. The synchronous resolver keeps its
+    historical autoflush semantics; this async resolver does not
+    promise autoflush-dependent visibility.
     """
     from app.crypto import decrypt_in_thread
 
@@ -247,6 +263,12 @@ async def resolve_market_data_token_async(
     # --- Phase 1: read-only Core extraction on the caller's session ---
     # All SELECTs complete here, on the caller's thread, before any
     # await. Plain strings are all that leave this phase.
+    # Genuinely Core-only: table columns via ``.c``, never mapped
+    # attributes, inside an explicit no_autoflush boundary — an
+    # autoflush=True caller Session must not have its pending ORM
+    # work flushed (or write-locked) by credential resolution.
+    conn_t = BrokerConnection.__table__
+    authz_t = BrokerAuthorization.__table__
     source = None
     selected_conn_id = None
     selected_broker = broker_upper
@@ -256,13 +278,13 @@ async def resolve_market_data_token_async(
         if conn_id is None:
             return None
         row = db.execute(
-            select(BrokerConnection.broker_analytics_token_encrypted).where(
-                BrokerConnection.id == conn_id,
-                BrokerConnection.user_id == user_id,
-                BrokerConnection.broker == broker_upper,
-                BrokerConnection.status == "connected",
-                BrokerConnection.data_status == "active",
-                BrokerConnection.broker_analytics_token_encrypted.isnot(None),
+            select(conn_t.c.broker_analytics_token_encrypted).where(
+                conn_t.c.id == conn_id,
+                conn_t.c.user_id == user_id,
+                conn_t.c.broker == broker_upper,
+                conn_t.c.status == "connected",
+                conn_t.c.data_status == "active",
+                conn_t.c.broker_analytics_token_encrypted.isnot(None),
             )
         ).first()
         return row[0] if row is not None else None
@@ -274,28 +296,28 @@ async def resolve_market_data_token_async(
         if connection_id is not None:
             conn_row = db.execute(
                 select(
-                    BrokerConnection.id,
-                    BrokerConnection.broker,
+                    conn_t.c.id,
+                    conn_t.c.broker,
                 ).where(
-                    BrokerConnection.user_id == user_id,
-                    BrokerConnection.broker == broker_upper,
-                    BrokerConnection.status.in_(("connected", "pending")),
+                    conn_t.c.user_id == user_id,
+                    conn_t.c.broker == broker_upper,
+                    conn_t.c.status.in_(("connected", "pending")),
                 ).order_by(
-                    BrokerConnection.is_default.desc(),
-                    BrokerConnection.created_at.desc(),
+                    conn_t.c.is_default.desc(),
+                    conn_t.c.created_at.desc(),
                 ).limit(1)
             ).first()
         else:
             conn_row = db.execute(
                 select(
-                    BrokerConnection.id,
-                    BrokerConnection.broker,
+                    conn_t.c.id,
+                    conn_t.c.broker,
                 ).where(
-                    BrokerConnection.user_id == user_id,
-                    BrokerConnection.status.in_(("connected", "pending")),
+                    conn_t.c.user_id == user_id,
+                    conn_t.c.status.in_(("connected", "pending")),
                 ).order_by(
-                    BrokerConnection.is_default.desc(),
-                    BrokerConnection.connected_at.desc(),
+                    conn_t.c.is_default.desc(),
+                    conn_t.c.connected_at.desc(),
                 ).limit(1)
             ).first()
         if conn_row is None:
@@ -305,12 +327,12 @@ async def resolve_market_data_token_async(
             return None, broker_upper, None
         authz_row = db.execute(
             select(
-                BrokerAuthorization.access_token_encrypted,
-                BrokerAuthorization.access_token_expires_at,
+                authz_t.c.access_token_encrypted,
+                authz_t.c.access_token_expires_at,
             ).where(
-                BrokerAuthorization.connection_id == conn_id,
-                BrokerAuthorization.status.in_(ACTIVE_STATUSES),
-            ).order_by(BrokerAuthorization.issued_at.desc()).limit(1)
+                authz_t.c.connection_id == conn_id,
+                authz_t.c.status.in_(ACTIVE_STATUSES),
+            ).order_by(authz_t.c.issued_at.desc()).limit(1)
         ).first()
         if authz_row is None:
             return conn_id, (conn_broker or broker_upper), None
@@ -323,32 +345,33 @@ async def resolve_market_data_token_async(
         if connection_id is not None:
             return connection_id
         row = db.execute(
-            select(BrokerConnection.id).where(
-                BrokerConnection.user_id == user_id,
-                BrokerConnection.broker == broker_upper,
-                BrokerConnection.status == "connected",
-                BrokerConnection.data_status == "active",
-                BrokerConnection.broker_analytics_token_encrypted.isnot(None),
+            select(conn_t.c.id).where(
+                conn_t.c.user_id == user_id,
+                conn_t.c.broker == broker_upper,
+                conn_t.c.status == "connected",
+                conn_t.c.data_status == "active",
+                conn_t.c.broker_analytics_token_encrypted.isnot(None),
             ).order_by(
-                BrokerConnection.is_default.desc(),
-                BrokerConnection.created_at.asc(),
+                conn_t.c.is_default.desc(),
+                conn_t.c.created_at.asc(),
             ).limit(1)
         ).first()
         return row[0] if row is not None else None
 
-    analytics_conn_id = _analytics_conn_id()
-    analytics_cipher = _extract_analytics(analytics_conn_id)
-    if analytics_cipher:
-        source = ANALYTICS_SOURCE
-        selected_conn_id = analytics_conn_id
-        selected_cipher = analytics_cipher
-    else:
-        oauth_conn_id, oauth_broker, oauth_cipher = _extract_oauth()
-        if oauth_cipher and oauth_broker == broker_upper:
-            source = OAUTH_SOURCE
-            selected_conn_id = oauth_conn_id
-            selected_broker = oauth_broker
-            selected_cipher = oauth_cipher
+    with db.no_autoflush:
+        analytics_conn_id = _analytics_conn_id()
+        analytics_cipher = _extract_analytics(analytics_conn_id)
+        if analytics_cipher:
+            source = ANALYTICS_SOURCE
+            selected_conn_id = analytics_conn_id
+            selected_cipher = analytics_cipher
+        else:
+            oauth_conn_id, oauth_broker, oauth_cipher = _extract_oauth()
+            if oauth_cipher and oauth_broker == broker_upper:
+                source = OAUTH_SOURCE
+                selected_conn_id = oauth_conn_id
+                selected_broker = oauth_broker
+                selected_cipher = oauth_cipher
 
     if selected_cipher is None:
         return None
