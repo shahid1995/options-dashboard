@@ -591,7 +591,8 @@ class TestLiveGexApi:
     @patch("app.routers.live_gex.gateway")
     def test_valid_chain(self, mock_gateway, mock_token_store):
         """Authenticated request with valid chain should return GEX."""
-        mock_token_store.get_token.return_value = "fake-token"
+        mock_token_store.get_token_in_thread = AsyncMock(return_value="fake-token")
+        mock_token_store.has_platform_session.return_value = False
         mock_adapter = MagicMock()
 
         chain_data = _make_chain()
@@ -618,7 +619,8 @@ class TestLiveGexApi:
     @patch("app.routers.live_gex.gateway")
     def test_invalid_symbol(self, mock_gateway, mock_token_store):
         """Unknown symbol should return 404."""
-        mock_token_store.get_token.return_value = "fake-token"
+        mock_token_store.get_token_in_thread = AsyncMock(return_value="fake-token")
+        mock_token_store.has_platform_session.return_value = False
         client = self._make_client()
         resp = client.get(
             "/gex/live?symbol=INVALID&expiry_date=2026-08-28",
@@ -630,7 +632,8 @@ class TestLiveGexApi:
     @patch("app.routers.live_gex.gateway")
     def test_invalid_expiry(self, mock_gateway, mock_token_store):
         """Invalid expiry format should return 422."""
-        mock_token_store.get_token.return_value = "fake-token"
+        mock_token_store.get_token_in_thread = AsyncMock(return_value="fake-token")
+        mock_token_store.has_platform_session.return_value = False
         client = self._make_client()
         resp = client.get(
             "/gex/live?expiry_date=not-a-date",
@@ -642,7 +645,8 @@ class TestLiveGexApi:
     def test_expired_token(self, mock_token_store):
         """Expired broker token should return 401 with session clear."""
         from app.brokers.domain.errors import BrokerError, BrokerErrorCode
-        mock_token_store.get_token.return_value = "expired-token"
+        mock_token_store.get_token_in_thread = AsyncMock(return_value="expired-token")
+        mock_token_store.has_platform_session.return_value = False
 
         mock_adapter = MagicMock()
         mock_adapter.get_option_chain = AsyncMock(
@@ -666,7 +670,8 @@ class TestLiveGexApi:
     @patch("app.routers.live_gex.gateway")
     def test_empty_chain(self, mock_gateway, mock_token_store):
         """Empty chain should return valid response with unavailable status."""
-        mock_token_store.get_token.return_value = "fake-token"
+        mock_token_store.get_token_in_thread = AsyncMock(return_value="fake-token")
+        mock_token_store.has_platform_session.return_value = False
         mock_adapter = MagicMock()
         mock_adapter.get_option_chain = AsyncMock(
             return_value={
@@ -691,7 +696,8 @@ class TestLiveGexApi:
     @patch("app.routers.live_gex.gateway")
     def test_partial_chain(self, mock_gateway, mock_token_store):
         """Chain with mixed valid/invalid strikes should return partial status."""
-        mock_token_store.get_token.return_value = "fake-token"
+        mock_token_store.get_token_in_thread = AsyncMock(return_value="fake-token")
+        mock_token_store.has_platform_session.return_value = False
         mock_adapter = MagicMock()
         mock_adapter.get_option_chain = AsyncMock(return_value=_make_chain(
             strikes=[
@@ -724,7 +730,8 @@ class TestLiveGexApi:
     @patch("app.routers.live_gex.gateway")
     def test_response_includes_methodology_metadata(self, mock_gateway, mock_token_store):
         """Response should include methodology metadata."""
-        mock_token_store.get_token.return_value = "fake-token"
+        mock_token_store.get_token_in_thread = AsyncMock(return_value="fake-token")
+        mock_token_store.has_platform_session.return_value = False
         mock_adapter = MagicMock()
         mock_adapter.get_option_chain = AsyncMock(return_value=_make_chain())
         mock_gateway.create.return_value = mock_adapter

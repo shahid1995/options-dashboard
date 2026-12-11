@@ -1,23 +1,56 @@
 """Re-encrypt every stored broker credential under the current key.
 
 This is the second half of the TOKEN_ENCRYPTION_KEY rotation procedure
-(see app/crypto.py). Rotation is safe only in this order:
+(see app/crypto.py). The order below is READER-FIRST and is mandatory:
+an instance that cannot decrypt a value must never be served a value
+written under a key or format it does not accept. Deploying the new
+code and swapping the current key in one step is UNSAFE and prohibited.
 
-1. Deploy code containing the multi-key read path to EVERY instance.
-   An instance still running old code writes values under the old key
-   only; those values are correct and decryptable during the window,
-   but the job must not finish until they are gone (see "Why a second
-   run is required" below).
-2. Set TOKEN_ENCRYPTION_KEY to the NEW key and
-   TOKEN_ENCRYPTION_KEY_PREVIOUS to a comma-separated list containing
-   the OLD key. Restart. New values are written under the new key; old
-   values still decrypt through the previous-key read path.
-3. Run this job (default dry-run first, then --apply). It rewrites every
-   stale value under the new key, verifies each rewrite by decrypting it
-   back under the new key alone, and commits incrementally per row so
-   an interrupted run can simply be re-run.
-4. Only when the job reports ``stale_remaining=0`` everywhere, clear
-   TOKEN_ENCRYPTION_KEY_PREVIOUS and restart. Never clear it before.
+Staged sequence (no step may be skipped or reordered):
+
+1. DEPLOY READER-COMPATIBLE CODE, WRITES STILL LEGACY. Deploy the
+   multi-key reader (accepts legacy and v2 reads) to EVERY instance,
+   with the ORIGINAL current key unchanged and
+   TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED still False (the default).
+   While the gate is False, new writes stay in the legacy-compatible
+   bare-Fernet format that a not-yet-upgraded reader sharing the same
+   current key can still decrypt. Prove every serving instance runs
+   the new code (version/build check) before proceeding. Now every
+   reader accepts legacy and v2 formats.
+2. STAGE THE NEW KEY AS DECRYPT-ONLY. On every instance, add the NEW
+   key to TOKEN_ENCRYPTION_KEY_PREVIOUS (decrypt-only) while RETAINING
+   the old key as TOKEN_ENCRYPTION_KEY (current). Restart/reload so the
+   configuration is live everywhere. Every instance now accepts both
+   keys for reading, and still writes under the old key only.
+3. VERIFY BOTH-KEY READS. Confirm (job dry-run and/or health checks)
+   that every instance accepts ciphertext under both keys before any
+   promotion. Do not promote on assumption.
+4. PROMOTE THE NEW KEY. Only now set TOKEN_ENCRYPTION_KEY to the new
+   key and TOKEN_ENCRYPTION_KEY_PREVIOUS to the old key (decrypt-only).
+   Restart/reload every instance. New writes go out under the new key;
+   every reader still accepts old-key values through the previous-key
+   path.
+5. ENABLE V2 WRITES (optional, last). Only after ALL serving instances
+   are proven to support v2 reads, set
+   TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED=True. Until then writes stay
+   legacy-format, which every reader (old and new) can decrypt under
+   the accepted keys. Never enable this while a legacy (pre-v2) reader
+   still serves.
+6. RUN THIS JOB (dry-run first, then --apply). It rewrites every stale
+   value, verifies each rewrite by decrypting it back under the new
+   key alone, and commits incrementally per row so an interrupted run
+   can simply be re-run. Rewrites are written in v2 format by this job
+   (force_v2) — safe only because steps 1-4 proved every reader
+   accepts both keys and both formats.
+7. RESTART/RECONCILE OLD WRITERS, THEN FINAL SCAN + RECOUNT. Any
+   instance that could still write under the old key (old code, or
+   configuration not yet promoted) must be restarted/reconciled;
+   run the job again and require its independent recount to report
+   stale_remaining=0 (see "Why a second run is required" below).
+8. CLEAR THE PREVIOUS KEY — only on an exit-0 report whose
+   independent recount found zero stale values with that key still
+   listed, and only once no instance can write under it. Restart to
+   apply. Never clear it before.
 
 The job never prints a plaintext value, a ciphertext, a ciphertext
 fingerprint, a key, or a connection string. Reports carry counts only,
@@ -83,15 +116,15 @@ matches; the second matches zero rows and re-reads.
 
 Why a second run is required after old instances stop
 -----------------------------------------------------
-Instances running new code write under the new key, so the job only
-has to run once. Instances still running OLD code keep writing under
-the old key during the window. Those writes are valid, but a job run
-that finishes cannot see writes that happen after it finishes. The
-operator sequence is therefore:
-
-  deploy new code everywhere -> set new current + old previous ->
-  run job --apply -> restart every instance (no old-code instance
-  remains) -> run job --apply again -> zero stale -> clear previous.
+Instances running new code write under the current (new) key, so the
+job only has to run once. An instance still on pre-promotion
+configuration keeps writing under its own current (old) key during
+the window. Those writes are valid, but a job run that finishes
+cannot see writes that happen after it finishes. The operator
+sequence is therefore: staged promotion (steps 1-4 above) -> run
+job --apply -> restart/reconcile every instance so no old-current
+writer remains -> run job --apply again -> independent recount
+zero stale -> clear previous.
 
 The second run also proves the first result: it rewrites nothing and
 exits 0. The report's ``conflicts`` count tells the operator whether a
@@ -123,8 +156,10 @@ key, roll forward to a fresh fallback key instead:
    TOKEN_ENCRYPTION_KEY=F and TOKEN_ENCRYPTION_KEY_PREVIOUS listing
    BOTH keys that may still encrypt stored values (the compromised old
    key and the new key from the failed rotation). The compromised key
-   appears ONLY in the previous (decrypt-only) slot. Restart every
-   instance; new writes go out under F.
+   appears ONLY in the previous (decrypt-only) slot. Follow the same
+   reader-first staging as the normal rotation if any instance cannot
+   yet read every listed key. Restart every instance; new writes go
+   out under F (legacy format while the v2-write gate is False).
 3. Run this job (dry-run, then --apply). It rewrites every value not
    under F (values under either previous key included) under F, one
    conditional update per value, commit per value. A crash or a failed
@@ -162,6 +197,50 @@ previous list only after the job exits 0 with that key still listed
 AND every instance that could write under it is stopped or already
 switched. Removing it earlier makes values written under it
 unreadable, and no later step can recover them.
+
+Database identities (finding H)
+------------------------------
+This job uses TWO configured identities, and a shell running it needs
+both available (PostgreSQL):
+
+- TARGET PROOF uses the migrator identity
+  (``STRIKENOVA_MIGRATION_DATABASE_URL``). :func:`app.db.prove_runtime_target`
+  builds (and immediately disposes) a migration-identity engine, which
+  installs and verifies the logical PostgreSQL target signature.
+  That connection is proof-only for this job: it performs no DDL here
+  and is never used to read or write credential rows. It is still
+  required — ``assert_guarded_migration_configuration`` rejects a
+  missing or same-as-runtime migration URL fail-closed.
+- ROW READS AND CONDITIONAL UPDATES use the runtime identity
+  (``DATABASE_URL``) through the runtime engine / ``SessionLocal``.
+  This job performs DML only (SELECT + conditional UPDATE of the
+  credential columns); it runs no DDL.
+
+Runtime DML privileges do NOT imply migrator privileges: the runtime
+role needs only SELECT/UPDATE on the seven credential columns (per
+the deployment's grants), while the migrator identity is the guarded
+owner-side identity used for schema work. Never substitute one for
+the other, and never run this job with the migrator connection as the
+row-update identity. On SQLite there is no target proof and the
+migration URL is not consulted.
+
+Dry-run classification (finding I)
+---------------------------------
+A dry-run performs NO writes but classifies every non-empty stale
+value truthfully: it attempts a value-free decryption check (the
+plaintext is not retained or logged) so undecryptable/malformed rows
+are reported under ``undecryptable`` instead of being silently
+counted as merely stale. ``safe_to_clear_previous_key`` is therefore
+never certified from a dry-run that skipped decryption.
+
+Pre-scan configuration validation (finding J)
+--------------------------------------------
+``run()`` validates the current key (and parses the previous-key
+list) BEFORE scanning any row. A missing/invalid current key or a
+malformed previous-key setting fails closed with a non-zero exit
+and no report certifying safety — including on an empty database,
+where per-value checks would never run. A configuration error is
+never converted into a zero previous-key count.
 
 Usage::
 
@@ -201,8 +280,10 @@ def _session_factory():
     returned unchanged.
 
     Identity separation is preserved: this job connects with the runtime
-    identity (DATABASE_URL) and only UPDATEs credential columns. It runs
-    no DDL and never assumes the owner or migrator role.
+    identity (DATABASE_URL) for row reads/updates — DML only, no DDL,
+    never the owner/migrator role as the row identity. The migrator
+    connection is additionally required for the target proof (see the
+    module docstring, "Database identities").
     """
     from app.db import SessionLocal, engine, prove_runtime_target
 
@@ -226,6 +307,11 @@ def _reencrypt_value(value: str) -> str | None:
     the same PBKDF2 work; it was defence-in-depth only against a future
     weakening of ``is_current_key_value``. One current-key proof is the
     complete contract here.
+
+    Rewrites use ``force_v2=True``: by the time this job runs, the
+    staged sequence has proven every reader accepts both keys and both
+    formats, so a v2 envelope is safe to write. Request paths never
+    force v2 (see app/crypto.encrypt and the v2-write gate).
     """
     from app.crypto import decrypt, encrypt, is_current_key_value
 
@@ -236,7 +322,7 @@ def _reencrypt_value(value: str) -> str | None:
         # those as InvalidToken, so one such row is counted
         # undecryptable here instead of aborting the whole scan.
         return None
-    rewritten = encrypt(plaintext)
+    rewritten = encrypt(plaintext, force_v2=True)
     if not is_current_key_value(rewritten):
         return None
     return rewritten
@@ -323,17 +409,45 @@ def _scan(session_factory, *, apply: bool) -> dict:
                             continue
                         stats["stale"] += 1
                         if not apply:
+                            # Truthful dry-run (finding I): classify the
+                            # stale value WITHOUT writing. A value-free
+                            # decryption probe distinguishes a decryptable
+                            # previous-key value (would be rewritten)
+                            # from an undecryptable/malformed one. The
+                            # plaintext is not retained, logged or
+                            # returned; only the counter outcome is kept.
+                            # decrypt() also rejects non-UTF-8 payloads as
+                            # InvalidToken, so those classify here too.
+                            from app.crypto import decrypt as _crypto_decrypt
+
+                            try:
+                                _crypto_decrypt(value)
+                            except InvalidToken:
+                                stats["undecryptable"] += 1
                             continue
                         rewritten = _reencrypt_value(value)
                         if rewritten is None:
                             stats["undecryptable"] += 1
                             continue
                         column_attr = getattr(model, column)
+                        update_values: dict = {column: rewritten}
+                        # Set updated_at explicitly (unverified CodeRabbit
+                        # finding): BrokerConnection and BrokerAuthorization
+                        # declare onupdate on updated_at. A Core UPDATE does
+                        # not fire ORM onupdate, so without this the column
+                        # would silently keep its old value even though the
+                        # row changed. Setting it here matches what an ORM
+                        # write would record. BrokerToken has no such column
+                        # and is left untouched.
+                        if hasattr(model, "updated_at"):
+                            from datetime import datetime, timezone
+
+                            update_values["updated_at"] = datetime.now(timezone.utc)
                         result = db.execute(
                             update(model.__table__)
                             .where(pk_attr == pk_value)
                             .where(column_attr == value)
-                            .values({column: rewritten})
+                            .values(update_values)
                         )
                         if result.rowcount == 1:
                             db.commit()
@@ -415,6 +529,17 @@ def run(*, apply: bool, session_factory=None) -> tuple[dict, int]:
     a run with no old-code instance writing (see module docstring).
     """
     factory = session_factory or _session_factory()
+    # Pre-scan configuration validation (finding J): prove the current
+    # key exists and the previous-key setting parses BEFORE touching any
+    # row. On an empty database per-value checks would never run, so
+    # without this boundary a missing current key could still produce
+    # safe_to_clear_previous_key=true. Fail closed here instead; a
+    # configuration error is never converted into a zero previous-key
+    # count (see previous_count below, derived from the validated keys).
+    from app.crypto import _configured_keys
+
+    _configured_keys()  # raises ValueError (value-free) on bad config
+    previous_count = len(_configured_keys()) - 1
     tables = _scan(factory, apply=apply)
     total_stale_remaining = sum(t["stale_remaining"] for t in tables.values())
     total_undecryptable = sum(t["undecryptable"] for t in tables.values())
@@ -434,7 +559,7 @@ def run(*, apply: bool, session_factory=None) -> tuple[dict, int]:
     )
     report = {
         "mode": "apply" if apply else "dry-run",
-        "previous_keys_configured": _previous_key_count(),
+        "previous_keys_configured": previous_count,
         "tables": tables,
         "stale_remaining": total_stale_remaining,
         "undecryptable": total_undecryptable,
@@ -444,15 +569,6 @@ def run(*, apply: bool, session_factory=None) -> tuple[dict, int]:
     }
     code = 0 if safe else 1
     return report, code
-
-
-def _previous_key_count() -> int:
-    try:
-        from app.crypto import _configured_previous_keys
-
-        return len(_configured_previous_keys())
-    except Exception:
-        return 0
 
 
 def _build_parser() -> argparse.ArgumentParser:

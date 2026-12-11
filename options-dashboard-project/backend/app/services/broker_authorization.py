@@ -50,6 +50,8 @@ def persist_connection_authorization(
     refresh_expires_at: datetime | None = None,
     method: str = "oauth_callback",
     now: datetime | None = None,
+    encrypted_access_token: str | None = None,
+    encrypted_refresh_token: str | None = None,
 ) -> BrokerAuthorization:
     """Persist a new active BrokerAuthorization for a connection.
 
@@ -57,6 +59,11 @@ def persist_connection_authorization(
     (status -> "superseded"). Runs on the CALLER's transaction: flush only,
     commit stays with the caller so the whole broker-link write is atomic.
     Never logs token material.
+
+    ``encrypted_access_token`` / ``encrypted_refresh_token`` may be
+    supplied pre-encrypted by the async callback path
+    (encrypt-before-persist, finding C); when omitted the plaintext is
+    encrypted synchronously here (the unchanged sync contract).
     """
     now = now or _utcnow()
     broker = (broker or "").upper()
@@ -85,9 +92,15 @@ def persist_connection_authorization(
     authz = BrokerAuthorization(
         id=_new_id(),
         connection_id=connection_id,
-        access_token_encrypted=encrypt(access_token) if access_token else None,
+        access_token_encrypted=(
+            encrypted_access_token if encrypted_access_token is not None
+            else (encrypt(access_token) if access_token else None)
+        ),
         access_token_expires_at=expires_at,
-        refresh_token_encrypted=encrypt(refresh_token) if refresh_token else None,
+        refresh_token_encrypted=(
+            encrypted_refresh_token if encrypted_refresh_token is not None
+            else (encrypt(refresh_token) if refresh_token else None)
+        ),
         refresh_token_expires_at=refresh_expires_at,
         status="active",
         method=method,

@@ -23,6 +23,7 @@ from app.services.market_data_authorization import (
     OAUTH_SOURCE,
     MarketDataCredential,
     resolve_market_data_token,
+    resolve_market_data_token_async,
 )
 from app.services.platform_session import is_platform_session_token
 
@@ -142,6 +143,48 @@ def require_market_data_token(
     raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
 
 
+async def require_market_data_token_async(
+    session_id: str | None, db: Session | None = None
+) -> tuple[MarketDataCredential, str | None]:
+    """Async-safe :func:`require_market_data_token` (finding C).
+
+    DB reads stay on the caller's session/thread; decryption runs in a
+    worker thread and the legacy token lookup uses
+    ``token_store.get_token_in_thread`` (its own short-lived session).
+    Same precedence and 401/403 contract as the sync helper.
+    """
+    user_id = _platform_user_id(session_id, db=db)
+
+    if user_id is not None:
+        owns_db = db is None
+        cred_db = SessionLocal() if owns_db else db
+        try:
+            credential = await resolve_market_data_token_async(
+                cred_db, user_id, BROKER_ID_UPSTOX.value
+            )
+        finally:
+            if owns_db:
+                cred_db.close()
+        if credential is not None:
+            return credential, user_id
+
+    legacy_token = await token_store.get_token_in_thread(session_id)
+    if legacy_token and not is_platform_session_token(legacy_token):
+        return (
+            MarketDataCredential(
+                token=legacy_token,
+                source=LEGACY_SESSION_SOURCE,
+                connection_id=None,
+                broker=BROKER_ID_UPSTOX.value,
+            ),
+            user_id,
+        )
+
+    if user_id is not None:
+        raise _not_connected()
+    raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
+
+
 def resolve_symbol(symbol: str) -> str:
     symbol = symbol.upper()
     if symbol not in INSTRUMENT_KEYS:
@@ -222,7 +265,7 @@ async def call_upstox(
             if source == LEGACY_SESSION_SOURCE and session_id:
                 # Defense-in-depth: only clear REAL broker tokens.
                 # Platform session tokens must survive broker failures.
-                existing_token = token_store.get_token(session_id)
+                existing_token = await token_store.get_token_in_thread(session_id)
                 if not is_platform_session_token(existing_token):
                     token_store.clear_token(session_id)
             raise HTTPException(status_code=401, detail="Upstox session expired. Please log in again.") from e
@@ -236,7 +279,7 @@ async def list_expiries(
     db: Session = Depends(get_db),
 ):
     symbol = resolve_symbol(symbol)
-    credential, user_id = require_market_data_token(session_id, db=db)
+    credential, user_id = await require_market_data_token_async(session_id, db=db)
     adapter = gateway.create(BROKER_ID_UPSTOX, access_token=credential.token)
     return await call_upstox(
         adapter.get_option_contracts(symbol),
@@ -256,7 +299,7 @@ async def get_chain(
 ):
     symbol = resolve_symbol(symbol)
     expiry_date = validate_expiry_date(expiry_date)
-    credential, user_id = require_market_data_token(session_id, db=db)
+    credential, user_id = await require_market_data_token_async(session_id, db=db)
     adapter = gateway.create(BROKER_ID_UPSTOX, access_token=credential.token)
     return await call_upstox(
         adapter.get_option_chain(symbol, expiry_date),
@@ -306,7 +349,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
     # the client falls back to HTTP polling, which distinguishes 401 (no
     # platform session) from 403 (market data not connected).
     try:
-        credential, _user_id = require_market_data_token(session_id)
+        credential, _user_id = await require_market_data_token_async(session_id)
     except HTTPException:
         await websocket.close(code=4401)
         return
@@ -394,7 +437,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                 # OAuth authorization) are validated at connect time; their
                 # failures surface through the adapter calls below.
                 if credential.source == LEGACY_SESSION_SOURCE:
-                    current_token = token_store.get_token(session_id)
+                    current_token = await token_store.get_token_in_thread(session_id)
                     if is_platform_session_token(current_token) or not current_token:
                         await websocket.close(code=4401)
                         return
@@ -452,7 +495,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                         if e.code in BrokerErrorCode.SESSION_CODES:
                             # Defense-in-depth: only clear real broker tokens.
                             if credential.source == LEGACY_SESSION_SOURCE:
-                                existing = token_store.get_token(session_id)
+                                existing = await token_store.get_token_in_thread(session_id)
                                 if not is_platform_session_token(existing):
                                     token_store.clear_token(session_id)
                             await websocket.close(code=4401)
@@ -470,7 +513,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
             )
             while True:
                 if credential.source == LEGACY_SESSION_SOURCE:
-                    token = token_store.get_token(session_id)
+                    token = await token_store.get_token_in_thread(session_id)
                     if is_platform_session_token(token) or not token:
                         await websocket.close(code=4401)
                         return
@@ -486,7 +529,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                             await websocket.close(code=4401)
                         elif credential.source == LEGACY_SESSION_SOURCE:
                             # Defense-in-depth: only clear real broker tokens.
-                            existing = token_store.get_token(session_id)
+                            existing = await token_store.get_token_in_thread(session_id)
                             if not is_platform_session_token(existing):
                                 token_store.clear_token(session_id)
                             await websocket.close(code=4401)

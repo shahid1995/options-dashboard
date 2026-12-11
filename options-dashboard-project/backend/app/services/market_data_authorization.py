@@ -37,7 +37,11 @@ from datetime import datetime
 
 from sqlalchemy.orm import Session
 
-from app.identity import BrokerConnection, get_analytics_token
+from app.identity import BrokerAuthorization, BrokerConnection, get_analytics_token
+from app.services.broker_authorization import (
+    resolve_broker_authorization,
+    resolve_default_broker_authorization,
+)
 
 ANALYTICS_SOURCE = "analytics_token"
 OAUTH_SOURCE = "broker_oauth"
@@ -166,4 +170,83 @@ def resolve_market_data_token(
             broker=conn.broker,
         )
 
+    return None
+
+
+async def resolve_market_data_token_async(
+    db: Session,
+    user_id: str,
+    broker: str = "UPSTOX",
+    *,
+    connection_id: str | None = None,
+    now: datetime | None = None,
+) -> MarketDataCredential | None:
+    """Async-safe :func:`resolve_market_data_token` (finding C).
+
+    All DB reads run on the caller's session/thread; only the decryption
+    of the selected ciphertext is offloaded via ``decrypt_in_thread``.
+    The Analytics-Token selection queries mirror
+    :func:`app.identity.get_analytics_token` exactly (default-first,
+    oldest-first; pinned connection requires connected+active+present),
+    and the OAuth fallback reuses the same resolvers, so precedence and
+    ownership are unchanged. The session is never moved across threads.
+    """
+    from app.crypto import decrypt_in_thread
+
+    broker_upper = (broker or "").upper()
+
+    async def _try_analytics(conn_id: str | None) -> MarketDataCredential | None:
+        if conn_id is None:
+            return None
+        conn = (
+            db.query(BrokerConnection)
+            .filter(
+                BrokerConnection.id == conn_id,
+                BrokerConnection.user_id == user_id,
+                BrokerConnection.broker == broker_upper,
+                BrokerConnection.status == "connected",
+                BrokerConnection.data_status == "active",
+                BrokerConnection.broker_analytics_token_encrypted.isnot(None),
+            )
+            .first()
+        )
+        if conn is None:
+            return None
+        token = await decrypt_in_thread(conn.broker_analytics_token_encrypted)
+        if not token:
+            return None
+        return MarketDataCredential(
+            token=token,
+            source=ANALYTICS_SOURCE,
+            connection_id=conn_id,
+            broker=broker_upper,
+        )
+
+    if connection_id is not None:
+        credential = await _try_analytics(connection_id)
+    else:
+        credential = await _try_analytics(
+            _analytics_connection_id(db, user_id, broker_upper)
+        )
+    if credential is not None:
+        return credential
+
+    if connection_id is not None:
+        conn, authz = resolve_broker_authorization(db, user_id, broker_upper, now=now)
+        if conn is not None and conn.id != connection_id:
+            return None
+    else:
+        conn, authz = resolve_default_broker_authorization(db, user_id, now=now)
+    if (
+        conn is not None
+        and authz is not None
+        and authz.access_token_encrypted
+        and conn.broker == broker_upper
+    ):
+        return MarketDataCredential(
+            token=await decrypt_in_thread(authz.access_token_encrypted),
+            source=OAUTH_SOURCE,
+            connection_id=conn.id,
+            broker=conn.broker,
+        )
     return None

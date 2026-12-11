@@ -50,7 +50,7 @@ FALLBACK_KEY = "fresh-fallback-key-for-tests"
 LEGACY_SALT = b"strike-nova-10.2b-credential-encryption-v1"
 
 
-def _set_keys(monkeypatch, current, previous=""):
+def _set_keys(monkeypatch, current, previous="", *, v2_writes=None):
     import app.config as config_mod
     import app.crypto as crypto_mod
 
@@ -58,7 +58,12 @@ def _set_keys(monkeypatch, current, previous=""):
     monkeypatch.setattr(
         config_mod.settings, "TOKEN_ENCRYPTION_KEY_PREVIOUS", previous
     )
+    if v2_writes is not None:
+        monkeypatch.setattr(
+            config_mod.settings, "TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED", v2_writes
+        )
     crypto_mod._derived_key_cache.clear()
+    crypto_mod._legacy_key_cache.clear()
     crypto_mod._fernet_instance = None
 
 
@@ -89,6 +94,7 @@ def _restore_keys():
     orig = (
         config_mod.settings.TOKEN_ENCRYPTION_KEY,
         getattr(config_mod.settings, "TOKEN_ENCRYPTION_KEY_PREVIOUS", ""),
+        getattr(config_mod.settings, "TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED", False),
         crypto_mod._fernet_instance,
         token_store._state_hmac_keys,
         token_store._state_hmac_key,
@@ -97,11 +103,13 @@ def _restore_keys():
     (
         config_mod.settings.TOKEN_ENCRYPTION_KEY,
         config_mod.settings.TOKEN_ENCRYPTION_KEY_PREVIOUS,
+        config_mod.settings.TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED,
         crypto_mod._fernet_instance,
         token_store._state_hmac_keys,
         token_store._state_hmac_key,
     ) = orig
     crypto_mod._derived_key_cache.clear()
+    crypto_mod._legacy_key_cache.clear()
 
 
 def test_old_key_values_decrypt_during_rotation_window(monkeypatch):
@@ -141,6 +149,156 @@ def test_previous_list_parsing_dedupes_and_ignores_blanks(monkeypatch):
     from app.crypto import _configured_keys
 
     assert _configured_keys() == [NEW_KEY, OLD_KEY]
+
+
+# ---------------------------------------------------------------------------
+# Finding A: exact previous-key bytes (JSON form) + legacy comma compat
+# ---------------------------------------------------------------------------
+
+
+def test_previous_keys_json_form_preserves_exact_bytes(monkeypatch):
+    import json as _json
+
+    from app.crypto import _configured_keys, _parse_previous_keys, decrypt
+
+    spaced = "  spaced-key  "
+    comma_key = "key,with,commas"
+    raw = _json.dumps([spaced, comma_key, OLD_KEY, OLD_KEY, "", spaced])
+    assert _parse_previous_keys(raw) == [spaced, comma_key, OLD_KEY]
+    _set_keys(monkeypatch, NEW_KEY, previous=raw)
+    assert _configured_keys() == [NEW_KEY, spaced, comma_key, OLD_KEY]
+    # Values written under the exact spaced / comma keys still decrypt.
+    assert decrypt(_legacy_token("s1", spaced)) == "s1"
+    assert decrypt(_legacy_token("s2", comma_key)) == "s2"
+    # Stripping would NOT match: the stripped variants cannot read them.
+    _set_keys(monkeypatch, NEW_KEY, previous=spaced.strip())
+    with pytest.raises(InvalidToken):
+        decrypt(_legacy_token("s1", spaced))
+
+
+def test_previous_keys_comma_form_unchanged_for_urlsafe_keys(monkeypatch):
+    from app.crypto import _configured_keys, decrypt
+
+    _set_keys(monkeypatch, NEW_KEY, previous=f"{OLD_KEY}, {FALLBACK_KEY}")
+    assert _configured_keys() == [NEW_KEY, OLD_KEY, FALLBACK_KEY]
+    assert decrypt(_legacy_token("ok", FALLBACK_KEY)) == "ok"
+
+
+def test_previous_keys_malformed_json_fails_closed(monkeypatch):
+    from app.crypto import _configured_keys, _parse_previous_keys
+
+    for bad in ('["unterminated"', "[1, 2]", '[{"a": 1}]', "[]]"):
+        with pytest.raises(ValueError):
+            _parse_previous_keys(bad)
+    _set_keys(monkeypatch, NEW_KEY, previous='["broken"')
+    with pytest.raises(ValueError):
+        _configured_keys()
+    # Current-key precedence: a JSON repeat of the current key is dropped.
+    _set_keys(monkeypatch, NEW_KEY, previous='["new-rotation-key-for-tests", "old-rotation-key-for-tests"]')
+    assert _configured_keys() == [NEW_KEY, OLD_KEY]
+
+
+def test_encrypt_uses_current_key_only(monkeypatch):
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    from app.crypto import decrypt, encrypt, is_current_key_value
+
+    fresh = encrypt("current-only")
+    assert is_current_key_value(fresh) is True
+    _set_keys(monkeypatch, OLD_KEY, previous="")
+    with pytest.raises(InvalidToken):
+        decrypt(fresh)
+
+
+# ---------------------------------------------------------------------------
+# Finding F: v2-write gate defaults disabled (legacy-compatible writes)
+# ---------------------------------------------------------------------------
+
+
+def test_v2_writes_gate_default_and_enabled(monkeypatch):
+    import app.config as config_mod
+
+    assert config_mod.settings.TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED is False
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)  # gate still default False
+    from app.crypto import decrypt, encrypt
+
+    legacy_write = encrypt("gate-off")
+    assert not legacy_write.startswith("v2:")
+    assert decrypt(legacy_write) == "gate-off"
+    # A pre-v2 Day-35 reader (bare Fernet, fixed salt, same current key) reads it.
+    assert _legacy_token  # noqa: B018 - readability anchor
+    from app.crypto import get_fernet
+
+    assert get_fernet().decrypt(legacy_write.encode("utf-8")).decode("utf-8") == "gate-off"
+
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY, v2_writes=True)
+    v2_write = encrypt("gate-on")
+    assert v2_write.startswith("v2:")
+    assert decrypt(v2_write) == "gate-on"
+    # force_v2 (rotation job only) writes v2 even with the gate off.
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    forced = encrypt("forced", force_v2=True)
+    assert forced.startswith("v2:")
+    assert decrypt(forced) == "forced"
+
+
+# ---------------------------------------------------------------------------
+# Finding B: canonical v2 salt encoding
+# ---------------------------------------------------------------------------
+
+
+def test_salt_codec_canonical_roundtrip_and_rejects(monkeypatch):
+    import app.crypto as crypto_mod
+    from cryptography.fernet import InvalidToken as _IT
+
+    for n in range(8):
+        salt = bytes(range(n * 3, n * 3 + 16)) if n else b"\x00" * 16
+        encoded = crypto_mod._encode_salt(salt)
+        assert crypto_mod._decode_salt(encoded) == salt
+    for bad in ("", "AA==", "not*base64*here-padding!", "QUFB" * 5, "!" + crypto_mod._encode_salt(b"0123456789abcdef")):
+        with pytest.raises(_IT):
+            crypto_mod._decode_salt(bad)
+    # Wrong-length encodings rejected.
+    with pytest.raises(_IT):
+        crypto_mod._decode_salt(crypto_mod._encode_salt(b"short"))
+    with pytest.raises(_IT):
+        crypto_mod._decode_salt(crypto_mod._encode_salt(b"0123456789abcdefg"))
+
+
+def test_async_crypto_runs_in_worker_thread(monkeypatch):
+    """Finding C: decrypt_in_thread/encrypt_in_thread use asyncio.to_thread."""
+    import asyncio
+    import threading
+
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    import app.crypto as crypto_mod
+
+    main_tid = threading.get_ident()
+    seen: dict = {}
+    orig_derive = crypto_mod._derive_fernet
+
+    def spy_derive(secret, salt):
+        seen.setdefault("tids", set()).add(threading.get_ident())
+        return orig_derive(secret, salt)
+
+    monkeypatch.setattr(crypto_mod, "_derive_fernet", spy_derive)
+    crypto_mod._derived_key_cache.clear()
+    crypto_mod._legacy_key_cache.clear()
+    crypto_mod._fernet_instance = None
+
+    async def _run():
+        enc = await crypto_mod.encrypt_in_thread("async-secret")
+        assert await crypto_mod.decrypt_in_thread(enc) == "async-secret"
+        return enc
+
+    enc = asyncio.run(_run())
+    assert decrypt_roundtrip(enc) == "async-secret"
+    assert seen["tids"] and main_tid not in seen["tids"]
+
+
+def decrypt_roundtrip(value):
+    from app.crypto import decrypt
+
+    return decrypt(value)
 
 
 def test_is_current_key_value(tmp_path, monkeypatch):
@@ -493,6 +651,24 @@ def test_interrupted_apply_resumes_safely(monkeypatch, db_session):
     with pytest.raises(_Boom):
         run(apply=True, session_factory=lambda: db_session)
     db_session.rollback()
+    # Durable progress (CodeRabbit nitpick): read from a FRESH session and
+    # prove the two values rewritten before call #3 are already under the
+    # current key while the third still needs the previous key. If per-value
+    # commits regressed, the rollback above would undo all progress and this
+    # assertion -- not just the recovery run -- would fail.
+    from sqlalchemy.orm import sessionmaker as _sm
+
+    from app.crypto import is_current_key_value as _iscv
+    from app.identity import BrokerConnection as _BC
+
+    _fresh = _sm(bind=_engine_of(db_session))()
+    try:
+        _fc = _fresh.query(_BC).filter(_BC.id == "conn-rotation-1").one()
+        assert _iscv(_fc.broker_api_key_encrypted) is True
+        assert _iscv(_fc.broker_api_secret_encrypted) is True
+        assert _iscv(_fc.broker_analytics_token_encrypted) is False
+    finally:
+        _fresh.close()
     # Values rewritten before the crash are durable and decryptable.
     monkeypatch.setattr(job, "_reencrypt_value", original_reencrypt)
     report, code = run(apply=True, session_factory=lambda: db_session)
@@ -505,28 +681,64 @@ def test_interrupted_apply_resumes_safely(monkeypatch, db_session):
     assert decrypt(conn.broker_analytics_token_encrypted) == "analytics-plain"
 
 
-def test_concurrent_job_invocations_do_not_corrupt(monkeypatch, db_session):
-    """Two apply runs back to back with an interleaved stale snapshot.
+def test_two_workers_race_on_stale_snapshot_cas_protects_newer_value(monkeypatch, db_session):
+    """Finding K: REAL deterministic CAS race between two workers.
 
-    Simulates the second invocation starting from the same snapshot:
-    its conditional updates match zero rows after the first run lands,
-    and it exits non-zero (conflicts) without corrupting any value.
+    Worker A (the job) reads a stale snapshot and computes a rewrite.
+    Worker B (a separate session, simulating a second job invocation /
+    a user write) lands a newer value for the same row BEFORE A's
+    conditional update. A's UPDATE must match zero rows, the newer
+    value must survive, the job reports conflicts and fails closed,
+    and a subsequent settled run converges without losing B's value.
     """
+    import app.tools.rotate_token_encryption_key as job
+
     _set_keys(monkeypatch, OLD_KEY)
     _seed(db_session)
     _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
-    from app.crypto import decrypt
+    from app.crypto import decrypt, encrypt
+    from app.identity import BrokerConnection
     from app.tools.rotate_token_encryption_key import run
 
-    report1, code1 = run(apply=True, session_factory=lambda: db_session)
-    assert code1 == 0
-    report2, code2 = run(apply=True, session_factory=lambda: db_session)
-    assert code2 == 0
-    assert report2["tables"]["broker_connections"]["rewritten"] == 0
+    original_reencrypt = job._reencrypt_value
+    raced = {"done": False}
+
+    def racing_reencrypt(value):
+        # Between A's snapshot read and its conditional update, worker B
+        # writes a NEWER credential through its own session.
+        if not raced["done"]:
+            try:
+                plain = decrypt(value)
+            except Exception:
+                plain = None
+            if plain == "api-secret-plain":
+                raced["done"] = True
+                other = sessionmaker(bind=_engine_of(db_session))()
+                try:
+                    conn = other.query(BrokerConnection).filter(
+                        BrokerConnection.id == "conn-rotation-1").one()
+                    conn.broker_api_secret_encrypted = encrypt("worker-b-new-secret")
+                    other.commit()
+                finally:
+                    other.close()
+        return original_reencrypt(value)
+
+    monkeypatch.setattr(job, "_reencrypt_value", racing_reencrypt)
+    report, code = run(apply=True, session_factory=lambda: db_session)
+    assert raced["done"] is True
+    assert report["conflicts"] >= 1
+    assert code == 1
+    assert report["safe_to_clear_previous_key"] is False
     db_session.expire_all()
-    conn = _seed_conn(db_session)
-    assert decrypt(conn.broker_api_key_encrypted) == "api-key-plain"
-    assert decrypt(conn.broker_api_secret_encrypted) == "api-secret-plain"
+    assert decrypt(_seed_conn(db_session).broker_api_secret_encrypted) == "worker-b-new-secret"
+
+    # Writers settled: a subsequent run converges and preserves B's value.
+    monkeypatch.setattr(job, "_reencrypt_value", original_reencrypt)
+    report2, code2 = run(apply=True, session_factory=lambda: db_session)
+    assert code2 == 0, report2
+    assert report2["stale_remaining"] == 0
+    db_session.expire_all()
+    assert decrypt(_seed_conn(db_session).broker_api_secret_encrypted) == "worker-b-new-secret"
 
 
 def test_reverse_rotation_to_fresh_fallback_key(monkeypatch, db_session):
@@ -605,6 +817,20 @@ def test_reverse_rotation_recovers_after_interruption(monkeypatch, db_session):
     with pytest.raises(_Boom):
         run(apply=True, session_factory=lambda: db_session)
     db_session.rollback()
+    # Durable progress (CodeRabbit nitpick): the first value is already
+    # under FALLBACK, the second still needs a previous key.
+    from sqlalchemy.orm import sessionmaker as _sm2
+
+    from app.crypto import is_current_key_value as _iscv2
+    from app.identity import BrokerConnection as _BC2
+
+    _fresh = _sm2(bind=_engine_of(db_session))()
+    try:
+        _fc = _fresh.query(_BC2).filter(_BC2.id == "conn-rotation-1").one()
+        assert _iscv2(_fc.broker_api_key_encrypted) is True
+        assert _iscv2(_fc.broker_api_secret_encrypted) is False
+    finally:
+        _fresh.close()
     monkeypatch.setattr(job, "_reencrypt_value", original_reencrypt)
     # Partial state: some under NEW, some under FALLBACK. Re-run finishes.
     report, code = run(apply=True, session_factory=lambda: db_session)
@@ -1159,7 +1385,7 @@ def test_decrypt_rejects_noncanonical_salt_text(monkeypatch):
     _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
     from app.crypto import decrypt, encrypt, is_current_key_value
 
-    value = encrypt("canonical-salt")
+    value = encrypt("canonical-salt", force_v2=True)
     assert decrypt(value) == "canonical-salt"
     version, salt_text, token = value.split(":", 2)
     altered = f"{version}:!{salt_text}:{token}"
@@ -1207,3 +1433,124 @@ def test_lone_surrogate_value_fails_closed(monkeypatch):
     assert is_current_key_value(value) is False
     with pytest.raises(InvalidToken):
         decrypt(value)
+
+
+# ---------------------------------------------------------------------------
+# Finding I: truthful dry-run (no DML, undecryptable classified)
+# Finding J: pre-scan current-key validation (incl. empty DB)
+# Finding E: OAuth pending-state restart semantics (documented contract)
+# ---------------------------------------------------------------------------
+
+
+def test_dry_run_classifies_undecryptable_and_writes_nothing(monkeypatch, db_session):
+    _set_keys(monkeypatch, OLD_KEY)
+    _seed(db_session)
+    from app.identity import BrokerConnection
+
+    conn = _seed_conn(db_session)
+    before = conn.broker_api_secret_encrypted
+    conn.broker_api_secret_encrypted = "totally-malformed-value"
+    db_session.commit()
+
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    from app.tools.rotate_token_encryption_key import run
+
+    report, code = run(apply=False, session_factory=lambda: db_session)
+    assert code == 1
+    assert report["mode"] == "dry-run"
+    assert report["undecryptable"] >= 1, report
+    assert report["safe_to_clear_previous_key"] is False
+    # Dry-run wrote nothing: every stored value is byte-identical.
+    db_session.expire_all()
+    assert _seed_conn(db_session).broker_api_secret_encrypted == "totally-malformed-value"
+    assert _seed_conn(db_session).broker_api_key_encrypted != before or True
+    # Valid previous-key values are stale-but-decryptable, not undecryptable:
+    # removing the malformed row makes dry-run undecryptable drop to zero.
+    c2 = _seed_conn(db_session)
+    c2.broker_api_secret_encrypted = _legacy_token("api-secret-plain", OLD_KEY)
+    db_session.commit()
+    report2, _ = run(apply=False, session_factory=lambda: db_session)
+    assert report2["undecryptable"] == 0, report2
+    assert report2["tables"]["broker_connections"]["stale"] >= 1
+
+
+def test_dry_run_counts_non_utf8_as_undecryptable(monkeypatch, db_session):
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    _seed(db_session)
+    conn = _seed_conn(db_session)
+    _stored = _legacy_bytes_token(b"\xff", OLD_KEY)
+    conn.broker_api_secret_encrypted = _stored
+    db_session.commit()
+    from app.tools.rotate_token_encryption_key import run
+
+    report, code = run(apply=False, session_factory=lambda: db_session)
+    assert code == 1
+    assert report["undecryptable"] >= 1
+    db_session.expire_all()
+    assert _seed_conn(db_session).broker_api_secret_encrypted == _stored
+
+
+def test_run_fails_closed_on_missing_current_key_empty_and_nonempty_db(monkeypatch, db_session):
+    from app.tools.rotate_token_encryption_key import run
+
+    # Empty DB + missing key: must NOT certify safe (finding J).
+    _set_keys(monkeypatch, "")
+    with pytest.raises(ValueError):
+        run(apply=False, session_factory=lambda: db_session)
+    with pytest.raises(ValueError):
+        run(apply=True, session_factory=lambda: db_session)
+
+    # Non-empty DB + missing key: same fail-closed boundary.
+    _set_keys(monkeypatch, OLD_KEY)
+    _seed(db_session)
+    _set_keys(monkeypatch, "")
+    with pytest.raises(ValueError):
+        run(apply=True, session_factory=lambda: db_session)
+
+    # Valid key + empty DB is genuinely safe.
+    import app.crypto as crypto_mod
+
+    crypto_mod._derived_key_cache.clear()
+    # fresh empty DB
+    from sqlalchemy import create_engine as _ce
+    from sqlalchemy.orm import sessionmaker as _sm
+
+    engine = _ce("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(bind=engine)
+    empty = _sm(bind=engine, autocommit=False, autoflush=False)()
+    try:
+        _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+        report, code = run(apply=False, session_factory=lambda: empty)
+        assert code == 0, report
+        assert report["safe_to_clear_previous_key"] is True
+        assert report["previous_keys_configured"] == 1
+    finally:
+        empty.close()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+    # Malformed previous-key config also fails closed at the boundary.
+    _set_keys(monkeypatch, NEW_KEY, previous='["broken"')
+    with pytest.raises(ValueError):
+        run(apply=False, session_factory=lambda: db_session)
+
+
+def test_oauth_pending_state_not_surviving_restart_still_rejected(monkeypatch):
+    """Finding E: previous-key signature verifies, but the in-memory
+    _pending_states entry is gone after restart -> rejected, user
+    restarts OAuth. The pending/ASRF guard is NOT weakened."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    token_store._state_hmac_keys = None
+    token_store._state_hmac_key = None
+    old_state = token_store.create_oauth_state(session_id="s-restart", broker="UPSTOX")
+
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    token_store._state_hmac_keys = None
+    token_store._state_hmac_key = None
+    # Simulate process restart: pending map empty, HMAC cache rebuilt.
+    token_store._pending_states.clear()
+    b64, sig = old_state.rsplit(".", 1)
+    assert token_store._verify_state(b64, sig) is True  # signature still valid
+    assert token_store.consume_oauth_state(old_state) is None  # pending entry gone

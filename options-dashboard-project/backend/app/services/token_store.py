@@ -39,6 +39,13 @@ _sessions: dict[str, dict] = {}
 # Session TTL (24 hours) — matches the cookie max_age set in auth.py
 _SESSION_TTL_SECONDS = 60 * 60 * 24
 
+# Thread-safety for the in-memory cache: the async token path populates
+# the cache from a worker thread (see get_token_in_thread). A lock keeps
+# dict mutation atomic without moving any DB session across threads.
+import threading as _threading
+
+_sessions_lock = _threading.Lock()
+
 # ---------------------------------------------------------------------------
 # OAuth state management — signed with HMAC
 # ---------------------------------------------------------------------------
@@ -149,10 +156,11 @@ def set_token(token: str, *, connection_id: str | None = None, expires_at=None, 
         DB-backed token recovery after restart.
     """
     session_id = secrets.token_urlsafe(32)
-    _sessions[session_id] = {
-        "access_token": token,
-        "created_at": time.time(),
-    }
+    with _sessions_lock:
+        _sessions[session_id] = {
+            "access_token": token,
+            "created_at": time.time(),
+        }
     logger.info(
         "Session created",
         extra={"event": "auth.session.created", "session_prefix": session_id[:8]},
@@ -209,6 +217,8 @@ def persist_broker_token_row(
     token: str,
     connection_id: str | None,
     expires_at=None,
+    *,
+    encrypted_token: str | None = None,
 ) -> None:
     """Write the encrypted BrokerToken row on the CALLER's active session.
 
@@ -216,6 +226,12 @@ def persist_broker_token_row(
     separate DB session. Persistence failures propagate to the caller and
     roll back the whole broker-link transaction (never swallowed as
     "non-critical" in this flow).
+
+    ``encrypted_token`` may be supplied by the async callback path,
+    which encrypts the plaintext off the event loop BEFORE calling
+    this function (encrypt-before-persist). When omitted, the plaintext
+    is encrypted synchronously here (the sync contract used by
+    synchronous callers and existing tests).
     """
     from datetime import datetime, timezone
 
@@ -225,7 +241,7 @@ def persist_broker_token_row(
     bt = BrokerToken(
         connection_id=connection_id or "none",
         session_hash=hash_session_id(session_id),
-        broker_token_encrypted=encrypt(token),
+        broker_token_encrypted=encrypted_token if encrypted_token is not None else encrypt(token),
         broker_token_expires_at=expires_at,
         created_at=datetime.now(timezone.utc),
     )
@@ -233,7 +249,7 @@ def persist_broker_token_row(
     db.flush()
 
 
-def persist_fyers_refresh_token(db, session_id: str, refresh_token: str) -> None:
+def persist_fyers_refresh_token(db, session_id: str, refresh_token: str, *, encrypted_refresh_token: str | None = None) -> None:
     """Store the FYERS refresh token encrypted on the session's token row.
 
     Additive (AD-11): FYERS is the only broker with a refresh token, and
@@ -243,6 +259,10 @@ def persist_fyers_refresh_token(db, session_id: str, refresh_token: str) -> None
     ``broker_refresh_token_encrypted`` columns, so no shared-interface
     redesign is required. Runs inside the caller's transaction; the
     token value is never logged.
+
+    ``encrypted_refresh_token`` may be supplied pre-encrypted by the
+    async callback path (encrypt-before-persist); otherwise the
+    plaintext is encrypted synchronously here.
     """
     from datetime import datetime, timedelta, timezone
 
@@ -261,17 +281,20 @@ def persist_fyers_refresh_token(db, session_id: str, refresh_token: str) -> None
         # The row may not exist yet (persist_broker_token_row order) or may
         # already hold a refresh token — never overwrite a stored one.
         return
-    bt.broker_refresh_token_encrypted = encrypt(refresh_token)
+    bt.broker_refresh_token_encrypted = (
+        encrypted_refresh_token if encrypted_refresh_token is not None else encrypt(refresh_token)
+    )
     bt.broker_refresh_token_expires_at = datetime.now(timezone.utc) + timedelta(days=15)
     db.flush()
 
 
 def cache_broker_session(session_id: str, token: str) -> None:
     """Populate the in-memory cache AFTER the caller's transaction commits."""
-    _sessions[session_id] = {
-        "access_token": token,
-        "created_at": time.time(),
-    }
+    with _sessions_lock:
+        _sessions[session_id] = {
+            "access_token": token,
+            "created_at": time.time(),
+        }
     logger.info(
         "Session created",
         extra={"event": "auth.session.created", "session_prefix": session_id[:8]},
@@ -292,30 +315,56 @@ def get_token(session_id: str | None) -> str | None:
         return None
 
     # Fast path: memory
-    entry = _sessions.get(session_id)
-    if entry is not None:
-        age = time.time() - entry["created_at"]
-        if age <= _SESSION_TTL_SECONDS:
-            return entry["access_token"]
-        # Expired — remove from memory
-        _sessions.pop(session_id, None)
-        logger.info(
-            "Session expired",
-            extra={"event": "auth.session.expired", "session_prefix": session_id[:8]},
-        )
-        return None
+    with _sessions_lock:
+        entry = _sessions.get(session_id)
+        if entry is not None:
+            age = time.time() - entry["created_at"]
+            if age <= _SESSION_TTL_SECONDS:
+                return entry["access_token"]
+            # Expired — remove from memory
+            _sessions.pop(session_id, None)
+            logger.info(
+                "Session expired",
+                extra={"event": "auth.session.expired", "session_prefix": session_id[:8]},
+            )
+            return None
 
     # Slow path: DB fallback
     token = _load_token_from_db(session_id)
     if token is not None:
         # Populate cache for future fast-path hits
-        _sessions[session_id] = {
-            "access_token": token,
-            "created_at": time.time(),
-        }
+        with _sessions_lock:
+            _sessions[session_id] = {
+                "access_token": token,
+                "created_at": time.time(),
+            }
         return token
 
     return None
+
+
+async def get_token_in_thread(session_id: str | None) -> str | None:
+    """Async-safe token lookup (finding C): no crypto on the event loop.
+
+    The in-memory fast path is checked directly (no derivation). On a
+    cache miss the WHOLE lookup — including its own short-lived DB
+    session, created and closed inside the worker thread — runs via
+    ``asyncio.to_thread``. No caller-owned session or transaction is
+    ever moved across threads: the worker thread opens, uses and
+    closes its own session, exactly like the synchronous caller path
+    in :func:`get_token`, and only the resolved plaintext string
+    crosses back. Synchronous callers keep using :func:`get_token`.
+    """
+    import asyncio
+
+    if not session_id:
+        return None
+    with _sessions_lock:
+        entry = _sessions.get(session_id)
+        if entry is not None and time.time() - entry["created_at"] <= _SESSION_TTL_SECONDS:
+            return entry["access_token"]
+    token = await asyncio.to_thread(get_token, session_id)
+    return token
 
 
 def clear_token(session_id: str | None = None) -> None:
@@ -326,7 +375,8 @@ def clear_token(session_id: str | None = None) -> None:
     if session_id is None:
         # Emergency: clear all sessions
         count = len(_sessions)
-        _sessions.clear()
+        with _sessions_lock:
+            _sessions.clear()
         logger.info(
             "All sessions cleared",
             extra={"event": "auth.sessions.cleared_all", "count": count},
@@ -337,7 +387,8 @@ def clear_token(session_id: str | None = None) -> None:
         except Exception:
             logger.warning("Failed to clear all tokens in DB", extra={"event": "auth.token.clear_all_db_failed"})
     else:
-        removed = _sessions.pop(session_id, None)
+        with _sessions_lock:
+            removed = _sessions.pop(session_id, None)
         if removed:
             logger.info(
                 "Session cleared",
@@ -363,7 +414,8 @@ def get_all_session_ids() -> list[str]:
 
     Never expose full session IDs in API responses.
     """
-    return list(_sessions.keys())
+    with _sessions_lock:
+        return list(_sessions.keys())
 
 
 # ---------------------------------------------------------------------------
@@ -479,6 +531,17 @@ def consume_oauth_state(state: str | None) -> dict | None:
 
     # Only HMAC-signed states (containing a dot separator) are accepted.
     # Day 3: Legacy unsigned states are rejected outright.
+    #
+    # PROCESS-RESTART SEMANTICS (PR #190 finding E): during a key
+    # rotation window a state signed under a previous key still
+    # verifies cryptographically (see _verify_state), but the
+    # in-memory ``_pending_states`` entry below is NOT persisted and
+    # is empty after a process restart. Such a callback is therefore
+    # still rejected by the pending-state check — correctly: the
+    # signature proves integrity, the pending entry proves this
+    # process initiated the flow. The user must start the OAuth flow
+    # again (a fresh redirect issues a new state). Do not weaken this
+    # guard; do not persist pending states without a full design.
     if "." not in state:
         return None
 

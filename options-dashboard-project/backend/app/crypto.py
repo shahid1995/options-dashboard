@@ -54,6 +54,14 @@ Key rotation:
   simply restart. A per-ciphertext salt changes only the derivation
   input; it does not change the encryption secret.
 
+  TOKEN_ENCRYPTION_KEY_PREVIOUS accepts two forms (see
+  :func:`_parse_previous_keys`): the legacy comma-separated list for
+  ordinary URL-safe keys (entries stripped, as before), and a JSON
+  array of strings whose entries are used EXACTLY as written (whitespace
+  and commas inside a key preserved). Malformed JSON fails closed.
+  Only genuinely identical values are deduplicated; the current key
+  always takes precedence and is used alone for ``encrypt``.
+
   Rollback and the compromised-key rule: if the previous key was
   exposed, it is compromised and must NEVER again be configured as
   TOKEN_ENCRYPTION_KEY (the current, encrypting key). Application
@@ -85,6 +93,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import logging
 import hashlib
 import secrets
@@ -141,14 +150,65 @@ _SALT_BYTES = 16
 _PBKDF2_ITERATIONS = 480_000
 
 
+def _parse_previous_keys(raw: str) -> list[str]:
+    """Parse TOKEN_ENCRYPTION_KEY_PREVIOUS preserving exact key bytes.
+
+    Two forms, backwards compatible with existing deployments:
+
+    * A JSON array of strings (leading ``[`` after optional surrounding
+      whitespace): each string is used EXACTLY as written — no
+      stripping, no normalization — so a historical key containing
+      leading/trailing whitespace or commas survives intact. Empty
+      strings and duplicate (byte-identical) values are dropped;
+      near-duplicates that differ in any byte are kept. Malformed JSON,
+      a non-array, or a non-string element fails closed with a
+      value-free ``ValueError`` — never a silent fallback to comma
+      parsing a structured-looking value.
+    * Anything else: the legacy comma-separated list. Entries are
+      stripped of surrounding whitespace and blanks dropped, exactly as
+      before, so existing comma-separated URL-safe configuration keeps
+      working unchanged. This form cannot represent a key containing a
+      comma or meaningful surrounding whitespace; use the JSON form for
+      those.
+    """
+    text = raw or ""
+    if not text.strip():
+        return []
+    if text.lstrip().startswith("["):
+        try:
+            parsed = json.loads(text)
+        except (ValueError, TypeError):
+            raise ValueError(
+                "TOKEN_ENCRYPTION_KEY_PREVIOUS is not a valid JSON array of keys"
+            ) from None
+        if not isinstance(parsed, list) or any(
+            not isinstance(item, str) for item in parsed
+        ):
+            raise ValueError(
+                "TOKEN_ENCRYPTION_KEY_PREVIOUS must be a JSON array of strings"
+            )
+        keys: list[str] = []
+        for item in parsed:
+            if item and item not in keys:
+                keys.append(item)
+        return keys
+    keys = []
+    for candidate in text.split(","):
+        candidate = candidate.strip()
+        if candidate and candidate not in keys:
+            keys.append(candidate)
+    return keys
+
+
 def _configured_keys() -> list[str]:
     """Return [current key, *previous keys], each distinct and non-empty.
 
     The current key is first and is the only key ``encrypt`` writes with.
-    Previous keys are read from TOKEN_ENCRYPTION_KEY_PREVIOUS as a
-    comma-separated list; blank entries and duplicates (including a repeat
-    of the current key) are dropped. Raises ValueError, value-free, when
-    the current key is unset.
+    Previous keys come from :func:`_parse_previous_keys` (exact JSON form
+    or legacy comma-separated form). Duplicates of the current key are
+    dropped so the current key always wins. Raises ValueError,
+    value-free, when the current key is unset or the previous-key
+    setting is malformed.
     """
     from app.config import settings
 
@@ -160,9 +220,8 @@ def _configured_keys() -> list[str]:
         )
     keys = [key]
     previous = getattr(settings, "TOKEN_ENCRYPTION_KEY_PREVIOUS", "") or ""
-    for candidate in previous.split(","):
-        candidate = candidate.strip()
-        if candidate and candidate not in keys:
+    for candidate in _parse_previous_keys(previous):
+        if candidate not in keys:
             keys.append(candidate)
     return keys
 
@@ -272,22 +331,57 @@ def _decode_salt(encoded: str) -> bytes:
     return salt
 
 
-def encrypt(plaintext: str) -> str:
-    """Encrypt a string value into a versioned, independently salted envelope.
+def _v2_writes_enabled() -> bool:
+    """Reader-first rollout gate for the v2 write format (finding F).
+
+    Defaults to False: while disabled, ``encrypt`` writes the
+    legacy-compatible bare-Fernet format (fixed-salt derivation under the
+    current key) that a pre-v2 Day-35 reader can decrypt with the same
+    current key. Enable only after every serving instance is proven to
+    run reader-compatible code (reads legacy AND v2). The rotation job
+    forces v2 writes itself when caller-requested (see
+    ``encrypt(..., force_v2=True)``) because by then all readers have
+    been proven to accept both keys and both formats.
+    """
+    from app.config import settings
+
+    return bool(getattr(settings, "TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED", False))
+
+
+def encrypt(plaintext: str, *, force_v2: bool = False) -> str:
+    """Encrypt a string value under the current key only.
+
+    Format dispatch is gated by
+    ``TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED`` (default False): while
+    disabled, writes use the legacy-compatible bare-Fernet format so a
+    pre-v2 (Day-35) reader sharing the same current key can read them.
+    Once every serving instance is proven to support legacy+v2 reads,
+    the operator enables the setting and new writes use
+    ``v2:<salt>:<token>``. ``force_v2=True`` is reserved for the
+    rotation job, which runs only after all readers are proven to
+    accept both keys and both formats.
 
     Parameters
     ----------
     plaintext : str
         The value to encrypt (e.g. an API key or access token).
+    force_v2 : bool
+        Rotation-job-only: write the v2 envelope regardless of the
+        gate. Never use from request paths.
 
     Returns
     -------
     str
-        ``v2:<base64url salt>:<fernet token>``, safe for a TEXT column.
+        A bare Fernet token (gate disabled) or a ``v2:`` envelope,
+        safe for a TEXT column.
     """
-    salt = secrets.token_bytes(_SALT_BYTES)
-    token = _envelope_fernet(salt).encrypt(plaintext.encode("utf-8")).decode("utf-8")
-    return f"{_CURRENT_VERSION}:{_encode_salt(salt)}:{token}"
+    if force_v2 or _v2_writes_enabled():
+        salt = secrets.token_bytes(_SALT_BYTES)
+        token = _envelope_fernet(salt).encrypt(plaintext.encode("utf-8")).decode("utf-8")
+        return f"{_CURRENT_VERSION}:{_encode_salt(salt)}:{token}"
+    return _legacy_fernet_for(_configured_keys()[0]).encrypt(
+        plaintext.encode("utf-8")
+    ).decode("utf-8")
 
 
 def decrypt(encrypted: str) -> str:
@@ -430,8 +524,16 @@ async def decrypt_in_thread(encrypted: str) -> str:
     return await asyncio.to_thread(decrypt, encrypted)
 
 
-async def encrypt_in_thread(plaintext: str) -> str:
-    """Encrypt off the event loop; see :func:`decrypt_in_thread`."""
+async def encrypt_in_thread(plaintext: str, *, force_v2: bool = False) -> str:
+    """Encrypt off the event loop; see :func:`decrypt_in_thread`.
+
+    Only the CPU-intensive derivation/encryption runs in the worker
+    thread; callers must not pass (or touch) any SQLAlchemy session
+    from here — see the async-preparation helpers in ``app.identity``
+    and ``app.services.token_store``, which encrypt extracted plaintext
+    values and then persist the resulting ciphertext on the original
+    thread/session.
+    """
     import asyncio
 
-    return await asyncio.to_thread(encrypt, plaintext)
+    return await asyncio.to_thread(encrypt, plaintext, force_v2=force_v2)

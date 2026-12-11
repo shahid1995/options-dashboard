@@ -804,6 +804,68 @@ def resolve_broker_token_by_session_hash(session_hash: str | None) -> str | None
 # ---------------------------------------------------------------------------
 
 
+def extract_user_credentials_ciphertext(user_id: str, broker: str, db: Session) -> dict:
+    """Return encrypted BYOB credentials + redirect_uri reads, without decrypting.
+
+    Companion to :func:`resolve_user_credentials`: this runs ONLY the DB
+    query on ``db`` (the caller's thread/session) and returns the raw
+    ciphertext strings; the actual decryption is left to the caller so
+    an async handler can offload it via ``decrypt_in_thread`` without
+    ever moving the session to a worker thread. Raises ValueError with
+    the same message when no credential-bearing connection exists.
+    """
+    conn = (
+        db.query(BrokerConnection)
+        .filter(
+            BrokerConnection.user_id == user_id,
+            BrokerConnection.broker == broker.upper(),
+            BrokerConnection.broker_api_key_encrypted.isnot(None),
+        )
+        .order_by(
+            BrokerConnection.is_default.desc(),
+            BrokerConnection.created_at.desc(),
+        )
+        .first()
+    )
+    if conn is None:
+        raise ValueError(
+            f"No {broker} credentials found for user {user_id}. "
+            f"Use POST /auth/connect to store your broker credentials first."
+        )
+    return {
+        "api_key_encrypted": conn.broker_api_key_encrypted,
+        "api_secret_encrypted": conn.broker_api_secret_encrypted,
+        "redirect_uri": conn.broker_redirect_uri,
+    }
+
+
+async def resolve_user_credentials_async(user_id: str, broker: str, db: Session) -> dict:
+    """Async-safe :func:`resolve_user_credentials` (finding C).
+
+    The DB query runs on the caller's session/thread (which it owns);
+    only the CPU-intensive decryption is offloaded via
+    ``decrypt_in_thread``. The session is never passed to, or touched
+    by, a worker thread. Error contract matches the sync function.
+    """
+    from app.crypto import decrypt_in_thread
+
+    extracted = extract_user_credentials_ciphertext(user_id, broker, db)
+    credentials: dict = {}
+    api_key = await decrypt_in_thread(extracted["api_key_encrypted"])
+    if not api_key:
+        raise ValueError(
+            f"Stored API key for {broker} is empty after decryption"
+        )
+    credentials["api_key"] = api_key
+    if extracted.get("api_secret_encrypted"):
+        api_secret = await decrypt_in_thread(extracted["api_secret_encrypted"])
+        if api_secret:
+            credentials["api_secret"] = api_secret
+    if extracted.get("redirect_uri"):
+        credentials["redirect_uri"] = extracted["redirect_uri"]
+    return credentials
+
+
 def resolve_user_credentials(
     user_id: str, broker: str, db: Session
 ) -> dict:

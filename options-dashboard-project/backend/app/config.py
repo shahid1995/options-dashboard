@@ -52,10 +52,27 @@ class Settings(BaseSettings):
     # every stored value under the new key. See app/crypto.py.
     TOKEN_ENCRYPTION_KEY: str = ""
     # Previous encryption key(s) accepted for decryption only during a
-    # rotation window. Comma-separated; normally one entry. New ciphertext
-    # is always written under TOKEN_ENCRYPTION_KEY. Clear this setting only
-    # after the re-encryption job reports zero stale values everywhere.
+    # rotation window. Two forms are accepted (see app/crypto.py):
+    # (a) legacy comma-separated list for ordinary URL-safe keys (entries
+    # are stripped of surrounding whitespace, as before), and
+    # (b) a JSON array of strings, e.g. '["key-a", " key-b "]', in which
+    # each string is used EXACTLY as written (leading/trailing whitespace
+    # and commas preserved). Use the JSON form for any historical key
+    # whose exact bytes contain whitespace or commas. Malformed JSON
+    # fails closed. New ciphertext is always written under
+    # TOKEN_ENCRYPTION_KEY. Clear this setting only after the
+    # re-encryption job reports zero stale values everywhere.
     TOKEN_ENCRYPTION_KEY_PREVIOUS: str = ""
+    # Reader-first rollout gate (PR #190 finding F): while False (the
+    # default), new writes use the legacy-compatible bare-Fernet format
+    # that Day-35 (single-key, pre-v2) readers can decrypt with the same
+    # current key. Only after EVERY serving instance is proven to run
+    # reader-compatible code (legacy+v2 reads) may this be set True so
+    # new writes use the v2 per-ciphertext-salt envelope. Enabling it
+    # while any legacy-format reader still serves would write values
+    # that reader cannot decrypt. See app/crypto.py and
+    # app/tools/rotate_token_encryption_key.py for the staged sequence.
+    TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED: bool = False
 
     # Phase A: Google OAuth
 
