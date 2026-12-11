@@ -322,21 +322,6 @@ def decrypt(encrypted: str) -> str:
     raise InvalidToken("credential ciphertext does not match any configured key") from last_error
 
 
-def fingerprint(encrypted: str) -> str:
-    """Return a value-free identity for one stored ciphertext.
-
-    A SHA-256 hex digest over the exact stored string. Two stored values
-    are byte-identical only when their digests match, so the rotation job
-    can in principle detect "this row was rewritten" without ever
-    holding, logging or comparing plaintext. The job report deliberately
-    does NOT include fingerprints: counts only, so a report cannot be
-    used to correlate stored values across runs. This helper is kept
-    for internal tests/diagnostics; never print its output into an
-    operator report.
-    """
-    return hashlib.sha256(encrypted.encode("utf-8")).hexdigest()
-
-
 def is_current_key_value(encrypted: str) -> bool:
     """True only when ``encrypted`` decrypts under the current key alone.
 
