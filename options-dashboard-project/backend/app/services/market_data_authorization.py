@@ -194,49 +194,63 @@ async def resolve_market_data_token_async(
     exactly that (``_end_pending_transaction_before_await``); it is
     removed.
 
-    Instead, the read-only extraction runs on a **dedicated
-    short-lived session** bound to the caller's engine
-    (``Session(bind=db.get_bind())``) — the same ownership pattern
-    the operational-alert helpers in the routers already use.
-    That session performs only SELECTs (via the read-only extract
-    helpers, which never stamp ``last_used_at`` or lazy-expire),
-    and it is closed before the await. Consequences:
+    Extraction runs inside a SAVEPOINT on the caller's own session
+    (``db.begin_nested()``) and the savepoint is rolled back before
+    the await. Why not a separate session bound to the same engine?
+    A second session draws a second pooled connection; closing it
+    returns its connection to the pool, and pool check-in rolls back
+    any transaction still open on that connection. That is harmless
+    only while the pool hands out distinct connections — but with a
+    single-connection pool (the SQLite StaticPool used throughout
+    the test suite), the "second" session shares the caller's
+    connection, and its close() silently rolls back the caller's
+    uncommitted transaction (verified empirically: caller pending
+    rows vanish). The savepoint design avoids a second connection
+    entirely:
 
-    * The caller's session and transaction are never touched: no
-      commit, no rollback, no flush. Pending caller work survives
-      untouched, and the caller alone decides when to commit or
-      roll back.
+    * The caller's session and transaction are never committed,
+      rolled back, or flushed by this helper. Pending caller work
+      survives untouched inside the outer transaction; the caller
+      alone decides when to commit or roll back. Rolling back the
+      savepoint undoes only the extraction's own reads/writes
+      (there are none — SELECTs only) and restores the exact
+      pre-savepoint state, including any flushed caller writes.
     * No caller-owned session, connection, transaction, or ORM
       object crosses into a worker thread. Only plain strings
       (the selected ciphertext, then the plaintext) cross
       boundaries; phase 2 offloads only decryption via
       ``decrypt_in_thread``.
-    * No DB lock or transaction of the caller's is held across the
-      await: the extraction session is closed before decryption
-      starts, so a slow PBKDF2 derivation cannot starve a writer.
+    * The savepoint is ended before the await, so no extraction
+      state is held across the decryption hop. The caller's own
+      transaction remains open across the await exactly as it
+      would for any other awaited work in the caller's handler —
+      it is the caller's transaction to manage, and at every
+      current call site resolution happens before the caller
+      stages writes, so it is a read transaction at that point.
 
-    If the caller has uncommitted writes that would change
-    credential selection, resolution reads the committed state
-    (standard read-committed isolation) — same as any other
-    read-only query on a separate session. Callers that stage
-    credential changes must commit them before resolving.
+    Reads inside the savepoint see committed state plus the
+    caller's own flushed (uncommitted) writes on the same
+    connection — the same visibility the synchronous resolver has.
     """
     from app.crypto import decrypt_in_thread
 
     broker_upper = (broker or "").upper()
 
-    # --- Phase 1: read-only extraction on a dedicated session --------
-    # The extraction session is created, used, and CLOSED here, on
-    # the caller's thread, before any await. It only SELECTs; the
-    # caller's session/transaction is never committed, rolled back,
-    # or flushed by this helper.
-    extract_db = Session(bind=db.get_bind())
-    try:
+    # --- Phase 1: read-only extraction inside a savepoint ------------
+    # All SELECTs complete here, on the caller's session/thread,
+    # before any await. The savepoint rollback below undoes only
+    # this extraction's scope; the caller's outer transaction and
+    # any pending caller work are untouched.
+    source = None
+    selected_conn_id = None
+    selected_broker = broker_upper
+    selected_cipher = None
+    with db.begin_nested() as nested:
         def _extract_analytics(conn_id: str | None) -> str | None:
             if conn_id is None:
                 return None
             conn = (
-                extract_db.query(BrokerConnection)
+                db.query(BrokerConnection)
                 .filter(
                     BrokerConnection.id == conn_id,
                     BrokerConnection.user_id == user_id,
@@ -253,13 +267,13 @@ async def resolve_market_data_token_async(
             # (connection_id, broker, ciphertext)
             if connection_id is not None:
                 conn_id, conn_broker, cipher = extract_broker_authorization_ciphertext(
-                    extract_db, user_id, broker_upper, now=now
+                    db, user_id, broker_upper, now=now
                 )
                 if conn_id is None or conn_id != connection_id:
                     return None, broker_upper, None
             else:
                 conn_id, conn_broker, cipher = extract_default_authorization_ciphertext(
-                    extract_db, user_id, now=now
+                    db, user_id, now=now
                 )
             return conn_id, (conn_broker or broker_upper), cipher
 
@@ -267,13 +281,9 @@ async def resolve_market_data_token_async(
             analytics_conn_id = connection_id
             analytics_cipher = _extract_analytics(analytics_conn_id)
         else:
-            analytics_conn_id = _analytics_connection_id(extract_db, user_id, broker_upper)
+            analytics_conn_id = _analytics_connection_id(db, user_id, broker_upper)
             analytics_cipher = _extract_analytics(analytics_conn_id)
 
-        source = None
-        selected_conn_id = None
-        selected_broker = broker_upper
-        selected_cipher = None
         if analytics_cipher:
             source = ANALYTICS_SOURCE
             selected_conn_id = analytics_conn_id
@@ -285,8 +295,11 @@ async def resolve_market_data_token_async(
                 selected_conn_id = oauth_conn_id
                 selected_broker = oauth_broker
                 selected_cipher = oauth_cipher
-    finally:
-        extract_db.close()
+        # End the savepoint by rolling it back: the extraction made
+        # no writes (SELECTs only), so this restores the exact
+        # pre-savepoint state without touching the caller's outer
+        # transaction. Plain strings are all that leave this block.
+        nested.rollback()
 
     if selected_cipher is None:
         return None
