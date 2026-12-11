@@ -35,12 +35,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.identity import BrokerAuthorization, BrokerConnection, get_analytics_token
 from app.services.broker_authorization import (
-    extract_broker_authorization_ciphertext,
-    extract_default_authorization_ciphertext,
+    ACTIVE_STATUSES,
+    _aware,
+    _utcnow,
     resolve_broker_authorization,
     resolve_default_broker_authorization,
 )
@@ -194,112 +196,159 @@ async def resolve_market_data_token_async(
     exactly that (``_end_pending_transaction_before_await``); it is
     removed.
 
-    Extraction runs inside a SAVEPOINT on the caller's own session
-    (``db.begin_nested()``) and the savepoint is rolled back before
-    the await. Why not a separate session bound to the same engine?
-    A second session draws a second pooled connection; closing it
-    returns its connection to the pool, and pool check-in rolls back
-    any transaction still open on that connection. That is harmless
-    only while the pool hands out distinct connections — but with a
-    single-connection pool (the SQLite StaticPool used throughout
-    the test suite), the "second" session shares the caller's
-    connection, and its close() silently rolls back the caller's
-    uncommitted transaction (verified empirically: caller pending
-    rows vanish). The savepoint design avoids a second connection
-    entirely:
+    Extraction uses plain Core SELECTs on the caller's own
+    session/connection/thread and completes before the await; only
+    the selected ciphertext (a plain string) crosses into
+    ``decrypt_in_thread``. Why not a dedicated second session, and
+    why not a SAVEPOINT (both tried and measured)?
 
-    * The caller's session and transaction are never committed,
-      rolled back, or flushed by this helper. Pending caller work
-      survives untouched inside the outer transaction; the caller
-      alone decides when to commit or roll back. Rolling back the
-      savepoint undoes only the extraction's own reads/writes
-      (there are none — SELECTs only) and restores the exact
-      pre-savepoint state, including any flushed caller writes.
-    * No caller-owned session, connection, transaction, or ORM
-      object crosses into a worker thread. Only plain strings
-      (the selected ciphertext, then the plaintext) cross
-      boundaries; phase 2 offloads only decryption via
-      ``decrypt_in_thread``.
-    * The savepoint is ended before the await, so no extraction
-      state is held across the decryption hop. The caller's own
-      transaction remains open across the await exactly as it
-      would for any other awaited work in the caller's handler —
-      it is the caller's transaction to manage, and at every
-      current call site resolution happens before the caller
-      stages writes, so it is a read transaction at that point.
+    * Dedicated session (``Session(bind=db.get_bind())``): draws a
+      second pooled connection. With a single-connection pool
+      (SQLite StaticPool, used throughout the test suite) the
+      "second" session shares the caller's connection, and its
+      ``close()`` returns that connection to the pool, rolling
+      back the caller's uncommitted transaction — pending caller
+      rows vanish (measured: 101 paper-suite failures).
+    * SAVEPOINT on the caller's session: ``begin_nested()`` +
+      rollback leaves the SQLite connection in a state where its
+      next write fails with "database is locked" once an
+      independent writer has committed in between (rollback of a
+      savepoint that opened the transaction does not restore a
+      clean deferred state) — measured against the alert path.
+    * ORM queries on the caller's session: autoflush writes any
+      pending caller objects into the transaction (taking a DB
+      write lock) and populates the identity map — leaks the
+      extraction into caller state.
 
-    Reads inside the savepoint see committed state plus the
-    caller's own flushed (uncommitted) writes on the same
-    connection — the same visibility the synchronous resolver has.
+    Plain Core selects avoid all three failure modes: they never
+    autoflush, never take a write lock, leave the caller's session
+    and transaction exactly as found, and draw no second
+    connection. Selection mirrors the synchronous helpers exactly
+    (analytics first via the same filters/ordering; OAuth via the
+    same connection pick + latest active authorization + expiry
+    check, minus the ``last_used_at`` stamp/expire mutations the
+    sync resolver performs). No caller-owned session, connection,
+    transaction, or ORM object crosses into a worker thread. The
+    caller's own transaction remains open across the await exactly
+    as it would for any other awaited work in the caller's handler
+    — it is the caller's transaction to manage, and at every
+    current call site resolution happens before the caller stages
+    writes, so it is a read transaction at that point.
+
+    Reads see committed state plus the caller's own flushed
+    (uncommitted) writes on the same connection — the same
+    visibility the synchronous resolver has.
     """
     from app.crypto import decrypt_in_thread
 
     broker_upper = (broker or "").upper()
+    effective_now = now or _utcnow()
 
-    # --- Phase 1: read-only extraction inside a savepoint ------------
-    # All SELECTs complete here, on the caller's session/thread,
-    # before any await. The savepoint rollback below undoes only
-    # this extraction's scope; the caller's outer transaction and
-    # any pending caller work are untouched.
+    # --- Phase 1: read-only Core extraction on the caller's session ---
+    # All SELECTs complete here, on the caller's thread, before any
+    # await. Plain strings are all that leave this phase.
     source = None
     selected_conn_id = None
     selected_broker = broker_upper
     selected_cipher = None
-    with db.begin_nested() as nested:
-        def _extract_analytics(conn_id: str | None) -> str | None:
-            if conn_id is None:
-                return None
-            conn = (
-                db.query(BrokerConnection)
-                .filter(
-                    BrokerConnection.id == conn_id,
+
+    def _extract_analytics(conn_id: str | None) -> str | None:
+        if conn_id is None:
+            return None
+        row = db.execute(
+            select(BrokerConnection.broker_analytics_token_encrypted).where(
+                BrokerConnection.id == conn_id,
+                BrokerConnection.user_id == user_id,
+                BrokerConnection.broker == broker_upper,
+                BrokerConnection.status == "connected",
+                BrokerConnection.data_status == "active",
+                BrokerConnection.broker_analytics_token_encrypted.isnot(None),
+            )
+        ).first()
+        return row[0] if row is not None else None
+
+    def _extract_oauth() -> tuple[str | None, str, str | None]:
+        # (connection_id, broker, ciphertext) — mirrors
+        # extract_broker_authorization_ciphertext /
+        # extract_default_authorization_ciphertext selection.
+        if connection_id is not None:
+            conn_row = db.execute(
+                select(
+                    BrokerConnection.id,
+                    BrokerConnection.broker,
+                ).where(
                     BrokerConnection.user_id == user_id,
                     BrokerConnection.broker == broker_upper,
-                    BrokerConnection.status == "connected",
-                    BrokerConnection.data_status == "active",
-                    BrokerConnection.broker_analytics_token_encrypted.isnot(None),
-                )
-                .first()
-            )
-            return conn.broker_analytics_token_encrypted if conn is not None else None
+                    BrokerConnection.status.in_(("connected", "pending")),
+                ).order_by(
+                    BrokerConnection.is_default.desc(),
+                    BrokerConnection.created_at.desc(),
+                ).limit(1)
+            ).first()
+        else:
+            conn_row = db.execute(
+                select(
+                    BrokerConnection.id,
+                    BrokerConnection.broker,
+                ).where(
+                    BrokerConnection.user_id == user_id,
+                    BrokerConnection.status.in_(("connected", "pending")),
+                ).order_by(
+                    BrokerConnection.is_default.desc(),
+                    BrokerConnection.connected_at.desc(),
+                ).limit(1)
+            ).first()
+        if conn_row is None:
+            return None, broker_upper, None
+        conn_id, conn_broker = conn_row[0], conn_row[1]
+        if connection_id is not None and conn_id != connection_id:
+            return None, broker_upper, None
+        authz_row = db.execute(
+            select(
+                BrokerAuthorization.access_token_encrypted,
+                BrokerAuthorization.access_token_expires_at,
+            ).where(
+                BrokerAuthorization.connection_id == conn_id,
+                BrokerAuthorization.status.in_(ACTIVE_STATUSES),
+            ).order_by(BrokerAuthorization.issued_at.desc()).limit(1)
+        ).first()
+        if authz_row is None:
+            return conn_id, (conn_broker or broker_upper), None
+        expiry = _aware(authz_row[1])
+        if expiry is not None and expiry <= effective_now:
+            return conn_id, (conn_broker or broker_upper), None
+        return conn_id, (conn_broker or broker_upper), authz_row[0]
 
-        def _extract_oauth() -> tuple[str | None, str, str | None]:
-            # (connection_id, broker, ciphertext)
-            if connection_id is not None:
-                conn_id, conn_broker, cipher = extract_broker_authorization_ciphertext(
-                    db, user_id, broker_upper, now=now
-                )
-                if conn_id is None or conn_id != connection_id:
-                    return None, broker_upper, None
-            else:
-                conn_id, conn_broker, cipher = extract_default_authorization_ciphertext(
-                    db, user_id, now=now
-                )
-            return conn_id, (conn_broker or broker_upper), cipher
-
+    def _analytics_conn_id() -> str | None:
         if connection_id is not None:
-            analytics_conn_id = connection_id
-            analytics_cipher = _extract_analytics(analytics_conn_id)
-        else:
-            analytics_conn_id = _analytics_connection_id(db, user_id, broker_upper)
-            analytics_cipher = _extract_analytics(analytics_conn_id)
+            return connection_id
+        row = db.execute(
+            select(BrokerConnection.id).where(
+                BrokerConnection.user_id == user_id,
+                BrokerConnection.broker == broker_upper,
+                BrokerConnection.status == "connected",
+                BrokerConnection.data_status == "active",
+                BrokerConnection.broker_analytics_token_encrypted.isnot(None),
+            ).order_by(
+                BrokerConnection.is_default.desc(),
+                BrokerConnection.created_at.asc(),
+            ).limit(1)
+        ).first()
+        return row[0] if row is not None else None
 
-        if analytics_cipher:
-            source = ANALYTICS_SOURCE
-            selected_conn_id = analytics_conn_id
-            selected_cipher = analytics_cipher
-        else:
-            oauth_conn_id, oauth_broker, oauth_cipher = _extract_oauth()
-            if oauth_cipher and oauth_broker == broker_upper:
-                source = OAUTH_SOURCE
-                selected_conn_id = oauth_conn_id
-                selected_broker = oauth_broker
-                selected_cipher = oauth_cipher
-        # End the savepoint by rolling it back: the extraction made
-        # no writes (SELECTs only), so this restores the exact
-        # pre-savepoint state without touching the caller's outer
-        # transaction. Plain strings are all that leave this block.
-        nested.rollback()
+    analytics_conn_id = _analytics_conn_id()
+    analytics_cipher = _extract_analytics(analytics_conn_id)
+    if analytics_cipher:
+        source = ANALYTICS_SOURCE
+        selected_conn_id = analytics_conn_id
+        selected_cipher = analytics_cipher
+    else:
+        oauth_conn_id, oauth_broker, oauth_cipher = _extract_oauth()
+        if oauth_cipher and oauth_broker == broker_upper:
+            source = OAUTH_SOURCE
+            selected_conn_id = oauth_conn_id
+            selected_broker = oauth_broker
+            selected_cipher = oauth_cipher
 
     if selected_cipher is None:
         return None
