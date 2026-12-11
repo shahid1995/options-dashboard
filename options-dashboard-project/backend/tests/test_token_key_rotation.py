@@ -1744,3 +1744,221 @@ def test_oauth_pending_state_not_surviving_restart_still_rejected(monkeypatch):
     b64, sig = old_state.rsplit(".", 1)
     assert token_store._verify_state(b64, sig) is True  # signature still valid
     assert token_store.consume_oauth_state(old_state) is None  # pending entry gone
+
+
+# ---------------------------------------------------------------------------
+# CodeRabbit review at ab17738e (review 6297473885) — three findings.
+# ---------------------------------------------------------------------------
+
+
+def _seed_oauth_world(db_session):
+    """User + default UPSTOX connection + active OAuth authorization.
+
+    No Analytics Token on the connection, so async resolution must
+    take the OAuth fallback (the path the Major finding is about).
+    Returns (user_id, connection_id).
+    """
+    import secrets as _secrets  # noqa: F401  (parity with chains fixtures)
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    from app.crypto import encrypt as _enc
+    from app.identity import BrokerAuthorization, BrokerConnection, User
+
+    user_id = str(uuid4())
+    conn_id = str(uuid4())
+    now = datetime.now(timezone.utc)
+    db_session.add(
+        User(id=user_id, status="active", identity_source="email", broker_provider=None)
+    )
+    db_session.flush()
+    db_session.add(
+        BrokerConnection(
+            id=conn_id,
+            user_id=user_id,
+            broker="UPSTOX",
+            broker_account_id="UCC-OAUTH-1",
+            status="connected",
+            data_status="inactive",
+            data_source="oauth_token",
+            is_default=True,
+            broker_analytics_token_encrypted=None,
+            connected_at=now,
+        )
+    )
+    db_session.flush()
+    db_session.add(
+        BrokerAuthorization(
+            id=str(uuid4()),
+            connection_id=conn_id,
+            access_token_encrypted=_enc("OAUTH-ASYNC-TOKEN"),
+            status="active",
+            method="oauth_callback",
+            issued_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    db_session.commit()
+    return user_id, conn_id
+
+
+def test_async_oauth_resolution_ends_transaction_before_decrypt(monkeypatch, db_session):
+    """Major (review 6297473885): no owned transaction across the await.
+
+    The async OAuth path must (1) resolve the credential, (2) start
+    from a session with a pending flush (simulated ``last_used_at``
+    stamp + flush, as the old sync resolver did), and (3) end the
+    transaction BEFORE awaiting decryption — proven by instrumenting
+    ``decrypt_in_thread`` to assert the session is no longer in a
+    transaction at the moment decryption begins.
+    """
+    import asyncio
+
+    from app.services.market_data_authorization import (
+        OAUTH_SOURCE,
+        resolve_market_data_token_async,
+    )
+
+    _set_keys(monkeypatch, OLD_KEY)
+    user_id, conn_id = _seed_oauth_world(db_session)
+
+    # Simulate the legacy resolver's pending flush on this session.
+    from app.identity import BrokerAuthorization as _BA
+
+    authz = db_session.query(_BA).filter(_BA.connection_id == conn_id).first()
+    from datetime import datetime, timezone
+
+    authz.last_used_at = datetime.now(timezone.utc)
+    db_session.flush()
+    assert db_session.in_transaction() is True
+
+    import app.services.market_data_authorization as mda
+
+    orig_decrypt = None
+    import app.crypto as crypto_mod
+
+    orig_decrypt = crypto_mod.decrypt_in_thread
+    state: dict = {}
+
+    async def spy_decrypt(ciphertext):
+        # Runs on the event-loop thread BEFORE the worker hop: this is
+        # exactly the moment the old code awaited with the transaction
+        # (and its SQLite writer lock) still held.
+        state["in_transaction_at_await"] = db_session.in_transaction()
+        return await orig_decrypt(ciphertext)
+
+    monkeypatch.setattr(crypto_mod, "decrypt_in_thread", spy_decrypt)
+
+    cred = asyncio.run(resolve_market_data_token_async(db_session, user_id, "UPSTOX"))
+    assert cred is not None
+    assert cred.source == OAUTH_SOURCE
+    assert cred.token == "OAUTH-ASYNC-TOKEN"
+    assert cred.connection_id == conn_id
+    assert state.get("in_transaction_at_await") is False
+
+
+def test_async_oauth_resolution_does_not_stamp_last_used(monkeypatch, db_session):
+    """Minor-major companion: the async extract path is read-only.
+
+    The sync resolver stamps ``last_used_at`` (and flushes); the async
+    path must not mutate the row at all — no flush, no stamp.
+    """
+    import asyncio
+
+    from app.identity import BrokerAuthorization as _BA
+    from app.services.market_data_authorization import resolve_market_data_token_async
+
+    _set_keys(monkeypatch, OLD_KEY)
+    user_id, conn_id = _seed_oauth_world(db_session)
+    db_session.expire_all()
+    before = (
+        db_session.query(_BA).filter(_BA.connection_id == conn_id).first().last_used_at
+    )
+
+    cred = asyncio.run(resolve_market_data_token_async(db_session, user_id, "UPSTOX"))
+    assert cred is not None and cred.token == "OAUTH-ASYNC-TOKEN"
+
+    db_session.expire_all()
+    after = (
+        db_session.query(_BA).filter(_BA.connection_id == conn_id).first().last_used_at
+    )
+    assert after == before
+
+
+def test_get_token_load_clear_race_cannot_restore_cleared_token(monkeypatch, db_session):
+    """Minor (review 6297473885): load-and-publish vs clear_token race.
+
+    A slow DB load that read the token before a TOKEN_EXPIRED clear
+    must not republish the cleared value. Deterministic: the load is
+    paused mid-flight (event), clear_token runs to completion, then
+    the load is released and must lose.
+    """
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    session_id = "race-session-1"
+    token_store._sessions.pop(session_id, None)
+
+    load_started = threading.Event()
+    release_load = threading.Event()
+    orig_load = token_store._load_token_from_db
+
+    def slow_load(sid):
+        load_started.set()
+        assert release_load.wait(timeout=10)
+        return orig_load(sid)
+
+    monkeypatch.setattr(token_store, "_load_token_from_db", slow_load)
+    monkeypatch.setattr(token_store, "_clear_token_in_db", lambda sid: None)
+
+    result: dict = {}
+
+    def worker():
+        result["token"] = token_store.get_token(session_id)
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    assert load_started.wait(timeout=10)
+
+    # clear_token must complete while the load is in flight (it takes
+    # the same lock — it waits for the load to publish, then removes;
+    # either order, the final state must be "cleared").
+    def releaser():
+        release_load.set()
+
+    rt = threading.Thread(target=releaser, daemon=True)
+    rt.start()
+    token_store.clear_token(session_id)
+    t.join(timeout=10)
+    rt.join(timeout=10)
+    assert not t.is_alive()
+
+    # The in-flight load may have legitimately returned the token to
+    # its own caller (it read before the clear), but it must NOT have
+    # republished it into the cache after the clear.
+    with token_store._sessions_lock:
+        assert session_id not in token_store._sessions
+    # And a subsequent lookup must not resurrect it from the cache.
+    monkeypatch.setattr(token_store, "_load_token_from_db", lambda sid: None)
+    assert token_store.get_token(session_id) is None
+
+
+def test_rotation_privilege_docs_cover_pk_and_updated_at():
+    """Minor (review 6297473885): grant docs must name id + updated_at."""
+    import pathlib
+
+    src = (
+        pathlib.Path(__file__).resolve().parents[1]
+        / "app"
+        / "tools"
+        / "rotate_token_encryption_key.py"
+    ).read_text()
+    # Primary keys are selected by the snapshot.
+    assert "SELECT on the primary key (``id``)" in src
+    # updated_at UPDATE is required for --apply on two tables.
+    assert "UPDATE on ``updated_at`` on ``broker_connections`` and" in src
+    # Table-level DML alternative is referenced.
+    assert "DATA.md" in src

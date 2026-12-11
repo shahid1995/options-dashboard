@@ -216,13 +216,32 @@ both available (PostgreSQL):
   This job performs DML only (SELECT + conditional UPDATE of the
   credential columns); it runs no DDL.
 
-Runtime DML privileges do NOT imply migrator privileges: the runtime
-role needs only SELECT/UPDATE on the seven credential columns (per
-the deployment's grants), while the migrator identity is the guarded
-owner-side identity used for schema work. Never substitute one for
-the other, and never run this job with the migrator connection as the
-row-update identity. On SQLite there is no target proof and the
-migration URL is not consulted.
+Runtime DML privileges do NOT imply migrator privileges. Column-level
+grants, if used, must cover EVERY column this job touches — not only
+the seven credential columns:
+
+- SELECT on the primary key (``id``) of ``broker_connections``,
+  ``broker_tokens`` and ``broker_authorizations``: the keyset-paged
+  snapshot reads ``id`` plus the credential columns, ordered by ``id``
+  (a grant limited to the seven credential columns alone cannot run
+  the snapshot).
+- SELECT on the seven credential columns (listed above).
+- UPDATE on the seven credential columns.
+- UPDATE on ``updated_at`` on ``broker_connections`` and
+  ``broker_authorizations``: ``--apply`` sets ``updated_at`` on each
+  rewritten row (Core UPDATEs do not fire the ORM ``onupdate``), so
+  apply also needs UPDATE on those two timestamp columns.
+  ``broker_tokens`` has no ``updated_at`` and needs none.
+
+Simpler and recommended: grant table-level DML (SELECT/UPDATE on the
+three tables) as documented for the runtime role in ``DATA.md``
+("DML only: SELECT / INSERT / UPDATE / DELETE on all 53 tables").
+Keep the runtime and migrator identities separate: the migrator
+identity is the guarded owner-side identity used for schema work and
+for the target proof above. Never substitute one for the other, and
+never run this job with the migrator connection as the row-update
+identity. On SQLite there is no target proof and the migration URL
+is not consulted.
 
 Dry-run classification (finding I)
 ---------------------------------

@@ -39,6 +39,8 @@ from sqlalchemy.orm import Session
 
 from app.identity import BrokerAuthorization, BrokerConnection, get_analytics_token
 from app.services.broker_authorization import (
+    extract_broker_authorization_ciphertext,
+    extract_default_authorization_ciphertext,
     resolve_broker_authorization,
     resolve_default_broker_authorization,
 )
@@ -181,21 +183,25 @@ async def resolve_market_data_token_async(
     connection_id: str | None = None,
     now: datetime | None = None,
 ) -> MarketDataCredential | None:
-    """Async-safe :func:`resolve_market_data_token` (finding C).
+    """Async-safe :func:`resolve_market_data_token` (finding C + review).
 
-    All DB reads run on the caller's session/thread; only the decryption
-    of the selected ciphertext is offloaded via ``decrypt_in_thread``.
-    The Analytics-Token selection queries mirror
-    :func:`app.identity.get_analytics_token` exactly (default-first,
-    oldest-first; pinned connection requires connected+active+present),
-    and the OAuth fallback reuses the same resolvers, so precedence and
-    ownership are unchanged. The session is never moved across threads.
+    Phase 1 (synchronous, caller's thread): extract the selected
+    ciphertext only — including the OAuth fallback — using the
+    read-only extract helpers, which perform no mutation, so no
+    flush/second transaction is left dangling. If the caller's session
+    already has a pending transaction/flush from earlier work, it is
+    ended (commit, best-effort rollback on failure) BEFORE the await,
+    so an owned transaction never spans the ``decrypt_in_thread``
+    worker hop (SQLite writer-lock starvation / event-loop block).
+    The selected plaintext/ciphertext values themselves are plain
+    strings; no ORM object, session, connection, or transaction
+    crosses threads. Phase 2 offloads only decryption.
     """
     from app.crypto import decrypt_in_thread
 
     broker_upper = (broker or "").upper()
 
-    async def _try_analytics(conn_id: str | None) -> MarketDataCredential | None:
+    def _extract_analytics(conn_id: str | None) -> str | None:
         if conn_id is None:
             return None
         conn = (
@@ -210,43 +216,93 @@ async def resolve_market_data_token_async(
             )
             .first()
         )
-        if conn is None:
-            return None
-        token = await decrypt_in_thread(conn.broker_analytics_token_encrypted)
-        if not token:
-            return None
-        return MarketDataCredential(
-            token=token,
-            source=ANALYTICS_SOURCE,
-            connection_id=conn_id,
-            broker=broker_upper,
-        )
+        return conn.broker_analytics_token_encrypted if conn is not None else None
 
-    if connection_id is not None:
-        credential = await _try_analytics(connection_id)
-    else:
-        credential = await _try_analytics(
-            _analytics_connection_id(db, user_id, broker_upper)
-        )
-    if credential is not None:
-        return credential
+    def _extract_oauth() -> tuple[str | None, str, str | None]:
+        # (connection_id, broker, ciphertext)
+        if connection_id is not None:
+            conn_id, conn_broker, cipher = extract_broker_authorization_ciphertext(
+                db, user_id, broker_upper, now=now
+            )
+            if conn_id is not None and conn_id != connection_id:
+                return None, broker_upper, None
+        else:
+            conn_id, conn_broker, cipher = extract_default_authorization_ciphertext(
+                db, user_id, now=now
+            )
+        return conn_id, (conn_broker or broker_upper), cipher
 
+    # --- Phase 1: synchronous extraction on the caller's session/thread ---
     if connection_id is not None:
-        conn, authz = resolve_broker_authorization(db, user_id, broker_upper, now=now)
-        if conn is not None and conn.id != connection_id:
-            return None
+        analytics_conn_id = connection_id
+        analytics_cipher = _extract_analytics(analytics_conn_id)
     else:
-        conn, authz = resolve_default_broker_authorization(db, user_id, now=now)
-    if (
-        conn is not None
-        and authz is not None
-        and authz.access_token_encrypted
-        and conn.broker == broker_upper
-    ):
-        return MarketDataCredential(
-            token=await decrypt_in_thread(authz.access_token_encrypted),
-            source=OAUTH_SOURCE,
-            connection_id=conn.id,
-            broker=conn.broker,
-        )
-    return None
+        analytics_conn_id = _analytics_connection_id(db, user_id, broker_upper)
+        analytics_cipher = _extract_analytics(analytics_conn_id)
+
+    source = None
+    selected_conn_id = None
+    selected_broker = broker_upper
+    selected_cipher = None
+    if analytics_cipher:
+        source = ANALYTICS_SOURCE
+        selected_conn_id = analytics_conn_id
+        selected_cipher = analytics_cipher
+    else:
+        oauth_conn_id, oauth_broker, oauth_cipher = _extract_oauth()
+        if oauth_cipher and oauth_broker == broker_upper:
+            source = OAUTH_SOURCE
+            selected_conn_id = oauth_conn_id
+            selected_broker = oauth_broker
+            selected_cipher = oauth_cipher
+
+    if selected_cipher is None:
+        return None
+
+    # End any pending transaction/flush on the caller's session BEFORE
+    # yielding to the worker thread, so no owned transaction is held
+    # across the await. This is intentionally a commit of whatever the
+    # caller already staged: callers that pass a session must not hold
+    # uncommitted work across credential resolution (documented
+    # contract of this async helper). Failure to end the transaction
+    # fails closed — credentials are never decrypted while a writer
+    # lock may be held.
+    _end_pending_transaction_before_await(db)
+
+    # --- Phase 2: offloaded decryption only (plain string crosses threads) ---
+    token = await decrypt_in_thread(selected_cipher)
+    if not token:
+        return None
+    return MarketDataCredential(
+        token=token,
+        source=source,
+        connection_id=selected_conn_id,
+        broker=selected_broker,
+    )
+
+
+def _end_pending_transaction_before_await(db: Session) -> None:
+    """End the caller's pending transaction before an awaited decrypt.
+
+    If the session has no active transaction, this is a no-op. If it
+    does, commit it (best-effort rollback on failure, then re-raise so
+    the caller fails closed rather than decrypting under a held
+    writer lock). Callers must not expect uncommitted work to survive
+    async credential resolution.
+    """
+    info = getattr(db, "info", None)
+    # ``db.in_transaction()`` is the SQLAlchemy 2.0 public check.
+    try:
+        active = db.in_transaction()
+    except Exception:
+        active = False
+    if not active:
+        return
+    try:
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        raise

@@ -340,18 +340,32 @@ def get_token(session_id: str | None) -> str | None:
             )
             return None
 
-    # Slow path: DB fallback
-    token = _load_token_from_db(session_id)
-    if token is not None:
-        # Populate cache for future fast-path hits
-        with _sessions_lock:
+    # Slow path: DB fallback. The ENTIRE load-and-publish is held under
+    # _sessions_lock so a concurrent clear_token() (which also takes
+    # the lock and removes the entry) cannot be undone: without this,
+    # a worker that read the token before a TOKEN_EXPIRED clear could
+    # republish the cleared value after the clear removed it. Holding
+    # the lock across the load serializes load/publish against
+    # invalidation; DB work here is a short own-session read (+ decrypt)
+    # in the caller's thread (sync contract unchanged), and the async
+    # wrapper runs this whole function in a worker thread.
+    with _sessions_lock:
+        # Re-check under the lock: a concurrent publish/clear may have
+        # run while we waited for the lock.
+        entry = _sessions.get(session_id)
+        if entry is not None:
+            if time.time() - entry["created_at"] <= _SESSION_TTL_SECONDS:
+                return entry["access_token"]
+            _sessions.pop(session_id, None)
+            return None
+        token = _load_token_from_db(session_id)
+        if token is not None:
             _sessions[session_id] = {
                 "access_token": token,
                 "created_at": time.time(),
             }
-        return token
-
-    return None
+            return token
+        return None
 
 
 async def get_token_in_thread(session_id: str | None) -> str | None:
@@ -384,34 +398,39 @@ def clear_token(session_id: str | None = None) -> None:
     Clears both memory cache and DB.
     """
     if session_id is None:
-        # Emergency: clear all sessions
-        count = len(_sessions)
+        # Emergency: clear all sessions. Memory + DB under one lock
+        # window (see single-session path) so no in-flight load can
+        # republish a cleared token.
         with _sessions_lock:
+            count = len(_sessions)
             _sessions.clear()
+            # DB cleanup is best-effort for emergency clear
+            try:
+                _clear_all_tokens_in_db()
+            except Exception:
+                logger.warning("Failed to clear all tokens in DB", extra={"event": "auth.token.clear_all_db_failed"})
         logger.info(
             "All sessions cleared",
             extra={"event": "auth.sessions.cleared_all", "count": count},
         )
-        # DB cleanup is best-effort for emergency clear
-        try:
-            _clear_all_tokens_in_db()
-        except Exception:
-            logger.warning("Failed to clear all tokens in DB", extra={"event": "auth.token.clear_all_db_failed"})
     else:
+        # Memory + DB invalidation are one locked operation: holding
+        # the lock across both prevents an in-flight get_token load
+        # (which holds the same lock for its whole load-and-publish)
+        # from restoring the cleared token.
         with _sessions_lock:
             removed = _sessions.pop(session_id, None)
+            try:
+                _clear_token_in_db(session_id)
+            except Exception:
+                logger.warning(
+                    "Failed to clear token in DB",
+                    extra={"event": "auth.token.clear_db_failed", "session_prefix": session_id[:8]},
+                )
         if removed:
             logger.info(
                 "Session cleared",
                 extra={"event": "auth.session.cleared", "session_prefix": session_id[:8]},
-            )
-        # DB cleanup
-        try:
-            _clear_token_in_db(session_id)
-        except Exception:
-            logger.warning(
-                "Failed to clear token in DB",
-                extra={"event": "auth.token.clear_db_failed", "session_prefix": session_id[:8]},
             )
 
 
