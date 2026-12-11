@@ -7,6 +7,10 @@ Prove the safe rotation window end to end:
 - a bare key swap with no previous key still fails closed;
 - the re-encryption job rewrites every stale value, verifies it under
   the new key alone, is idempotent, and never exposes a value;
+- keyset pagination: inserts/deletes before the cursor during a run
+  cannot skip a stale row while the job reports success (the recount
+  independently re-walks the full dataset);
+- malformed stored values are counted, never abort the scan;
 - OAuth states signed under the old key verify during the window and
   expire normally (in-flight logins can simply restart).
 """
@@ -149,6 +153,43 @@ def test_is_current_key_value(tmp_path, monkeypatch):
     assert is_current_key_value(old_value) is False
     assert is_current_key_value("") is False
     assert is_current_key_value("not-a-token") is False
+
+
+def test_is_current_key_value_handles_malformed_values(monkeypatch):
+    """Malformed/unexpected stored values fail closed, never raise.
+
+    One corrupt row must be counted stale/undecryptable by the job, not
+    abort the whole scan (OpenCodeReview finding at ec473dc2). Only
+    per-value data problems are absorbed; this helper does no I/O, so
+    no database/infrastructure failure can reach it.
+    """
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    from app.crypto import decrypt, is_current_key_value
+
+    malformed = [
+        None,
+        b"v2:bytes-are-not-a-str",
+        12345,
+        "v2:not*base64*:token",
+        "v2:AA==:token",  # salt decodes but is not 16 bytes
+        "v2:",
+        "v9:whatever:token",  # unsupported version
+        "\udcff lone surrogate",  # str, but not utf-8 encodable
+        "not-a-token-at-all",
+    ]
+    for value in malformed:
+        assert is_current_key_value(value) is False, repr(value)
+        with pytest.raises(InvalidToken):
+            decrypt(value)  # type: ignore[arg-type]
+
+
+def test_decrypt_rejects_non_string_values(monkeypatch):
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    from app.crypto import decrypt
+
+    for value in (None, b"bytes", 42, object()):
+        with pytest.raises(InvalidToken):
+            decrypt(value)  # type: ignore[arg-type]
 
 
 def _seed(db_session):
@@ -687,3 +728,334 @@ def test_rotation_report_contains_no_plaintext_or_key(monkeypatch, db_session, c
         NEW_KEY,
     ):
         assert secret not in blob
+
+
+# ---------------------------------------------------------------------------
+# Keyset pagination under concurrent insert/delete (deterministic)
+# ---------------------------------------------------------------------------
+
+
+def _seed_connections(db_session, ids, *, user_id="user-page-1"):
+    """Seed BrokerConnection rows whose api key is encrypted under OLD."""
+    from app.crypto import encrypt
+    from app.identity import BrokerConnection, User
+
+    user = db_session.query(User).filter(User.id == user_id).one_or_none()
+    if user is None:
+        db_session.add(
+            User(
+                id=user_id,
+                email=f"{user_id}@example.com",
+                password_hash="x",
+                identity_source="email",
+            )
+        )
+        db_session.flush()
+    for row_id in ids:
+        db_session.add(
+            BrokerConnection(
+                id=row_id,
+                user_id=user_id,
+                broker="UPSTOX",
+                broker_account_id=f"pending-{row_id}",
+                broker_api_key_encrypted=encrypt(f"plain-{row_id}"),
+                broker_api_secret_encrypted=None,
+                broker_analytics_token_encrypted=None,
+            )
+        )
+    db_session.commit()
+
+
+def _add_connection_from_other_session(db_session, row_id):
+    """Insert one stale (old-key, whichever key is current now) row."""
+    from sqlalchemy.orm import sessionmaker
+
+    from app.crypto import encrypt
+    from app.identity import BrokerConnection
+
+    other = sessionmaker(bind=_engine_of(db_session))()
+    try:
+        other.add(
+            BrokerConnection(
+                id=row_id,
+                user_id="user-page-1",
+                broker="UPSTOX",
+                broker_account_id=f"pending-{row_id}",
+                broker_api_key_encrypted=encrypt(f"plain-{row_id}"),
+                broker_api_secret_encrypted=None,
+                broker_analytics_token_encrypted=None,
+            )
+        )
+        other.commit()
+    finally:
+        other.close()
+
+
+def _delete_connection_from_other_session(db_session, row_id):
+    from sqlalchemy.orm import sessionmaker
+
+    from app.identity import BrokerConnection
+
+    other = sessionmaker(bind=_engine_of(db_session))()
+    try:
+        conn = (
+            other.query(BrokerConnection)
+            .filter(BrokerConnection.id == row_id)
+            .one()
+        )
+        other.delete(conn)
+        other.commit()
+    finally:
+        other.close()
+
+
+def test_keyset_pagination_delete_before_cursor_does_not_skip(monkeypatch, db_session):
+    """Deleting an already-processed row must not skip the next row.
+
+    With LIMIT/OFFSET, deleting a row before the offset shifts every
+    later row back one slot, so a row can be skipped by BOTH the
+    rewrite pass and the recount, and the job could report
+    stale_remaining=0 / safe_to_clear while a stale row remains.
+    Keyset pagination (pk > last key) is immune: the deleted row is
+    behind the cursor and shifts nothing.
+    """
+    import app.tools.rotate_token_encryption_key as job
+    from app.crypto import decrypt
+    from app.identity import BrokerConnection
+    from app.tools.rotate_token_encryption_key import run
+
+    _set_keys(monkeypatch, OLD_KEY)
+    _seed_connections(
+        db_session, ["conn-page-a", "conn-page-b", "conn-page-c", "conn-page-d"]
+    )
+    monkeypatch.setattr(job, "_BATCH_SIZE", 2)
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+
+    original_reencrypt = job._reencrypt_value
+    state = {"mutated": False}
+
+    def reencrypt_and_delete_first(value):
+        result = original_reencrypt(value)
+        if not state["mutated"]:
+            # First batch is [a, b] (cursor now at b). Deleting a (behind
+            # the cursor) was the exact OFFSET-skip trigger. Also delete
+            # d (ahead of the cursor): the keyset walk simply never
+            # reaches it, and the recount agrees it is gone.
+            state["mutated"] = True
+            _delete_connection_from_other_session(db_session, "conn-page-a")
+            _delete_connection_from_other_session(db_session, "conn-page-d")
+        return result
+
+    monkeypatch.setattr(job, "_reencrypt_value", reencrypt_and_delete_first)
+    report, code = run(apply=True, session_factory=lambda: db_session)
+    assert state["mutated"] is True
+    # b and c rewritten; a deleted after being rewritten; d deleted
+    # before being reached. The delete of a lands between its rewrite
+    # compute and its conditional UPDATE (the delete runs inside the
+    # reencrypt hook for a's value), so THAT one value is a conflict:
+    # exit 1 and safe_to_clear False for this run -- fail-closed, as
+    # designed. The load-bearing assertion is that c (the row OFFSET
+    # pagination would have skipped here: a deleted row before the
+    # offset shifts d/c one slot back) is still rewritten and the
+    # recount reports zero stale among the rows that remain.
+    assert code == 1, report
+    assert report["stale_remaining"] == 0
+    assert report["conflicts"] == 1
+    assert report["safe_to_clear_previous_key"] is False
+    # Re-run with writers settled: converges to exit 0, still safe.
+    report2, code2 = run(apply=True, session_factory=lambda: db_session)
+    assert code2 == 0, report2
+    assert report2["safe_to_clear_previous_key"] is True
+    db_session.expire_all()
+    remaining = {c.id for c in db_session.query(BrokerConnection).all()}
+    assert remaining == {"conn-page-b", "conn-page-c"}
+    for row_id in remaining:
+        conn = (
+            db_session.query(BrokerConnection)
+            .filter(BrokerConnection.id == row_id)
+            .one()
+        )
+        assert decrypt(conn.broker_api_key_encrypted) == f"plain-{row_id}"
+
+
+def test_keyset_pagination_insert_behind_cursor_is_counted_not_skipped(
+    monkeypatch, db_session
+):
+    """Inserting a stale row BEHIND the cursor blocks safe_to_clear.
+
+    The rewrite pass (already past that key range) cannot rewrite the
+    new row, but the independent keyset recount restarts from the
+    first key and counts it: stale_remaining > 0, exit 1,
+    safe_to_clear_previous_key False. A re-run then finishes it.
+    This is the misleading-success case OFFSET pagination allowed.
+    """
+    import app.tools.rotate_token_encryption_key as job
+    from app.crypto import decrypt
+    from app.identity import BrokerConnection
+    from app.tools.rotate_token_encryption_key import run
+
+    _set_keys(monkeypatch, OLD_KEY)
+    _seed_connections(db_session, ["conn-page-b", "conn-page-c", "conn-page-d"])
+    monkeypatch.setattr(job, "_BATCH_SIZE", 2)
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+
+    original_reencrypt = job._reencrypt_value
+    state = {"mutated": False}
+
+    def reencrypt_and_insert_behind(value):
+        result = original_reencrypt(value)
+        if not state["mutated"]:
+            # Cursor is at conn-page-c after the first batch [b, c];
+            # conn-page-a sorts BEFORE it. Insert it stale (old key).
+            state["mutated"] = True
+            _set_keys(monkeypatch, OLD_KEY)
+            try:
+                _add_connection_from_other_session(db_session, "conn-page-a")
+            finally:
+                _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+        return result
+
+    monkeypatch.setattr(job, "_reencrypt_value", reencrypt_and_insert_behind)
+    report, code = run(apply=True, session_factory=lambda: db_session)
+    assert state["mutated"] is True
+    # The behind-cursor stale row MUST be surfaced, never silently OK.
+    assert code == 1, report
+    assert report["stale_remaining"] == 1
+    assert report["safe_to_clear_previous_key"] is False
+    db_session.expire_all()
+    behind = (
+        db_session.query(BrokerConnection)
+        .filter(BrokerConnection.id == "conn-page-a")
+        .one()
+    )
+    assert decrypt(behind.broker_api_key_encrypted) == "plain-conn-page-a"
+
+    # Required re-run finishes it and only then reports safe.
+    monkeypatch.setattr(job, "_reencrypt_value", original_reencrypt)
+    report2, code2 = run(apply=True, session_factory=lambda: db_session)
+    assert code2 == 0, report2
+    assert report2["stale_remaining"] == 0
+    assert report2["safe_to_clear_previous_key"] is True
+    db_session.expire_all()
+    behind = (
+        db_session.query(BrokerConnection)
+        .filter(BrokerConnection.id == "conn-page-a")
+        .one()
+    )
+    assert decrypt(behind.broker_api_key_encrypted) == "plain-conn-page-a"
+
+
+def test_keyset_pagination_insert_ahead_of_cursor_is_processed(
+    monkeypatch, db_session
+):
+    """A stale row inserted AHEAD of the cursor is rewritten this run."""
+    import app.tools.rotate_token_encryption_key as job
+    from app.crypto import decrypt
+    from app.identity import BrokerConnection
+    from app.tools.rotate_token_encryption_key import run
+
+    _set_keys(monkeypatch, OLD_KEY)
+    _seed_connections(db_session, ["conn-page-a", "conn-page-b"])
+    monkeypatch.setattr(job, "_BATCH_SIZE", 2)
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+
+    original_reencrypt = job._reencrypt_value
+    state = {"mutated": False}
+
+    def reencrypt_and_insert_ahead(value):
+        result = original_reencrypt(value)
+        if not state["mutated"]:
+            state["mutated"] = True
+            _set_keys(monkeypatch, OLD_KEY)
+            try:
+                _add_connection_from_other_session(db_session, "conn-page-z")
+            finally:
+                _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+        return result
+
+    monkeypatch.setattr(job, "_reencrypt_value", reencrypt_and_insert_ahead)
+    report, code = run(apply=True, session_factory=lambda: db_session)
+    assert state["mutated"] is True
+    assert code == 0, report
+    assert report["stale_remaining"] == 0
+    db_session.expire_all()
+    ahead = (
+        db_session.query(BrokerConnection)
+        .filter(BrokerConnection.id == "conn-page-z")
+        .one()
+    )
+    assert decrypt(ahead.broker_api_key_encrypted) == "plain-conn-page-z"
+
+
+def test_rotation_job_counts_malformed_row_without_aborting(monkeypatch, db_session):
+    """A malformed stored value is counted, the scan continues, exit 1."""
+    _set_keys(monkeypatch, OLD_KEY)
+    _seed_connections(db_session, ["conn-bad-1", "conn-page-a", "conn-page-b"])
+    # Corrupt the first row's stored value directly (simulating legacy
+    # corruption / an unlisted key), leaving the other rows stale-but-
+    # decryptable: the job must rewrite those and count this one.
+    from app.identity import BrokerConnection
+
+    bad = (
+        db_session.query(BrokerConnection)
+        .filter(BrokerConnection.id == "conn-bad-1")
+        .one()
+    )
+    bad.broker_api_key_encrypted = "v2:not-a-valid-salt:garbage"
+    db_session.commit()
+
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    from app.tools.rotate_token_encryption_key import run
+
+    report, code = run(apply=True, session_factory=lambda: db_session)
+    assert code == 1
+    assert report["undecryptable"] == 1
+    assert report["stale_remaining"] == 1
+    assert report["safe_to_clear_previous_key"] is False
+    # The healthy rows were still rewritten (scan did not abort).
+    assert report["tables"]["broker_connections"]["rewritten"] == 2
+
+
+def test_hmac_cache_restart_contract(monkeypatch):
+    """OAuth HMAC cache: in-process key change is invisible until reset.
+
+    Contract (documented at the cache in token_store.py): the derived
+    verify tuple is cached on first use. Changing TOKEN_ENCRYPTION_KEY /
+    TOKEN_ENCRYPTION_KEY_PREVIOUS in-process WITHOUT resetting the cache
+    (i.e. a live settings reload, or a test fixture that forgets) keeps
+    verifying/signing with the OLD tuple; the new keys take effect only
+    on process restart or an explicit cache reset. Production key
+    changes are applied with a restart, so the cache and the configured
+    keys agree there. This test pins that contract so a future change
+    to re-read-on-every-call (or to document differently) is deliberate.
+    """
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    token_store._state_hmac_keys = None
+    token_store._state_hmac_key = None
+    state = token_store.create_oauth_state(session_id="sc", broker="UPSTOX")
+    b64, sig = state.rsplit(".", 1)
+    cached = token_store._get_state_hmac_keys()
+    assert len(cached) == 1
+
+    # In-process key change, NO cache reset: superseded tuple still used.
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    assert token_store._get_state_hmac_keys() is cached
+    assert token_store._verify_state(b64, sig) is True
+    # Signing still uses the cached (old) current key.
+    fresh_state = token_store.create_oauth_state(session_id="sc", broker="UPSTOX")
+    fb64, fsig = fresh_state.rsplit(".", 1)
+    assert token_store._verify_state(fb64, fsig) is True
+
+    # Explicit reset (the restart equivalent) picks up the new key set:
+    # signing now uses NEW (first), OLD stays verifiable as previous.
+    token_store._state_hmac_keys = None
+    token_store._state_hmac_key = None
+    refreshed = token_store._get_state_hmac_keys()
+    assert refreshed is not cached
+    assert len(refreshed) == 2
+    assert token_store._verify_state(b64, sig) is True
+    new_state = token_store.create_oauth_state(session_id="sc", broker="UPSTOX")
+    nb64, nsig = new_state.rsplit(".", 1)
+    assert token_store._verify_state(nb64, nsig) is True

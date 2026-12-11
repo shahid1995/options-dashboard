@@ -54,12 +54,25 @@ never overwritten. This works the same on PostgreSQL and SQLite: in
 both, one UPDATE is atomic and the compare-and-swap happens inside
 the statement, not between two reads.
 
-Memory bound: snapshot and recount reads are paged (LIMIT/OFFSET
-ordered by primary key, ``_BATCH_SIZE`` rows at a time), so memory stays bounded by one batch of
-ciphertexts regardless of table size. A row inserted behind the page
-cursor during a run is missed by that run's rewrite pass but counted
-by the recount and finished by the required re-run; it is never
-corrupted, because every rewrite still pins the exact value read.
+Memory bound: snapshot and recount reads are paged with KEYSET
+pagination (``WHERE pk > :last_pk ORDER BY pk LIMIT _BATCH_SIZE``,
+``_BATCH_SIZE`` rows at a time), so memory stays bounded by one batch of
+ciphertexts regardless of table size, and inserts/deletes before the
+cursor cannot shift the window and skip rows (OFFSET pagination could,
+misleadingly reporting success). A row inserted behind the cursor
+during the rewrite pass is not rewritten by that pass but IS counted
+by the independent keyset recount, which starts again from the first
+key, so ``stale_remaining`` cannot miss it; a re-run finishes it. Rows
+inserted ahead of the cursor are processed in this run. Every rewrite
+still pins the exact value read, so nothing is ever corrupted.
+
+Performance penalty during the window: every read of a value written
+under a previous key first pays a failed current-key derivation
+(PBKDF2-HMAC-SHA256, 480,000 iterations; legacy derivations are cached
+per key, each v2 salt is derived once) before the previous-key
+derivation succeeds. Run this job promptly after configuring the
+previous key (and the required second run promptly after old instances
+stop) so the window — and its slower decrypts — stays short.
 
 Per-value commits also bound the damage of a crash: each successful
 rewrite is durable before the next value is processed. A crash loses
@@ -182,18 +195,19 @@ def _session_factory():
     that proof when the migration engine is built). A bare SessionLocal()
     in a fresh operator process is therefore refused by the engine's own
     guard, which is correct. This job proves the target first through the
-    same path the migration CLI uses (app.migrate bootstrap-lease engine
-    construction), then serves the runtime engine. On SQLite there is no
-    such proof and the factory is returned unchanged.
+    public :func:`app.db.prove_runtime_target` helper (which reuses the
+    same guarded construction the migration CLI uses), then serves the
+    runtime engine. On SQLite there is no such proof and the factory is
+    returned unchanged.
 
     Identity separation is preserved: this job connects with the runtime
     identity (DATABASE_URL) and only UPDATEs credential columns. It runs
     no DDL and never assumes the owner or migrator role.
     """
-    from app.db import SessionLocal, _migration_engine, engine
+    from app.db import SessionLocal, engine, prove_runtime_target
 
     if getattr(engine.dialect, "name", "") != "sqlite":
-        _migration_engine().dispose()
+        prove_runtime_target()
     return SessionLocal
 
 
@@ -202,6 +216,16 @@ def _reencrypt_value(value: str) -> str | None:
 
     The plaintext is held in memory only. The rewrite is proven to
     decrypt under the current key alone before it is returned.
+
+    Verification is deliberately a SINGLE current-key check: ``encrypt``
+    writes under the current key only, and ``is_current_key_value``
+    already proves the rewrite decrypts under the current key alone.
+    The previous second ``decrypt(rewritten) != plaintext`` round-trip
+    used the full multi-key decrypt, so it would have passed even for a
+    value (incorrectly) encrypted under a previous key, while repeating
+    the same PBKDF2 work; it was defence-in-depth only against a future
+    weakening of ``is_current_key_value``. One current-key proof is the
+    complete contract here.
     """
     from app.crypto import decrypt, encrypt, is_current_key_value
 
@@ -212,16 +236,17 @@ def _reencrypt_value(value: str) -> str | None:
     rewritten = encrypt(plaintext)
     if not is_current_key_value(rewritten):
         return None
-    if decrypt(rewritten) != plaintext:
-        return None
     return rewritten
 
 
-#: Row count per batch. Snapshot reads are paged with LIMIT/OFFSET
-#: ordered by primary key, so a large table is processed in bounded
-#: memory (one batch of ciphertexts at a time) instead of one full-table
-#: snapshot. A row inserted after its batch position is missed by this
-#: run and found by the recount/re-run; it is never corrupted.
+#: Row count per batch. Snapshot and recount reads use keyset
+#: pagination (``WHERE pk > :last_pk ORDER BY pk LIMIT _BATCH_SIZE``),
+#: so a large table is processed in bounded memory (one batch of
+#: ciphertexts at a time) instead of one full-table snapshot, and
+#: concurrent inserts/deletes before the cursor cannot shift the
+#: window (as LIMIT/OFFSET could) and skip a row. A row inserted
+#: behind the cursor is missed by the rewrite pass but counted by the
+#: recount and finished by the required re-run; it is never corrupted.
 _BATCH_SIZE = 500
 
 
@@ -259,27 +284,32 @@ def _scan(session_factory, *, apply: bool) -> dict:
                 "stale_remaining": 0,
                 "undecryptable": 0,
                 "conflicts": 0,
+                "unexpected_matches": 0,
                 "rewritten": 0,
             }
-            # Paged snapshot: read (pk, columns...) in bounded batches
-            # ordered by primary key. No ORM objects are held or
-            # mutated, so nothing stale can be flushed back. Rows
-            # inserted behind the page cursor are caught by the recount
-            # below and by the required re-run; rows inserted ahead of
-            # it are processed in this run like any other.
-            offset = 0
+            # Keyset-paged snapshot: read (pk, columns...) in bounded
+            # batches ordered by primary key, continuing from the last
+            # processed key (WHERE pk > last_pk). Deterministic PK
+            # ordering plus a key cursor means inserts/deletes before
+            # the cursor cannot shift the window and skip a row the way
+            # LIMIT/OFFSET could. No ORM objects are held or mutated, so
+            # nothing stale can be flushed back. Rows inserted behind
+            # the cursor are not rewritten by this pass but ARE counted
+            # by the independent keyset recount below (which restarts
+            # from the first key) and finished by the required re-run;
+            # rows inserted ahead of the cursor are processed here.
+            last_pk = None
             while True:
-                batch = (
-                    db.query(pk_attr, *[getattr(model, name) for name in columns])
-                    .order_by(pk_attr)
-                    .limit(_BATCH_SIZE)
-                    .offset(offset)
-                    .all()
-                )
+                query = db.query(
+                    pk_attr, *[getattr(model, name) for name in columns]
+                ).order_by(pk_attr)
+                if last_pk is not None:
+                    query = query.filter(pk_attr > last_pk)
+                batch = query.limit(_BATCH_SIZE).all()
                 if not batch:
                     break
                 stats["rows"] += len(batch)
-                offset += len(batch)
+                last_pk = batch[-1][0]
                 for pk_value, *values in batch:
                     for column, value in zip(columns, values):
                         if not value:
@@ -311,34 +341,47 @@ def _scan(session_factory, *, apply: bool) -> dict:
                             # retry blindly; the newer credential stays.
                             db.rollback()
                             stats["conflicts"] += 1
-                        else:  # pragma: no cover - pk is unique by schema
+                        else:
+                            # Unreachable by schema: the WHERE pins a unique
+                            # primary key, so rowcount cannot exceed 1. If a
+                            # driver/schema anomaly ever produced it, count it
+                            # ONLY here -- a dedicated unexpected_matches
+                            # counter, not conflicts (no competing write is
+                            # proven) and not undecryptable (the value did
+                            # decrypt) -- roll back, and fail closed via the
+                            # exit-code rule in run().
                             db.rollback()
-                            stats["conflicts"] += 1
-                            stats["undecryptable"] += 1
+                            stats["unexpected_matches"] += 1
                 if len(batch) < _BATCH_SIZE:
                     break
 
             # Recount from stored state in a fresh read, so the report
             # proves what the database holds now, including any competing
             # write or newly inserted row that landed during this run.
-            # Paged the same way as the snapshot (LIMIT/OFFSET by PK), so
-            # the recount stays in bounded memory too; a stale value
-            # inserted behind the page cursor is finished by the re-run.
+            # The recount independently re-walks the COMPLETE applicable
+            # dataset with its own keyset cursor starting from the first
+            # key (bounded memory, same batch size), so a stale row
+            # inserted behind the rewrite cursor -- or any row the
+            # rewrite pass somehow missed -- is still counted in
+            # stale_remaining. safe_to_clear_previous_key therefore
+            # cannot be true while such a row exists; the required
+            # re-run (after old writers stop) finishes it.
             db.close()
             db = session_factory()
             remaining = 0
-            recount_offset = 0
+            recount_last_pk = None
             while True:
-                recount_batch = (
-                    db.query(pk_attr, *[getattr(model, name) for name in columns])
-                    .order_by(pk_attr)
-                    .limit(_BATCH_SIZE)
-                    .offset(recount_offset)
-                    .all()
-                )
+                recount_query = db.query(
+                    pk_attr, *[getattr(model, name) for name in columns]
+                ).order_by(pk_attr)
+                if recount_last_pk is not None:
+                    recount_query = recount_query.filter(
+                        pk_attr > recount_last_pk
+                    )
+                recount_batch = recount_query.limit(_BATCH_SIZE).all()
                 if not recount_batch:
                     break
-                recount_offset += len(recount_batch)
+                recount_last_pk = recount_batch[-1][0]
                 for _pk, *values_after in recount_batch:
                     for value_after in values_after:
                         if value_after and not is_current_key_value(value_after):
@@ -373,6 +416,19 @@ def run(*, apply: bool, session_factory=None) -> tuple[dict, int]:
     total_stale_remaining = sum(t["stale_remaining"] for t in tables.values())
     total_undecryptable = sum(t["undecryptable"] for t in tables.values())
     total_conflicts = sum(t["conflicts"] for t in tables.values())
+    total_unexpected = sum(t.get("unexpected_matches", 0) for t in tables.values())
+    # safe_to_clear_previous_key is true only when the independent
+    # complete recount found zero stale values AND no undecryptable,
+    # conflict, or unexpected-match event occurred. It is never derived
+    # from the rewrite pass alone, so a row inserted behind the keyset
+    # cursor during the run still blocks clearing the previous key
+    # (the recount counts it) until a re-run finishes it.
+    safe = (
+        total_stale_remaining == 0
+        and total_undecryptable == 0
+        and total_conflicts == 0
+        and total_unexpected == 0
+    )
     report = {
         "mode": "apply" if apply else "dry-run",
         "previous_keys_configured": _previous_key_count(),
@@ -380,21 +436,10 @@ def run(*, apply: bool, session_factory=None) -> tuple[dict, int]:
         "stale_remaining": total_stale_remaining,
         "undecryptable": total_undecryptable,
         "conflicts": total_conflicts,
-        "safe_to_clear_previous_key": (
-            total_stale_remaining == 0
-            and total_undecryptable == 0
-            and total_conflicts == 0
-        ),
+        "unexpected_matches": total_unexpected,
+        "safe_to_clear_previous_key": safe,
     }
-    code = (
-        0
-        if (
-            total_stale_remaining == 0
-            and total_undecryptable == 0
-            and total_conflicts == 0
-        )
-        else 1
-    )
+    code = 0 if safe else 1
     return report, code
 
 

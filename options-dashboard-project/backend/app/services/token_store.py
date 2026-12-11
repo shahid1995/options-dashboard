@@ -49,6 +49,16 @@ _STATE_TTL_SECONDS = 600  # 10 minutes
 # During a key-rotation window the previous key stays in the verify set,
 # so an OAuth state signed just before rotation still verifies; it expires
 # within _STATE_TTL_SECONDS anyway. Signing always uses the current key.
+#
+# Cache/restart contract: the derived tuple is cached on first use, like
+# the Fernet caches in app.crypto. An in-process change to
+# TOKEN_ENCRYPTION_KEY / TOKEN_ENCRYPTION_KEY_PREVIOUS therefore does NOT
+# refresh this verify set (unlike crypto._configured_keys(), which
+# re-reads settings on every call) until the process restarts or the
+# cache below is explicitly reset (tests reset it). Key changes are
+# deployment changes applied with a restart, so the cache and the
+# configured keys always agree in production; do not rely on a live
+# settings reload taking effect here without a restart.
 _state_hmac_keys: tuple[bytes, ...] | None = None
 # Backwards-compatible alias kept for existing tests that reset/inspect it.
 _state_hmac_key: bytes | None = None

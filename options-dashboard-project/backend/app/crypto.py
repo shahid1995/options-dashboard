@@ -41,6 +41,13 @@ Key rotation:
   TOKEN_ENCRYPTION_KEY_PREVIOUS. Removing a previous key while values
   written under it still exist makes those values unreadable, exactly as
   before; the job's zero-stale report is the guard that prevents that.
+  Performance during the window: reading a value written under a previous
+  key first pays a failed current-key derivation (PBKDF2-HMAC-SHA256,
+  480,000 iterations; legacy derivations are cached per key, each v2 salt
+  is derived once and held in the bounded cache) before the previous-key
+  derivation succeeds, so stale-row reads are slower while previous keys
+  are configured. Run the rotation job promptly after configuring the
+  previous key so the window (and its per-read penalty) stays short.
   OAuth state signing keys are derived the same way, so a state signed
   under the previous key stays verifiable during the window and expires
   within its normal 10-minute lifetime; in-flight logins otherwise
@@ -291,6 +298,19 @@ def decrypt(encrypted: str) -> str:
         an unsupported envelope version, or is malformed. Error messages
         never carry the input, a salt or any derived key material.
     """
+    if not isinstance(encrypted, str):
+        # Stored values are TEXT; anything else is malformed input, not a
+        # decryption attempt. Fail closed with the same error callers
+        # already handle instead of an incidental AttributeError/TypeError
+        # from str methods on a non-string.
+        raise InvalidToken("credential ciphertext is not a string")
+    try:
+        encrypted_bytes = encrypted.encode("utf-8")
+    except UnicodeEncodeError:
+        # A stored value that cannot even be utf-8 encoded (e.g. lone
+        # surrogates) is malformed ciphertext; report it through the same
+        # InvalidToken contract instead of leaking a codec error.
+        raise InvalidToken("malformed credential ciphertext") from None
     version, separator, remainder = encrypted.partition(":")
     keys = _configured_keys()
     last_error: InvalidToken | None = None
@@ -315,7 +335,7 @@ def decrypt(encrypted: str) -> str:
     for secret in keys:
         try:
             return _legacy_fernet_for(secret).decrypt(
-                encrypted.encode("utf-8")
+                encrypted_bytes
             ).decode("utf-8")
         except InvalidToken as exc:
             last_error = exc
@@ -326,10 +346,17 @@ def is_current_key_value(encrypted: str) -> bool:
     """True only when ``encrypted`` decrypts under the current key alone.
 
     The rotation job uses this to count stale values: a value that needs a
-    previous key (or fails every key) is stale. Failures are reported as
-    False, never raised, and no plaintext or key material is exposed.
+    previous key (or fails every key) is stale. Malformed or unexpected
+    stored values (non-strings, bad envelopes, bad salts, undecodable
+    text) are reported as False, never raised, so one corrupt row is
+    counted stale/undecryptable by the job instead of aborting its scan;
+    no plaintext or key material is exposed. This helper performs no
+    I/O, so there are no database/infrastructure failures here to
+    propagate or swallow; the only configuration failure it can meet is
+    an unset current key, which also fails closed as False (the job then
+    counts every value stale and exits non-zero).
     """
-    if not encrypted:
+    if not isinstance(encrypted, str) or not encrypted:
         return False
     try:
         current = _configured_keys()[0]
@@ -349,7 +376,11 @@ def is_current_key_value(encrypted: str) -> bool:
             return True
         _legacy_fernet_for(current).decrypt(encrypted.encode("utf-8"))
         return True
-    except InvalidToken:
+    except (InvalidToken, TypeError, AttributeError, ValueError):
+        # InvalidToken: no match under the current key / malformed envelope.
+        # TypeError/AttributeError/ValueError: an unexpected stored value
+        # shape (e.g. undecodable text). All are per-value data problems,
+        # counted by the caller; nothing infrastructural can raise here.
         return False
 
 
