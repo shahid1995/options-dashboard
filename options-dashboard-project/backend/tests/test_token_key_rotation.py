@@ -1059,3 +1059,78 @@ def test_hmac_cache_restart_contract(monkeypatch):
     new_state = token_store.create_oauth_state(session_id="sc", broker="UPSTOX")
     nb64, nsig = new_state.rsplit(".", 1)
     assert token_store._verify_state(nb64, nsig) is True
+
+
+def test_oauth_state_signs_with_current_key_only_in_window(monkeypatch):
+    """A fresh state in the window is signed by the CURRENT key only.
+
+    The signature must verify when only the new key is configured
+    (after a cache reset / restart) and must NOT verify under the
+    previous key alone. Behaviour-level: uses the public
+    create_oauth_state / consume_oauth_state pair.
+    """
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    token_store._state_hmac_keys = None
+    token_store._state_hmac_key = None
+    state = token_store.create_oauth_state(session_id="sign-only", broker="UPSTOX")
+
+    # Current key alone still verifies it.
+    _set_keys(monkeypatch, NEW_KEY, previous="")
+    token_store._state_hmac_keys = None
+    token_store._state_hmac_key = None
+    assert token_store.consume_oauth_state(state) is not None
+
+    # Previous key alone must NOT verify it (it was never signed there).
+    token_store._pending_states[state] = token_store.time.time()
+    _set_keys(monkeypatch, OLD_KEY, previous="")
+    token_store._state_hmac_keys = None
+    token_store._state_hmac_key = None
+    assert token_store.consume_oauth_state(state) is None
+
+
+def test_oauth_state_missing_current_key_fails_closed(monkeypatch):
+    """No current key configured: signing/verify raise, never silently pass."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, "", previous=OLD_KEY)
+    token_store._state_hmac_keys = None
+    token_store._state_hmac_key = None
+    with pytest.raises(ValueError):
+        token_store._get_state_hmac_keys()
+    # Failed construction must not poison the cache with a partial set.
+    assert token_store._state_hmac_keys is None
+
+
+def test_oauth_state_crypto_helper_unavailable_fails_closed(monkeypatch):
+    """If app.crypto._configured_keys is unavailable, fail closed.
+
+    Regression for the OpenCodeReview finding on the ImportError
+    fallback: the old fallback read only TOKEN_ENCRYPTION_KEY, silently
+    dropping previous-key verification. The fallback is removed, so an
+    unavailable helper must raise instead of degrading to single-key.
+    """
+    import sys
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    token_store._state_hmac_keys = None
+    token_store._state_hmac_key = None
+
+    # Simulate app.crypto being unavailable by blocking the import.
+    import builtins
+
+    real_import = builtins.__import__
+
+    def blocked_import(name, *args, **kwargs):
+        if name == "app.crypto":
+            raise ImportError("app.crypto unavailable (test simulation)")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", blocked_import)
+    sys.modules.pop("app.crypto", None) if False else None
+    with pytest.raises(ImportError):
+        token_store._configured_state_hmac_keys()
+    assert token_store._state_hmac_keys is None

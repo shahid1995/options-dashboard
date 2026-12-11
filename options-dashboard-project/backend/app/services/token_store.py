@@ -71,24 +71,16 @@ def _derive_state_hmac_key(secret: str) -> bytes:
 def _configured_state_hmac_keys() -> list[bytes]:
     """[current, *previous] HMAC keys for OAuth state verify (sign=current).
 
-    Falls back to the single current key when the crypto helper is
-    unavailable. Never logs key material.
+    Uses the canonical configured-key helper from ``app.crypto`` (the
+    same package already required for encrypt/decrypt). There is no
+    single-key fallback: if that helper is unavailable, or the current
+    key is unset, the failure propagates (fail closed) rather than
+    silently dropping previous-key verification during a rotation
+    window. Never logs key material.
     """
-    try:
-        from app.crypto import _configured_keys
-    except ImportError:
-        from app.config import settings
+    from app.crypto import _configured_keys
 
-        key = getattr(settings, "TOKEN_ENCRYPTION_KEY", "")
-        if not key:
-            raise ValueError(
-                "TOKEN_ENCRYPTION_KEY must be set for OAuth state signing. "
-                "Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(32))\""
-            ) from None
-        secrets_list = [key]
-    else:
-        secrets_list = _configured_keys()
-    return [_derive_state_hmac_key(s) for s in secrets_list]
+    return [_derive_state_hmac_key(s) for s in _configured_keys()]
 
 
 def _get_state_hmac_keys() -> tuple[bytes, ...]:

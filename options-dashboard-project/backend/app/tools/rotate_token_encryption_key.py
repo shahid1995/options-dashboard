@@ -49,7 +49,7 @@ This version prevents the loss with a conditional update per value::
 The database applies the write only if the stored value is still the
 exact value the job read. If a user changed the credential in between,
 the stored value differs, zero rows match, and the job counts the
-value as     ``conflicts`` without touching it. The newer credential is
+value as ``conflicts`` without touching it. The newer credential is
 never overwritten. This works the same on PostgreSQL and SQLite: in
 both, one UPDATE is atomic and the compare-and-swap happens inside
 the statement, not between two reads.
