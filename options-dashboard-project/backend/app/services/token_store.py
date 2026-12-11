@@ -66,9 +66,7 @@ def _configured_state_hmac_keys() -> list[bytes]:
     """
     try:
         from app.crypto import _configured_keys
-
-        secrets_list = _configured_keys()
-    except Exception:
+    except ImportError:
         from app.config import settings
 
         key = getattr(settings, "TOKEN_ENCRYPTION_KEY", "")
@@ -78,6 +76,8 @@ def _configured_state_hmac_keys() -> list[bytes]:
                 "Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(32))\""
             ) from None
         secrets_list = [key]
+    else:
+        secrets_list = _configured_keys()
     return [_derive_state_hmac_key(s) for s in secrets_list]
 
 

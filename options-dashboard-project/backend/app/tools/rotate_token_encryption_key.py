@@ -194,11 +194,7 @@ def _session_factory():
     from app.db import SessionLocal, _migration_engine, engine
 
     if getattr(engine.dialect, "name", "") != "sqlite":
-        proof = _migration_engine()
-        try:
-            pass
-        finally:
-            proof.dispose()
+        _migration_engine().dispose()
     return SessionLocal
 
 
@@ -326,20 +322,30 @@ def _scan(session_factory, *, apply: bool) -> dict:
             # Recount from stored state in a fresh read, so the report
             # proves what the database holds now, including any competing
             # write or newly inserted row that landed during this run.
-            # Streaming iteration keeps this recount in bounded memory
-            # too; a stale value inserted after its page is still counted.
+            # Paged the same way as the snapshot (LIMIT/OFFSET by PK), so
+            # the recount stays in bounded memory too; a stale value
+            # inserted behind the page cursor is finished by the re-run.
             db.close()
             db = session_factory()
             remaining = 0
-            recount = (
-                db.query(pk_attr, *[getattr(model, name) for name in columns])
-                .order_by(pk_attr)
-                .yield_per(_BATCH_SIZE)
-            )
-            for _pk, *values_after in recount:
-                for value_after in values_after:
-                    if value_after and not is_current_key_value(value_after):
-                        remaining += 1
+            recount_offset = 0
+            while True:
+                recount_batch = (
+                    db.query(pk_attr, *[getattr(model, name) for name in columns])
+                    .order_by(pk_attr)
+                    .limit(_BATCH_SIZE)
+                    .offset(recount_offset)
+                    .all()
+                )
+                if not recount_batch:
+                    break
+                recount_offset += len(recount_batch)
+                for _pk, *values_after in recount_batch:
+                    for value_after in values_after:
+                        if value_after and not is_current_key_value(value_after):
+                            remaining += 1
+                if len(recount_batch) < _BATCH_SIZE:
+                    break
             stats["stale_remaining"] = remaining
             tables[table] = stats
         return tables

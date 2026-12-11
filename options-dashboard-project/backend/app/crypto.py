@@ -99,6 +99,13 @@ _fernet_instance: Fernet | None = None
 #: population with headroom while still bounding memory.
 _MAX_DERIVED_KEYS = 256
 _derived_key_cache: "OrderedDict[tuple[bytes, bytes], Fernet]" = OrderedDict()
+# Legacy (fixed-salt) derivations live in their own small cache, keyed by
+# secret fingerprint only. They are few (one per configured key), so they
+# must not compete with the churning per-ciphertext v2 entries for the
+# 256 slots above: evicting a hot v2 entry, or the legacy entry, would
+# reintroduce the cold-cache 480,000-iteration derivation cost.
+_legacy_key_cache: "OrderedDict[bytes, Fernet]" = OrderedDict()
+_MAX_LEGACY_KEYS = 16
 # Review 4810123889: ``encrypt`` mints a salt per call and reaches this cache,
 # so under threaded request handling concurrent get/move_to_end/__setitem__/
 # popitem could interleave, corrupt the LRU ordering or raise from popitem. A
@@ -169,18 +176,18 @@ def _derive_fernet(secret: str, salt: bytes) -> Fernet:
 
 
 def _legacy_fernet_for(secret: str) -> Fernet:
-    """Return the legacy-format Fernet for one secret, bounded-cached."""
-    cache_key = (_secret_fingerprint(secret), _FIXED_SALT)
+    """Return the legacy-format Fernet for one secret, in its own cache."""
+    cache_key = _secret_fingerprint(secret)
     with _derived_key_lock:
-        cached = _derived_key_cache.get(cache_key)
+        cached = _legacy_key_cache.get(cache_key)
         if cached is not None:
-            _derived_key_cache.move_to_end(cache_key)
+            _legacy_key_cache.move_to_end(cache_key)
             return cached
     fernet = _derive_fernet(secret, _FIXED_SALT)
     with _derived_key_lock:
-        _derived_key_cache[cache_key] = fernet
-        while len(_derived_key_cache) > _MAX_DERIVED_KEYS:
-            _derived_key_cache.popitem(last=False)
+        _legacy_key_cache[cache_key] = fernet
+        while len(_legacy_key_cache) > _MAX_LEGACY_KEYS:
+            _legacy_key_cache.popitem(last=False)
     return fernet
 
 
