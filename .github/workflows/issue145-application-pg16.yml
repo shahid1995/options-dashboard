@@ -320,6 +320,41 @@ jobs:
           echo "$rc" > issue145-support.rc
           exit 0
 
+      - name: Token-key rotation regression suite
+        # PR #189 / PR #190 contract: crypto rotation, async credential
+        # resolution (service- and router-level autoflush and writer
+        # tests), caller transaction ownership, token-store
+        # concurrency (unrelated sessions progress independently;
+        # load-vs-clear generation protection), OAuth pending-state
+        # thread safety and restart rejection, the complete token
+        # invalidation lifecycle (clear racing a lookup before/after the DB
+        # commit, unconfirmed-clear fail-closed behavior, state
+        # reclamation), the v2 write gate, and the pre-v2 downgrade
+        # format preflight. Disposable SQLite
+        # only: every test builds its own database in a tmp_path and
+        # needs no server, broker credential, or real key. This suite
+        # lives in this database-less job (round-5) so a PostgreSQL
+        # service failure in the application-integration job cannot
+        # block it. Gated below by the same fail-closed
+        # pytest_gate.py mechanism (floor in
+        # scripts/pytest_floors.json, key "tokenrotation"), so a
+        # skipped or vanished test fails the job. Round 7 raised the
+        # floor to 168 (authoritative-revocation, real store/clear
+        # ordering, fail-closed cache-hit and overlapping-clear tests).
+        env:
+          STRIKENOVA_ENV: ""
+        run: |
+          set +e
+          python -m pytest -q -rs \
+              tests/test_token_key_rotation.py \
+              tests/test_day46_remediation.py \
+              tests/test_session_token_separation.py \
+              tests/test_gex_ownership.py \
+              --junitxml=tokenrotation.xml > tokenrotation.log 2>&1
+          rc=$?
+          echo "$rc" > tokenrotation.rc
+          exit 0
+
       - name: Gate on the support results
         if: always()
         run: |
@@ -337,8 +372,11 @@ jobs:
           # ``tests/test_workflow_sn145_cleanup.py`` covers the shared cleanup
           # script the workflows call, and ``tests/test_wait_for_postgres.py``
           # covers the readiness helper: none of them needs a server.
+          echo "===== tokenrotation (exit $(cat tokenrotation.rc 2>/dev/null || echo missing)) ====="
+          tail -n 60 tokenrotation.log 2>/dev/null || echo "no log produced"
           python scripts/pytest_gate.py \
-            --suite "support|issue145-support.xml|issue145-support.rc"
+            --suite "support|issue145-support.xml|issue145-support.rc" \
+            --suite "tokenrotation|tokenrotation.xml|tokenrotation.rc"
 
       - name: Upload sanitized evidence
         if: always()
@@ -349,6 +387,9 @@ jobs:
             options-dashboard-project/backend/issue145-support.log
             options-dashboard-project/backend/issue145-support.xml
             options-dashboard-project/backend/issue145-support.rc
+            options-dashboard-project/backend/tokenrotation.log
+            options-dashboard-project/backend/tokenrotation.xml
+            options-dashboard-project/backend/tokenrotation.rc
           if-no-files-found: error
           retention-days: 14
 

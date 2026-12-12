@@ -46,6 +46,7 @@ from app.services.market_data_authorization import (
     LEGACY_SESSION_SOURCE,
     MarketDataCredential,
     resolve_market_data_token,
+    resolve_market_data_token_async,
 )
 from app.services.market_status import get_market_status
 from app.services.platform_session import is_platform_session_token
@@ -180,6 +181,46 @@ def require_paper_market_data(
     return user.user_id, require_market_data_credential(db, user)
 
 
+async def optional_market_data_credential_async(
+    db: Session, user: AuthenticatedUser
+) -> MarketDataCredential | None:
+    """Async-safe :func:`optional_market_data_credential` (finding C).
+
+    DB reads stay on the caller's session/thread; only decryption is
+    offloaded. Same precedence and legacy fallback as the sync helper.
+    """
+    credential = await resolve_market_data_token_async(db, user.user_id, BROKER_ID_UPSTOX.value)
+    if credential is not None:
+        return credential
+
+    session_token = user.access_token
+    if session_token and not is_platform_session_token(session_token):
+        return MarketDataCredential(
+            token=session_token,
+            source=LEGACY_SESSION_SOURCE,
+            connection_id=None,
+            broker=BROKER_ID_UPSTOX.value,
+        )
+    return None
+
+
+async def require_market_data_credential_async(
+    db: Session, user: AuthenticatedUser
+) -> MarketDataCredential:
+    """Async-safe fail-closed credential (finding C)."""
+    credential = await optional_market_data_credential_async(db, user)
+    if credential is None:
+        raise _market_data_not_connected()
+    return credential
+
+
+async def require_paper_market_data_async(
+    db: Session, user: AuthenticatedUser
+) -> tuple[str, MarketDataCredential]:
+    """Async-safe :func:`require_paper_market_data` (finding C)."""
+    return user.user_id, await require_market_data_credential_async(db, user)
+
+
 def _market_data_error(
     exc: BrokerError, context: str, source: str | None
 ) -> PaperExecutionError:
@@ -295,7 +336,7 @@ async def market_status(
     unreachable.
     """
     require_session(user)
-    market_data = optional_market_data_credential(db, user)
+    market_data = await optional_market_data_credential_async(db, user)
     status = await get_market_status(
         market_data.token if market_data else None, segment=segment
     )
@@ -340,7 +381,7 @@ async def _require_journal_market_open(db: Session, user: AuthenticatedUser) -> 
     The gate stays fail-closed: a closed or unknown status raises 409 before
     any journal write.
     """
-    credential = optional_market_data_credential(db, user)
+    credential = await optional_market_data_credential_async(db, user)
     try:
         await require_market_open(
             credential.token if credential is not None else None,
@@ -620,7 +661,7 @@ async def submit_execution(
             return replay
     except PaperExecutionError as exc:
         raise _paper_error(exc, db=db, user_id=user_id) from exc
-    market_data = require_market_data_credential(db, user)
+    market_data = await require_market_data_credential_async(db, user)
     await require_paper_market_open(market_data)
     try:
         prices = await resolve_market_prices(
@@ -665,7 +706,7 @@ async def submit_position_exit(
     except PaperExecutionError as exc:
         raise _paper_error(exc, db=db, user_id=user_id) from exc
 
-    market_data = require_market_data_credential(db, user)
+    market_data = await require_market_data_credential_async(db, user)
     await require_paper_market_open(market_data)
     try:
         if position.status != "open" or position.net_quantity == 0:
@@ -735,7 +776,7 @@ async def submit_execution_exit_all(
         raise _paper_error(exc, db=db, user_id=user_id) from exc
     if replay is not None:
         return replay
-    market_data = require_market_data_credential(db, user)
+    market_data = await require_market_data_credential_async(db, user)
     await require_paper_market_open(market_data)
     positions = db.scalars(
         select(PositionModel)
@@ -786,7 +827,7 @@ async def submit_exit_all(
         raise _paper_error(exc, db=db, user_id=user_id) from exc
     if replay is not None:
         return replay
-    market_data = require_market_data_credential(db, user)
+    market_data = await require_market_data_credential_async(db, user)
     await require_paper_market_open(market_data)
     positions = db.scalars(
         select(PositionModel)
@@ -1075,7 +1116,7 @@ async def submit_exit_intent(
         ExecutionStatus,
     )
 
-    user_id, market_data = require_paper_market_data(db, user)
+    user_id, market_data = await require_paper_market_data_async(db, user)
     await require_paper_market_open(market_data)
 
     try:
@@ -1242,7 +1283,7 @@ async def positions_valuation(
     # market-data credential (prices are then explicitly unavailable), so it
     # never sends a platform session identifier to the broker.
     user_id, _session_token = require_session(user)
-    valuation_data = optional_market_data_credential(db, user)
+    valuation_data = await optional_market_data_credential_async(db, user)
     positions, summary = await resolve_live_valuation(
         db, user_id, valuation_data.token if valuation_data else None
     )

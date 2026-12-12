@@ -92,12 +92,12 @@ async def _gex_capture_loop(user_id: str | None = None):
             # 1. Analytics Token via explicit connection (1-year, read-only)
             # 2. OAuth session token (daily expiry, fallback)
             # 3. Skip if no token available
-            connection_id = _find_default_connection_id(user_id) if user_id else None
-            token = _get_analytics_token_for_gex(user_id, connection_id=connection_id) if user_id and connection_id else None
+            connection_id = await asyncio.to_thread(_find_default_connection_id, user_id) if user_id else None
+            token = await asyncio.to_thread(_get_analytics_token_for_gex, user_id, connection_id=connection_id) if user_id and connection_id else None
             token_source = DATA_SOURCE_ANALYTICS_TOKEN
             oauth_connection_id = None
             if not token:
-                token, oauth_connection_id = _get_oauth_token_for_gex(user_id) if user_id else (None, None)
+                token, oauth_connection_id = await asyncio.to_thread(_get_oauth_token_for_gex, user_id) if user_id else (None, None)
                 token_source = DATA_SOURCE_BROKER_OAUTH
                 connection_id = oauth_connection_id
 

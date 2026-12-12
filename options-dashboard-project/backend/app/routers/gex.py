@@ -270,9 +270,9 @@ async def trigger_capture(
         if e.code in BrokerErrorCode.SESSION_CODES:
             # Defense-in-depth: only clear real broker tokens.
             # Platform session tokens (email:..., google:...) must survive broker failures.
-            existing = token_store.get_token(session_id)
+            existing = await token_store.get_token_in_thread(session_id)
             if not is_platform_session_token(existing):
-                token_store.clear_token(session_id)
+                await token_store.clear_token_in_thread(session_id)
             raise HTTPException(status_code=401, detail="Upstox session expired.") from e
         raise HTTPException(status_code=502, detail=f"Upstox API error: {e.message}") from e
 

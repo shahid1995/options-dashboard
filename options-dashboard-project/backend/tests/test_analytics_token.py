@@ -615,8 +615,25 @@ class TestEncryptionAtRest:
 
             assert raw[0] is not None
             assert raw[0] != "plaintext-check-token"
-            # Fernet tokens start with "gAAAAA"
-            assert raw[0].startswith("gAAAAA"), f"Token not Fernet-encrypted: {raw[0][:20]}..."
+            # Fresh writes follow the reader-first gate (finding F): with
+            # TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED at its default (False),
+            # a new write is legacy-compatible bare Fernet ("gAAAAA...") so a
+            # pre-v2 Day-35 reader sharing the current key can read it. With
+            # the gate enabled the same write carries the "v2:" envelope.
+            # Either way the stored value must decrypt back to the plaintext.
+            from app.config import settings as _settings
+
+            if getattr(_settings, "TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED", False):
+                assert raw[0].startswith("v2:"), (
+                    f"Token not encrypted: {raw[0][:20]}..."
+                )
+            else:
+                assert raw[0].startswith("gAAAAA"), (
+                    f"Token not encrypted: {raw[0][:20]}..."
+                )
+            from app.crypto import decrypt
+
+            assert decrypt(raw[0]) == "plaintext-check-token"
         finally:
             db.close()
 
