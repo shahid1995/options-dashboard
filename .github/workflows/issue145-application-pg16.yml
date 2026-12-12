@@ -195,11 +195,34 @@ jobs:
           echo "$rc" > issue145-regression.rc
           exit 0
 
+      - name: Round-8 callback/clear-all PostgreSQL concurrency suite
+        # Real independent SQLAlchemy transactions on the disposable
+        # PostgreSQL 16.16 service above: OAuth callback vs clear-all
+        # ordering in both directions, stale-ticket refusal at commit,
+        # anchor row-lock serialization, durable failed-clear intent,
+        # and new-consent-after-clear. Gated below by the same
+        # fail-closed pytest_gate.py mechanism (floor in
+        # scripts/pytest_floors.json, key "round8pg"), so a missing
+        # service, a skip, or a vanished test fails the job. The suite
+        # provisions its own disposable database via
+        # issue145_pg_support.provision_schema_ready; it never touches
+        # a hosted database. Round 8 floor: 6.
+        env:
+          STRIKENOVA_ENV: ""
+        run: |
+          set +e
+          python -m pytest -q -rs \
+              tests/test_round8_pg_concurrency.py \
+              --junitxml=round8pg.xml > round8pg.log 2>&1
+          rc=$?
+          echo "$rc" > round8pg.rc
+          exit 0
+
       - name: Gate on the actual test results
         if: always()
         run: |
           set -uo pipefail
-          for stem in issue145-application issue145-regression; do
+          for stem in issue145-application issue145-regression round8pg; do
             rc=$(cat "$stem.rc" 2>/dev/null || echo "missing")
             echo "===== $stem (exit $rc) ====="
             tail -n 60 "$stem.log" 2>/dev/null || echo "no log produced"
@@ -231,7 +254,8 @@ jobs:
           # pass.
           python scripts/pytest_gate.py \
             --suite "integration|issue145-application.xml|issue145-application.rc" \
-            --suite "regression|issue145-regression.xml|issue145-regression.rc"
+            --suite "regression|issue145-regression.xml|issue145-regression.rc" \
+            --suite "round8pg|round8pg.xml|round8pg.rc"
 
       - name: Drop leftover test databases and roles
         if: always()
@@ -252,8 +276,11 @@ jobs:
             options-dashboard-project/backend/issue145-application.xml
             options-dashboard-project/backend/issue145-regression.log
             options-dashboard-project/backend/issue145-regression.xml
+            options-dashboard-project/backend/round8pg.log
+            options-dashboard-project/backend/round8pg.xml
             options-dashboard-project/backend/issue145-application.rc
             options-dashboard-project/backend/issue145-regression.rc
+            options-dashboard-project/backend/round8pg.rc
             options-dashboard-project/backend/scripts/pytest_gate.py
             options-dashboard-project/backend/scripts/pytest_floors.json
           # ``error``, not ``warn``: a run that fails before writing its log,
@@ -341,6 +368,14 @@ jobs:
         # skipped or vanished test fails the job. Round 7 raised the
         # floor to 168 (authoritative-revocation, real store/clear
         # ordering, fail-closed cache-hit and overlapping-clear tests).
+        # Round 8 raised it to 175 by adding
+        # tests/test_round8_callback_clearall.py (7 tests): the callback
+        # vs clear-all orderings on real independent transactions,
+        # cross-process-state cache hits, and durable failed-clear
+        # behavior. The PostgreSQL proof of the same orderings lives in
+        # the application-integration job (tests/test_round8_pg_concurrency.py,
+        # floor key "round8pg"), because SQLite cannot prove row-lock
+        # serialization.
         env:
           STRIKENOVA_ENV: ""
         run: |
@@ -350,6 +385,7 @@ jobs:
               tests/test_day46_remediation.py \
               tests/test_session_token_separation.py \
               tests/test_gex_ownership.py \
+              tests/test_round8_callback_clearall.py \
               --junitxml=tokenrotation.xml > tokenrotation.log 2>&1
           rc=$?
           echo "$rc" > tokenrotation.rc

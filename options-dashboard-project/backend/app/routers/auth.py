@@ -398,6 +398,16 @@ async def callback(
         """
         nonlocal session_id
         db.rollback()  # discard any half-flushed state from a prior attempt
+        # Round 8 durable serialization: lock the clear-all anchor FIRST
+        # (before any credential write). The before_commit guard refuses
+        # this transaction if a clear-all committed after the snapshot,
+        # so a stale callback can never commit an active authorization
+        # after a confirmed clear-all (see token_store module protocol).
+        # NOTE: the prepare ticket (session_id) is minted below, after
+        # connection resolution; the durable guard bound at that point
+        # (lock_broker_authorization_anchor in broker_authorization.py
+        # and the explicit re-lock after prepare) covers the ticket.
+        token_store.lock_broker_authorization_anchor(db)
         ensure_broker_stamp(db, user, broker_id, broker_identity)
 
         connection = None
@@ -426,6 +436,10 @@ async def callback(
             )
 
         session_id = token_store.prepare_broker_session(access_token)
+        # Round 8: bind the prepare-time ticket into the durable guard
+        # (idempotent re-lock; first anchor lock above already excludes
+        # a concurrent clear-all commit on PostgreSQL).
+        token_store.lock_broker_authorization_anchor(db, session_id)
         create_session_record(
             db, user.id, session_id,
             broker_connection_id=connection.id if connection else None,
@@ -519,6 +533,19 @@ async def callback(
         _persist_broker_link()
     except HTTPException:
         raise
+    except token_store.StaleBrokerAuthorization:
+        # Round 8: this callback overlapped a confirmed clear-all. The
+        # transaction rolled back; report failure WITHOUT a success
+        # cookie or popup success. Never disclose another user's state:
+        # the message is generic and identical for every broker/user.
+        db.rollback()
+        session_id = None
+        logger.warning("OAuth callback refused as stale after clear-all")
+        if popup:
+            return _popup_error_response("invalid_grant")
+        return RedirectResponse(
+            f"{settings.FRONTEND_ORIGIN}?login_error=invalid_grant"
+        )
     except BrokerIdentityInUse as e:
         db.rollback()
         logger.warning("Broker identity ownership conflict: %s", e)
@@ -553,6 +580,15 @@ async def callback(
         # recover — re-run the link persistence exactly once.
         try:
             _persist_broker_link()
+        except token_store.StaleBrokerAuthorization:
+            db.rollback()
+            session_id = None
+            logger.warning("OAuth callback refused as stale after clear-all")
+            if popup:
+                return _popup_error_response("invalid_grant")
+            return RedirectResponse(
+                f"{settings.FRONTEND_ORIGIN}?login_error=invalid_grant"
+            )
         except Exception:
             db.rollback()
             session_id = None
@@ -577,7 +613,19 @@ async def callback(
     # Design §10 Phase 2: populate the in-memory token cache ONLY after the
     # link transaction committed. Idempotent; a rollback path never reaches
     # this line, so no cached session can reference a rolled-back connection.
-    token_store.cache_broker_session(session_id, access_token)
+    # Round 8: a REFUSED publication means this callback's store ticket
+    # was invalidated while its transaction ran (e.g. a clear-all). The
+    # callback must not report success — no cookie, no popup success —
+    # even though the transaction committed before the invalidation was
+    # observed locally; the durable anchor guard is the authoritative
+    # refusal, and this is its local fast-path companion.
+    if not token_store.cache_broker_session(session_id, access_token):
+        logger.warning("OAuth callback cache publication refused")
+        if popup:
+            return _popup_error_response("invalid_grant")
+        return RedirectResponse(
+            f"{settings.FRONTEND_ORIGIN}?login_error=invalid_grant"
+        )
 
     if popup:
         return _popup_success_response(broker_id)

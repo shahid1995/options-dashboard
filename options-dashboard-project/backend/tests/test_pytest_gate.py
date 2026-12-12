@@ -396,6 +396,7 @@ REQUIRED_SUITES = {
     "restart",
     "compatibility",
     "tokenrotation",
+    "round8pg",
 }
 
 

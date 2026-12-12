@@ -60,13 +60,23 @@ def persist_connection_authorization(
     commit stays with the caller so the whole broker-link write is atomic.
     Never logs token material.
 
-    ``encrypted_access_token`` / ``encrypted_refresh_token`` may be
-    supplied pre-encrypted by the async callback path
-    (encrypt-before-persist, finding C); when omitted the plaintext is
+        ``encrypted_access_token`` / ``encrypted_refresh_token`` may be
+    supplied pre-encrypted by the async callback path (encrypt-before-persist, finding C); when omitted the plaintext is
     encrypted synchronously here (the unchanged sync contract).
     """
     now = now or _utcnow()
     broker = (broker or "").upper()
+
+    # Round 8: never create an ACTIVE authorization on a transaction that
+    # has not taken the durable clear-all anchor. Locking here (first,
+    # before any authorization write) is idempotent via the token_store
+    # helper's per-transaction guard, and its before_commit check refuses
+    # a stale commit after a confirmed clear-all. This closes direct
+    # callers that skip the anchor step in auth.py.
+    from app.services.token_store import lock_broker_authorization_anchor
+
+    lock_broker_authorization_anchor(db)
+
 
     previous = (
         db.query(BrokerAuthorization)
