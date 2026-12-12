@@ -2922,3 +2922,93 @@ def test_downgrade_runbook_distinguishes_key_from_format():
     assert "pre-v2 build is prohibited" in text
     # The old unsafe sentence must be gone.
     assert "may be redeployed only if\n   every stored value still decrypts under its key" not in text
+
+
+def test_async_resolution_pinned_connection_oauth_found_despite_default(monkeypatch, db_session):
+    """Pinned OAuth: the pinned connection's own active authorization is
+    found even when a DIFFERENT connection is the user's default.
+
+    Regression: the pinned branch selected by is_default/created_at
+    without filtering on connection_id, so a pinned non-default
+    connection whose analytics token was absent fell through to the
+    OAuth branch, picked the default connection first, hit the
+    ``conn_id != connection_id`` guard, and returned None -- losing
+    the pinned connection's own valid authorization. The pinned
+    branch must filter on the pinned id.
+    """
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    from app.crypto import encrypt as _enc
+    from app.identity import BrokerAuthorization, BrokerConnection, User
+    from app.services.market_data_authorization import (
+        OAUTH_SOURCE,
+        resolve_market_data_token_async,
+    )
+
+    _set_keys(monkeypatch, OLD_KEY)
+    user_id = str(uuid4())
+    default_id = str(uuid4())
+    pinned_id = str(uuid4())
+    now = datetime.now(timezone.utc)
+    db_session.add(
+        User(id=user_id, status="active", identity_source="email", broker_provider=None)
+    )
+    db_session.flush()
+    # Default connection: no analytics token, NO authorization at all.
+    db_session.add(
+        BrokerConnection(
+            id=default_id,
+            user_id=user_id,
+            broker="UPSTOX",
+            broker_account_id="UCC-PIN-DEF",
+            status="connected",
+            data_status="active",
+            data_source="oauth",
+            is_default=True,
+            broker_analytics_token_encrypted=None,
+            connected_at=now,
+        )
+    )
+    # Pinned connection: not default, no analytics token, but a valid
+    # active OAuth authorization of its own.
+    db_session.add(
+        BrokerConnection(
+            id=pinned_id,
+            user_id=user_id,
+            broker="UPSTOX",
+            broker_account_id="UCC-PIN-TGT",
+            status="connected",
+            data_status="active",
+            data_source="oauth",
+            is_default=False,
+            broker_analytics_token_encrypted=None,
+            connected_at=now - timedelta(hours=1),
+        )
+    )
+    db_session.flush()
+    db_session.add(
+        BrokerAuthorization(
+            id=str(uuid4()),
+            connection_id=pinned_id,
+            access_token_encrypted=_enc("PINNED-OAUTH-TOKEN"),
+            status="active",
+            method="oauth_callback",
+            issued_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    db_session.commit()
+    db_session.expire_all()
+
+    cred = asyncio.run(
+        resolve_market_data_token_async(
+            db_session, user_id, "UPSTOX", connection_id=pinned_id
+        )
+    )
+    assert cred is not None
+    assert cred.source == OAUTH_SOURCE
+    assert cred.connection_id == pinned_id
+    assert cred.token == "PINNED-OAUTH-TOKEN"

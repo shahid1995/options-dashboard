@@ -299,13 +299,11 @@ async def resolve_market_data_token_async(
                     conn_t.c.id,
                     conn_t.c.broker,
                 ).where(
+                    conn_t.c.id == connection_id,
                     conn_t.c.user_id == user_id,
                     conn_t.c.broker == broker_upper,
                     conn_t.c.status.in_(("connected", "pending")),
-                ).order_by(
-                    conn_t.c.is_default.desc(),
-                    conn_t.c.created_at.desc(),
-                ).limit(1)
+                )
             ).first()
         else:
             conn_row = db.execute(
