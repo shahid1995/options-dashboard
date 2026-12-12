@@ -395,6 +395,7 @@ REQUIRED_SUITES = {
     "support",
     "restart",
     "compatibility",
+    "tokenrotation",
 }
 
 
