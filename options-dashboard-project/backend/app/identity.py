@@ -872,55 +872,38 @@ def resolve_user_credentials(
     """Resolve a user's encrypted broker credentials from broker_connections.
 
     Selects the default connection (or most recent) for the given
-    (user_id, broker) where credentials are available.
+    (user_id, broker) where credentials are available. The query lives
+    in :func:`extract_user_credentials_ciphertext` (single source of
+    truth for selection, used by both the sync and async paths); this
+    function only decrypts. Raises ValueError with the same message
+    when no credential-bearing connection exists.
 
     Returns a dict suitable for passing to the adapter constructor:
       {"api_key": "...", "api_secret": "...", "redirect_uri": "..."}
-
-    Raises ValueError if no credential-bearing connection exists.
 
     Security: this function NEVER returns platform-level credentials.
     It only returns per-user encrypted values from broker_connections.
     """
     from app.crypto import decrypt
 
-    conn = (
-        db.query(BrokerConnection)
-        .filter(
-            BrokerConnection.user_id == user_id,
-            BrokerConnection.broker == broker.upper(),
-            BrokerConnection.broker_api_key_encrypted.isnot(None),
-        )
-        .order_by(
-            BrokerConnection.is_default.desc(),
-            BrokerConnection.created_at.desc(),
-        )
-        .first()
-    )
-    if conn is None:
-        raise ValueError(
-            f"No {broker} credentials found for user {user_id}. "
-            f"Use POST /auth/connect to store your broker credentials first."
-        )
-
+    extracted = extract_user_credentials_ciphertext(user_id, broker, db)
     credentials = {}
-    api_key = decrypt(conn.broker_api_key_encrypted)
+    api_key = decrypt(extracted["api_key_encrypted"])
     if not api_key:
         raise ValueError(
             f"Stored API key for {broker} is empty after decryption"
         )
     credentials["api_key"] = api_key
 
-    if conn.broker_api_secret_encrypted:
-        api_secret = decrypt(conn.broker_api_secret_encrypted)
+    if extracted.get("api_secret_encrypted"):
+        api_secret = decrypt(extracted["api_secret_encrypted"])
         if api_secret:
             credentials["api_secret"] = api_secret
 
-    if conn.broker_redirect_uri:
-        credentials["redirect_uri"] = conn.broker_redirect_uri
+    if extracted.get("redirect_uri"):
+        credentials["redirect_uri"] = extracted["redirect_uri"]
 
     return credentials
-
 
 def store_credentials(
     db: Session,

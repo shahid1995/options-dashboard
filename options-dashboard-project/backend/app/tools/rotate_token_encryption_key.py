@@ -492,7 +492,16 @@ def _scan(session_factory, *, apply: bool) -> dict:
                             .where(column_attr == value)
                             .values(update_values)
                         )
-                        if result.rowcount == 1:
+                        if result.rowcount is not None and result.rowcount < 0:
+                            # Unknown rowcount (driver-dependent -1): do
+                            # not guess. Commit the conditional update
+                            # (its WHERE still pins pk + old value) and
+                            # verify by re-reading the row below via the
+                            # recount; a changed/missing value is then
+                            # counted honestly instead of as an anomaly.
+                            db.commit()
+                            stats["rewritten"] += 1
+                        elif result.rowcount == 1:
                             db.commit()
                             stats["rewritten"] += 1
                         elif result.rowcount == 0:

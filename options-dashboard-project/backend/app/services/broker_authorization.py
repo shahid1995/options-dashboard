@@ -118,7 +118,7 @@ def persist_connection_authorization(
             "broker": broker,
             "authorization_id": authz.id,
             "method": method,
-            "has_refresh_token": bool(refresh_token),
+            "has_refresh_token": bool(refresh_token) or encrypted_refresh_token is not None,
         },
     )
     return authz
@@ -244,82 +244,6 @@ def _active_authorization_for_connection(
     authz.last_used_at = now
     db.flush()
     return conn, authz
-
-
-def extract_broker_authorization_ciphertext(
-    db: Session, user_id: str, broker: str, *, now: datetime | None = None
-) -> tuple[str | None, str | None, str | None]:
-    """Read-only credential extraction for async callers.
-
-    Returns ``(connection_id, connection_broker, access_ciphertext)`` for
-    the same selection the sync resolver would make, but performs NO
-    mutation: it never stamps ``last_used_at`` and never lazy-expires a
-    row. An expired active authorization simply resolves to no usable
-    credential here. Callers that need the mutation can use the sync
-    resolver from a synchronous context.
-    """
-    now = now or _utcnow()
-    broker = (broker or "").upper()
-    conn = (
-        db.query(BrokerConnection)
-        .filter(
-            BrokerConnection.user_id == user_id,
-            BrokerConnection.broker == broker,
-            BrokerConnection.status.in_(("connected", "pending")),
-        )
-        .order_by(BrokerConnection.is_default.desc(), BrokerConnection.created_at.desc())
-        .first()
-    )
-    if conn is None:
-        return None, None, None
-    authz = (
-        db.query(BrokerAuthorization)
-        .filter(
-            BrokerAuthorization.connection_id == conn.id,
-            BrokerAuthorization.status.in_(ACTIVE_STATUSES),
-        )
-        .order_by(BrokerAuthorization.issued_at.desc())
-        .first()
-    )
-    if authz is None:
-        return conn.id, conn.broker, None
-    expiry = _aware(authz.access_token_expires_at)
-    if expiry is not None and expiry <= now:
-        return conn.id, conn.broker, None
-    return conn.id, conn.broker, authz.access_token_encrypted
-
-
-def extract_default_authorization_ciphertext(
-    db: Session, user_id: str, *, now: datetime | None = None
-) -> tuple[str | None, str | None, str | None]:
-    """Read-only default-authorization extraction for async callers."""
-    now = now or _utcnow()
-    conn = (
-        db.query(BrokerConnection)
-        .filter(
-            BrokerConnection.user_id == user_id,
-            BrokerConnection.status.in_(("connected", "pending")),
-        )
-        .order_by(BrokerConnection.is_default.desc(), BrokerConnection.connected_at.desc())
-        .first()
-    )
-    if conn is None:
-        return None, None, None
-    authz = (
-        db.query(BrokerAuthorization)
-        .filter(
-            BrokerAuthorization.connection_id == conn.id,
-            BrokerAuthorization.status.in_(ACTIVE_STATUSES),
-        )
-        .order_by(BrokerAuthorization.issued_at.desc())
-        .first()
-    )
-    if authz is None:
-        return conn.id, conn.broker, None
-    expiry = _aware(authz.access_token_expires_at)
-    if expiry is not None and expiry <= now:
-        return conn.id, conn.broker, None
-    return conn.id, conn.broker, authz.access_token_encrypted
 
 
 def authorization_status(authz: BrokerAuthorization, *, now: datetime | None = None) -> str:

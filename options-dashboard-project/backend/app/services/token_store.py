@@ -46,6 +46,36 @@ import threading as _threading
 
 _sessions_lock = _threading.Lock()
 
+# Round-5 per-session synchronization. The global lock is now held only
+# for short in-memory dict edits. Database loads, decryption and DB
+# clears run OUTSIDE it, so unrelated sessions progress independently.
+# A per-session generation counter plus a global generation counter
+# decide whether a finished load may publish:
+#   - load snapshots (session_generation, global_generation) before work;
+#   - set_token / cache_broker_session / clear_token bump the session
+#     generation (clear-all bumps the global one);
+#   - publish is allowed only when both generations are unchanged and
+#     no newer entry exists.
+# Linearization point: the short locked publish check. A clear that
+# completes before the publish check bumps the generation, so the
+# in-flight load sees a changed generation and discards its result.
+# A clear that starts after the publish has already linearized, so
+# the clear then removes the published entry normally.
+_session_generations: dict[str, int] = {}
+_global_generation: int = 0
+
+
+def _session_generation(session_id: str) -> tuple[int, int]:
+    with _sessions_lock:
+        return (_session_generations.get(session_id, 0), _global_generation)
+
+
+def _bump_session_generation(session_id: str) -> None:
+    with _sessions_lock:
+        _session_generations[session_id] = _session_generations.get(session_id, 0) + 1
+
+
+
 # ---------------------------------------------------------------------------
 # OAuth state management — signed with HMAC
 # ---------------------------------------------------------------------------
@@ -131,7 +161,7 @@ def _verify_state(b64: str, sig: str) -> bool:
     matched = False
     for key in _get_state_hmac_keys():
         expected = hmac.new(key, b64.encode(), hashlib.sha256).hexdigest()[:32]
-        matched = hmac.compare_digest(sig, expected) or matched
+        matched |= hmac.compare_digest(sig, expected)
     return matched
 
 
@@ -172,6 +202,7 @@ def set_token(token: str, *, connection_id: str | None = None, expires_at=None, 
             "access_token": token,
             "created_at": time.time(),
         }
+        _session_generations[session_id] = _session_generations.get(session_id, 0) + 1
     logger.info(
         "Session created",
         extra={"event": "auth.session.created", "session_prefix": session_id[:8]},
@@ -306,6 +337,7 @@ def cache_broker_session(session_id: str, token: str) -> None:
             "access_token": token,
             "created_at": time.time(),
         }
+        _session_generations[session_id] = _session_generations.get(session_id, 0) + 1
     logger.info(
         "Session created",
         extra={"event": "auth.session.created", "session_prefix": session_id[:8]},
@@ -315,7 +347,16 @@ def cache_broker_session(session_id: str, token: str) -> None:
 def get_token(session_id: str | None) -> str | None:
     """Return the broker access token for the given session.
 
-    Fast path: in-memory cache.  Slow path: DB fallback + decrypt + cache populate.
+    Fast path: in-memory cache.  Slow path: DB fallback + decrypt + cache
+    publish. The DB load and decryption run OUTSIDE every lock
+    (round-5), so unrelated sessions are never serialized behind one
+    slow load. Correctness comes from generation counters: the load
+    snapshots the session/global generations before it starts and may
+    publish only if both are unchanged at publish time and no newer
+    entry exists. A clear, a newer store, or a clear-all during the
+    load bumps a generation, so the stale load discards its result
+    instead of resurrecting a cleared token. The publish check under
+    ``_sessions_lock`` is the linearization point.
 
     Returns None if:
     - session_id is None/empty
@@ -325,14 +366,12 @@ def get_token(session_id: str | None) -> str | None:
     if not session_id:
         return None
 
-    # Fast path: memory
     with _sessions_lock:
         entry = _sessions.get(session_id)
         if entry is not None:
             age = time.time() - entry["created_at"]
             if age <= _SESSION_TTL_SECONDS:
                 return entry["access_token"]
-            # Expired — remove from memory
             _sessions.pop(session_id, None)
             logger.info(
                 "Session expired",
@@ -340,32 +379,32 @@ def get_token(session_id: str | None) -> str | None:
             )
             return None
 
-    # Slow path: DB fallback. The ENTIRE load-and-publish is held under
-    # _sessions_lock so a concurrent clear_token() (which also takes
-    # the lock and removes the entry) cannot be undone: without this,
-    # a worker that read the token before a TOKEN_EXPIRED clear could
-    # republish the cleared value after the clear removed it. Holding
-    # the lock across the load serializes load/publish against
-    # invalidation; DB work here is a short own-session read (+ decrypt)
-    # in the caller's thread (sync contract unchanged), and the async
-    # wrapper runs this whole function in a worker thread.
-    with _sessions_lock:
-        # Re-check under the lock: a concurrent publish/clear may have
-        # run while we waited for the lock.
-        entry = _sessions.get(session_id)
-        if entry is not None:
-            if time.time() - entry["created_at"] <= _SESSION_TTL_SECONDS:
-                return entry["access_token"]
-            _sessions.pop(session_id, None)
-            return None
+    snapshot = _session_generation(session_id)
+    try:
         token = _load_token_from_db(session_id)
-        if token is not None:
-            _sessions[session_id] = {
-                "access_token": token,
-                "created_at": time.time(),
-            }
-            return token
+    except Exception:
         return None
+    if token is None:
+        return None
+
+    with _sessions_lock:
+        if _session_generation_locked(session_id) != snapshot:
+            return None
+        existing = _sessions.get(session_id)
+        if existing is not None:
+            if time.time() - existing["created_at"] <= _SESSION_TTL_SECONDS:
+                return existing["access_token"]
+            _sessions.pop(session_id, None)
+        _sessions[session_id] = {
+            "access_token": token,
+            "created_at": time.time(),
+        }
+        return token
+
+
+def _session_generation_locked(session_id: str) -> tuple[int, int]:
+    """Generation snapshot; caller must hold ``_sessions_lock``."""
+    return (_session_generations.get(session_id, 0), _global_generation)
 
 
 async def get_token_in_thread(session_id: str | None) -> str | None:
@@ -387,9 +426,10 @@ async def get_token_in_thread(session_id: str | None) -> str | None:
        caller-owned session, connection, or transaction crosses
        threads, and only the resolved plaintext string crosses back.
 
-    The load-vs-clear race protection is unchanged: ``get_token``
-    still holds the lock across load-and-publish and ``clear_token``
-    still holds it across memory+DB invalidation, so a cleared token
+    Load-vs-clear protection (round-5): the load runs unlocked and
+    publishes only if the session/global generations are unchanged
+    (see :func:`get_token`), and ``clear_token`` bumps the generation
+    under a short lock window before its DB work, so a cleared token
     can never be republished. Synchronous callers keep using
     :func:`get_token`.
     """
@@ -414,38 +454,40 @@ async def get_token_in_thread(session_id: str | None) -> str | None:
 def clear_token(session_id: str | None = None) -> None:
     """Clear a specific session's token, or all tokens if session_id is None.
 
-    Clears both memory cache and DB.
+    Clears both memory cache and DB. Round-5: the memory removal and
+    generation bump run under a short lock window; the DB clear runs
+    OUTSIDE the lock, so a slow DB write cannot stall unrelated
+    sessions. The generation bump is the linearization point against
+    in-flight loads: any load that snapshotted before the bump sees a
+    changed generation at publish time and discards its result, so a
+    cleared token can never be republished.
     """
+    global _global_generation
     if session_id is None:
-        # Emergency: clear all sessions. Memory + DB under one lock
-        # window (see single-session path) so no in-flight load can
-        # republish a cleared token.
         with _sessions_lock:
             count = len(_sessions)
             _sessions.clear()
-            # DB cleanup is best-effort for emergency clear
-            try:
-                _clear_all_tokens_in_db()
-            except Exception:
-                logger.warning("Failed to clear all tokens in DB", extra={"event": "auth.token.clear_all_db_failed"})
+            _global_generation += 1
+            _session_generations.clear()
+        try:
+            _clear_all_tokens_in_db()
+        except Exception:
+            logger.warning("Failed to clear all tokens in DB", extra={"event": "auth.token.clear_all_db_failed"})
         logger.info(
             "All sessions cleared",
             extra={"event": "auth.sessions.cleared_all", "count": count},
         )
     else:
-        # Memory + DB invalidation are one locked operation: holding
-        # the lock across both prevents an in-flight get_token load
-        # (which holds the same lock for its whole load-and-publish)
-        # from restoring the cleared token.
         with _sessions_lock:
             removed = _sessions.pop(session_id, None)
-            try:
-                _clear_token_in_db(session_id)
-            except Exception:
-                logger.warning(
-                    "Failed to clear token in DB",
-                    extra={"event": "auth.token.clear_db_failed", "session_prefix": session_id[:8]},
-                )
+            _session_generations[session_id] = _session_generations.get(session_id, 0) + 1
+        try:
+            _clear_token_in_db(session_id)
+        except Exception:
+            logger.warning(
+                "Failed to clear token in DB",
+                extra={"event": "auth.token.clear_db_failed", "session_prefix": session_id[:8]},
+            )
         if removed:
             logger.info(
                 "Session cleared",
@@ -456,16 +498,13 @@ def clear_token(session_id: str | None = None) -> None:
 async def clear_token_in_thread(session_id: str | None = None) -> None:
     """Async-safe :func:`clear_token` (round-2 finding A companion).
 
-    ``clear_token`` holds ``_sessions_lock`` across memory+DB work;
-    calling it directly from an async handler would wait
-    synchronously on the event-loop thread while a worker holds the
-    lock, and would run DB cleanup on the loop. Async callers await
-    this wrapper instead: the whole invalidation — lock acquisition,
-    memory removal, DB cleanup — runs in a worker thread via
-    ``asyncio.to_thread``. Invalidation semantics are unchanged:
-    memory and DB are still cleared under one lock window, so no
-    in-flight load can republish a cleared token (see
-    :func:`get_token`).
+    ``clear_token`` runs DB cleanup (bounded but potentially slow)
+    that must not run on the event loop. Async callers await this
+    wrapper instead: the whole invalidation — memory removal,
+    generation bump, DB cleanup — runs in a worker thread via
+    ``asyncio.to_thread``. Invalidation semantics are unchanged: the
+    generation bump linearizes against in-flight loads, so no load
+    can republish a cleared token (see :func:`get_token`).
     """
     import asyncio
 
@@ -566,11 +605,13 @@ def create_oauth_state(
     the broker's redirect back to the callback URL — the broker only preserves
     ``auth_code`` and ``state``, not custom query parameters.
     """
-    # Garbage-collect old pending states
+    # Garbage-collect old pending states (under the pending lock: the
+    # snapshot, delete and the insert below are one guarded section).
     now = time.time()
-    for state_val, created_at in list(_pending_states.items()):
-        if now - created_at > _STATE_TTL_SECONDS:
-            del _pending_states[state_val]
+    with _pending_states_lock:
+        for state_val, created_at in list(_pending_states.items()):
+            if now - created_at > _STATE_TTL_SECONDS:
+                del _pending_states[state_val]
 
     # Always produce signed state with session binding
     payload = json.dumps(
@@ -581,7 +622,8 @@ def create_oauth_state(
     sig = _sign_state(b64)
     state = f"{b64}.{sig}"
 
-    _pending_states[state] = now
+    with _pending_states_lock:
+        _pending_states[state] = now
     return state
 
 
@@ -620,7 +662,8 @@ def consume_oauth_state(state: str | None) -> dict | None:
         payload = json.loads(base64.urlsafe_b64decode(b64))
         if time.time() - payload.get("ts", 0) > _STATE_TTL_SECONDS:
             return None  # Expired
-        created_at = _pending_states.pop(state, None)
+        with _pending_states_lock:
+            created_at = _pending_states.pop(state, None)
         if created_at is None:
             return None  # Already consumed or not from us
         return {
@@ -638,6 +681,18 @@ def consume_oauth_state(state: str | None) -> dict | None:
 # ---------------------------------------------------------------------------
 
 _pending_states: dict[str, float] = {}
+
+# Thread-safety for pending OAuth states (round-5). Sync (def) routes run
+# on worker threads and async routes on the event loop, so the dict is
+# touched from multiple threads. Every read/mutation of the dict is
+# guarded by this lock. Signature verification and payload parsing stay
+# OUTSIDE the lock; only the single-use pop and the insert/GC mutations
+# run under it. The store is process-local: pending-state flows require
+# process affinity (one backend process; start and callback on the same
+# instance). A callback landing on a different process correctly fails
+# closed (no pending entry); do not add multi-process sharing without a
+# shared-store design.
+_pending_states_lock = _threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -691,7 +746,8 @@ def create_google_oauth_state(nonce: str | None = None) -> str:
     b64 = base64.urlsafe_b64encode(payload.encode()).decode()
     sig = _sign_state(b64)
     state = f"{b64}.{sig}"
-    _pending_states[state] = now
+    with _pending_states_lock:
+        _pending_states[state] = now
     return state
 
 
@@ -710,7 +766,8 @@ def consume_google_oauth_state(state: str | None) -> str | None:
         payload = json.loads(base64.urlsafe_b64decode(b64))
         if time.time() - payload.get("ts", 0) > _STATE_TTL_SECONDS:
             return None
-        created_at = _pending_states.pop(state, None)
+        with _pending_states_lock:
+            created_at = _pending_states.pop(state, None)
         if created_at is None:
             return None  # Already consumed or not from us
         return payload.get("nonce")

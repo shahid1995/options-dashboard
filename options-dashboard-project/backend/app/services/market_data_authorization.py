@@ -39,13 +39,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.identity import BrokerAuthorization, BrokerConnection, get_analytics_token
-from app.services.broker_authorization import (
-    ACTIVE_STATUSES,
-    _aware,
-    _utcnow,
-    resolve_broker_authorization,
-    resolve_default_broker_authorization,
-)
+from app.services.broker_authorization import ACTIVE_STATUSES, _aware, _utcnow
 
 ANALYTICS_SOURCE = "analytics_token"
 OAUTH_SOURCE = "broker_oauth"
@@ -290,9 +284,10 @@ async def resolve_market_data_token_async(
         return row[0] if row is not None else None
 
     def _extract_oauth() -> tuple[str | None, str, str | None]:
-        # (connection_id, broker, ciphertext) — mirrors
-        # extract_broker_authorization_ciphertext /
-        # extract_default_authorization_ciphertext selection.
+        # (connection_id, broker, ciphertext) — mirrors the sync
+        # resolver selection (resolve_broker_authorization /
+        # resolve_default_broker_authorization) with Core selects so
+        # no ORM autoflush can fire on the caller's session.
         if connection_id is not None:
             conn_row = db.execute(
                 select(

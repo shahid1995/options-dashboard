@@ -216,6 +216,17 @@ def _parse_previous_keys(raw: str) -> list[str]:
     return keys
 
 
+# Parsed-config cache (round-5). ``_configured_keys`` used to re-read
+# settings and re-parse TOKEN_ENCRYPTION_KEY_PREVIOUS on every
+# encrypt/decrypt call. The parsed result is now cached per
+# (current, previous-raw) pair: a settings change produces a different
+# pair and takes effect on the next call, an unchanged configuration
+# reuses the parse, and no lock is needed (a racing duplicate parse is
+# harmless). Malformed previous-key input still raises on every call
+# (the failure is not cached) so it fails closed.
+_configured_keys_cache: tuple[str, str, list[str]] | None = None
+
+
 def _configured_keys() -> list[str]:
     """Return [current key, *previous keys], each distinct and non-empty.
 
@@ -226,6 +237,7 @@ def _configured_keys() -> list[str]:
     value-free, when the current key is unset or the previous-key
     setting is malformed.
     """
+    global _configured_keys_cache
     from app.config import settings
 
     key = getattr(settings, "TOKEN_ENCRYPTION_KEY", "")
@@ -234,11 +246,15 @@ def _configured_keys() -> list[str]:
             "TOKEN_ENCRYPTION_KEY must be set for broker credential encryption. "
             "Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(32))\""
         )
-    keys = [key]
     previous = getattr(settings, "TOKEN_ENCRYPTION_KEY_PREVIOUS", "") or ""
+    cached = _configured_keys_cache
+    if cached is not None and cached[0] == key and cached[1] == previous:
+        return list(cached[2])
+    keys = [key]
     for candidate in _parse_previous_keys(previous):
         if candidate not in keys:
             keys.append(candidate)
+    _configured_keys_cache = (key, previous, list(keys))
     return keys
 
 
@@ -391,6 +407,14 @@ def encrypt(plaintext: str, *, force_v2: bool = False) -> str:
         A bare Fernet token (gate disabled) or a ``v2:`` envelope,
         safe for a TEXT column.
     """
+    # Write-cost contract (round-5): a v2 write ALWAYS pays one cold
+    # 480,000-iteration PBKDF2 derivation, because each ciphertext mints
+    # a fresh salt by design. ``encrypt_in_thread`` is therefore not an
+    # optimization of the write; it only moves that unavoidable cost
+    # off the event loop. Reads of a stored v2 value reuse the bounded
+    # (256-entry) derived-key cache while their entry survives; a
+    # working set larger than that re-derives per read. This is the
+    # documented cost of per-ciphertext salts, retained deliberately.
     if force_v2 or _v2_writes_enabled():
         salt = secrets.token_bytes(_SALT_BYTES)
         token = _envelope_fernet(salt).encrypt(plaintext.encode("utf-8")).decode("utf-8")

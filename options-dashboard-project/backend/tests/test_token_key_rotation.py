@@ -3012,3 +3012,459 @@ def test_async_resolution_pinned_connection_oauth_found_despite_default(monkeypa
     assert cred.source == OAUTH_SOURCE
     assert cred.connection_id == pinned_id
     assert cred.token == "PINNED-OAUTH-TOKEN"
+
+
+# ---------------------------------------------------------------------------
+# Round-5: per-session token synchronization (no global load lock)
+# ---------------------------------------------------------------------------
+
+
+def _seed_cache(session_id, token):
+    import app.services.token_store as token_store
+
+    with token_store._sessions_lock:
+        token_store._sessions[session_id] = {
+            "access_token": token,
+            "created_at": token_store.time.time(),
+        }
+
+
+def test_unrelated_slow_loads_run_concurrently(monkeypatch):
+    """Two unrelated sessions' slow DB loads overlap in time.
+
+    The old code held one global lock across the whole load, so the
+    second load could not start until the first finished. Both loads
+    must be in flight at the same time (barrier of 2) — if they were
+    serialized the barrier would time out and raise.
+    """
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    monkeypatch.setattr(token_store, "_load_token_from_db", lambda sid: "tok-" + sid)
+    barrier = threading.Barrier(2)
+    orig = token_store._load_token_from_db
+
+    def gated(sid):
+        result = orig(sid)
+        barrier.wait(timeout=10)
+        return result
+
+    monkeypatch.setattr(token_store, "_load_token_from_db", gated)
+    results = {}
+
+    def run(sid):
+        results[sid] = token_store.get_token(sid)
+
+    threads = [threading.Thread(target=run, args=(sid,), daemon=True) for sid in ("sess-a", "sess-b")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+        assert not t.is_alive()
+    assert results == {"sess-a": "tok-sess-a", "sess-b": "tok-sess-b"}
+
+
+def test_slow_load_for_a_does_not_block_cache_hit_or_clear_for_b(monkeypatch):
+    """A blocked load for A does not block B's cache hit or clear."""
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    _seed_cache("sess-b", "tok-b")
+    load_started = threading.Event()
+    release_load = threading.Event()
+    monkeypatch.setattr(token_store, "_clear_token_in_db", lambda sid: None)
+
+    def slow(sid):
+        if sid == "sess-a":
+            load_started.set()
+            assert release_load.wait(timeout=15)
+            return "tok-a"
+        return None
+
+    monkeypatch.setattr(token_store, "_load_token_from_db", slow)
+    result = {}
+
+    def load_a():
+        result["a"] = token_store.get_token("sess-a")
+
+    t = threading.Thread(target=load_a, daemon=True)
+    t.start()
+    assert load_started.wait(timeout=15)
+    # While A's load is blocked, B's cache hit and clear must complete.
+    assert token_store.get_token("sess-b") == "tok-b"
+    token_store.clear_token("sess-b")
+    with token_store._sessions_lock:
+        assert "sess-b" not in token_store._sessions
+    release_load.set()
+    t.join(timeout=15)
+    assert result["a"] == "tok-a"
+
+
+def test_clear_during_inflight_load_never_restores_token(monkeypatch):
+    """Clear during an in-flight load: token is not republished."""
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    load_started = threading.Event()
+    release_load = threading.Event()
+    monkeypatch.setattr(token_store, "_clear_token_in_db", lambda sid: None)
+
+    def slow(sid):
+        load_started.set()
+        assert release_load.wait(timeout=15)
+        return "stale-token"
+
+    monkeypatch.setattr(token_store, "_load_token_from_db", slow)
+    result = {}
+
+    def load():
+        result["v"] = token_store.get_token("sess-x")
+
+    t = threading.Thread(target=load, daemon=True)
+    t.start()
+    assert load_started.wait(timeout=15)
+    # Clear must complete WITHOUT waiting for the blocked load.
+    cleared = threading.Event()
+
+    def do_clear():
+        token_store.clear_token("sess-x")
+        cleared.set()
+
+    ct = threading.Thread(target=do_clear, daemon=True)
+    ct.start()
+    assert cleared.wait(timeout=10), "clear blocked behind in-flight load"
+    release_load.set()
+    t.join(timeout=15)
+    ct.join(timeout=15)
+    with token_store._sessions_lock:
+        assert "sess-x" not in token_store._sessions
+
+
+def test_newer_store_wins_over_older_load(monkeypatch):
+    """A token stored while a load is in flight is not overwritten."""
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    load_started = threading.Event()
+    release_load = threading.Event()
+    monkeypatch.setattr(token_store, "_clear_token_in_db", lambda sid: None)
+
+    def slow(sid):
+        load_started.set()
+        assert release_load.wait(timeout=15)
+        return "old-token"
+
+    monkeypatch.setattr(token_store, "_load_token_from_db", slow)
+    result = {}
+
+    def load():
+        result["v"] = token_store.get_token("sess-y")
+
+    t = threading.Thread(target=load, daemon=True)
+    t.start()
+    assert load_started.wait(timeout=15)
+    _seed_cache("sess-y", "new-token")
+    release_load.set()
+    t.join(timeout=15)
+    with token_store._sessions_lock:
+        assert token_store._sessions["sess-y"]["access_token"] == "new-token"
+
+
+def test_clear_all_not_defeated_by_inflight_load(monkeypatch):
+    """Clear-all during an in-flight load cannot be resurrected."""
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    load_started = threading.Event()
+    release_load = threading.Event()
+    monkeypatch.setattr(token_store, "_clear_token_in_db", lambda sid: None)
+    monkeypatch.setattr(token_store, "_clear_all_tokens_in_db", lambda: None)
+
+    def slow(sid):
+        load_started.set()
+        assert release_load.wait(timeout=15)
+        return "tok-z"
+
+    monkeypatch.setattr(token_store, "_load_token_from_db", slow)
+    t = threading.Thread(target=lambda: token_store.get_token("sess-z"), daemon=True)
+    t.start()
+    assert load_started.wait(timeout=15)
+    cleared = threading.Event()
+
+    def do_clear_all():
+        token_store.clear_token(None)
+        cleared.set()
+
+    ct = threading.Thread(target=do_clear_all, daemon=True)
+    ct.start()
+    assert cleared.wait(timeout=10), "clear-all blocked behind in-flight load"
+    release_load.set()
+    t.join(timeout=15)
+    ct.join(timeout=15)
+    with token_store._sessions_lock:
+        assert "sess-z" not in token_store._sessions
+
+
+def test_single_clear_preserves_db_and_memory_semantics(monkeypatch):
+    """Single clear: DB clear runs once; memory entry removed."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    _seed_cache("sess-c", "tok-c")
+    calls = []
+    monkeypatch.setattr(token_store, "_clear_token_in_db", lambda sid: calls.append(sid))
+    token_store.clear_token("sess-c")
+    assert calls == ["sess-c"]
+    with token_store._sessions_lock:
+        assert "sess-c" not in token_store._sessions
+
+
+def test_load_failure_does_not_poison_cache_or_locks(monkeypatch):
+    """A failing load returns None and later lock use still works."""
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+
+    def boom(sid):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(token_store, "_load_token_from_db", boom)
+    monkeypatch.setattr(token_store, "_clear_token_in_db", lambda sid: None)
+    assert token_store.get_token("sess-err") is None
+    _seed_cache("sess-err", "tok-fixed")
+    assert token_store.get_token("sess-err") == "tok-fixed"
+    cleared = threading.Event()
+
+    def do_clear():
+        token_store.clear_token("sess-err")
+        cleared.set()
+
+    t = threading.Thread(target=do_clear, daemon=True)
+    t.start()
+    assert cleared.wait(timeout=10)
+
+
+def test_async_lookup_never_blocks_loop_on_contended_session(monkeypatch):
+    """Async lookup for a contended session offloads to a worker.
+
+    While session A's load is blocked, an async lookup for A must not
+    block the loop (heartbeat advances) and must complete after release.
+    """
+    import asyncio
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    load_started = threading.Event()
+    release_load = threading.Event()
+    monkeypatch.setattr(token_store, "_clear_token_in_db", lambda sid: None)
+
+    def slow(sid):
+        load_started.set()
+        assert release_load.wait(timeout=15)
+        return "tok-async"
+
+    monkeypatch.setattr(token_store, "_load_token_from_db", slow)
+
+    def load():
+        token_store.get_token("sess-async")
+
+    t = threading.Thread(target=load, daemon=True)
+    t.start()
+    assert load_started.wait(timeout=15)
+
+    async def phase():
+        ticks = 0
+        done = asyncio.Event()
+
+        async def heartbeat():
+            nonlocal ticks
+            while not done.is_set():
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        hb = asyncio.create_task(heartbeat())
+        lookup = asyncio.create_task(token_store.get_token_in_thread("sess-async"))
+        await asyncio.sleep(0.3)
+        before = ticks
+        release_load.set()
+        value = await asyncio.wait_for(lookup, timeout=15)
+        done.set()
+        await hb
+        return value, before
+
+    value, before = asyncio.run(phase())
+    t.join(timeout=15)
+    assert before >= 10
+    assert value == "tok-async"
+
+
+# ---------------------------------------------------------------------------
+# Round-5: OAuth pending-state thread safety
+# ---------------------------------------------------------------------------
+
+
+def test_pending_state_concurrent_insert_and_consume(monkeypatch):
+    """Concurrent insert/consume from many threads: no errors, single use."""
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    monkeypatch.setattr(token_store, "_state_hmac_keys", None)
+    monkeypatch.setattr(token_store, "_state_hmac_key", None)
+    errors = []
+    results = []
+    lock = threading.Lock()
+
+    def work():
+        try:
+            for _ in range(5):
+                state = token_store.create_oauth_state("sid-1", "UPSTOX")
+                got = token_store.consume_oauth_state(state)
+                with lock:
+                    results.append(got is not None)
+        except Exception as exc:  # noqa: BLE001
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=work, daemon=True) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert errors == []
+    assert len(results) == 40 and all(results)
+
+
+def test_pending_state_exactly_one_consumer_wins(monkeypatch):
+    """Two threads consume the same state: exactly one succeeds."""
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    monkeypatch.setattr(token_store, "_state_hmac_keys", None)
+    monkeypatch.setattr(token_store, "_state_hmac_key", None)
+    state = token_store.create_oauth_state("sid-1", "UPSTOX")
+    barrier = threading.Barrier(2)
+    outcomes = []
+    lock = threading.Lock()
+
+    def consume():
+        barrier.wait(timeout=10)
+        got = token_store.consume_oauth_state(state)
+        with lock:
+            outcomes.append(got is not None)
+
+    threads = [threading.Thread(target=consume, daemon=True) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+    assert sorted(outcomes) == [False, True]
+
+
+def test_pending_state_gc_races_insert_and_consume(monkeypatch):
+    """Expiry GC racing with inserts/consumes raises no dict errors."""
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    monkeypatch.setattr(token_store, "_state_hmac_keys", None)
+    monkeypatch.setattr(token_store, "_state_hmac_key", None)
+    errors = []
+    lock = threading.Lock()
+    now = token_store.time.time()
+    with token_store._pending_states_lock:
+        for i in range(20):
+            token_store._pending_states[f"old-{i}"] = now - 10000
+
+    def work():
+        try:
+            for _ in range(10):
+                s = token_store.create_oauth_state("sid-1", "UPSTOX")
+                token_store.consume_oauth_state(s)
+        except Exception as exc:  # noqa: BLE001
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=work, daemon=True) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert errors == []
+
+
+def test_google_state_concurrent_single_use(monkeypatch):
+    """Google states: concurrent insert/consume; nonce is single-use."""
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    monkeypatch.setattr(token_store, "_state_hmac_keys", None)
+    monkeypatch.setattr(token_store, "_state_hmac_key", None)
+    state = token_store.create_google_oauth_state("nonce-xyz")
+    assert token_store.peek_google_oauth_nonce(state) == "nonce-xyz"
+    barrier = threading.Barrier(2)
+    outcomes = []
+    lock = threading.Lock()
+
+    def consume():
+        barrier.wait(timeout=10)
+        got = token_store.consume_google_oauth_state(state)
+        with lock:
+            outcomes.append(got)
+
+    threads = [threading.Thread(target=consume, daemon=True) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+    assert outcomes.count("nonce-xyz") == 1
+    assert outcomes.count(None) == 1
+
+
+def test_pending_state_unknown_expired_and_bad_signature_rejected(monkeypatch):
+    """Unknown, expired and bad-signature states fail closed."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    monkeypatch.setattr(token_store, "_state_hmac_keys", None)
+    monkeypatch.setattr(token_store, "_state_hmac_key", None)
+    assert token_store.consume_oauth_state("nope.sig") is None
+    assert token_store.consume_oauth_state(None) is None
+    state = token_store.create_oauth_state("sid-1", "UPSTOX")
+    b64, sig = state.rsplit(".", 1)
+    assert token_store.consume_oauth_state(b64 + ".badbadbadbadbadbadbadbadbadba1") is None
+    # Expired: the signed timestamp governs. A fresh state whose
+    # timestamp is backdated past the TTL is rejected even though its
+    # pending entry exists.
+    import base64 as _b64
+    import json as _json
+
+    expired_payload = _json.dumps({"sid": "sid-1", "brk": "UPSTOX", "popup": False, "ts": 1}, separators=(",", ":"))
+    expired_b64 = _b64.urlsafe_b64encode(expired_payload.encode()).decode()
+    expired_state = expired_b64 + "." + token_store._sign_state(expired_b64)
+    with token_store._pending_states_lock:
+        token_store._pending_states[expired_state] = token_store.time.time()
+    assert token_store.consume_oauth_state(expired_state) is None
+    # A fresh state still works after the rejected attempts.
+    fresh = token_store.create_oauth_state("sid-1", "UPSTOX")
+    assert token_store.consume_oauth_state(fresh) is not None
