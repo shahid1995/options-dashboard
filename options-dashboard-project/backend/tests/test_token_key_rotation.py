@@ -3631,8 +3631,18 @@ def test_clear_all_in_progress_lookup_cannot_republish(monkeypatch, db_session):
     assert token_store.get_token(session_id) is None
 
 
-def test_store_during_inflight_clear_keeps_the_new_token(monkeypatch):
-    """Defined ordering: a store that lands during a clear is the new truth."""
+def test_store_during_inflight_clear_does_not_cache_what_the_clear_may_remove(
+    monkeypatch,
+):
+    """Round-7 replacement for the round-6 store-during-clear test.
+
+    Round 6 replaced `_clear_token_in_db` with a function that waited and
+    returned True, so NO database work ran and nothing showed whether the
+    cached value survived durably. The REAL clear runs here. A cache
+    publish that overlaps a clear is refused, so memory never claims a
+    value the clear may have removed; a store that begins after the clear
+    confirmed is the new truth (see the round-7 store tests below).
+    """
     import threading
 
     import app.services.token_store as token_store
@@ -3643,11 +3653,12 @@ def test_store_during_inflight_clear_keeps_the_new_token(monkeypatch):
     clear_started = threading.Event()
     allow_commit = threading.Event()
     finished = threading.Event()
+    real_clear = token_store._clear_token_in_db
 
     def gated_clear(sid):
         clear_started.set()
         assert allow_commit.wait(timeout=15)
-        return True
+        return real_clear(sid)
 
     monkeypatch.setattr(token_store, "_clear_token_in_db", gated_clear)
 
@@ -3658,14 +3669,16 @@ def test_store_during_inflight_clear_keeps_the_new_token(monkeypatch):
     t = threading.Thread(target=run_clear, daemon=True)
     t.start()
     assert clear_started.wait(timeout=15)
-    token_store.cache_broker_session("sess-persist", "new-after-clear")
+
+    published = token_store.cache_broker_session("sess-persist", "new-after-clear")
     allow_commit.set()
     assert finished.wait(timeout=15)
     t.join(timeout=15)
 
+    assert published is False, "a store over the clear must not populate memory"
     with token_store._sessions_lock:
-        assert token_store._sessions["sess-persist"]["access_token"] == "new-after-clear"
-    assert token_store.get_token("sess-persist") == "new-after-clear"
+        assert "sess-persist" not in token_store._sessions
+    assert token_store.get_token("sess-persist") is None
 
 
 def test_generation_state_reclaimed_after_many_clear_cycles(monkeypatch):
@@ -3851,6 +3864,656 @@ def test_async_clear_failure_fails_closed(monkeypatch, db_session):
     asyncio.run(token_store.clear_token_in_thread(session_id))
 
     assert token_store.get_token(session_id) is None
+
+
+# ---------------------------------------------------------------------------
+# Round-7: authoritative revocation, clear/store ordering, fail-closed
+# cache hits, overlapping clears
+#
+# Round 6 cleared only the LEGACY session-scoped BrokerToken rows, so a
+# "successful" clear-all left the AUTHORITATIVE connection-owned
+# BrokerAuthorization active and reloadable from the very next cache miss.
+# It also enforced the global fail-closed state only on the DB-miss path, so
+# a store that landed after a failed clear-all made a cached credential
+# reachable again (sync and async fast paths). And it represented an
+# in-progress invalidation with a shared boolean, so the first of two
+# overlapping clears to finish reopened the publish path while the second
+# was still writing. These tests pin the round-7 protocol. They use REAL
+# database rows on token_store's own engine unless a test says otherwise.
+# ---------------------------------------------------------------------------
+
+
+def _seed_authoritative_world(access="authz-access", refresh="authz-refresh"):
+    """Seed a REAL user, connection, ACTIVE authorization and legacy token.
+
+    Uses the conftest-overridden ``app.db`` engine — the same engine
+    ``_load_token_from_db`` and the clear helpers use — so each assertion
+    is about genuine persisted rows, not a mock.
+    """
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    import app.services.token_store as token_store
+    from app.crypto import encrypt as _enc
+    from app.db import Base, SessionLocal, engine
+    from app.identity import (
+        BrokerAuthorization,
+        BrokerConnection,
+        BrokerToken,
+        User,
+        create_session_record,
+        hash_session_id,
+    )
+
+    Base.metadata.create_all(bind=engine)
+    ids = {
+        "user_id": str(uuid4()),
+        "conn_id": str(uuid4()),
+        "authz_id": str(uuid4()),
+        "session_id": "r7-" + uuid4().hex,
+    }
+    now = datetime.now(timezone.utc)
+    db = SessionLocal()
+    try:
+        db.add(
+            User(
+                id=ids["user_id"],
+                status="active",
+                identity_source="email",
+                broker_provider=None,
+            )
+        )
+        db.add(
+            BrokerConnection(
+                id=ids["conn_id"],
+                user_id=ids["user_id"],
+                broker="UPSTOX",
+                broker_account_id="UCC-R7-" + ids["user_id"][:6],
+                status="connected",
+                data_status="active",
+                data_source="oauth",
+                is_default=True,
+                connected_at=now,
+            )
+        )
+        db.add(
+            BrokerAuthorization(
+                id=ids["authz_id"],
+                connection_id=ids["conn_id"],
+                access_token_encrypted=_enc(access),
+                access_token_expires_at=now + timedelta(hours=24),
+                refresh_token_encrypted=_enc(refresh),
+                refresh_token_expires_at=now + timedelta(days=15),
+                status="active",
+                method="oauth_callback",
+                issued_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.add(
+            BrokerToken(
+                connection_id=ids["conn_id"],
+                session_hash=hash_session_id(ids["session_id"]),
+                broker_token_encrypted=_enc("legacy-access"),
+                broker_token_expires_at=now + timedelta(hours=24),
+                broker_refresh_token_encrypted=_enc("legacy-refresh"),
+                broker_refresh_token_expires_at=now + timedelta(days=15),
+                created_at=now,
+            )
+        )
+        create_session_record(
+            db, ids["user_id"], ids["session_id"], broker_connection_id=ids["conn_id"]
+        )
+        db.commit()
+    finally:
+        db.close()
+    with token_store._sessions_lock:
+        token_store._sessions.pop(ids["session_id"], None)
+    return ids
+
+
+def _authz_row(authz_id):
+    """Read the persisted BrokerAuthorization row on token_store's engine."""
+    from app.db import SessionLocal
+    from app.identity import BrokerAuthorization
+
+    db = SessionLocal()
+    try:
+        return (
+            db.query(BrokerAuthorization)
+            .filter(BrokerAuthorization.id == authz_id)
+            .first()
+        )
+    finally:
+        db.close()
+
+
+def _new_session_for_user(user_id):
+    """Create ANOTHER valid browser session for the same user (no hint)."""
+    from uuid import uuid4
+
+    from app.db import SessionLocal
+    from app.identity import create_session_record
+
+    raw = "r7-new-" + uuid4().hex
+    db = SessionLocal()
+    try:
+        create_session_record(db, user_id, raw, broker_connection_id=None)
+        db.commit()
+    finally:
+        db.close()
+    return raw
+
+
+def test_clear_all_revokes_the_authoritative_authorization(monkeypatch):
+    """A confirmed clear-all must revoke the AUTHORITATIVE credential path.
+
+    Round 6 cleared only broker_tokens, so the connection-owned
+    BrokerAuthorization stayed active and the next lookup (or any new
+    browser session of the same user) read it straight back.
+    """
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    ids = _seed_authoritative_world()
+
+    # 1. The authoritative authorization resolves first.
+    assert token_store.get_token(ids["session_id"]) == "authz-access"
+
+    # 2. Emergency clear-all.
+    token_store.clear_token(None)
+
+    # 3-5. Access, refresh and legacy material are gone from durable state.
+    authz = _authz_row(ids["authz_id"])
+    assert authz is not None
+    assert authz.access_token_encrypted is None
+    assert authz.access_token_expires_at is None
+    assert authz.refresh_token_encrypted is None
+    assert authz.refresh_token_expires_at is None
+    assert authz.status == "revoked", (
+        "the authoritative authorization must no longer be eligible for resolution"
+    )
+    legacy = _db_backed_state(ids["session_id"])
+    assert legacy is not None
+    assert legacy.broker_token_encrypted is None
+    assert legacy.broker_refresh_token_encrypted is None
+
+    # 6-7. Neither the cache nor a reload can bring it back.
+    with token_store._sessions_lock:
+        assert token_store._sessions == {}
+    assert token_store.get_token(ids["session_id"]) is None
+
+    # 8. A FRESH process-equivalent state cannot either: drop every
+    #    process-local structure and use a NEW session of the same user
+    #    (the authorization is connection-owned, so a new session would
+    #    have resolved the same row).
+    with token_store._sessions_lock:
+        token_store._sessions.clear()
+        token_store._session_states.clear()
+    assert token_store._load_token_from_db(ids["session_id"]) is None
+    other = _new_session_for_user(ids["user_id"])
+    assert token_store.get_token(other) is None
+    with token_store._sessions_lock:
+        assert other not in token_store._sessions
+
+
+def test_single_session_clear_keeps_the_connection_authorization(monkeypatch):
+    """A browser logout must NOT disconnect the user's broker (preserved)."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    ids = _seed_authoritative_world()
+
+    token_store.clear_token(ids["session_id"])
+
+    authz = _authz_row(ids["authz_id"])
+    assert authz.status == "active"
+    assert authz.access_token_encrypted is not None
+    assert authz.refresh_token_encrypted is not None
+    # The legacy session-scoped row of THAT session is cleared...
+    legacy = _db_backed_state(ids["session_id"])
+    assert legacy.broker_token_encrypted is None
+    assert legacy.broker_refresh_token_encrypted is None
+    # ...but the connection's authorization still serves the user.
+    assert token_store.get_token(ids["session_id"]) == "authz-access"
+
+
+def test_clear_all_is_atomic_across_both_credential_stores(monkeypatch):
+    """A commit failure must roll BOTH clears back and stay fail-closed."""
+    import app.db as db_mod
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    ids = _seed_authoritative_world()
+    real_session_local = db_mod.SessionLocal
+
+    class _FailCommit:
+        def __init__(self):
+            self._inner = real_session_local()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def commit(self):
+            raise RuntimeError("forced commit failure")
+
+    monkeypatch.setattr(db_mod, "SessionLocal", _FailCommit)
+    assert token_store._clear_all_tokens_in_db() is False
+    monkeypatch.setattr(db_mod, "SessionLocal", real_session_local)
+
+    # Nothing may have been reported as cleared, and nothing may be gone.
+    authz = _authz_row(ids["authz_id"])
+    assert authz.status == "active"
+    assert authz.access_token_encrypted is not None
+    assert _db_backed_state(ids["session_id"]).broker_token_encrypted is not None
+
+    # The retry (real path) is atomic too and now clears both stores.
+    token_store.clear_token(None)
+    assert _authz_row(ids["authz_id"]).status == "revoked"
+    assert _authz_row(ids["authz_id"]).access_token_encrypted is None
+    assert _db_backed_state(ids["session_id"]).broker_token_encrypted is None
+    assert token_store.get_token(ids["session_id"]) is None
+    with token_store._sessions_lock:
+        assert token_store._clear_all_failed is False
+
+
+def test_failed_clear_all_blocks_cached_hits_sync_and_async(monkeypatch):
+    """Fail-closed clear-all must cover the CACHE-HIT paths, not just loads."""
+    import asyncio
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    ids = _seed_authoritative_world()
+    real_clear_all = token_store._clear_all_tokens_in_db
+    monkeypatch.setattr(token_store, "_clear_all_tokens_in_db", lambda: False)
+
+    token_store.clear_token(None)
+    with token_store._sessions_lock:
+        assert token_store._clear_all_failed is True
+
+    # The row is still readable (proven): a store may repopulate memory,
+    # and NO path may serve it while the failure is unconfirmed.
+    assert token_store._load_token_from_db(ids["session_id"]) == "authz-access"
+    _seed_cache(ids["session_id"], "authz-access")
+    assert token_store.get_token(ids["session_id"]) is None
+    assert asyncio.run(token_store.get_token_in_thread(ids["session_id"])) is None
+
+    # A confirmed retry restores a trustworthy state, and the revoked
+    # authorization still resolves to nothing.
+    monkeypatch.setattr(token_store, "_clear_all_tokens_in_db", real_clear_all)
+    token_store.clear_token(None)
+    with token_store._sessions_lock:
+        assert token_store._clear_all_failed is False
+    assert token_store.get_token(ids["session_id"]) is None
+
+
+def test_store_during_global_fail_closed_does_not_release_it(monkeypatch):
+    """Defined policy: a store during an unconfirmed clear-all is accepted
+    durably but never served, and cannot clear the marker. The confirming
+    retry drops every cache entry, so post-retry only the cleared durable
+    state remains and the user must authenticate again."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    real_clear_all = token_store._clear_all_tokens_in_db
+    monkeypatch.setattr(token_store, "_clear_all_tokens_in_db", lambda: False)
+    token_store.clear_token(None)
+
+    sid = token_store.set_token("brand-new", persist_to_db=False)
+    assert token_store.get_token(sid) is None
+    assert token_store.cache_broker_session("sess-b", "tok-b") is False
+    with token_store._sessions_lock:
+        assert token_store._clear_all_failed is True
+
+    monkeypatch.setattr(token_store, "_clear_all_tokens_in_db", real_clear_all)
+    token_store.clear_token(None)
+    with token_store._sessions_lock:
+        assert token_store._clear_all_failed is False
+        assert "sess-b" not in token_store._sessions
+    assert token_store.get_token(sid) is None
+
+
+def test_store_after_a_confirmed_clear_is_durable_and_cached(monkeypatch):
+    """Case A (store wins): a store that starts after the clear confirmed
+    is the new truth in BOTH memory and durable storage."""
+    import app.db as db_mod
+    import app.services.token_store as token_store
+    from app.identity import create_session_record
+
+    _set_keys(monkeypatch, OLD_KEY)
+    ids = _seed_authoritative_world()
+    token_store.clear_token(None)  # confirmed clear-all
+
+    new_sid = token_store.prepare_broker_session("post-clear-token")
+    db = db_mod.SessionLocal()
+    try:
+        token_store.persist_broker_token_row(
+            db, new_sid, "post-clear-token", ids["conn_id"]
+        )
+        create_session_record(db, ids["user_id"], new_sid, broker_connection_id=None)
+        db.commit()
+    finally:
+        db.close()
+
+    assert token_store.cache_broker_session(new_sid, "post-clear-token") is True
+    assert token_store.get_token(new_sid) == "post-clear-token"
+    # Durable truth matches memory: drop the cache and reload.
+    with token_store._sessions_lock:
+        token_store._sessions.pop(new_sid, None)
+    assert token_store.get_token(new_sid) == "post-clear-token"
+    assert _db_backed_state(new_sid).broker_token_encrypted is not None
+
+
+def test_stale_store_cannot_repopulate_a_cleared_session_row(monkeypatch):
+    """Case B (clear wins): a store for a session that a clear already
+    emptied is refused, so the revoked credential is never re-created."""
+    import app.db as db_mod
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    ids = _seed_authoritative_world()
+    session_id = ids["session_id"]
+    token_store.clear_token(session_id)
+    assert _db_backed_state(session_id).broker_token_encrypted is None
+
+    db = db_mod.SessionLocal()
+    try:
+        with pytest.raises(token_store.SessionTokenCleared):
+            token_store.persist_broker_token_row(
+                db, session_id, "resurrected", ids["conn_id"]
+            )
+        db.rollback()
+    finally:
+        db.close()
+
+    assert _db_backed_state(session_id).broker_token_encrypted is None
+    # Single-session clear leaves the connection-owned authorization
+    # intact by design, so resolution still reaches the CONNECTION value —
+    # never the legacy session row the refused store tried to recreate.
+    assert token_store._load_token_from_db(session_id) == "authz-access"
+    assert _authz_row(ids["authz_id"]).status == "active"
+
+
+def test_refresh_store_cannot_write_into_a_cleared_row(monkeypatch):
+    """Case B (clear wins), refresh path: the conditional UPDATE matches no
+    row after a clear, so refresh material is not re-created either."""
+    import app.db as db_mod
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    ids = _seed_authoritative_world()
+    session_id = ids["session_id"]
+    token_store.clear_token(session_id)
+
+    db = db_mod.SessionLocal()
+    try:
+        token_store.persist_fyers_refresh_token(db, session_id, "late-refresh")
+        db.commit()
+    finally:
+        db.close()
+
+    row = _db_backed_state(session_id)
+    assert row.broker_token_encrypted is None
+    assert row.broker_refresh_token_encrypted is None
+    assert row.broker_refresh_token_expires_at is None
+
+
+def test_store_prepared_before_a_clear_does_not_publish(monkeypatch):
+    """Store ticket: a store whose transaction overlapped an invalidation
+    must not put a possibly-cleared value into memory."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    session_id = token_store.prepare_broker_session("ticket-token")
+    token_store.clear_token(session_id)
+
+    assert token_store.cache_broker_session(session_id, "ticket-token") is False
+    with token_store._sessions_lock:
+        assert session_id not in token_store._sessions
+    assert token_store.get_token(session_id) is None
+
+
+def test_overlapping_same_session_clears_keep_the_barrier(monkeypatch):
+    """Two overlapping clears: the first to finish must NOT release the
+    barrier while the second is still writing (round-6 boolean bug)."""
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    session_id = _seed_db_backed_token("overlap-token")
+    real_clear = token_store._clear_token_in_db
+    real_load = token_store._load_token_from_db
+    # A lookup that WOULD succeed if the barrier were released early.
+    monkeypatch.setattr(token_store, "_load_token_from_db", lambda sid: "leak")
+    counter = {"next": 0}
+    counter_lock = threading.Lock()
+    entered = [threading.Event(), threading.Event()]
+    release = [threading.Event(), threading.Event()]
+    done = [threading.Event(), threading.Event()]
+
+    def gated_clear(sid):
+        with counter_lock:
+            index = counter["next"]
+            counter["next"] += 1
+        entered[index].set()
+        assert release[index].wait(timeout=15), "test did not release the clear"
+        return real_clear(sid)
+
+    monkeypatch.setattr(token_store, "_clear_token_in_db", gated_clear)
+
+    def run(index):
+        try:
+            token_store.clear_token(session_id)
+        finally:
+            done[index].set()
+
+    threads = [threading.Thread(target=run, args=(i,), daemon=True) for i in (0, 1)]
+    threads[0].start()
+    assert entered[0].wait(timeout=15)
+    threads[1].start()
+    assert entered[1].wait(timeout=15)
+
+    # Clear A completes while clear B is still in its DB step. The row is
+    # still present, so only the barrier can refuse the lookup.
+    release[0].set()
+    assert done[0].wait(timeout=15)
+    with token_store._sessions_lock:
+        state = token_store._session_states.get(session_id)
+        assert state is not None and state.clears == 1 and state.clearing is True
+    assert token_store.get_token(session_id) is None
+
+    release[1].set()
+    assert done[1].wait(timeout=15)
+    for thread in threads:
+        thread.join(timeout=15)
+    assert token_store._lifecycle_counts()["clears"] == 0
+    monkeypatch.setattr(token_store, "_load_token_from_db", real_load)
+    assert token_store.get_token(session_id) is None
+    assert _db_backed_state(session_id).broker_token_encrypted is None
+
+
+def test_overlapping_clear_all_operations_keep_the_global_barrier(monkeypatch):
+    """Overlapping clear-alls: a completion must not reopen the global
+    publish path while another clear-all is still writing."""
+    import asyncio
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    ids = _seed_authoritative_world()
+    real_clear_all = token_store._clear_all_tokens_in_db
+    real_load = token_store._load_token_from_db
+    # A lookup that WOULD succeed if the global barrier were released early.
+    monkeypatch.setattr(token_store, "_load_token_from_db", lambda sid: "leak")
+    counter = {"next": 0}
+    counter_lock = threading.Lock()
+    entered = [threading.Event(), threading.Event()]
+    release = [threading.Event(), threading.Event()]
+    done = [threading.Event(), threading.Event()]
+
+    def gated_clear_all():
+        with counter_lock:
+            index = counter["next"]
+            counter["next"] += 1
+        entered[index].set()
+        assert release[index].wait(timeout=15), "test did not release the clear"
+        return real_clear_all()
+
+    monkeypatch.setattr(token_store, "_clear_all_tokens_in_db", gated_clear_all)
+
+    def run(index):
+        try:
+            token_store.clear_token(None)
+        finally:
+            done[index].set()
+
+    threads = [threading.Thread(target=run, args=(i,), daemon=True) for i in (0, 1)]
+    threads[0].start()
+    assert entered[0].wait(timeout=15)
+    threads[1].start()
+
+    # While the first clear-all is writing, a lookup is refused.
+    assert token_store.get_token(ids["session_id"]) is None
+
+    release[0].set()
+    assert done[0].wait(timeout=15)
+    # The second operation is now in (or entering) its own barrier; either
+    # way no credential may be served while it is outstanding.
+    assert entered[1].wait(timeout=15)
+    assert token_store.get_token(ids["session_id"]) is None
+    assert asyncio.run(token_store.get_token_in_thread(ids["session_id"])) is None
+
+    release[1].set()
+    assert done[1].wait(timeout=15)
+    for thread in threads:
+        thread.join(timeout=15)
+    monkeypatch.setattr(token_store, "_load_token_from_db", real_load)
+    with token_store._sessions_lock:
+        assert token_store._clear_all_active == 0
+        assert token_store._clear_all_clearing is False
+        assert token_store._clear_all_failed is False
+        assert ids["session_id"] not in token_store._sessions
+    assert token_store.get_token(ids["session_id"]) is None
+
+
+def test_mixed_session_clear_and_clear_all_hold_their_own_barriers(monkeypatch):
+    """A session clear and a clear-all must not release each other."""
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    ids = _seed_authoritative_world()
+    real_clear = token_store._clear_token_in_db
+    real_load = token_store._load_token_from_db
+    # A lookup that WOULD succeed if either barrier were released early.
+    monkeypatch.setattr(token_store, "_load_token_from_db", lambda sid: "leak")
+    entered = threading.Event()
+    release = threading.Event()
+    done = threading.Event()
+
+    def gated_clear(sid):
+        entered.set()
+        assert release.wait(timeout=15)
+        return real_clear(sid)
+
+    monkeypatch.setattr(token_store, "_clear_token_in_db", gated_clear)
+
+    def run():
+        try:
+            token_store.clear_token(ids["session_id"])
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert entered.wait(timeout=15)
+
+    # A full clear-all runs and confirms while the session clear is pending.
+    token_store.clear_token(None)
+    with token_store._sessions_lock:
+        state = token_store._session_states.get(ids["session_id"])
+        assert state is not None and state.clears == 1
+        assert token_store._clear_all_active == 0
+    # The clear-all's completion must not release the session barrier.
+    assert token_store.get_token(ids["session_id"]) is None
+
+    release.set()
+    assert done.wait(timeout=15)
+    thread.join(timeout=15)
+    assert token_store._lifecycle_counts()["clears"] == 0
+    monkeypatch.setattr(token_store, "_load_token_from_db", real_load)
+    with token_store._sessions_lock:
+        assert ids["session_id"] not in token_store._sessions
+    assert token_store.get_token(ids["session_id"]) is None
+    assert _authz_row(ids["authz_id"]).status == "revoked"
+
+
+def test_success_cannot_hide_an_observed_clear_failure(monkeypatch):
+    """Overlapping clears with one failure: the success must not clear the
+    fail-closed marker. A later confirmed retry may."""
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    session_id = _seed_db_backed_token("failure-overlap")
+    real_clear = token_store._clear_token_in_db
+    counter = {"next": 0}
+    counter_lock = threading.Lock()
+    entered = [threading.Event(), threading.Event()]
+    release = [threading.Event(), threading.Event()]
+    done = [threading.Event(), threading.Event()]
+
+    def gated_clear(sid):
+        with counter_lock:
+            index = counter["next"]
+            counter["next"] += 1
+        entered[index].set()
+        assert release[index].wait(timeout=15)
+        return False if index == 0 else real_clear(sid)
+
+    monkeypatch.setattr(token_store, "_clear_token_in_db", gated_clear)
+
+    def run(index):
+        try:
+            token_store.clear_token(session_id)
+        finally:
+            done[index].set()
+
+    threads = [threading.Thread(target=run, args=(i,), daemon=True) for i in (0, 1)]
+    threads[0].start()
+    assert entered[0].wait(timeout=15)
+    threads[1].start()
+    assert entered[1].wait(timeout=15)
+
+    release[0].set()  # the failing clear finishes first
+    assert done[0].wait(timeout=15)
+    release[1].set()  # the succeeding clear finishes second
+    assert done[1].wait(timeout=15)
+    for thread in threads:
+        thread.join(timeout=15)
+
+    with token_store._sessions_lock:
+        state = token_store._session_states.get(session_id)
+        assert state is not None
+        assert state.revoked is True, "a success hid an unconfirmed failure"
+        assert state.clears == 0
+    _seed_cache(session_id, "leak-after-failure")
+    assert token_store.get_token(session_id) is None
+
+    # The row was never confirmed cleared, so only a retry may reopen.
+    monkeypatch.setattr(token_store, "_clear_token_in_db", real_clear)
+    token_store.clear_token(session_id)
+    with token_store._sessions_lock:
+        state = token_store._session_states.get(session_id)
+        assert state is None or state.revoked is False
+    assert token_store.get_token(session_id) is None
+    assert _db_backed_state(session_id).broker_token_encrypted is None
 
 
 # ---------------------------------------------------------------------------

@@ -338,7 +338,9 @@ jobs:
         # block it. Gated below by the same fail-closed
         # pytest_gate.py mechanism (floor in
         # scripts/pytest_floors.json, key "tokenrotation"), so a
-        # skipped or vanished test fails the job.
+        # skipped or vanished test fails the job. Round 7 raised the
+        # floor to 168 (authoritative-revocation, real store/clear
+        # ordering, fail-closed cache-hit and overlapping-clear tests).
         env:
           STRIKENOVA_ENV: ""
         run: |
