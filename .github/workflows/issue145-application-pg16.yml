@@ -326,8 +326,11 @@ jobs:
         # tests), caller transaction ownership, token-store
         # concurrency (unrelated sessions progress independently;
         # load-vs-clear generation protection), OAuth pending-state
-        # thread safety and restart rejection, the v2 write gate, and
-        # the pre-v2 downgrade format preflight. Disposable SQLite
+        # thread safety and restart rejection, the complete token
+        # invalidation lifecycle (clear racing a lookup before/after the DB
+        # commit, unconfirmed-clear fail-closed behavior, state
+        # reclamation), the v2 write gate, and the pre-v2 downgrade
+        # format preflight. Disposable SQLite
         # only: every test builds its own database in a tmp_path and
         # needs no server, broker credential, or real key. This suite
         # lives in this database-less job (round-5) so a PostgreSQL

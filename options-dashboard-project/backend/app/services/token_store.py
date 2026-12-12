@@ -46,33 +46,161 @@ import threading as _threading
 
 _sessions_lock = _threading.Lock()
 
-# Round-5 per-session synchronization. The global lock is now held only
-# for short in-memory dict edits. Database loads, decryption and DB
-# clears run OUTSIDE it, so unrelated sessions progress independently.
-# A per-session generation counter plus a global generation counter
-# decide whether a finished load may publish:
-#   - load snapshots (session_generation, global_generation) before work;
-#   - set_token / cache_broker_session / clear_token bump the session
-#     generation (clear-all bumps the global one);
-#   - publish is allowed only when both generations are unchanged and
-#     no newer entry exists.
-# Linearization point: the short locked publish check. A clear that
-# completes before the publish check bumps the generation, so the
-# in-flight load sees a changed generation and discards its result.
-# A clear that starts after the publish has already linearized, so
-# the clear then removes the published entry normally.
-_session_generations: dict[str, int] = {}
+
+class _SessionState:
+    """Per-session invalidation state (round 6).
+
+    ``generation``  bumped by every store and by both ends of every clear.
+    ``clearing``    True from the in-memory invalidation until the DB
+                    clear result is known. This is the field round 5 was
+                    missing: a load that starts AFTER the clear bumps the
+                    generation but BEFORE the clear commits must not
+                    publish the still-present DB row.
+    ``revoked``     True when a DB clear could not be confirmed (fail
+                    closed) or a clear-all failed. A later successful
+                    store or clear clears it.
+    ``refs``        number of in-flight operations holding this state.
+                    Used to make reclamation safe (never reap while an
+                    operation can still publish against it).
+    """
+
+    __slots__ = ("generation", "clearing", "revoked", "refs")
+
+    def __init__(self) -> None:
+        self.generation = 0
+        self.clearing = False
+        self.revoked = False
+        self.refs = 0
+
+
+
+# Round-6 per-session token synchronization (invalidation lifecycle)
+#
+# `_sessions_lock` is a SHORT-CRITICAL-SECTION lock. It guards the cache
+# dict, the per-session state map and the global counters, and is never
+# held across a DB read, a DB write, a commit or PBKDF2 work. Database
+# loads, decryption and DB clears therefore never serialize unrelated
+# sessions, and a slow load for session A cannot block a cache hit or a
+# clear for session B.
+#
+# Round 5 compared generation counters only. That was NOT enough: a load
+# that started AFTER a clear bumped the generation, but BEFORE that
+# clear's DB commit, snapshotted the new generation, read the
+# still-present old row, saw an unchanged generation and republished the
+# cleared token. Round 6 adds the missing third piece of state,
+# ``clearing``, which stays True from the in-memory invalidation until
+# the DB clear has been confirmed.
+#
+# Protocol (all field reads/writes happen under `_sessions_lock`):
+#   1. Linearization points. A publish linearizes at the locked publish
+#      check (`_publish_allowed_locked`); an invalidation linearizes at
+#      the locked mutation that sets `clearing`/bumps the generation.
+#   2. When a load may begin a DB read: any time. A read alone cannot
+#      publish anything.
+#   3. When a load may publish: only if the session generation, the
+#      global generation, the state identity and the `clearing`/
+#      `revoked`/clear-all flags are all unchanged at the check.
+#   4. In-progress invalidation: `state.clearing` for one session,
+#      `_clear_all_clearing` for clear-all. Both are set before any DB
+#      work and cleared only after the DB result is known.
+#   5. Completed invalidation: `clearing` False plus a second generation
+#      bump, so a load that started during the clear fails the generation
+#      check even after the flag drops.
+#   6. Stores: `set_token`/`cache_broker_session` bump the generation and
+#      clear `revoked`, so a store that lands after a clear wins and an
+#      older load cannot overwrite it. A store that lands while a clear
+#      is still clearing the DB keeps its new value (the clear removed
+#      the cache entry before the store ran).
+#   7. Exceptions: every operation releases its `refs` and clears its
+#      `clearing` flag in a finally block, so a failed load or clear
+#      never leaves a marker or a reference behind.
+#   8. Reclamation: state is deleted only when no operation holds it
+#      (`refs == 0`), no clear is in progress, it is not fail-closed
+#      (`revoked`), and the session has no cache entry. Publication also
+#      checks state IDENTITY, so a stale holder of a reaped state can
+#      never publish (no ABA).
+_session_states: dict[str, _SessionState] = {}
 _global_generation: int = 0
+# Clear-all is a global invalidation: every load is refused while it runs,
+# and every load that overlapped it fails the global generation check.
+_clear_all_clearing: bool = False
+# A clear-all whose DB write could not be confirmed. Fail closed: lookups
+# refuse to serve anything until a later clear-all (retry) succeeds.
+_clear_all_failed: bool = False
+# Test-only lifecycle counters (no session identifiers, no secrets).
+_reclaimed_states: int = 0
 
 
-def _session_generation(session_id: str) -> tuple[int, int]:
+def _state_locked(session_id: str) -> _SessionState:
+    """Return (creating if needed) the session state. Caller holds the lock."""
+    state = _session_states.get(session_id)
+    if state is None:
+        state = _SessionState()
+        _session_states[session_id] = state
+    return state
+
+
+def _register_load_locked(session_id: str) -> tuple[_SessionState, int, int]:
+    """Register an in-flight load and snapshot its invalidation state."""
+    state = _state_locked(session_id)
+    state.refs += 1
+    return (state, state.generation, _global_generation)
+
+
+def _publish_allowed_locked(
+    session_id: str, state: _SessionState, generation: int, global_generation: int
+) -> bool:
+    """Decide whether a finished load may publish. Caller holds the lock.
+
+    This is the publication linearization point. A refused publish is not
+    retried: the load returns None, which is fail-soft (the caller simply
+    does not get a token) and never resurrects a cleared value.
+    """
+    if _clear_all_failed or _clear_all_clearing:
+        return False
+    if state.generation != generation or _global_generation != global_generation:
+        return False
+    if state.clearing or state.revoked:
+        return False
+    # Identity check: a reaped (and possibly recreated) state must never
+    # accept a publication from an operation that held the old object.
+    return _session_states.get(session_id) is state
+
+
+def _maybe_reap_locked(session_id: str, state: _SessionState) -> bool:
+    """Reclaim inactive generation state. Caller holds the lock.
+
+    Reclaim only when provably safe: no operation holds the state, no
+    clear is in progress, the session is not fail-closed, and it has no
+    cache entry. A reclaimed state object can never publish again (the
+    identity check in ``_publish_allowed_locked``), so the new state that
+    a later lookup creates starts clean without ABA risk.
+    """
+    global _reclaimed_states
+    if state.refs or state.clearing or state.revoked:
+        return False
+    if _session_states.get(session_id) is not state:
+        return False
+    if session_id in _sessions:
+        return False
+    del _session_states[session_id]
+    _reclaimed_states += 1
+    return True
+
+
+def _lifecycle_counts() -> dict[str, int]:
+    """Test-only instrumentation: lifecycle-state population counters.
+
+    Returns counts only; never a session identifier, token or secret.
+    """
     with _sessions_lock:
-        return (_session_generations.get(session_id, 0), _global_generation)
-
-
-def _bump_session_generation(session_id: str) -> None:
-    with _sessions_lock:
-        _session_generations[session_id] = _session_generations.get(session_id, 0) + 1
+        return {
+            "cached": len(_sessions),
+            "states": len(_session_states),
+            "reclaimed": _reclaimed_states,
+            "refs": sum(state.refs for state in _session_states.values()),
+            "revoked": sum(1 for state in _session_states.values() if state.revoked),
+        }
 
 
 
@@ -202,7 +330,9 @@ def set_token(token: str, *, connection_id: str | None = None, expires_at=None, 
             "access_token": token,
             "created_at": time.time(),
         }
-        _session_generations[session_id] = _session_generations.get(session_id, 0) + 1
+        state = _state_locked(session_id)
+        state.generation += 1
+        state.revoked = False
     logger.info(
         "Session created",
         extra={"event": "auth.session.created", "session_prefix": session_id[:8]},
@@ -337,7 +467,9 @@ def cache_broker_session(session_id: str, token: str) -> None:
             "access_token": token,
             "created_at": time.time(),
         }
-        _session_generations[session_id] = _session_generations.get(session_id, 0) + 1
+        state = _state_locked(session_id)
+        state.generation += 1
+        state.revoked = False
     logger.info(
         "Session created",
         extra={"event": "auth.session.created", "session_prefix": session_id[:8]},
@@ -348,14 +480,16 @@ def get_token(session_id: str | None) -> str | None:
     """Return the broker access token for the given session.
 
     Fast path: in-memory cache.  Slow path: DB fallback + decrypt + cache
-    publish. The DB load and decryption run OUTSIDE every lock
-    (round-5), so unrelated sessions are never serialized behind one
-    slow load. Correctness comes from generation counters: the load
-    snapshots the session/global generations before it starts and may
-    publish only if both are unchanged at publish time and no newer
-    entry exists. A clear, a newer store, or a clear-all during the
-    load bumps a generation, so the stale load discards its result
-    instead of resurrecting a cleared token. The publish check under
+    publish. The DB load and decryption run OUTSIDE every lock, so
+    unrelated sessions are never serialized behind one slow load.
+    Correctness comes from the round-6 invalidation state: the load
+    registers with the session's `_SessionState` (taking a reference),
+    snapshots its generation and the global generation, and may publish
+    only if BOTH generations, the state identity and the
+    `clearing`/`revoked`/clear-all flags are unchanged at the check. A
+    clear sets `clearing` before its DB work and bumps the generation at
+    both ends, so a load that started before OR during the clear can
+    never republish the cleared row. The publish check under
     ``_sessions_lock`` is the linearization point.
 
     Returns None if:
@@ -373,38 +507,57 @@ def get_token(session_id: str | None) -> str | None:
             if age <= _SESSION_TTL_SECONDS:
                 return entry["access_token"]
             _sessions.pop(session_id, None)
+            state = _session_states.get(session_id)
+            if state is not None:
+                # Expiry is a completed invalidation for lifecycle purposes:
+                # reclaim the state now if nothing else holds it.
+                _maybe_reap_locked(session_id, state)
             logger.info(
                 "Session expired",
                 extra={"event": "auth.session.expired", "session_prefix": session_id[:8]},
             )
             return None
 
-    snapshot = _session_generation(session_id)
-    try:
-        token = _load_token_from_db(session_id)
-    except Exception:
-        return None
-    if token is None:
-        return None
-
     with _sessions_lock:
-        if _session_generation_locked(session_id) != snapshot:
+        # Fail closed: a clear-all that could not be confirmed, or a
+        # session whose DB clear could not be confirmed, must never be
+        # repopulated from the DB.
+        if _clear_all_failed:
             return None
-        existing = _sessions.get(session_id)
-        if existing is not None:
-            if time.time() - existing["created_at"] <= _SESSION_TTL_SECONDS:
-                return existing["access_token"]
-            _sessions.pop(session_id, None)
-        _sessions[session_id] = {
-            "access_token": token,
-            "created_at": time.time(),
-        }
-        return token
+        existing_state = _session_states.get(session_id)
+        if existing_state is not None and existing_state.revoked:
+            return None
+        state, generation, global_generation = _register_load_locked(session_id)
 
+    try:
+        try:
+            token = _load_token_from_db(session_id)
+        except Exception:
+            return None
+        if token is None:
+            return None
 
-def _session_generation_locked(session_id: str) -> tuple[int, int]:
-    """Generation snapshot; caller must hold ``_sessions_lock``."""
-    return (_session_generations.get(session_id, 0), _global_generation)
+        with _sessions_lock:
+            if not _publish_allowed_locked(
+                session_id, state, generation, global_generation
+            ):
+                # Cleared, cleared-all, stored-over, or fail-closed while
+                # this load was in flight. Never resurrect the value.
+                return None
+            existing = _sessions.get(session_id)
+            if existing is not None:
+                if time.time() - existing["created_at"] <= _SESSION_TTL_SECONDS:
+                    return existing["access_token"]
+                _sessions.pop(session_id, None)
+            _sessions[session_id] = {
+                "access_token": token,
+                "created_at": time.time(),
+            }
+            return token
+    finally:
+        with _sessions_lock:
+            state.refs -= 1
+            _maybe_reap_locked(session_id, state)
 
 
 async def get_token_in_thread(session_id: str | None) -> str | None:
@@ -426,11 +579,13 @@ async def get_token_in_thread(session_id: str | None) -> str | None:
        caller-owned session, connection, or transaction crosses
        threads, and only the resolved plaintext string crosses back.
 
-    Load-vs-clear protection (round-5): the load runs unlocked and
-    publishes only if the session/global generations are unchanged
-    (see :func:`get_token`), and ``clear_token`` bumps the generation
-    under a short lock window before its DB work, so a cleared token
-    can never be republished. Synchronous callers keep using
+    Load-vs-clear protection (round-6): the load runs unlocked and
+    publishes only if the round-6 invalidation state allows it (see
+    :func:`get_token`). ``clear_token`` sets its in-progress marker and
+    bumps the generation under short lock windows, so a cleared token
+    can never be republished — including by a lookup that starts after
+    the generation bump but before the DB commit. Synchronous callers
+    keep using
     :func:`get_token`.
     """
     import asyncio
@@ -439,6 +594,8 @@ async def get_token_in_thread(session_id: str | None) -> str | None:
         return None
     if _sessions_lock.acquire(blocking=False):
         try:
+            if _clear_all_failed:
+                return None
             entry = _sessions.get(session_id)
             if entry is not None and time.time() - entry["created_at"] <= _SESSION_TTL_SECONDS:
                 return entry["access_token"]
@@ -454,45 +611,116 @@ async def get_token_in_thread(session_id: str | None) -> str | None:
 def clear_token(session_id: str | None = None) -> None:
     """Clear a specific session's token, or all tokens if session_id is None.
 
-    Clears both memory cache and DB. Round-5: the memory removal and
-    generation bump run under a short lock window; the DB clear runs
-    OUTSIDE the lock, so a slow DB write cannot stall unrelated
-    sessions. The generation bump is the linearization point against
-    in-flight loads: any load that snapshotted before the bump sees a
-    changed generation at publish time and discards its result, so a
-    cleared token can never be republished.
+    Clears both memory cache and DB, and never waits for an in-flight
+    load of the same session: invalidation is expressed through state,
+    not through blocking. Round-6 sequence — remove the cache entry,
+    bump the generation and set `clearing` under the short lock; run the
+    DB clear outside every lock; then clear `clearing` and bump the
+    generation again. A load that started before the clear sees a changed
+    generation; a load that started during the clear sees `clearing` (and
+    a changed generation once it ends); a load that starts after a
+    confirmed clear reads a cleared row. All three paths are refused or
+    empty, so a cleared token can never be republished.
+
+    Fail-closed: when the DB clear cannot be confirmed the session is
+    marked `revoked`, and its lookups return None instead of reloading
+    the value the clear was supposed to destroy. A later successful clear
+    or a new store clears the marker.
     """
-    global _global_generation
+    global _global_generation, _clear_all_clearing, _clear_all_failed
     if session_id is None:
+        # Clear-all is a global invalidation.
+        #
+        #   1. Under the short lock: drop every cache entry, bump the
+        #      global generation (refuses publishes from loads that are
+        #      already in flight) and raise `_clear_all_clearing` (refuses
+        #      publishes from loads that start while the DB write below
+        #      is still running).
+        #   2. Outside the lock: the bulk DB write. No lock is held, so a
+        #      slow DB never blocks unrelated work beyond the intended
+        #      global barrier.
+        #   3. Under the short lock again: drop the flag, bump the global
+        #      generation a second time, and reclaim every inactive
+        #      session state.
+        #
+        # If the DB write cannot be confirmed, `_clear_all_failed` stays
+        # True (fail closed): every lookup refuses to serve anything, so
+        # an unconfirmed clear-all can never be followed by a reload of a
+        # credential it was supposed to destroy. A later successful
+        # clear_all (retry) clears the flag.
         with _sessions_lock:
             count = len(_sessions)
             _sessions.clear()
             _global_generation += 1
-            _session_generations.clear()
+            _clear_all_clearing = True
+        ok = True
         try:
-            _clear_all_tokens_in_db()
+            ok = _clear_all_tokens_in_db() is not False
         except Exception:
-            logger.warning("Failed to clear all tokens in DB", extra={"event": "auth.token.clear_all_db_failed"})
+            ok = False
+        with _sessions_lock:
+            _clear_all_clearing = False
+            _clear_all_failed = not ok
+            if ok:
+                _global_generation += 1
+            for sid, state in list(_session_states.items()):
+                _maybe_reap_locked(sid, state)
+        if not ok:
+            logger.warning(
+                "Failed to clear all tokens in DB (fail-closed: lookups refuse to serve until a retry succeeds)",
+                extra={"event": "auth.token.clear_all_db_failed"},
+            )
         logger.info(
             "All sessions cleared",
             extra={"event": "auth.sessions.cleared_all", "count": count},
         )
-    else:
-        with _sessions_lock:
-            removed = _sessions.pop(session_id, None)
-            _session_generations[session_id] = _session_generations.get(session_id, 0) + 1
+        return
+
+    # Single-session invalidation.
+    #
+    #   1. Under the short lock: remove the cache entry, bump the session
+    #      generation, and set `clearing` — the marker that makes a
+    #      lookup which STARTS during the DB clear unable to publish the
+    #      old row it can still read.
+    #   2. Outside the lock: the DB clear. Clear does NOT wait for an
+    #      in-flight load of the same session; correctness comes from the
+    #      marker plus the second generation bump below, not from
+    #      blocking.
+    #   3. Under the short lock again: clear `clearing`, bump the
+    #      generation again (invaliding any load that overlapped), and on
+    #      an unconfirmed DB clear set `revoked` (fail closed).
+    #   4. Always release the operation reference in `finally`, which
+    #      also reclaims the state when it is provably inactive.
+    with _sessions_lock:
+        removed = _sessions.pop(session_id, None)
+        state = _state_locked(session_id)
+        state.generation += 1
+        state.clearing = True
+        state.refs += 1
+    ok = True
+    try:
         try:
-            _clear_token_in_db(session_id)
+            ok = _clear_token_in_db(session_id) is not False
         except Exception:
-            logger.warning(
-                "Failed to clear token in DB",
-                extra={"event": "auth.token.clear_db_failed", "session_prefix": session_id[:8]},
-            )
-        if removed:
-            logger.info(
-                "Session cleared",
-                extra={"event": "auth.session.cleared", "session_prefix": session_id[:8]},
-            )
+            ok = False
+        with _sessions_lock:
+            state.clearing = False
+            state.generation += 1
+            state.revoked = not ok
+    finally:
+        with _sessions_lock:
+            state.refs -= 1
+            _maybe_reap_locked(session_id, state)
+    if not ok:
+        logger.warning(
+            "Failed to clear token in DB (fail-closed: this session's lookups refuse to serve until a retry succeeds)",
+            extra={"event": "auth.token.clear_db_failed", "session_prefix": session_id[:8]},
+        )
+    if removed:
+        logger.info(
+            "Session cleared",
+            extra={"event": "auth.session.cleared", "session_prefix": session_id[:8]},
+        )
 
 
 async def clear_token_in_thread(session_id: str | None = None) -> None:
@@ -513,7 +741,8 @@ async def clear_token_in_thread(session_id: str | None = None) -> None:
 
 def get_session_count() -> int:
     """Return the number of active sessions (for monitoring)."""
-    return len(_sessions)
+    with _sessions_lock:
+        return len(_sessions)
 
 
 def get_all_session_ids() -> list[str]:
@@ -949,8 +1178,30 @@ def has_platform_session(session_id: str | None) -> bool:
         return False
 
 
-def _clear_token_in_db(session_id: str) -> None:
-    """NULL the encrypted token in broker_tokens for this session."""
+def _tokens_table_missing(db) -> bool:
+    """True only when ``broker_tokens`` provably does not exist.
+
+    Used to separate "the clear ran and failed" (fail closed) from "there
+    is no table, so there is nothing to clear" (for example a unit-test or
+    pre-migration process). Any inability to answer is treated as "the
+    table exists", which keeps the failure path fail-closed.
+    """
+    from sqlalchemy import inspect as _sa_inspect
+
+    try:
+        return not _sa_inspect(db.get_bind()).has_table("broker_tokens")
+    except Exception:
+        return False
+
+
+def _clear_token_in_db(session_id: str) -> bool:
+    """NULL the encrypted token in broker_tokens for this session.
+
+    Returns True only when the DB confirmed the clear, False when it did
+    not (the driver raised, or the commit failed). Callers MUST treat
+    False as an unconfirmed revocation and fail closed — the old value
+    may still be readable, so a later lookup must not repopulate it.
+    """
     from app.db import SessionLocal
     from app.identity import BrokerToken, hash_session_id
 
@@ -960,15 +1211,22 @@ def _clear_token_in_db(session_id: str) -> None:
         bt = db.query(BrokerToken).filter(BrokerToken.session_hash == session_hash).first()
         if bt is not None:
             bt.broker_token_encrypted = None
-            db.commit()
+        db.commit()
+        return True
     except Exception:
         db.rollback()
+        # Nothing stored can exist if the table does not exist.
+        return _tokens_table_missing(db)
     finally:
         db.close()
 
 
-def _clear_all_tokens_in_db() -> None:
-    """NULL all encrypted tokens in broker_tokens (emergency clear)."""
+def _clear_all_tokens_in_db() -> bool:
+    """NULL all encrypted tokens in broker_tokens (emergency clear).
+
+    Returns True only when the DB confirmed the clear (see
+    :func:`_clear_token_in_db` for the fail-closed contract).
+    """
     from app.db import SessionLocal
     from app.identity import BrokerToken
 
@@ -976,7 +1234,10 @@ def _clear_all_tokens_in_db() -> None:
     try:
         db.query(BrokerToken).update({"broker_token_encrypted": None})
         db.commit()
+        return True
     except Exception:
         db.rollback()
+        # Nothing stored can exist if the table does not exist.
+        return _tokens_table_missing(db)
     finally:
         db.close()

@@ -3312,6 +3312,547 @@ def test_async_lookup_never_blocks_loop_on_contended_session(monkeypatch):
     assert value == "tok-async"
 
 
+
+# ---------------------------------------------------------------------------
+# Round-6: complete token invalidation lifecycle
+#
+# Round 5 compared generation counters only. A lookup that STARTED after a
+# clear bumped the session generation, but BEFORE that clear's DB commit,
+# snapshotted the new generation, read the still-present old row, saw an
+# unchanged generation and republished the cleared token. These tests pin
+# the corrected protocol (invalidation-in-progress marker + generation at
+# both clear ends + fail-closed DB-clear result + safe state reclamation).
+# ---------------------------------------------------------------------------
+
+
+def _db_backed_state(session_id):
+    """Read the persisted BrokerToken row on token_store's OWN engine."""
+    from app.db import SessionLocal
+    from app.identity import BrokerToken, hash_session_id
+
+    db = SessionLocal()
+    try:
+        return (
+            db.query(BrokerToken)
+            .filter(BrokerToken.session_hash == hash_session_id(session_id))
+            .first()
+        )
+    finally:
+        db.close()
+
+
+def _seed_db_backed_token(token="old-db-token"):
+    """Create a REAL persisted session-scoped token and drop the cache.
+
+    Seeds on the conftest-overridden ``app.db.SessionLocal`` engine — the
+    SAME engine ``_load_token_from_db`` and ``_clear_token_in_db`` use — so
+    row visibility before/after commit is genuine, not mocked. Returns the
+    session id.
+    """
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    import app.services.token_store as token_store
+    from app.crypto import encrypt as _enc
+    from app.db import Base, SessionLocal, engine
+    from app.identity import (
+        BrokerConnection,
+        BrokerToken,
+        User,
+        create_session_record,
+        hash_session_id,
+    )
+
+    Base.metadata.create_all(bind=engine)
+    user_id = str(uuid4())
+    conn_id = str(uuid4())
+    session_id = "r6-" + uuid4().hex
+    now = datetime.now(timezone.utc)
+    db = SessionLocal()
+    try:
+        db.add(
+            User(
+                id=user_id,
+                status="active",
+                identity_source="email",
+                broker_provider=None,
+            )
+        )
+        db.add(
+            BrokerConnection(
+                id=conn_id,
+                user_id=user_id,
+                broker="UPSTOX",
+                broker_account_id="UCC-R6-" + user_id[:6],
+                status="connected",
+                data_status="active",
+                data_source="oauth",
+                is_default=True,
+                broker_analytics_token_encrypted=None,
+                connected_at=now,
+            )
+        )
+        db.add(
+            BrokerToken(
+                connection_id=conn_id,
+                session_hash=hash_session_id(session_id),
+                broker_token_encrypted=_enc(token),
+                broker_token_expires_at=now + timedelta(hours=24),
+                created_at=now,
+            )
+        )
+        create_session_record(
+            db, user_id, session_id, broker_connection_id=conn_id
+        )
+        db.commit()
+    finally:
+        db.close()
+    with token_store._sessions_lock:
+        token_store._sessions.pop(session_id, None)
+    return session_id
+
+
+def test_clear_between_generation_bump_and_db_commit_cannot_republish(
+    monkeypatch, db_session
+):
+    """THE round-6 race: a lookup that starts after the clear's generation
+    bump but before its DB commit must not republish the cleared token.
+
+    Deterministic order (events only, no sleeps):
+      1. real persisted token seeded; cache empty;
+      2. clear_token() runs until its DB clear is paused (generation bumped,
+         cache entry already removed, DB row still present);
+      3. the old DB row is proven readable right now;
+      4. a NEW get_token() runs to completion while the clear is paused;
+      5. the clear is allowed to commit;
+      6. the token is neither cached nor obtainable afterwards.
+    """
+    import threading
+
+    import app.services.token_store as token_store
+    from app.identity import BrokerToken, hash_session_id
+
+    _set_keys(monkeypatch, OLD_KEY)
+    session_id = _seed_db_backed_token("old-db-token")
+
+    clear_started = threading.Event()
+    allow_clear_to_commit = threading.Event()
+    clear_finished = threading.Event()
+    real_clear = token_store._clear_token_in_db
+
+    def gated_clear(sid):
+        clear_started.set()
+        assert allow_clear_to_commit.wait(timeout=15), "test did not release the clear"
+        return real_clear(sid)
+
+    monkeypatch.setattr(token_store, "_clear_token_in_db", gated_clear)
+
+    def run_clear():
+        token_store.clear_token(session_id)
+        clear_finished.set()
+
+    clear_thread = threading.Thread(target=run_clear, daemon=True)
+    clear_thread.start()
+    assert clear_started.wait(timeout=15), "clear never reached its DB step"
+
+    # Step 3: the clear's memory step already ran; the DB row is untouched.
+    with token_store._sessions_lock:
+        assert session_id not in token_store._sessions
+    assert token_store._load_token_from_db(session_id) == "old-db-token"
+
+    lookup_result = {}
+    lookup_completed = threading.Event()
+
+    def run_lookup():
+        lookup_result["value"] = token_store.get_token(session_id)
+        lookup_completed.set()
+
+    lookup_thread = threading.Thread(target=run_lookup, daemon=True)
+    lookup_thread.start()
+    assert lookup_completed.wait(timeout=15), "lookup never finished"
+    assert lookup_result["value"] is None, (
+        "a lookup that started during the clear returned the cleared token"
+    )
+
+    allow_clear_to_commit.set()
+    assert clear_finished.wait(timeout=15)
+    clear_thread.join(timeout=15)
+    lookup_thread.join(timeout=15)
+
+    # Step 6: not cached, and not obtainable (the DB row is NULLed).
+    with token_store._sessions_lock:
+        assert session_id not in token_store._sessions
+    assert token_store.get_token(session_id) is None
+    row = _db_backed_state(session_id)
+    assert row is not None and row.broker_token_encrypted is None
+
+
+def test_lookup_after_completed_clear_returns_none(monkeypatch, db_session):
+    """A lookup that begins AFTER a successful clear gets nothing."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    session_id = _seed_db_backed_token("cleared-token")
+    assert token_store.get_token(session_id) == "cleared-token"  # repopulated
+
+    token_store.clear_token(session_id)
+
+    with token_store._sessions_lock:
+        assert session_id not in token_store._sessions
+    assert token_store.get_token(session_id) is None
+
+
+def test_unconfirmed_db_clear_fails_closed(monkeypatch, db_session):
+    """DB clear returns False => lookups must refuse to reload the value.
+
+    The row is still present (proven), so only the fail-closed marker can
+    prevent a resurrection.
+    """
+    import app.services.token_store as token_store
+    from app.identity import BrokerToken, hash_session_id
+
+    _set_keys(monkeypatch, OLD_KEY)
+    session_id = _seed_db_backed_token("unconfirmed-token")
+    monkeypatch.setattr(token_store, "_clear_token_in_db", lambda sid: False)
+
+    token_store.clear_token(session_id)
+
+    row = _db_backed_state(session_id)
+    assert row is not None and row.broker_token_encrypted is not None
+    # The DB still holds the value, so the lookup MUST be refused.
+    assert token_store.get_token(session_id) is None
+    with token_store._sessions_lock:
+        assert session_id not in token_store._sessions
+
+
+def test_db_clear_exception_fails_closed_then_retry_clears_marker(
+    monkeypatch, db_session
+):
+    """A raising DB clear fails closed and leaves no marker or reference."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    session_id = _seed_db_backed_token("boom-token")
+
+    def boom(sid):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(token_store, "_clear_token_in_db", boom)
+    token_store.clear_token(session_id)
+
+    with token_store._sessions_lock:
+        state = token_store._session_states.get(session_id)
+        assert state is not None and state.revoked is True
+        assert state.clearing is False
+        assert state.refs == 0
+    assert token_store.get_token(session_id) is None
+
+    # Retry with the real DB clear: succeeds, clears the marker, reclaims.
+    monkeypatch.undo()
+    monkeypatch.setattr(token_store, "_sessions_lock", token_store._sessions_lock)
+    token_store.clear_token(session_id)
+    with token_store._sessions_lock:
+        assert session_id not in token_store._session_states
+    assert token_store.get_token(session_id) is None
+
+
+def test_clear_all_failure_fails_closed_until_retry(monkeypatch):
+    """An unconfirmed clear-all must never be followed by a DB reload.
+
+    The memory cache is emptied by the clear regardless; a cache entry can
+    only reappear through a real store, which is new state, not a
+    resurrection. The DB reload path must stay refused until a retry
+    confirms the clear.
+    """
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    session_id = _seed_db_backed_token("clear-all-unconfirmed")
+    _seed_cache("sess-ca-cache", "cached-token")
+    monkeypatch.setattr(token_store, "_clear_all_tokens_in_db", lambda: False)
+
+    token_store.clear_token(None)
+
+    with token_store._sessions_lock:
+        assert token_store._clear_all_failed is True
+        assert token_store._clear_all_clearing is False
+        assert "sess-ca-cache" not in token_store._sessions
+    # The row is still present, so the reload MUST be refused.
+    assert _db_backed_state(session_id).broker_token_encrypted is not None
+    assert token_store.get_token(session_id) is None
+
+    # A successful retry clears the fail-closed state and reloads work again.
+    monkeypatch.setattr(token_store, "_clear_all_tokens_in_db", lambda: True)
+    token_store.clear_token(None)
+    with token_store._sessions_lock:
+        assert token_store._clear_all_failed is False
+    fresh_id = _seed_db_backed_token("post-retry-token")
+    assert token_store.get_token(fresh_id) == "post-retry-token"
+
+
+def test_clear_all_in_progress_lookup_cannot_republish(monkeypatch, db_session):
+    """A lookup that runs while clear-all is still writing must be refused."""
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    session_id = _seed_db_backed_token("clear-all-token")
+
+    write_started = threading.Event()
+    allow_commit = threading.Event()
+    finished = threading.Event()
+    real_clear_all = token_store._clear_all_tokens_in_db
+
+    def gated_clear_all():
+        write_started.set()
+        assert allow_commit.wait(timeout=15)
+        return real_clear_all()
+
+    monkeypatch.setattr(token_store, "_clear_all_tokens_in_db", gated_clear_all)
+
+    def run_clear_all():
+        token_store.clear_token(None)
+        finished.set()
+
+    t = threading.Thread(target=run_clear_all, daemon=True)
+    t.start()
+    assert write_started.wait(timeout=15)
+
+    # The DB row is still readable now; the lookup must still be refused.
+    assert token_store._load_token_from_db(session_id) == "clear-all-token"
+    assert token_store.get_token(session_id) is None
+    with token_store._sessions_lock:
+        assert session_id not in token_store._sessions
+
+    allow_commit.set()
+    assert finished.wait(timeout=15)
+    t.join(timeout=15)
+    assert token_store.get_token(session_id) is None
+
+
+def test_store_during_inflight_clear_keeps_the_new_token(monkeypatch):
+    """Defined ordering: a store that lands during a clear is the new truth."""
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    _seed_cache("sess-persist", "old-cached")
+
+    clear_started = threading.Event()
+    allow_commit = threading.Event()
+    finished = threading.Event()
+
+    def gated_clear(sid):
+        clear_started.set()
+        assert allow_commit.wait(timeout=15)
+        return True
+
+    monkeypatch.setattr(token_store, "_clear_token_in_db", gated_clear)
+
+    def run_clear():
+        token_store.clear_token("sess-persist")
+        finished.set()
+
+    t = threading.Thread(target=run_clear, daemon=True)
+    t.start()
+    assert clear_started.wait(timeout=15)
+    token_store.cache_broker_session("sess-persist", "new-after-clear")
+    allow_commit.set()
+    assert finished.wait(timeout=15)
+    t.join(timeout=15)
+
+    with token_store._sessions_lock:
+        assert token_store._sessions["sess-persist"]["access_token"] == "new-after-clear"
+    assert token_store.get_token("sess-persist") == "new-after-clear"
+
+
+def test_generation_state_reclaimed_after_many_clear_cycles(monkeypatch):
+    """Stress: many create/clear cycles must not grow lifecycle state."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    monkeypatch.setattr(token_store, "_clear_token_in_db", lambda sid: True)
+
+    before = token_store._lifecycle_counts()
+    cycles = 300
+    for index in range(cycles):
+        sid = token_store.set_token(f"tok-{index}", persist_to_db=False)
+        token_store.clear_token(sid)
+    after = token_store._lifecycle_counts()
+
+    assert after["reclaimed"] - before["reclaimed"] >= cycles
+    assert after["states"] - before["states"] <= 5, after
+    assert after["refs"] == 0, after
+
+
+def test_state_not_reclaimed_while_lookup_in_flight(monkeypatch):
+    """A state referenced by an in-flight lookup is never reclaimed."""
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    load_started = threading.Event()
+    release_load = threading.Event()
+    monkeypatch.setattr(token_store, "_clear_token_in_db", lambda sid: True)
+
+    def slow(sid):
+        load_started.set()
+        assert release_load.wait(timeout=15)
+        return None
+
+    monkeypatch.setattr(token_store, "_load_token_from_db", slow)
+
+    def run():
+        token_store.get_token("sess-inflight")
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    assert load_started.wait(timeout=15)
+
+    with token_store._sessions_lock:
+        assert "sess-inflight" in token_store._session_states
+        assert token_store._session_states["sess-inflight"].refs == 1
+    # A clear during the load must not reclaim the referenced state.
+    token_store.clear_token("sess-inflight")
+    with token_store._sessions_lock:
+        assert "sess-inflight" in token_store._session_states
+
+    release_load.set()
+    t.join(timeout=15)
+    assert not t.is_alive()
+    with token_store._sessions_lock:
+        assert "sess-inflight" not in token_store._session_states
+
+
+def test_reaped_state_cannot_publish_aba(monkeypatch):
+    """A reaped state object can never publish (no ABA on session id reuse)."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    monkeypatch.setattr(token_store, "_clear_token_in_db", lambda sid: True)
+
+    token_store.set_token("placeholder", persist_to_db=False)
+    with token_store._sessions_lock:
+        old_state = token_store._state_locked("sess-aba")
+        old_generation = old_state.generation
+    token_store.clear_token("sess-aba")
+    with token_store._sessions_lock:
+        assert "sess-aba" not in token_store._session_states
+        new_state = token_store._state_locked("sess-aba")
+        assert new_state is not old_state
+        assert (
+            token_store._publish_allowed_locked(
+                "sess-aba", old_state, old_generation, token_store._global_generation
+            )
+            is False
+        )
+        assert (
+            token_store._publish_allowed_locked(
+                "sess-aba",
+                new_state,
+                new_state.generation,
+                token_store._global_generation,
+            )
+            is True
+        )
+
+
+def test_load_exception_releases_reference_and_state(monkeypatch):
+    """A failed load leaves no reference and no lifecycle state behind."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+
+    def boom(sid):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(token_store, "_load_token_from_db", boom)
+    assert token_store.get_token("sess-load-err") is None
+    with token_store._sessions_lock:
+        assert "sess-load-err" not in token_store._session_states
+
+
+def test_expired_session_state_reclaimed(monkeypatch):
+    """Expiry removes the cache entry and reclaims the lifecycle state."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    with token_store._sessions_lock:
+        token_store._sessions["sess-expired"] = {
+            "access_token": "expired-token",
+            "created_at": token_store.time.time() - token_store._SESSION_TTL_SECONDS - 5,
+        }
+        token_store._state_locked("sess-expired").generation = 1
+
+    assert token_store.get_token("sess-expired") is None
+    with token_store._sessions_lock:
+        assert "sess-expired" not in token_store._sessions
+        assert "sess-expired" not in token_store._session_states
+
+
+def test_async_clear_never_blocks_loop_while_db_blocked(monkeypatch):
+    """async clear offloads: the loop keeps running while the DB is blocked."""
+    import asyncio
+    import threading
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    _seed_cache("sess-async-clear", "tok")
+    db_started = threading.Event()
+    release_db = threading.Event()
+
+    def gated_clear(sid):
+        db_started.set()
+        assert release_db.wait(timeout=15)
+        return True
+
+    monkeypatch.setattr(token_store, "_clear_token_in_db", gated_clear)
+
+    async def phase():
+        ticks = 0
+        done = asyncio.Event()
+
+        async def heartbeat():
+            nonlocal ticks
+            while not done.is_set():
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        hb = asyncio.create_task(heartbeat())
+        clearer = asyncio.create_task(token_store.clear_token_in_thread("sess-async-clear"))
+        await asyncio.sleep(0.3)
+        before = ticks
+        release_db.set()
+        await asyncio.wait_for(clearer, timeout=15)
+        done.set()
+        await hb
+        return before
+
+    before = asyncio.run(phase())
+    assert before >= 10
+    with token_store._sessions_lock:
+        assert "sess-async-clear" not in token_store._sessions
+
+
+def test_async_clear_failure_fails_closed(monkeypatch, db_session):
+    """async clear with an unconfirmed DB clear leaves the session fail-closed."""
+    import asyncio
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch, OLD_KEY)
+    session_id = _seed_db_backed_token("async-unconfirmed")
+    monkeypatch.setattr(token_store, "_clear_token_in_db", lambda sid: False)
+
+    asyncio.run(token_store.clear_token_in_thread(session_id))
+
+    assert token_store.get_token(session_id) is None
+
+
 # ---------------------------------------------------------------------------
 # Round-5: OAuth pending-state thread safety
 # ---------------------------------------------------------------------------
