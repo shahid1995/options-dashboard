@@ -187,10 +187,32 @@ key, roll forward to a fresh fallback key instead:
    from the current key, and no code path may resurrect the
    compromised key as current. Recovery after that point is always
    forward: pick the next fresh key, run the steps above, deploy a
-   multi-key-aware build. An older build may be redeployed only if
-   every stored value still decrypts under its key, which the job
-   with that build's key set as current must prove first (zero
-   stale, exit 0). Never assume it.
+   multi-key-aware build.
+
+   KEY COMPATIBILITY IS NOT FORMAT COMPATIBILITY. is_current_key_value()
+   (and this job's zero-stale recount) proves only that every value
+   decrypts under the CURRENT key through the supported multi-format
+   parser. That parser accepts BOTH the legacy bare-Fernet format and
+   the v2 envelope, so a zero-stale result does NOT prove that a
+   pre-v2 reader understands the stored formats. This job rewrites
+   with force_v2=True, so after ANY rewrite a pre-v2 reader (the
+   Day-35 build) cannot decrypt v2 envelopes even when its key is
+   exactly the current key. A zero-stale current-key scan must NEVER
+   be used to authorize redeploying a pre-v2 build after the job has
+   written even one v2 value.
+
+   The ONLY permitted pre-v2 rollback is BEFORE the v2 boundary is
+   crossed — that is, before this job has rewritten even one value
+   (equivalently: no v2 envelope exists in any of the seven columns
+   AND every non-empty value is legacy bare-Fernet that decrypts
+   under the older build's exact key). --apply moves whatever it
+   rewrites across that boundary permanently: from the first
+   rewritten value onward, downgrade to a pre-v2 build is prohibited
+   and recovery is forward-only, with a multi-key/v2-aware build
+   and a fresh fallback key (never the compromised key restored).
+   The read-only preflight below (``--check-legacy-format``) proves
+   this condition with counts only; a normal current-key-only scan
+   cannot.
 
 Ordering rule for removing a previous key: a key may leave the
 previous list only after the job exits 0 with that key still listed
@@ -265,6 +287,8 @@ Usage::
 
     python -m app.tools.rotate_token_encryption_key            # dry-run
     python -m app.tools.rotate_token_encryption_key --apply    # rewrite
+    python -m app.tools.rotate_token_encryption_key --check-legacy-format
+        # read-only: prove pre-v2 format compatibility (see above)
 """
 
 from __future__ import annotations
@@ -590,6 +614,118 @@ def run(*, apply: bool, session_factory=None) -> tuple[dict, int]:
     return report, code
 
 
+def _check_legacy_format(session_factory) -> dict:
+    """Read-only pre-v2 downgrade preflight. Counts only, no writes.
+
+    Proves the ONLY condition under which a pre-v2 (Day-35) reader may
+    be redeployed: every non-empty value across all seven credential
+    columns is legacy bare-Fernet (no ``v2:`` prefix, no unknown
+    version) AND decrypts under the CURRENT key alone. A v2 envelope
+    under the same key still fails: key compatibility is not format
+    compatibility, and the ordinary ``is_current_key_value()`` recount
+    accepts v2, so it can never prove this.
+
+    Reads are keyset-paged like the rotation scan. The plaintext from
+    the decryption probe is discarded immediately and never retained,
+    logged, or returned; the report carries counts only.
+    """
+    from cryptography.fernet import InvalidToken as _InvalidToken
+
+    from app.crypto import _configured_keys, _legacy_fernet_for
+    from app.identity import BrokerAuthorization, BrokerConnection, BrokerToken
+
+    current_key = _configured_keys()[0]
+    legacy_fernet = _legacy_fernet_for(current_key)
+    models = {
+        "broker_connections": BrokerConnection,
+        "broker_tokens": BrokerToken,
+        "broker_authorizations": BrokerAuthorization,
+    }
+    tables: dict[str, dict] = {}
+    db = session_factory()
+    try:
+        for table, pk_column, columns in _ROTATION_SURFACE:
+            model = models[table]
+            pk_attr = getattr(model, pk_column)
+            stats = {
+                "rows": 0,
+                "values": 0,
+                "legacy_compatible": 0,
+                "v2_envelope": 0,
+                "unknown_or_malformed": 0,
+                "undecryptable": 0,
+            }
+            last_pk = None
+            while True:
+                query = db.query(
+                    pk_attr, *[getattr(model, name) for name in columns]
+                ).order_by(pk_attr)
+                if last_pk is not None:
+                    query = query.filter(pk_attr > last_pk)
+                batch = query.limit(_BATCH_SIZE).all()
+                if not batch:
+                    break
+                stats["rows"] += len(batch)
+                last_pk = batch[-1][0]
+                for _pk, *values in batch:
+                    for value in values:
+                        if not value:
+                            continue
+                        stats["values"] += 1
+                        if value.startswith("v2:"):
+                            stats["v2_envelope"] += 1
+                            continue
+                        version, sep, _rest = value.partition(":")
+                        if sep and version.startswith("v") and version[1:].isdigit():
+                            # A versioned envelope that is not exactly
+                            # v2 (v2 handled above): unknown format,
+                            # fail closed, never a pre-v2 pass.
+                            stats["unknown_or_malformed"] += 1
+                            continue
+                        try:
+                            legacy_fernet.decrypt(value.encode("utf-8"))
+                        except _InvalidToken:
+                            stats["undecryptable"] += 1
+                            continue
+                        stats["legacy_compatible"] += 1
+                if len(batch) < _BATCH_SIZE:
+                    break
+            tables[table] = stats
+        return tables
+    finally:
+        db.close()
+
+
+def run_legacy_format_check(session_factory=None) -> tuple[dict, int]:
+    """Run the pre-v2 downgrade preflight. Exit 0 only if fully compatible.
+
+    Distinct from :func:`run`: this never writes, never rewrites, and
+    its exit code certifies FORMAT compatibility for a pre-v2 reader,
+    not safety to clear the previous key.
+    """
+    factory = session_factory or _session_factory()
+    from app.crypto import _configured_keys
+
+    _configured_keys()  # fail closed on bad key config before any row read
+    tables = _check_legacy_format(factory)
+    incompatible = sum(
+        t["v2_envelope"] + t["unknown_or_malformed"] + t["undecryptable"]
+        for t in tables.values()
+    )
+    total_values = sum(t["values"] for t in tables.values())
+    total_legacy = sum(t["legacy_compatible"] for t in tables.values())
+    compatible = incompatible == 0 and total_legacy == total_values
+    report = {
+        "mode": "legacy-format-check",
+        "tables": tables,
+        "values": total_values,
+        "legacy_compatible": total_legacy,
+        "incompatible": incompatible,
+        "pre_v2_downgrade_permitted": compatible,
+    }
+    return report, 0 if compatible else 1
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m app.tools.rotate_token_encryption_key",
@@ -603,19 +739,48 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="actually rewrite stale values (default: dry-run, no writes)",
     )
+    parser.add_argument(
+        "--check-legacy-format",
+        action="store_true",
+        help=(
+            "read-only pre-v2 downgrade preflight: report whether EVERY "
+            "non-empty value across all seven columns is legacy "
+            "bare-Fernet decryptable under the current key (counts only, "
+            "no writes). Exit 0 only if no v2 envelope, unknown format, "
+            "or undecryptable value exists. This is NOT the ordinary "
+            "current-key recount and does not authorize clearing keys."
+        ),
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
-        report, code = run(apply=args.apply)
+        if args.check_legacy_format:
+            if args.apply:
+                print(
+                    json.dumps(
+                        {"mode": "legacy-format-check", "error": "--apply conflicts with --check-legacy-format"},
+                        sort_keys=True,
+                    ),
+                    file=sys.stderr,
+                )
+                return 1
+            report, code = run_legacy_format_check()
+        else:
+            report, code = run(apply=args.apply)
     except Exception as exc:  # noqa: BLE001 - sanitized boundary, below
         # Never echo exception text: a database/driver error can quote a
         # connection string. Type only.
         print(
             json.dumps(
-                {"mode": "apply" if args.apply else "dry-run", "error": type(exc).__name__},
+                {
+                    "mode": "legacy-format-check"
+                    if args.check_legacy_format
+                    else ("apply" if args.apply else "dry-run"),
+                    "error": type(exc).__name__,
+                },
                 sort_keys=True,
             ),
             file=sys.stderr,

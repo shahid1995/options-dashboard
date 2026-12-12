@@ -195,11 +195,42 @@ jobs:
           echo "$rc" > issue145-regression.rc
           exit 0
 
+      - name: Token-key rotation regression suite
+        # PR #189 / PR #190 contract: crypto rotation, async credential
+        # resolution (service- and router-level autoflush and writer
+        # tests), caller transaction ownership, token-store event-loop
+        # responsiveness and load-clear race, OAuth pending-state
+        # restart rejection, the v2 write gate, and the pre-v2
+        # downgrade format preflight. Disposable SQLite only: every
+        # test builds its own database in a tmp_path and needs no
+        # server, broker credential, or real key. Gated below by the
+        # same fail-closed pytest_gate.py mechanism as the other
+        # suites (floor in scripts/pytest_floors.json, key
+        # "tokenrotation"), so a skipped or vanished test fails the job
+        # instead of passing silently. The complete
+        # test_token_key_rotation.py module runs here, plus the
+        # Day-46 ownership remediation suite (which pins the
+        # _platform_user_id fallthrough) and the session-separation
+        # and GEX-ownership suites that exercise the router helpers.
+        env:
+          STRIKENOVA_ENV: ""
+        run: |
+          set +e
+          python -m pytest -q -rs \
+              tests/test_token_key_rotation.py \
+              tests/test_day46_remediation.py \
+              tests/test_session_token_separation.py \
+              tests/test_gex_ownership.py \
+              --junitxml=tokenrotation.xml > tokenrotation.log 2>&1
+          rc=$?
+          echo "$rc" > tokenrotation.rc
+          exit 0
+
       - name: Gate on the actual test results
         if: always()
         run: |
           set -uo pipefail
-          for stem in issue145-application issue145-regression; do
+          for stem in issue145-application issue145-regression tokenrotation; do
             rc=$(cat "$stem.rc" 2>/dev/null || echo "missing")
             echo "===== $stem (exit $rc) ====="
             tail -n 60 "$stem.log" 2>/dev/null || echo "no log produced"
@@ -231,7 +262,8 @@ jobs:
           # pass.
           python scripts/pytest_gate.py \
             --suite "integration|issue145-application.xml|issue145-application.rc" \
-            --suite "regression|issue145-regression.xml|issue145-regression.rc"
+            --suite "regression|issue145-regression.xml|issue145-regression.rc" \
+            --suite "tokenrotation|tokenrotation.xml|tokenrotation.rc"
 
       - name: Drop leftover test databases and roles
         if: always()
@@ -252,6 +284,9 @@ jobs:
             options-dashboard-project/backend/issue145-application.xml
             options-dashboard-project/backend/issue145-regression.log
             options-dashboard-project/backend/issue145-regression.xml
+            options-dashboard-project/backend/tokenrotation.log
+            options-dashboard-project/backend/tokenrotation.xml
+            options-dashboard-project/backend/tokenrotation.rc
             options-dashboard-project/backend/issue145-application.rc
             options-dashboard-project/backend/issue145-regression.rc
             options-dashboard-project/backend/scripts/pytest_gate.py

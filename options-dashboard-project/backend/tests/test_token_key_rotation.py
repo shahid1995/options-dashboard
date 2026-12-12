@@ -263,7 +263,8 @@ def test_v2_writes_gate_default_and_enabled(monkeypatch):
     import app.config as config_mod
 
     assert config_mod.settings.TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED is False
-    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)  # gate still default False
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY, v2_writes=False)
+    assert config_mod.settings.TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED is False
     from app.crypto import decrypt, encrypt
 
     legacy_write = encrypt("gate-off")
@@ -280,10 +281,16 @@ def test_v2_writes_gate_default_and_enabled(monkeypatch):
     assert v2_write.startswith("v2:")
     assert decrypt(v2_write) == "gate-on"
     # force_v2 (rotation job only) writes v2 even with the gate off.
-    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY)
+    # Explicitly DISABLE the ordinary v2-write gate first: _set_keys
+    # only touches the setting when a non-None value is passed, so the
+    # previous v2_writes=True call would otherwise leak into this step
+    # and the forced write would prove nothing about the gate.
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY, v2_writes=False)
+    assert config_mod.settings.TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED is False
     forced = encrypt("forced", force_v2=True)
     assert forced.startswith("v2:")
     assert decrypt(forced) == "forced"
+    assert config_mod.settings.TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED is False
 
 
 # ---------------------------------------------------------------------------
@@ -2496,3 +2503,422 @@ def test_async_resolution_autoflush_no_write_lock_blocks_writer(
     finally:
         caller_a.close()
         engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Round 4, Finding A: router-level autoflush in _platform_user_id
+# ---------------------------------------------------------------------------
+
+
+def _seed_router_world(db_session, raw_session_id):
+    """User + platform session + OAuth world for the router helper tests.
+
+    No Analytics Token, so require_market_data_token_async takes the
+    OAuth fallback (the corrected decrypt-await path).
+    """
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    from app.identity import UserSession, hash_session_id
+
+    user_id, conn_id = _seed_oauth_world(db_session)
+    now = datetime.now(timezone.utc)
+    from datetime import timedelta
+
+    db_session.add(
+        UserSession(
+            user_id=user_id,
+            session_hash=hash_session_id(raw_session_id),
+            expires_at=now + timedelta(hours=1),
+            created_at=now,
+        )
+    )
+    db_session.commit()
+    return user_id, conn_id, str(uuid4())
+
+
+def test_router_async_resolution_autoflush_pending_row_not_flushed(
+    monkeypatch, tmp_path
+):
+    """Router-level: _platform_user_id must not flush caller work.
+
+    Exercises ``require_market_data_token_async(session_id, db=caller)``
+    on a real file-backed SQLite database with an autoflush=True caller
+    session, exactly as a request-scoped override could supply one.
+    The pending unrelated row must stay pending through BOTH the
+    identity lookup and credential extraction, stay invisible to a
+    fresh session, and be discarded by the caller's own rollback.
+
+    Fails against the defective router path (ORM query in the identity
+    lookup autoflushes the pending row into the transaction).
+    """
+    import asyncio
+
+    from sqlalchemy import event
+
+    from app.identity import User as _User
+    from app.routers.chains import require_market_data_token_async
+    from app.services.market_data_authorization import OAUTH_SOURCE
+
+    engine, factory = _file_factory(tmp_path, "router-autoflush.db", autoflush=True)
+    caller = factory()
+    try:
+        _set_keys(monkeypatch, OLD_KEY)
+        raw_sid = "router-platform-session-1"
+        user_id, conn_id, _ = _seed_router_world(caller, raw_sid)
+
+        marker_id = "router-pending-user"
+        caller.add(
+            _User(
+                id=marker_id,
+                status="active",
+                identity_source="email",
+                broker_provider=None,
+            )
+        )
+        assert [u.id for u in caller.new] == [marker_id]
+
+        statements: list[str] = []
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def _capture(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        cred, resolved_user = asyncio.run(
+            require_market_data_token_async(raw_sid, db=caller)
+        )
+        assert resolved_user == user_id
+        assert cred is not None and cred.source == OAUTH_SOURCE
+        assert cred.token == "OAUTH-ASYNC-TOKEN"
+        assert cred.connection_id == conn_id
+        # Neither the identity lookup nor extraction flushed anything.
+        assert [u.id for u in caller.new] == [marker_id]
+        dml = [
+            s
+            for s in statements
+            if s.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+        ]
+        assert dml == [], dml
+        # Persisted-data proof: a fresh session cannot see the row.
+        other = factory(autoflush=False)
+        try:
+            assert other.query(_User).filter(_User.id == marker_id).first() is None
+        finally:
+            other.close()
+        # Caller ownership: rollback discards it for good.
+        caller.rollback()
+        other2 = factory(autoflush=False)
+        try:
+            assert other2.query(_User).filter(_User.id == marker_id).first() is None
+        finally:
+            other2.close()
+    finally:
+        caller.close()
+        engine.dispose()
+
+
+def test_router_async_resolution_autoflush_no_write_lock_blocks_writer(
+    monkeypatch, tmp_path
+):
+    """Router-level concurrency: request A parked at the decrypt await
+    must not hold a write lock acquired by the identity lookup or
+    extraction. Request B (separate session) commits independently.
+    Deterministic events only, no sleeps.
+
+    Fails against the defective router path: the identity lookup's
+    autoflush writes A's pending row and takes SQLite's write lock
+    before the await, so B blocks until timeout ('database is locked').
+    """
+    import asyncio
+    import threading
+
+    import app.crypto as crypto_mod
+    from app.identity import User as _User
+    from app.routers.chains import require_market_data_token_async
+
+    engine, factory = _file_factory(tmp_path, "router-writer.db", autoflush=True)
+    caller_a = factory()
+    try:
+        _set_keys(monkeypatch, OLD_KEY)
+        raw_sid = "router-platform-session-2"
+        user_id, _conn_id, _ = _seed_router_world(caller_a, raw_sid)
+
+        marker_id = "router-writer-a-pending"
+        caller_a.add(
+            _User(
+                id=marker_id,
+                status="active",
+                identity_source="email",
+                broker_provider=None,
+            )
+        )
+        orig_decrypt = crypto_mod.decrypt_in_thread
+        at_await = threading.Event()
+        release = threading.Event()
+
+        async def gated_decrypt(ciphertext):
+            at_await.set()
+            await asyncio.to_thread(release.wait)
+            return await orig_decrypt(ciphertext)
+
+        monkeypatch.setattr(crypto_mod, "decrypt_in_thread", gated_decrypt)
+
+        async def _run_a():
+            return await require_market_data_token_async(raw_sid, db=caller_a)
+
+        async def _scenario():
+            task = asyncio.create_task(_run_a())
+            assert await asyncio.to_thread(at_await.wait, 10)
+            # A is parked at the decrypt await. Request B writes now.
+            def _writer_b():
+                b = factory(autoflush=False)
+                try:
+                    b.add(
+                        _User(
+                            id="router-writer-b-row",
+                            status="active",
+                            identity_source="email",
+                            broker_provider=None,
+                        )
+                    )
+                    b.commit()
+                finally:
+                    b.close()
+
+            await asyncio.to_thread(_writer_b)
+            release.set()
+            return await task
+
+        cred, resolved_user = asyncio.run(_scenario())
+        assert resolved_user == user_id
+        assert cred is not None and cred.token == "OAUTH-ASYNC-TOKEN"
+        assert [u.id for u in caller_a.new] == [marker_id]
+        fresh = factory(autoflush=False)
+        try:
+            assert (
+                fresh.query(_User)
+                .filter(_User.id == "router-writer-b-row")
+                .first()
+                is not None
+            )
+            assert fresh.query(_User).filter(_User.id == marker_id).first() is None
+        finally:
+            fresh.close()
+        caller_a.rollback()
+        fresh2 = factory(autoflush=False)
+        try:
+            assert fresh2.query(_User).filter(_User.id == marker_id).first() is None
+        finally:
+            fresh2.close()
+    finally:
+        caller_a.close()
+        engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Round 4, Finding B: pre-v2 downgrade format-compatibility preflight
+# ---------------------------------------------------------------------------
+
+
+def _seed_legacy_format_world(db_session, *, values):
+    """Seed one row per rotation table with the given encrypted values.
+
+    ``values`` maps table -> {column: value}. Returns nothing.
+    """
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    from app.identity import (
+        BrokerAuthorization,
+        BrokerConnection,
+        BrokerToken,
+        User,
+    )
+
+    now = datetime.now(timezone.utc)
+    user_id = str(uuid4())
+    conn_id = str(uuid4())
+    db_session.add(
+        User(id=user_id, status="active", identity_source="email", broker_provider=None)
+    )
+    db_session.flush()
+    conn = BrokerConnection(
+        id=conn_id,
+        user_id=user_id,
+        broker="UPSTOX",
+        broker_account_id="UCC-FMT-1",
+        status="connected",
+        data_status="inactive",
+        connected_at=now,
+    )
+    for column, value in values.get("broker_connections", {}).items():
+        setattr(conn, column, value)
+    db_session.add(conn)
+    db_session.flush()
+    token = BrokerToken(
+        id=1,
+        connection_id=conn_id,
+        session_hash="fmt-session",
+        created_at=now,
+    )
+    for column, value in values.get("broker_tokens", {}).items():
+        setattr(token, column, value)
+    db_session.add(token)
+    db_session.flush()
+    auth = BrokerAuthorization(
+        id=str(uuid4()),
+        connection_id=conn_id,
+        status="active",
+        method="oauth_callback",
+        issued_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    for column, value in values.get("broker_authorizations", {}).items():
+        setattr(auth, column, value)
+    db_session.add(auth)
+    db_session.commit()
+
+
+def test_legacy_format_preflight_passes_bare_fernet_under_current_key(
+    monkeypatch, db_session
+):
+    """A legacy bare-Fernet value under the current key is pre-v2 compatible."""
+    from app.tools.rotate_token_encryption_key import (
+        _ROTATION_SURFACE,
+        run_legacy_format_check,
+    )
+
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY, v2_writes=False)
+    _seed_legacy_format_world(
+        db_session,
+        values={
+            "broker_connections": {
+                "broker_api_key_encrypted": _legacy_token("api-key", NEW_KEY),
+                "broker_analytics_token_encrypted": _legacy_token("analytics", NEW_KEY),
+            },
+            "broker_tokens": {"broker_token_encrypted": _legacy_token("tok", NEW_KEY)},
+            "broker_authorizations": {
+                "access_token_encrypted": _legacy_token("access", NEW_KEY)
+            },
+        },
+    )
+    factory = lambda: db_session  # noqa: E731 - test seam
+    report, code = run_legacy_format_check(session_factory=factory)
+    assert code == 0, report
+    assert report["pre_v2_downgrade_permitted"] is True
+    total_values = sum(len(v) for v in ("broker_connections", "broker_tokens", "broker_authorizations"))
+    assert report["legacy_compatible"] == 4
+    assert report["incompatible"] == 0
+    # All seven columns are covered by the surface the check walks.
+    assert sum(len(cols) for _t, _pk, cols in _ROTATION_SURFACE) == 7
+
+
+def test_legacy_format_preflight_rejects_v2_under_same_key(
+    monkeypatch, db_session
+):
+    """A v2 envelope under the SAME current key fails the pre-v2 check,
+    even though the ordinary current-key recount accepts it. Key
+    compatibility is not format compatibility.
+    """
+    from app.crypto import encrypt, is_current_key_value
+    from app.tools.rotate_token_encryption_key import run_legacy_format_check
+
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY, v2_writes=False)
+    v2_value = encrypt("forced-v2", force_v2=True)
+    assert v2_value.startswith("v2:")
+    # The ordinary current-key check accepts this value...
+    assert is_current_key_value(v2_value) is True
+    # ...but the pre-v2 format preflight must not.
+    _seed_legacy_format_world(
+        db_session,
+        values={
+            "broker_connections": {"broker_api_key_encrypted": v2_value},
+        },
+    )
+    factory = lambda: db_session  # noqa: E731 - test seam
+    report, code = run_legacy_format_check(session_factory=factory)
+    assert code == 1, report
+    assert report["pre_v2_downgrade_permitted"] is False
+    assert report["tables"]["broker_connections"]["v2_envelope"] == 1
+
+
+def test_legacy_format_preflight_fails_closed_on_unknown_and_undecryptable(
+    monkeypatch, db_session
+):
+    """Unknown versions, malformed values, and wrong-key legacy values
+    all fail closed. A bare-Fernet value under a DIFFERENT key is
+    undecryptable for the current key, not compatible.
+    """
+    from app.tools.rotate_token_encryption_key import run_legacy_format_check
+
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY, v2_writes=False)
+    from app.crypto import _encode_salt
+
+    unknown_version = f"v9:{_encode_salt(b'0123456789abcdef')}:AAAA"
+    wrong_key_legacy = _legacy_token("other", OLD_KEY)
+    _seed_legacy_format_world(
+        db_session,
+        values={
+            "broker_connections": {
+                "broker_api_key_encrypted": unknown_version,
+                "broker_api_secret_encrypted": "not-a-fernet-token",
+            },
+            "broker_tokens": {"broker_token_encrypted": wrong_key_legacy},
+            "broker_authorizations": {"access_token_encrypted": '["json-ish"]'},
+        },
+    )
+    factory = lambda: db_session  # noqa: E731 - test seam
+    report, code = run_legacy_format_check(session_factory=factory)
+    assert code == 1, report
+    assert report["pre_v2_downgrade_permitted"] is False
+    assert report["legacy_compatible"] == 0
+    assert report["incompatible"] == 4
+
+
+def test_legacy_format_preflight_performs_no_writes(monkeypatch, db_session):
+    """The preflight is read-only: stored values are byte-identical after."""
+    from app.tools.rotate_token_encryption_key import run_legacy_format_check
+
+    _set_keys(monkeypatch, NEW_KEY, previous=OLD_KEY, v2_writes=False)
+    _seed_legacy_format_world(
+        db_session,
+        values={
+            "broker_connections": {
+                "broker_api_key_encrypted": _legacy_token("api-key", NEW_KEY)
+            },
+        },
+    )
+    from app.identity import BrokerConnection as _BC
+
+    before = (
+        db_session.query(_BC).first().broker_api_key_encrypted
+    )
+    factory = lambda: db_session  # noqa: E731 - test seam
+    report, code = run_legacy_format_check(session_factory=factory)
+    assert code == 0, report
+    db_session.expire_all()
+    after = db_session.query(_BC).first().broker_api_key_encrypted
+    assert after == before
+    assert not db_session.new
+    assert not db_session.dirty
+
+
+def test_downgrade_runbook_distinguishes_key_from_format():
+    """Documentation regression: the runbook must never present a
+    zero-stale current-key scan as proof of pre-v2 downgrade safety.
+    """
+    import pathlib
+
+    text = (
+        pathlib.Path(__file__).resolve().parent.parent
+        / "app"
+        / "tools"
+        / "rotate_token_encryption_key.py"
+    ).read_text(encoding="utf-8")
+    assert "KEY COMPATIBILITY IS NOT FORMAT COMPATIBILITY" in text
+    assert "does NOT prove that a" in text
+    assert "--check-legacy-format" in text
+    assert "pre-v2 build is prohibited" in text
+    # The old unsafe sentence must be gone.
+    assert "may be redeployed only if\n   every stored value still decrypts under its key" not in text

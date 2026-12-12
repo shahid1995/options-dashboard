@@ -68,7 +68,16 @@ def _platform_user_id(session_id: str | None, db: Session | None = None) -> str 
         owns_db = db is None
         lookup_db = SessionLocal() if owns_db else db
         try:
-            session = get_active_session(lookup_db, session_id)
+            # The identity lookup is a READ on a caller-owned session.
+            # get_active_session() is ORM-enabled (db.query(...)), so on
+            # a caller Session built with autoflush=True it would flush
+            # unrelated pending ORM work into the caller's transaction
+            # before credential resolution even starts — and take any
+            # database write lock with it. An explicit no_autoflush
+            # boundary makes this lookup persisted-state-only: no
+            # implicit DML, no lock, caller keeps full ownership.
+            with lookup_db.no_autoflush:
+                session = get_active_session(lookup_db, session_id)
             return session.user_id if session is not None else None
         finally:
             if owns_db:
