@@ -563,10 +563,11 @@ def get_token(session_id: str | None) -> str | None:
 async def get_token_in_thread(session_id: str | None) -> str | None:
     """Async-safe token lookup (finding C / PR #190 round-2 finding A).
 
-    The event loop must NEVER wait synchronously on ``_sessions_lock``:
-    a worker thread can hold that lock for the whole slow-path DB load
-    (see :func:`get_token`), so a blocking ``with _sessions_lock`` here
-    would freeze the loop behind a contended lock. Two paths instead:
+    The event loop must NEVER wait synchronously on ``_sessions_lock``.
+    Round 6 keeps that lock's critical sections short (no DB work under
+    it), but worker threads can still contend for it under load, so this
+    wrapper deliberately does not block the loop on it. Two paths
+    instead:
 
     1. Non-blocking fast path: ``acquire(blocking=False)`` on the
        event-loop thread. A cache hit returns immediately; anything
@@ -594,8 +595,6 @@ async def get_token_in_thread(session_id: str | None) -> str | None:
         return None
     if _sessions_lock.acquire(blocking=False):
         try:
-            if _clear_all_failed:
-                return None
             entry = _sessions.get(session_id)
             if entry is not None and time.time() - entry["created_at"] <= _SESSION_TTL_SECONDS:
                 return entry["access_token"]
