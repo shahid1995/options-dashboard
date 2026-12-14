@@ -201,46 +201,10 @@ def two_users(db_session):
         db_session.expire(user)
         _token = f"tok-d46-{uid[:8]}"
         _sid = set_token(_token, persist_to_db=False)
-        _db = db_session
-        # Round 9: full production broker state on this session's engine
-        # (connection + active authorization ciphertext + linked session
-        # row); the cache token matches the durable ciphertext plaintext.
-        from datetime import datetime, timedelta, timezone
+        # Round 9: full production broker state on this session's engine.
+        from tests.test_helpers import seed_full_broker_state
 
-        from app.crypto import encrypt as _enc
-        from app.identity import BrokerAuthorization, BrokerConnection
-
-
-        _now = datetime.now(timezone.utc)
-        _conn_id = str(uuid4())
-        _db.add(
-        BrokerConnection(
-            id=_conn_id,
-            user_id=_uid,
-            broker="UPSTOX",
-            broker_account_id=f"UCC-TEST-{_uid[:6]}",
-            status="connected",
-            data_status="active",
-            data_source="oauth",
-            is_default=True,
-            connected_at=_now,
-        )
-        )
-        _db.add(
-        BrokerAuthorization(
-            id=str(uuid4()),
-            connection_id=_conn_id,
-            access_token_encrypted=_enc(_token),
-            access_token_expires_at=_now + timedelta(hours=24),
-            status="active",
-            method="oauth_callback",
-            issued_at=_now,
-            created_at=_now,
-            updated_at=_now,
-        )
-        )
-        _db.flush()
-        create_session_record(_db, _uid, _sid, broker_connection_id=_conn_id)
+        seed_full_broker_state(db_session, uid, _sid, _token)
         return _sid, uid
 
     sid_a, uid_a = _user()

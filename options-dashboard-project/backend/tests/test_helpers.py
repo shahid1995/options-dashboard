@@ -99,3 +99,53 @@ def create_test_identity(db, token: str = "tok-test") -> tuple[str, str]:
     db._test_user_id = user_id
 
     return session_id, user_id
+
+
+def seed_full_broker_state(db, user_id, session_id, token):
+    """Write full production broker state on an existing session/engine:
+    a connected BrokerConnection, an active BrokerAuthorization whose
+    ciphertext decrypts to ``token``, a flush, and the linked
+    UserSession row. The caller owns commit/rollback semantics.
+
+    Shared by fixture setups that need broker-backed sessions whose
+    cache token matches the durable ciphertext plaintext.
+    """
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    from app.crypto import encrypt as _enc
+    from app.identity import BrokerAuthorization, BrokerConnection
+
+    now = datetime.now(timezone.utc)
+    conn_id = str(uuid4())
+    db.add(
+        BrokerConnection(
+            id=conn_id,
+            user_id=user_id,
+            broker="UPSTOX",
+            broker_account_id=f"UCC-TEST-{user_id[:6]}",
+            status="connected",
+            data_status="active",
+            data_source="oauth",
+            is_default=True,
+            connected_at=now,
+        )
+    )
+    db.add(
+        BrokerAuthorization(
+            id=str(uuid4()),
+            connection_id=conn_id,
+            access_token_encrypted=_enc(token),
+            access_token_expires_at=now + timedelta(hours=24),
+            status="active",
+            method="oauth_callback",
+            issued_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    db.flush()
+    from app.identity import create_session_record
+
+    create_session_record(db, user_id, session_id, broker_connection_id=conn_id)
+    return conn_id
