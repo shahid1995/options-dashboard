@@ -65,7 +65,9 @@ Key rotation:
   TOKEN_ENCRYPTION_KEY_PREVIOUS accepts two forms (see
   :func:`_parse_previous_keys`): the legacy comma-separated list for
   ordinary URL-safe keys (entries stripped, as before), and a JSON
-  array of strings whose entries are used EXACTLY as written (  whitespace and commas inside a key preserved). Any structured-looking
+  array of strings whose entries are used EXACTLY as written
+  (leading/trailing whitespace and commas inside a key preserved).
+  Any structured-looking
   value (leading ``[`` or ``{``) that is not a valid JSON array of
   strings — including a JSON object — fails closed with a value-free
   error and is never reinterpreted as comma-separated. Only genuinely
@@ -256,11 +258,6 @@ def _configured_keys() -> list[str]:
             keys.append(candidate)
     _configured_keys_cache = (key, previous, list(keys))
     return keys
-
-
-def _configured_previous_keys() -> list[str]:
-    """Return the previous keys only (empty outside a rotation window)."""
-    return _configured_keys()[1:]
 
 
 def _secret_fingerprint(secret: str) -> bytes:

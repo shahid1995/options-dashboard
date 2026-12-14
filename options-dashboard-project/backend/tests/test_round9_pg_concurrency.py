@@ -560,3 +560,211 @@ def test_pg9_callback_clear_and_authz_update_no_deadlock(pg_factory):
     assert outcome.get("clear") == "ok"
     assert _active_ids(pg_factory) == []
     assert token_store.get_token(sid) is None
+
+
+# ---------------------------------------------------------------------------
+# Round 9.1 — atomic snapshot (Finding A), strict evidence (Finding B),
+# intent accounting (Finding C) on real PostgreSQL 16 transactions.
+# ---------------------------------------------------------------------------
+
+
+def _warm_manual(token_store, sid, value, kind=None):
+    with token_store._sessions_lock:
+        entry = {"access_token": value, "created_at": token_store.time.time()}
+        if kind is not None:
+            entry["kind"] = kind
+        token_store._sessions[sid] = entry
+        state = token_store._state_locked(sid)
+        state.revoked = False
+
+
+def _gate_engine(factory):
+    db = factory()
+    try:
+        return db.get_bind()
+    finally:
+        db.close()
+
+
+def _delete_broker_rows(factory):
+    from app.identity import BrokerAuthorization, BrokerToken
+
+    db = factory()
+    try:
+        db.query(BrokerAuthorization).delete(synchronize_session=False)
+        db.query(BrokerToken).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_pg91_gate_is_one_snapshot_statement(pg_factory):
+    """One statement decides; a revocation committed before that
+    statement executes is seen whole (refuse).
+
+    Old head: FAIL — multiple statements (count > 1).
+    """
+    import app.services.token_store as token_store
+    from sqlalchemy import event
+
+    ids = _seed(pg_factory)
+    sid = ids["session_id"]
+    _warm_manual(token_store, sid, "r9pg-old-access")
+
+    engine = _gate_engine(pg_factory)
+    statements: list[str] = []
+
+    def _count(conn, cursor, statement, parameters, context, executemany):
+        text = statement.lower()
+        if (
+            any(
+                t in text
+                for t in (
+                    "user_sessions",
+                    "broker_tokens",
+                    "broker_authorizations",
+                    "security_events",
+                    "broker_connections",
+                )
+            )
+            and text.lstrip().startswith(("select", "with"))
+        ):
+            statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _count)
+    try:
+        assert token_store.get_token(sid) == "r9pg-old-access"
+    finally:
+        event.remove(engine, "before_cursor_execute", _count)
+    assert len(statements) == 1, statements
+
+    # Revocation commits from inside the gate statement's own
+    # before-cursor hook: the snapshot must be entirely post-revocation.
+    _warm_manual(token_store, sid, "r9pg-old-access")
+    fired = {"done": False}
+
+    def _revoke_first(conn, cursor, statement, parameters, context, executemany):
+        if fired["done"] or "user_sessions" not in statement.lower():
+            return
+        fired["done"] = True
+        token_store._clear_intent_phase1()
+        assert token_store._clear_all_phase2() is True
+
+    event.listen(engine, "before_cursor_execute", _revoke_first)
+    try:
+        result = token_store.get_token(sid)
+    finally:
+        event.remove(engine, "before_cursor_execute", _revoke_first)
+    assert fired["done"] is True
+    assert result is None
+    assert _active_ids(pg_factory) == []
+
+
+def test_pg91_snapshot_before_intent_commit_linearizes_before_clear(pg_factory):
+    """Boundary: snapshot taken before the intent commit may serve.
+
+    The intent commits from the after-cursor hook (server-side
+    execution already snapshotted). Old head: FAIL — it combined the
+    pre-clear legacy row with the post-intent pending state and
+    refused inconsistently (and used many statements).
+    """
+    import app.services.token_store as token_store
+    from sqlalchemy import event
+
+    ids = _seed(pg_factory)
+    sid = ids["session_id"]
+    _warm_manual(token_store, sid, "r9pg-old-access")
+
+    engine = _gate_engine(pg_factory)
+    fired = {"done": False}
+
+    def _intent_after(conn, cursor, statement, parameters, context, executemany):
+        if fired["done"] or "user_sessions" not in statement.lower():
+            return
+        fired["done"] = True
+        token_store._clear_intent_phase1()
+
+    event.listen(engine, "after_cursor_execute", _intent_after)
+    try:
+        result = token_store.get_token(sid)
+    finally:
+        event.remove(engine, "after_cursor_execute", _intent_after)
+    assert fired["done"] is True
+    assert result == "r9pg-old-access"  # linearized before the intent
+
+    # A lookup beginning now (after the intent commit) must refuse.
+    _warm_manual(token_store, sid, "r9pg-old-access")
+    assert token_store.get_token(sid) is None
+
+
+def test_pg91_session_without_broker_evidence_refused_platform_ok(pg_factory):
+    """Broker/unknown without positive durable evidence: refuse."""
+    import app.services.token_store as token_store
+
+    ids = _seed(pg_factory)
+    _delete_broker_rows(pg_factory)
+    sid = ids["session_id"]
+    _warm_manual(token_store, sid, "r9pg-old-access")
+    assert token_store.get_token(sid) is None
+
+    _warm_manual(token_store, sid, "r9pg-platform", kind="platform")
+    assert token_store.get_token(sid) == "r9pg-platform"
+
+
+def test_pg91_phase2_false_leaves_exactly_one_pending_intent(
+    pg_factory, monkeypatch
+):
+    """Phase-1 committed, phase-2 False: one pending intent, no
+    duplicate, no completion; retry completes the exact epoch."""
+    import app.services.token_store as token_store
+
+    ids = _seed(pg_factory)
+    db = pg_factory()
+    try:
+        baseline_pending = set(token_store._pending_clear_epochs(db))
+    finally:
+        db.close()
+    real_phase2 = token_store._clear_all_phase2
+    monkeypatch.setattr(token_store, "_clear_all_phase2", lambda *a, **k: False)
+    token_store.clear_token(None)
+
+    db = pg_factory()
+    try:
+        pending = set(token_store._pending_clear_epochs(db)) - baseline_pending
+    finally:
+        db.close()
+    assert len(pending) == 1, pending
+    epoch = next(iter(pending))
+
+    _warm_manual(token_store, ids["session_id"], "r9pg-old-access")
+    assert token_store.get_token(ids["session_id"]) is None
+
+    monkeypatch.setattr(token_store, "_clear_all_phase2", real_phase2)
+    token_store.clear_token(None)
+    db = pg_factory()
+    try:
+        assert epoch not in token_store._pending_clear_epochs(db)
+    finally:
+        db.close()
+    assert _active_ids(pg_factory) == []
+
+
+def test_pg91_single_session_clear_preserves_authorization(pg_factory):
+    """Single-session logout nulls only the legacy row; the
+    connection authorization stays active (round-7 contract)."""
+    import app.services.token_store as token_store
+    from app.identity import BrokerAuthorization
+
+    ids = _seed(pg_factory)
+    token_store.clear_token(ids["session_id"])
+    db = pg_factory()
+    try:
+        row = (
+            db.query(BrokerAuthorization)
+            .filter(BrokerAuthorization.id == ids["authz_id"])
+            .one()
+        )
+        assert row.status == "active"
+        assert row.access_token_encrypted
+    finally:
+        db.close()

@@ -46,6 +46,43 @@ class SessionTokenCleared(RuntimeError):
     """
 
 
+class ClearAllOutcome:
+    """Explicit result of the two-phase clear-all (round 9.1, Finding C).
+
+    Fields:
+      intent_committed -- a durable phase-one intent was committed.
+      intent_epoch     -- exact epoch token of that intent (else None).
+      phase2_committed -- phase-two revocation+completion committed.
+      ok               -- overall success; True only when phase two
+                          committed (see ``_clear_all_tokens_in_db``).
+
+    Callers must use these fields. A generic Boolean or a missing
+    exception attribute can no longer hide a committed phase one.
+    """
+
+    __slots__ = ("intent_committed", "intent_epoch", "phase2_committed")
+
+    def __init__(self, *, intent_committed, intent_epoch, phase2_committed):
+        self.intent_committed = bool(intent_committed)
+        self.intent_epoch = intent_epoch
+        self.phase2_committed = bool(phase2_committed)
+
+    @property
+    def ok(self) -> bool:
+        return self.phase2_committed
+
+    def __bool__(self) -> bool:
+        # Legacy call sites used ``result is not False`` / ``is False``.
+        return self.phase2_committed
+
+    def __repr__(self) -> str:  # pragma: no cover - diagnostic only
+        return (
+            "ClearAllOutcome(intent_committed=%r, intent_epoch=%r, "
+            "phase2_committed=%r)"
+            % (self.intent_committed, self.intent_epoch, self.phase2_committed)
+        )
+
+
 class StaleBrokerAuthorization(RuntimeError):
     """An OAuth callback overlapped a confirmed clear-all (round 8).
 
@@ -769,9 +806,11 @@ def lock_broker_authorization_anchor(db, session_id: str | None = None, *, conse
     ``consent_epoch=None`` (legacy/internal callers that mint their
     own fresh session inside the transaction, e.g. a test helper)
     binds consent to the epoch observed at lock time instead.
-    Returns the snapshotted epoch ("" before the first clear-all is
-    represented internally by None for the legacy snapshot key; the
-    guard compares against ``consent_bound``).
+    Returns the snapshotted epoch: the newest completed clear
+    epoch string, or None before the first clear-all (the legacy
+    snapshot key keeps None; OAuth initiation binds "" for the
+    same pre-clear state -- see :func:`_read_current_durable_epoch`).
+    The commit guard compares against ``consent_bound``.
     """
     from sqlalchemy import event as sa_event
 
@@ -860,13 +899,16 @@ def _durable_state_allows_serving(session_id: str) -> bool:
       REFUSE (return False). Unknown evidence is never permission to
       serve a broker credential.
 
-    Reads use core selects on an AUTOCOMMIT connection from the
-    sessionmaker bind: no ORM session is opened/closed (closing a
-    session sharing a pooled connection would roll back caller work),
-    and ``_load_token_from_db`` is not called (it may commit).
-    Linearization: a lookup whose durable read completes before a
-    clear-all commits may serve; one starting after the confirmed
-    revocation reads the revoked state and refuses.
+    Reads use ONE core statement on an AUTOCOMMIT connection from
+    the sessionmaker bind (round 9.1): no ORM session is
+    opened/closed (closing a session sharing a pooled connection
+    would roll back caller work), and ``_load_token_from_db`` is
+    not called (it may commit). Linearization: the single
+    statement's snapshot instant is the decision point -- a
+    snapshot beginning before a clear-intent commit may serve;
+    one beginning after a committed pending intent or after a
+    confirmed revocation refuses. Evidence never mixes across
+    that boundary.
     """
     with _sessions_lock:
         _entry = _sessions.get(session_id)
@@ -906,20 +948,88 @@ def _pending_epoch_set(rows) -> set:
     return out
 
 
-def _durable_broker_state_allows(session_id: str) -> bool:
-    """Positive-evidence broker check; raises on any DB problem.
+def _gate_epoch_expr(dialect_name: str, metadata_column):
+    """Dialect epoch expression over one ``metadata_json`` cell.
 
-    Round 9 (strict): a missing UserSession row ALWAYS refuses, for
-    every broker-classified or unclassified entry, however it entered
-    the cache. A writer marker, a failed persist, or
-    ``persist_to_db=False`` is never durable evidence. Missing
-    tables, a missing bind, and every database error refuse
-    (raise -> caller refuses). The only allow paths need positive
-    proof from this fresh read: an active session whose credential
-    is resolvable (active unexpired authorization with ciphertext,
-    or a legacy row), or an active session that was never
-    broker-backed, with no unconfirmed clear intent either way.
+    PostgreSQL/CockroachDB store that cell as TEXT (JSONText), so the
+    epoch is read with a ``::jsonb`` cast -- malformed metadata yields
+    NULL (the row is excluded), never a torn read. SQLite likewise
+    stores TEXT; ``json_extract`` (SQLite >= 3.38, bundled with
+    standard Python builds) reads the same key. Other engines fall
+    back to returning the raw cell for Python-side parsing.
     """
+    from sqlalchemy import func, text
+
+    if dialect_name in ("postgresql", "cockroachdb"):
+        # CASE guards the cast: malformed JSON yields NULL, never an
+        # error that would abort the whole snapshot statement. The
+        # column is rendered through SQLAlchemy's compiler so aliased
+        # tables keep their alias; str(column) would not.
+        _col_sql = str(metadata_column.compile(compile_kwargs={"literal_binds": False}))
+        return func.coalesce(
+            text(
+                "CASE WHEN %s ~ '^\\s*[\\[{]'"
+                " THEN CAST(%s AS jsonb) ->> 'epoch' END"
+                % (_col_sql, _col_sql)
+            ),
+            text("''"),
+        )
+    if dialect_name == "sqlite":
+        return func.json_extract(metadata_column, "$.epoch")
+    return metadata_column
+
+
+def _gate_unexpired(max_exp, now_naive, now_aware) -> bool:
+    """True when a MAX(expires_at) aggregate proves a live credential.
+
+    ``max_exp`` is the newest ``access_token_expires_at`` among the
+    active ciphertext-bearing rows in the snapshot. No expiry at all
+    (None) means every such row has no recorded expiry, so the
+    credential is usable. Otherwise the newest expiry must still be
+    in the future (aware/naive compared like-for-like).
+    """
+    if max_exp is None:
+        return True
+    cmp_now = now_naive if getattr(max_exp, "tzinfo", None) is None else now_aware
+    return bool(max_exp > cmp_now)
+
+
+def _durable_broker_state_allows(session_id: str) -> bool:
+    """Positive-evidence broker check from ONE atomic snapshot.
+
+    Round 9.1 (Findings A+B). The whole decision -- UserSession,
+    legacy BrokerToken, BrokerConnection, BrokerAuthorization and
+    clear-intent/completion events -- comes from a SINGLE SQL
+    statement on one AUTOCOMMIT connection, so PostgreSQL gives it
+    one statement snapshot: it can never combine a pre-revocation
+    credential row with a post-revocation completion row. (The old
+    code ran several independent AUTOCOMMIT statements.)
+
+    Linearization contract: the single statement's snapshot instant
+    (taken when the server starts executing it) is the decision
+    point. A snapshot beginning after a committed pending intent or
+    after a confirmed revocation refuses. A snapshot beginning
+    before the intent commit linearizes BEFORE the clear and may
+    serve; the next lookup then refuses. Evidence is never mixed
+    across that boundary.
+
+    Strict authorization (Finding B): an active, unexpired
+    UserSession is necessary but never sufficient. A broker or
+    unknown entry additionally needs POSITIVE durable evidence in
+    the same snapshot: a valid legacy credential row for this
+    session, or an active authorization with ciphertext (not yet
+    expired) for a connection that belongs to the session user --
+    the session's hinted connection when one is set (checked for
+    ownership and usable status), else any connected/pending
+    connection of that user. No resolvable credential, an
+    unconfirmed intent, or any DB error refuses. The old
+    non-broker-backed allow branch is deleted; only an entry
+    classified ``kind="platform"`` at store time bypasses this
+    function (see :func:`_durable_state_allows_serving`).
+    """
+    from sqlalchemy.orm import aliased as _sa_aliased
+    from sqlalchemy import func as _sa_func
+    from sqlalchemy import literal as _sa_literal
     from sqlalchemy import select as _sa_select
 
     from app.db import SessionLocal
@@ -948,110 +1058,119 @@ def _durable_broker_state_allows(session_id: str) -> bool:
 
     _now_aware = datetime.now(timezone.utc)
     _now_naive = _now_aware.replace(tzinfo=None)
+    _dialect = getattr(getattr(_bind, "dialect", None), "name", "") or ""
+
+    _usable = ("connected", "pending")
+
+    def _authz_evidence(conn_expr):
+        """(exists ciphertext, max expiry) for active rows of a connection."""
+        _exists = _sa_select(_sa_literal(1)).where(
+            BrokerAuthorization.connection_id == conn_expr,
+            BrokerAuthorization.status == "active",
+            BrokerAuthorization.access_token_encrypted.isnot(None),
+        ).exists()
+        _max_exp = _sa_select(
+            _sa_func.max(BrokerAuthorization.access_token_expires_at)
+        ).where(
+            BrokerAuthorization.connection_id == conn_expr,
+            BrokerAuthorization.status == "active",
+            BrokerAuthorization.access_token_encrypted.isnot(None),
+        ).scalar_subquery()
+        return _exists, _max_exp
+
+    _legacy_exists = _sa_select(_sa_literal(1)).where(
+        BrokerToken.session_hash == UserSession.session_hash,
+        BrokerToken.broker_token_encrypted.isnot(None),
+    ).exists()
+    _hint_conn_ok = _sa_select(_sa_literal(1)).where(
+        BrokerConnection.id == UserSession.broker_connection_id,
+        BrokerConnection.user_id == UserSession.user_id,
+        BrokerConnection.status.in_(_usable),
+    ).exists()
+    _hint_exists, _hint_max_exp = _authz_evidence(
+        UserSession.broker_connection_id
+    )
+    _user_conn_ids = _sa_select(BrokerConnection.id).where(
+        BrokerConnection.user_id == UserSession.user_id,
+        BrokerConnection.status.in_(_usable),
+    )
+    _user_exists = _sa_select(_sa_literal(1)).where(
+        BrokerAuthorization.connection_id.in_(_user_conn_ids),
+        BrokerAuthorization.status == "active",
+        BrokerAuthorization.access_token_encrypted.isnot(None),
+    ).exists()
+    _user_max_exp = _sa_select(
+        _sa_func.max(BrokerAuthorization.access_token_expires_at)
+    ).where(
+        BrokerAuthorization.connection_id.in_(_user_conn_ids),
+        BrokerAuthorization.status == "active",
+        BrokerAuthorization.access_token_encrypted.isnot(None),
+    ).scalar_subquery()
+
+    _completion = _sa_aliased(SecurityEvent)
+    _pending_exists = _sa_select(_sa_literal(1)).where(
+        SecurityEvent.event_type == _CLEAR_INTENT_EVENT,
+        ~_sa_select(_sa_literal(1)).where(
+            _completion.event_type == _CLEAR_COMPLETED_EVENT,
+            _gate_epoch_expr(_dialect, _completion.metadata_json)
+            == _gate_epoch_expr(_dialect, SecurityEvent.metadata_json),
+        ).exists(),
+    ).exists()
+
+    _stmt = (
+        _sa_select(
+            UserSession.user_id,
+            UserSession.broker_connection_id,
+            UserSession.revoked_at,
+            UserSession.expires_at,
+            _legacy_exists.label("legacy_ok"),
+            _hint_conn_ok.label("hint_conn_ok"),
+            _hint_exists.label("hint_authz_ok"),
+            _hint_max_exp.label("hint_max_exp"),
+            _user_exists.label("user_authz_ok"),
+            _user_max_exp.label("user_max_exp"),
+            _pending_exists.label("pending_clear"),
+        )
+        .select_from(UserSession)
+        .where(UserSession.session_hash == session_hash)
+    )
     with _bind.connect().execution_options(
         isolation_level="AUTOCOMMIT"
     ) as _conn:
-        try:
-            _us = _conn.execute(
-                _sa_select(
-                    UserSession.user_id,
-                    UserSession.broker_connection_id,
-                    UserSession.revoked_at,
-                    UserSession.expires_at,
-                ).where(UserSession.session_hash == session_hash)
-            ).first()
-        except Exception as _missing:
-            _msg = str(_missing).lower()
-            raise
-        if _us is None:
-            return False  # No durable session evidence: refuse.
-        _legacy = _conn.execute(
-            _sa_select(BrokerToken.id).where(
-                BrokerToken.session_hash == session_hash,
-                BrokerToken.broker_token_encrypted.isnot(None),
-            )
-        ).first()
-        _conn_ids = []
-        if _us[1] is not None:
-            _conn_ids.append(_us[1])
-        else:
-            _def = _conn.execute(
-                _sa_select(BrokerConnection.id)
-                .where(
-                    BrokerConnection.user_id == _us[0],
-                    BrokerConnection.status.in_(("connected", "pending")),
-                )
-                .order_by(
-                    BrokerConnection.is_default.desc(),
-                    BrokerConnection.connected_at.desc(),
-                )
-            ).first()
-            if _def is not None:
-                _conn_ids.append(_def[0])
-        _any_authz = False
-        _resolvable = False
-        if _conn_ids:
-            _any_authz = _conn.execute(
-                _sa_select(BrokerAuthorization.id).where(
-                    BrokerAuthorization.connection_id.in_(_conn_ids)
-                )
-            ).first() is not None
-            _active = _conn.execute(
-                _sa_select(BrokerAuthorization.access_token_expires_at).where(
-                    BrokerAuthorization.connection_id.in_(_conn_ids),
-                    BrokerAuthorization.status == "active",
-                    BrokerAuthorization.access_token_encrypted.isnot(None),
-                )
-            ).all()
-            for (_exp,) in _active:
-                if _exp is None:
-                    _resolvable = True
-                    break
-                _exp_cmp = _now_naive if getattr(_exp, "tzinfo", None) is None else _now_aware
-                if _exp > _exp_cmp:
-                    _resolvable = True
-                    break
-        _broker_backed = _legacy is not None or _any_authz
-        if not _broker_backed:
-            # Session exists durably, is active (verified below from
-            # the same fresh read), and was never broker-backed:
-            # there is no broker credential for a clear-all to revoke,
-            # so serving the in-memory value is safe. This is the ONLY
-            # non-resolvable allow path and it requires positive
-            # durable session evidence — an unknown entry with no
-            # UserSession row was refused above, and any DB error
-            # raises to the caller, which refuses.
-            _session_active = _us[2] is None and (
-                _us[3] is None
-                or _us[3] > (_now_naive if getattr(_us[3], "tzinfo", None) is None else _now_aware)
-            )
-            return bool(_session_active)
-        # Outstanding clear intent (exact epoch matching) blocks.
-        _intent_rows = _conn.execute(
-            _sa_select(SecurityEvent.metadata_json).where(
-                SecurityEvent.event_type == _CLEAR_INTENT_EVENT
-            )
-        ).all()
-        _completed_rows = _conn.execute(
-            _sa_select(SecurityEvent.metadata_json).where(
-                SecurityEvent.event_type == _CLEAR_COMPLETED_EVENT
-            )
-        ).all()
-
-        _intent_epochs = _pending_epoch_set(_intent_rows)
-        _completed_epochs = _pending_epoch_set(_completed_rows)
-        if _intent_epochs - _completed_epochs:
+        _row = _conn.execute(_stmt).first()
+    if _row is None:
+        return False  # No durable session evidence: refuse.
+    (
+        _user_id,
+        _hint_id,
+        _revoked_at,
+        _expires_at,
+        _legacy_ok,
+        _hint_conn_ok,
+        _hint_authz_ok,
+        _hint_max_exp,
+        _user_authz_ok,
+        _user_max_exp,
+        _pending_clear,
+    ) = _row
+    if _pending_clear:
+        return False
+    _exp_cmp = (
+        _now_naive
+        if getattr(_expires_at, "tzinfo", None) is None
+        else _now_aware
+    )
+    if _revoked_at is not None or (_expires_at is not None and _expires_at <= _exp_cmp):
+        return False
+    if _legacy_ok:
+        return True
+    if _hint_id is not None:
+        if not (_hint_conn_ok and _hint_authz_ok):
             return False
-        _session_active = _us[2] is None and (
-            _us[3] is None
-            or _us[3] > (_now_naive if getattr(_us[3], "tzinfo", None) is None else _now_aware)
-        )
-        if not _session_active:
-            return False
-        if _legacy is not None:
-            _resolvable = True
-        return bool(_resolvable)
-
+        return _gate_unexpired(_hint_max_exp, _now_naive, _now_aware)
+    if not _user_authz_ok:
+        return False
+    return _gate_unexpired(_user_max_exp, _now_naive, _now_aware)
 
 def prepare_broker_session(token: str, *, expires_at=None) -> str:
     """Generate (but do not cache) the broker session id for a callback.
@@ -1191,7 +1310,7 @@ def persist_fyers_refresh_token(db, session_id: str, refresh_token: str, *, encr
     )
     if not updated:
         # No live row to attach to: the session was cleared, or the row is
-        # not written yet ({persist_broker_token_row} order). Never create
+        # not written yet (:func:`persist_broker_token_row` order). Never create
         # refresh material for a session that has no access token.
         return
     db.flush()
@@ -1548,12 +1667,19 @@ def clear_token(session_id: str | None = None) -> None:
             try:
                 # Round 9 two-phase protocol: phase 1 commits the
                 # durable intent FIRST; phase 2 revokes and completes.
-                # A phase-2 failure therefore leaves a DURABLE
-                # unconfirmed intent (no best-effort second writer).
-                # A phase-1 failure raises here: no success is claimed,
-                # the local fail-closed flag is set below, and no
-                # unrecorded attempt is described as durable.
-                ok = _clear_all_tokens_in_db() is not False
+                # Round 9.1 (Finding C): one explicit outcome carries
+                # whether phase one committed -- a phase-2 failure can
+                # never be mistaken for "no intent", so no duplicate
+                # fallback intent is written for the same operation.
+                _outcome = _clear_all_tokens_in_db()
+                if isinstance(_outcome, ClearAllOutcome):
+                    ok = _outcome.ok
+                    intent_committed = _outcome.intent_committed
+                else:
+                    # Compatibility shim for test doubles that still
+                    # return the old Boolean/None contract.
+                    ok = _outcome is not False
+                    intent_committed = False
             except Exception as exc:
                 ok = False
                 intent_committed = bool(
@@ -2314,36 +2440,50 @@ def _clear_all_phase2() -> bool:
         db.close()
 
 
-def _clear_all_tokens_in_db() -> bool:
+def _clear_all_tokens_in_db() -> ClearAllOutcome:
     """Two-phase clear-all (round 9). Kept as the single entry point.
 
     Phase 1 commits the durable intent; phase 2 revokes and completes.
-    Returns True only when phase 2 committed. A phase-1 failure (the
-    database could not even accept the intent) returns False — the
-    established contract: success is NEVER reported without a confirmed
-    phase-2 commit, and callers convert False (or any residual
-    exception) to the local fail-closed state. When phase 1 committed
-    but phase 2 raised, the exception is annotated with
-    ``_r9_intent_committed=True`` so the caller does not write a
-    duplicate fallback intent; the exception still propagates. When
-    phase 1 itself failed, the returned False is annotated via the
-    module-level ``_clear_all_intent_committed`` flag for the caller.
+    Returns a :class:`ClearAllOutcome` -- never a bare Boolean:
+
+    * phase-1 failure: ``intent_committed=False``, ``intent_epoch=None``,
+      ``phase2_committed=False``. No durable intent exists; the caller
+      sets the local fail-closed state and its best-effort fallback
+      marker (if any) is never reported as durable unless it commits.
+    * phase-1 success, phase-2 success: both True, exact epoch set.
+    * phase-1 success, phase-2 failure (returns False or raises):
+      ``intent_committed=True`` with the exact epoch, so the caller
+      must NOT write a duplicate fallback intent; the committed intent
+      stays pending and fail-closed across workers/restarts until a
+      successful retry completes that exact epoch.
+
+    When phase 1 committed but phase 2 raised, the exception is also
+    annotated with ``_r9_intent_committed=True`` (and ``_r9_intent_epoch``)
+    before it propagates, for callers that only see exceptions.
     """
     try:
         intent_epoch = _clear_intent_phase1()
     except Exception:
         # No durable intent was accepted: report failure honestly and
         # claim no durability (round-9 protocol: an unrecorded attempt
-        # is not a durable marker). ``clear_token`` converts False to
+        # is not a durable marker). ``clear_token`` converts !ok to
         # the local fail-closed state and may write the legacy
         # best-effort marker; nothing here claims success.
-        return False
+        return ClearAllOutcome(
+            intent_committed=False, intent_epoch=None, phase2_committed=False
+        )
+    _committed = intent_epoch is not None
     try:
-        return _clear_all_phase2()
+        _phase2 = _clear_all_phase2()
     except Exception as exc:
-        exc._r9_intent_committed = intent_epoch is not None  # type: ignore[attr-defined]
+        exc._r9_intent_committed = _committed  # type: ignore[attr-defined]
+        exc._r9_intent_epoch = intent_epoch  # type: ignore[attr-defined]
         raise
-
+    return ClearAllOutcome(
+        intent_committed=_committed,
+        intent_epoch=intent_epoch,
+        phase2_committed=_phase2 is True,
+    )
 
 def _record_unconfirmed_clear_all() -> bool:
     """Legacy failed-clear marker writer (kept for compatibility).

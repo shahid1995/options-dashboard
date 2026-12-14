@@ -759,3 +759,199 @@ def test_D_lock_failure_fails_closed(monkeypatch, db_session):
     finally:
         monkeypatch.setattr(token_store, "_acquire_revocation_lock", real_lock)
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# Round 9.1 — atomic snapshot, strict broker evidence, intent accounting
+# (Finding A: one statement/one snapshot. Finding B: no positive broker
+# evidence -> refuse for broker/unknown entries. Finding C: phase-2
+# returning False must not duplicate the already-committed intent.)
+# ---------------------------------------------------------------------------
+
+
+def _delete_authz_and_legacy():
+    from app.identity import BrokerAuthorization, BrokerToken
+
+    db = _factory()()
+    try:
+        db.query(BrokerAuthorization).delete(synchronize_session=False)
+        db.query(BrokerToken).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_r91_broker_entry_without_positive_evidence_refused_platform_ok(
+    monkeypatch, db_session
+):
+    """Active UserSession alone never authorizes a broker/unknown entry.
+
+    Old head: FAIL — the non-broker-backed allow branch served the
+    cached value because an active session row existed.
+    """
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    ids = _seed_world()
+    _delete_authz_and_legacy()
+    sid = ids["session_id"]
+    _warm_cache(token_store, sid, "r9-old-access")
+    assert token_store.get_token(sid) is None
+
+    with token_store._sessions_lock:
+        token_store._sessions[sid] = {
+            "access_token": "r9-platform-value",
+            "created_at": token_store.time.time(),
+            "kind": "platform",
+        }
+    assert token_store.get_token(sid) == "r9-platform-value"
+
+
+def test_r91_legacy_only_and_authz_only_positive_evidence_serves(
+    monkeypatch, db_session
+):
+    """Valid legacy-only and authorization-only worlds still serve."""
+    import app.services.token_store as token_store
+    from app.identity import BrokerAuthorization, BrokerToken
+
+    _set_keys(monkeypatch)
+    ids = _seed_world()
+    sid = ids["session_id"]
+
+    # Authorization-only: no legacy row.
+    db = _factory()()
+    try:
+        db.query(BrokerToken).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+    _warm_cache(token_store, sid, "cached-value")
+    assert token_store.get_token(sid) == "cached-value"
+
+    # Legacy-only: no authorization rows at all.
+    _seed_world(access="r9-old-access")
+    ids2 = _seed_world(access="r9-old-access")
+    db = _factory()()
+    try:
+        db.query(BrokerAuthorization).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+    _warm_cache(token_store, ids2["session_id"], "cached-value")
+    assert token_store.get_token(ids2["session_id"]) == "cached-value"
+
+
+def test_r91_gate_uses_one_statement(monkeypatch, db_session):
+    """Cache validation is ONE SQL statement (one snapshot).
+
+    Old head: FAIL — six independent AUTOCOMMIT statements.
+    """
+    from sqlalchemy import event
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    ids = _seed_world()
+    sid = ids["session_id"]
+    _warm_cache(token_store, sid, "cached-value")
+
+    statements: list[str] = []
+
+    def _count(conn, cursor, statement, parameters, context, executemany):
+        text = statement.lower()
+        if (
+            any(
+                t in text
+                for t in (
+                    "user_sessions",
+                    "broker_tokens",
+                    "broker_authorizations",
+                    "security_events",
+                    "broker_connections",
+                )
+            )
+            and text.lstrip().startswith(("select", "with"))
+        ):
+            statements.append(statement)
+
+    engine = _engine()
+    event.listen(engine, "before_cursor_execute", _count)
+    try:
+        assert token_store.get_token(sid) == "cached-value"
+    finally:
+        event.remove(engine, "before_cursor_execute", _count)
+    assert len(statements) == 1, statements
+
+
+def test_r91_phase2_false_keeps_single_pending_intent_no_duplicate(
+    monkeypatch, db_session
+):
+    """Phase-1 commit + phase-2 False: exactly one pending intent.
+
+    Old head: FAIL — ``_clear_all_tokens_in_db()`` returned False, the
+    caller inferred no intent, and the fallback writer inserted a
+    SECOND intent for the same operation.
+    """
+    import app.services.token_store as token_store
+    from app.identity import create_session_record
+
+    _set_keys(monkeypatch)
+    ids = _seed_world()
+    sid = ids["session_id"]
+    assert token_store.get_token(sid) == "r9-old-access"
+
+    baseline_intents = {
+        m.get("epoch")
+        for (t, m) in _clear_events()
+        if t == "broker_clear_all_intent"
+    }
+    baseline_completions = {
+        m.get("epoch")
+        for (t, m) in _clear_events()
+        if t == "broker_clear_all_completed"
+    }
+    real_phase2 = token_store._clear_all_phase2
+    monkeypatch.setattr(token_store, "_clear_all_phase2", lambda *a, **k: False)
+    token_store.clear_token(None)
+
+    events = _clear_events()
+    new_intents = {
+        m.get("epoch") for (t, m) in events if t == "broker_clear_all_intent"
+    } - baseline_intents
+    new_completions = {
+        m.get("epoch") for (t, m) in events if t == "broker_clear_all_completed"
+    } - baseline_completions
+    assert len(new_intents) == 1, new_intents
+    assert not new_completions
+    epoch = next(iter(new_intents))
+
+    # Serving and callbacks stay fail-closed while the intent is pending.
+    _warm_cache(token_store, sid, "r9-old-access")
+    assert token_store.get_token(sid) is None
+    cb_db = _factory()()
+    try:
+        token_store.lock_broker_authorization_anchor(cb_db)
+        create_session_record(
+            cb_db, ids["user_id"], "r91-callback-denied",
+            broker_connection_id=ids["conn_id"],
+        )
+        with pytest.raises(token_store.StaleBrokerAuthorization):
+            cb_db.commit()
+    finally:
+        cb_db.rollback()
+        cb_db.close()
+
+    # Successful retry completes the original epoch exactly.
+    monkeypatch.setattr(token_store, "_clear_all_phase2", real_phase2)
+    token_store.clear_token(None)
+    events = _clear_events()
+    completions = {
+        m.get("epoch") for (t, m) in events if t == "broker_clear_all_completed"
+    }
+    assert epoch in completions
+    assert _active_authz_ids() == []
+    db = _factory()()
+    try:
+        assert epoch not in token_store._pending_clear_epochs(db)
+    finally:
+        db.close()

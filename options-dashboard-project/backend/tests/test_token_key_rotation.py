@@ -4167,7 +4167,8 @@ def test_clear_all_is_atomic_across_both_credential_stores(monkeypatch):
             raise RuntimeError("forced commit failure")
 
     monkeypatch.setattr(db_mod, "SessionLocal", _FailCommit)
-    assert token_store._clear_all_tokens_in_db() is False
+    _out = token_store._clear_all_tokens_in_db()
+    assert _out.ok is False and _out.intent_committed is False
     monkeypatch.setattr(db_mod, "SessionLocal", real_session_local)
 
     # Nothing may have been reported as cleared, and nothing may be gone.
