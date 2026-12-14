@@ -900,3 +900,90 @@ def seed_legacy_users(
                 )
 
 
+def seed_broker_world(factory, *, access, session_prefix):
+    """Seed User + BrokerConnection + BrokerAuthorization + legacy
+    BrokerToken + UserSession on ONE engine; return the id dict.
+
+    Shared by the round-8/round-9 PostgreSQL suites. Behavior is
+    identical to the former per-file copies (same rows, same commit).
+    """
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    from app.crypto import encrypt as _enc
+    from app.identity import (
+        BrokerAuthorization,
+        BrokerConnection,
+        BrokerToken,
+        User,
+        create_session_record,
+        hash_session_id,
+    )
+
+    ids = {
+        "user_id": str(uuid4()),
+        "conn_id": str(uuid4()),
+        "authz_id": str(uuid4()),
+        "session_id": session_prefix + uuid4().hex,
+    }
+    now = datetime.now(timezone.utc)
+    db = factory()
+    try:
+        db.add(User(id=ids["user_id"], status="active", identity_source="email", broker_provider=None))
+        db.flush()
+        db.add(
+            BrokerConnection(
+                id=ids["conn_id"],
+                user_id=ids["user_id"],
+                broker="UPSTOX",
+                broker_account_id="UCC-" + session_prefix.upper() + "-" + ids["user_id"][:6],
+                status="connected",
+                data_status="active",
+                data_source="oauth",
+                is_default=True,
+                connected_at=now,
+            )
+        )
+        db.add(
+            BrokerAuthorization(
+                id=ids["authz_id"],
+                connection_id=ids["conn_id"],
+                access_token_encrypted=_enc(access),
+                access_token_expires_at=now + timedelta(hours=24),
+                status="active",
+                method="oauth_callback",
+                issued_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.add(
+            BrokerToken(
+                connection_id=ids["conn_id"],
+                session_hash=hash_session_id(ids["session_id"]),
+                broker_token_encrypted=_enc(session_prefix + "legacy"),
+                broker_token_expires_at=now + timedelta(hours=24),
+                created_at=now,
+            )
+        )
+        create_session_record(db, ids["user_id"], ids["session_id"], broker_connection_id=ids["conn_id"])
+        db.commit()
+    finally:
+        db.close()
+    return ids
+
+
+def active_authorization_ids(factory):
+    """Ids of currently-active BrokerAuthorization rows on this factory."""
+    from app.identity import BrokerAuthorization
+
+    db = factory()
+    try:
+        return [
+            r[0]
+            for r in db.query(BrokerAuthorization.id)
+            .filter(BrokerAuthorization.status == "active")
+            .all()
+        ]
+    finally:
+        db.close()

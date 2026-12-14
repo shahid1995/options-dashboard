@@ -57,86 +57,13 @@ def pg_factory(pg_prov, monkeypatch):
 
 
 def _seed(factory, access="r8pg-old-access"):
-    from datetime import datetime, timedelta, timezone
-    from uuid import uuid4
-
-    from app.crypto import encrypt as _enc
-    from app.identity import (
-        BrokerAuthorization,
-        BrokerConnection,
-        BrokerToken,
-        User,
-        create_session_record,
-        hash_session_id,
+    return pg_support.seed_broker_world(
+        factory, access=access, session_prefix="r8pg-"
     )
-
-    ids = {
-        "user_id": str(uuid4()),
-        "conn_id": str(uuid4()),
-        "authz_id": str(uuid4()),
-        "session_id": "r8pg-" + uuid4().hex,
-    }
-    now = datetime.now(timezone.utc)
-    db = factory()
-    try:
-        db.add(User(id=ids["user_id"], status="active", identity_source="email", broker_provider=None))
-        db.flush()
-        db.add(
-            BrokerConnection(
-                id=ids["conn_id"],
-                user_id=ids["user_id"],
-                broker="UPSTOX",
-                broker_account_id="UCC-R8PG-" + ids["user_id"][:6],
-                status="connected",
-                data_status="active",
-                data_source="oauth",
-                is_default=True,
-                connected_at=now,
-            )
-        )
-        db.add(
-            BrokerAuthorization(
-                id=ids["authz_id"],
-                connection_id=ids["conn_id"],
-                access_token_encrypted=_enc(access),
-                access_token_expires_at=now + timedelta(hours=24),
-                status="active",
-                method="oauth_callback",
-                issued_at=now,
-                created_at=now,
-                updated_at=now,
-            )
-        )
-        db.add(
-            BrokerToken(
-                connection_id=ids["conn_id"],
-                session_hash=hash_session_id(ids["session_id"]),
-                broker_token_encrypted=_enc("r8pg-legacy"),
-                broker_token_expires_at=now + timedelta(hours=24),
-                created_at=now,
-            )
-        )
-        create_session_record(db, ids["user_id"], ids["session_id"], broker_connection_id=ids["conn_id"])
-        db.commit()
-    finally:
-        db.close()
-    return ids
 
 
 def _active_ids(factory):
-    from app.identity import BrokerAuthorization
-
-    db = factory()
-    try:
-        return [
-            r[0]
-            for r in db.query(BrokerAuthorization.id)
-            .filter(BrokerAuthorization.status == "active")
-            .all()
-        ]
-    finally:
-        db.close()
-
+    return pg_support.active_authorization_ids(factory)
 
 def _callback_writes(factory, ids, new_sid, token):
     import app.services.token_store as token_store
