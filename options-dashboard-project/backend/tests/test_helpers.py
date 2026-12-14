@@ -149,3 +149,81 @@ def seed_full_broker_state(db, user_id, session_id, token):
 
     create_session_record(db, user_id, session_id, broker_connection_id=conn_id)
     return conn_id
+
+def seed_authoritative_world(factory, *, access, refresh, session_prefix):
+    """Seed User + connection + ACTIVE authorization (access+refresh
+    ciphertext) + legacy BrokerToken (access only) + linked UserSession
+    on ``factory()``'s engine, committed. Returns the ids dict.
+
+    Shared by the round-7/8 SQLite suites (``_seed_authoritative_world``
+    and ``_seed_world``); behavior matches both former copies.
+    """
+    from app.crypto import encrypt as _enc
+    from app.identity import (
+        BrokerAuthorization,
+        BrokerConnection,
+        BrokerToken,
+        User,
+    )
+
+    ids = {
+        "user_id": str(uuid4()),
+        "conn_id": str(uuid4()),
+        "authz_id": str(uuid4()),
+        "session_id": session_prefix + uuid4().hex,
+    }
+    now = datetime.now(timezone.utc)
+    db = factory()
+    try:
+        db.add(
+            User(
+                id=ids["user_id"],
+                status="active",
+                identity_source="email",
+                broker_provider=None,
+            )
+        )
+        db.add(
+            BrokerConnection(
+                id=ids["conn_id"],
+                user_id=ids["user_id"],
+                broker="UPSTOX",
+                broker_account_id="UCC-" + session_prefix.upper().rstrip("-") + "-" + ids["user_id"][:6],
+                status="connected",
+                data_status="active",
+                data_source="oauth",
+                is_default=True,
+                connected_at=now,
+            )
+        )
+        db.add(
+            BrokerAuthorization(
+                id=ids["authz_id"],
+                connection_id=ids["conn_id"],
+                access_token_encrypted=_enc(access),
+                access_token_expires_at=now + timedelta(hours=24),
+                refresh_token_encrypted=_enc(refresh),
+                refresh_token_expires_at=now + timedelta(days=15),
+                status="active",
+                method="oauth_callback",
+                issued_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.add(
+            BrokerToken(
+                connection_id=ids["conn_id"],
+                session_hash=hash_session_id(ids["session_id"]),
+                broker_token_encrypted=_enc(session_prefix + "legacy-access"),
+                broker_token_expires_at=now + timedelta(hours=24),
+                created_at=now,
+            )
+        )
+        create_session_record(
+            db, ids["user_id"], ids["session_id"], broker_connection_id=ids["conn_id"]
+        )
+        db.commit()
+    finally:
+        db.close()
+    return ids

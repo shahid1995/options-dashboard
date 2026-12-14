@@ -73,79 +73,16 @@ def _factory():
 
 
 def _seed_world(access="r8-old-access", refresh="r8-old-refresh"):
-    """Real user + connection + ACTIVE authorization + legacy token.
-
-    Mirrors ``_seed_authoritative_world`` in test_token_key_rotation.py but
-    on the conftest engine with a factory for independent sessions.
-    """
-    from datetime import datetime, timedelta, timezone
-    from uuid import uuid4
-
-    from app.crypto import encrypt as _enc
+    """Real user + connection + ACTIVE authorization + legacy token on
+    the conftest engine with a factory for independent sessions
+    (shared helper; see tests.test_helpers)."""
     from app.db import Base as _Base
-    from app.identity import (
-        BrokerAuthorization,
-        BrokerConnection,
-        BrokerToken,
-        User,
-        create_session_record,
-        hash_session_id,
-    )
+    from tests.test_helpers import seed_authoritative_world
 
     _Base.metadata.create_all(bind=_engine())
-    ids = {
-        "user_id": str(uuid4()),
-        "conn_id": str(uuid4()),
-        "authz_id": str(uuid4()),
-        "session_id": "r8-" + uuid4().hex,
-    }
-    now = datetime.now(timezone.utc)
-    db = _factory()()
-    try:
-        db.add(User(id=ids["user_id"], status="active", identity_source="email", broker_provider=None))
-        db.add(
-            BrokerConnection(
-                id=ids["conn_id"],
-                user_id=ids["user_id"],
-                broker="UPSTOX",
-                broker_account_id="UCC-R8-" + ids["user_id"][:6],
-                status="connected",
-                data_status="active",
-                data_source="oauth",
-                is_default=True,
-                connected_at=now,
-            )
-        )
-        db.add(
-            BrokerAuthorization(
-                id=ids["authz_id"],
-                connection_id=ids["conn_id"],
-                access_token_encrypted=_enc(access),
-                access_token_expires_at=now + timedelta(hours=24),
-                refresh_token_encrypted=_enc(refresh),
-                refresh_token_expires_at=now + timedelta(days=15),
-                status="active",
-                method="oauth_callback",
-                issued_at=now,
-                created_at=now,
-                updated_at=now,
-            )
-        )
-        db.add(
-            BrokerToken(
-                connection_id=ids["conn_id"],
-                session_hash=hash_session_id(ids["session_id"]),
-                broker_token_encrypted=_enc("r8-legacy-access"),
-                broker_token_expires_at=now + timedelta(hours=24),
-                created_at=now,
-            )
-        )
-        create_session_record(db, ids["user_id"], ids["session_id"], broker_connection_id=ids["conn_id"])
-        db.commit()
-    finally:
-        db.close()
-    return ids
-
+    return seed_authoritative_world(
+        _factory(), access=access, refresh=refresh, session_prefix="r8-"
+    )
 
 def _active_authz_ids():
     from app.identity import BrokerAuthorization

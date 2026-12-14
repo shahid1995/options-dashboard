@@ -3952,94 +3952,20 @@ def test_async_clear_failure_fails_closed(monkeypatch, db_session):
 
 
 def _seed_authoritative_world(access="authz-access", refresh="authz-refresh"):
-    """Seed a REAL user, connection, ACTIVE authorization and legacy token.
-
-    Uses the conftest-overridden ``app.db`` engine — the same engine
-    ``_load_token_from_db`` and the clear helpers use — so each assertion
-    is about genuine persisted rows, not a mock.
-    """
-    from datetime import datetime, timedelta, timezone
-    from uuid import uuid4
-
-    import app.services.token_store as token_store
-    from app.crypto import encrypt as _enc
+    """Seed a REAL user, connection, ACTIVE authorization and legacy token
+    on the conftest engine (shared helper; see tests.test_helpers)."""
     from app.db import Base, SessionLocal, engine
-    from app.identity import (
-        BrokerAuthorization,
-        BrokerConnection,
-        BrokerToken,
-        User,
-        create_session_record,
-        hash_session_id,
-    )
+    from tests.test_helpers import seed_authoritative_world
 
     Base.metadata.create_all(bind=engine)
-    ids = {
-        "user_id": str(uuid4()),
-        "conn_id": str(uuid4()),
-        "authz_id": str(uuid4()),
-        "session_id": "r7-" + uuid4().hex,
-    }
-    now = datetime.now(timezone.utc)
-    db = SessionLocal()
-    try:
-        db.add(
-            User(
-                id=ids["user_id"],
-                status="active",
-                identity_source="email",
-                broker_provider=None,
-            )
-        )
-        db.add(
-            BrokerConnection(
-                id=ids["conn_id"],
-                user_id=ids["user_id"],
-                broker="UPSTOX",
-                broker_account_id="UCC-R7-" + ids["user_id"][:6],
-                status="connected",
-                data_status="active",
-                data_source="oauth",
-                is_default=True,
-                connected_at=now,
-            )
-        )
-        db.add(
-            BrokerAuthorization(
-                id=ids["authz_id"],
-                connection_id=ids["conn_id"],
-                access_token_encrypted=_enc(access),
-                access_token_expires_at=now + timedelta(hours=24),
-                refresh_token_encrypted=_enc(refresh),
-                refresh_token_expires_at=now + timedelta(days=15),
-                status="active",
-                method="oauth_callback",
-                issued_at=now,
-                created_at=now,
-                updated_at=now,
-            )
-        )
-        db.add(
-            BrokerToken(
-                connection_id=ids["conn_id"],
-                session_hash=hash_session_id(ids["session_id"]),
-                broker_token_encrypted=_enc("legacy-access"),
-                broker_token_expires_at=now + timedelta(hours=24),
-                broker_refresh_token_encrypted=_enc("legacy-refresh"),
-                broker_refresh_token_expires_at=now + timedelta(days=15),
-                created_at=now,
-            )
-        )
-        create_session_record(
-            db, ids["user_id"], ids["session_id"], broker_connection_id=ids["conn_id"]
-        )
-        db.commit()
-    finally:
-        db.close()
+    ids = seed_authoritative_world(
+        SessionLocal, access=access, refresh=refresh, session_prefix="r7-"
+    )
+    import app.services.token_store as token_store
+
     with token_store._sessions_lock:
         token_store._sessions.pop(ids["session_id"], None)
     return ids
-
 
 def _authz_row(authz_id):
     """Read the persisted BrokerAuthorization row on token_store's engine."""
