@@ -50,16 +50,25 @@ def client(db_session):
 
     # Patch SessionLocal so the callback's direct ``SessionLocal()``
     # call uses the same in-memory DB as db_session.
+    import app.db as _db_mod
     import app.routers.auth as auth_mod
 
     _orig_session_local = auth_mod.SessionLocal
+    _orig_db_session_local = _db_mod.SessionLocal
     auth_mod.SessionLocal = lambda: db_session
+    # Round 9: the durable cache gate reads ``app.db.SessionLocal``'s
+    # bind. In production both names are the same sessionmaker; keep
+    # the fixture faithful by pointing both at the fixture engine.
+    _db_mod.SessionLocal = sessionmaker(
+        bind=db_session.get_bind(), autocommit=False, autoflush=False
+    )
     app.dependency_overrides[get_db] = override_get_db
     try:
         yield TestClient(app)
     finally:
         app.dependency_overrides.clear()
         auth_mod.SessionLocal = _orig_session_local
+        _db_mod.SessionLocal = _orig_db_session_local
 
 
 def test_login_requires_authentication(client):
@@ -74,15 +83,10 @@ def test_login_redirects_to_upstox_with_state(client, db_session):
     from tests.test_helpers import create_test_identity
     from app.identity import store_credentials, User
 
-    user_id = str(uuid4())
-    session_id = token_store.set_token("tok-login-test")
-    user = User(
-        id=user_id, status="active", identity_source="upstox",
-        broker_provider="UPSTOX", broker_user_id="login-test-user",
-    )
-    db_session.add(user)
-    db_session.flush()
-    create_session_record(db_session, user_id, session_id)
+    # Round 9: broker-backed identity on the fixture engine (the
+    # /auth/login gate reads token_store.get_token, which now requires
+    # positive durable evidence for broker entries).
+    session_id, user_id = create_test_identity(db_session, "tok-login-test")
     store_credentials(db_session, user_id, "UPSTOX", "user-api-key", "user-api-secret")
 
     resp = client.get(
@@ -133,16 +137,10 @@ def test_callback_with_forged_state_returns_400(client):
 
 def test_callback_without_code_returns_400(client, db_session):
     """Callback with state but no code returns 400."""
-    from app.identity import User
-    user_id = str(uuid4())
-    session_id = token_store.set_token("tok-cb-test")
-    user = User(
-        id=user_id, status="active", identity_source="upstox",
-        broker_provider="UPSTOX", broker_user_id="cb-test-user",
-    )
-    db_session.add(user)
-    db_session.flush()
-    create_session_record(db_session, user_id, session_id)
+    from tests.test_helpers import create_test_identity
+
+    session_id, user_id = create_test_identity(db_session, "tok-cb-test")
+    db_session.commit()
 
     state = token_store.create_oauth_state(session_id=session_id, broker="UPSTOX")
     resp = client.get("/auth/callback", params={"state": state}, follow_redirects=False)
@@ -155,17 +153,17 @@ def test_callback_with_code_sets_session_cookie_and_redirects(client, db_session
     from app.identity import User, store_credentials
     from uuid import uuid4 as _uuid4
 
-    user_id = str(_uuid4())
-    session_id = token_store.set_token("tok-callback-user")
-    user = User(
-        id=user_id, status="active", identity_source="upstox",
-        # Legacy stamp must match the identity the mocked profile returns —
-        # a conflicting stamp is by design rejected (broker_identity_in_use).
-        broker_provider="UPSTOX", broker_user_id="broker-user-1",
-    )
-    db_session.add(user)
+    # Round 9: durable broker identity on the fixture engine; the
+    # legacy stamp must match the mocked profile identity
+    # (broker-user-1), else the callback rejects broker_identity_in_use.
+    from tests.test_helpers import create_test_identity
+
+    session_id, user_id = create_test_identity(db_session, "tok-callback-user")
+    from app.identity import User as _User
+
+    _u = db_session.get(_User, user_id)
+    _u.broker_user_id = "broker-user-1"
     db_session.flush()
-    create_session_record(db_session, user_id, session_id)
     store_credentials(db_session, user_id, "UPSTOX", "user-cb-key", "user-cb-secret")
     # Commit ALL setup rows: the production callback closes its pre-OAuth
     # session before the link transaction, which rolls back uncommitted
@@ -217,21 +215,21 @@ def test_status_logged_out(client):
 
 
 def test_status_logged_in(client):
-    session_id = token_store.set_token("tok-xyz")
+    session_id = token_store.set_token("tok-xyz", persist_to_db=False, kind="platform")
     resp = client.get("/auth/status", cookies={SESSION_COOKIE_NAME: session_id})
     assert resp.status_code == 200
     assert resp.json() == {"logged_in": True}
 
 
 def test_status_logged_in_via_header(client):
-    session_id = token_store.set_token("tok-xyz")
+    session_id = token_store.set_token("tok-xyz", persist_to_db=False, kind="platform")
     resp = client.get("/auth/status", headers={"X-Session-Id": session_id})
     assert resp.status_code == 200
     assert resp.json() == {"logged_in": True}
 
 
 def test_status_logged_out_with_wrong_session(client):
-    session_id = token_store.set_token("tok-xyz")
+    session_id = token_store.set_token("tok-xyz", persist_to_db=False, kind="platform")
     resp = client.get("/auth/status", cookies={SESSION_COOKIE_NAME: "wrong"})
     assert resp.status_code == 200
     assert resp.json() == {"logged_in": False}

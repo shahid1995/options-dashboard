@@ -43,7 +43,7 @@ from app.services import token_store
 # ---------------------------------------------------------------------------
 
 @pytest.fixture()
-def db_session():
+def db_session(monkeypatch):
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -51,6 +51,8 @@ def db_session():
     )
     Base.metadata.create_all(engine)
     TestSession = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    import app.db as _db_mod
+    monkeypatch.setattr(_db_mod, "SessionLocal", TestSession)
     session = TestSession()
     try:
         yield session

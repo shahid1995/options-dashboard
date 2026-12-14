@@ -206,13 +206,20 @@ jobs:
         # service, a skip, or a vanished test fails the job. The suite
         # provisions its own disposable database via
         # issue145_pg_support.provision_schema_ready; it never touches
-        # a hosted database. Round 8 floor: 6.
+        # a hosted database. Round 8 floor: 6. Round 9 raises it to
+        # 14 by adding tests/test_round9_pg_concurrency.py (8 tests:
+        # first-clear advisory-lock wait on an empty database,
+        # successive clears on the same lock identity, initiation-
+        # epoch binding, warm-cache immediate revocation, database-
+        # error refusal, pending-intent blocking, lock-failure fail-
+        # closed, and lock-order/no-deadlock under contention).
         env:
           STRIKENOVA_ENV: ""
         run: |
           set +e
           python -m pytest -q -rs \
               tests/test_round8_pg_concurrency.py \
+              tests/test_round9_pg_concurrency.py \
               --junitxml=round8pg.xml > round8pg.log 2>&1
           rc=$?
           echo "$rc" > round8pg.rc
@@ -375,7 +382,11 @@ jobs:
         # behavior. The PostgreSQL proof of the same orderings lives in
         # the application-integration job (tests/test_round8_pg_concurrency.py,
         # floor key "round8pg"), because SQLite cannot prove row-lock
-        # serialization.
+        # serialization. Round 9 adds
+        # tests/test_round9_revocation_serialization.py (16 SQLite
+        # regression tests) and tests/test_round9_pg_concurrency.py
+        # (8 PostgreSQL tests, floor key "round8pg" raised to the true
+        # combined collected population of 14).
         env:
           STRIKENOVA_ENV: ""
         run: |
@@ -386,6 +397,7 @@ jobs:
               tests/test_session_token_separation.py \
               tests/test_gex_ownership.py \
               tests/test_round8_callback_clearall.py \
+              tests/test_round9_revocation_serialization.py \
               --junitxml=tokenrotation.xml > tokenrotation.log 2>&1
           rc=$?
           echo "$rc" > tokenrotation.rc

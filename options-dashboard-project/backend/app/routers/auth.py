@@ -293,6 +293,7 @@ async def callback(
     if not code:
         raise HTTPException(status_code=400, detail="Missing authorization code")
 
+    consent_epoch = state_data.get("epoch", "")
     bound_session_id = state_data.get("session_id", "")
     # Day 3: broker comes ONLY from the signed state, never from the query param.
     broker_id = state_data.get("broker", "UPSTOX")
@@ -407,7 +408,7 @@ async def callback(
         # connection resolution; the durable guard bound at that point
         # (lock_broker_authorization_anchor in broker_authorization.py
         # and the explicit re-lock after prepare) covers the ticket.
-        token_store.lock_broker_authorization_anchor(db)
+        token_store.lock_broker_authorization_anchor(db, consent_epoch=consent_epoch)
         ensure_broker_stamp(db, user, broker_id, broker_identity)
 
         connection = None
@@ -439,7 +440,7 @@ async def callback(
         # Round 8: bind the prepare-time ticket into the durable guard
         # (idempotent re-lock; first anchor lock above already excludes
         # a concurrent clear-all commit on PostgreSQL).
-        token_store.lock_broker_authorization_anchor(db, session_id)
+        token_store.lock_broker_authorization_anchor(db, session_id, consent_epoch=consent_epoch)
         create_session_record(
             db, user.id, session_id,
             broker_connection_id=connection.id if connection else None,
@@ -811,6 +812,7 @@ def login_email(
         session_token,
         expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
         persist_to_db=False,  # Platform sessions use UserSession, not BrokerToken
+        kind="platform",  # Round 9: explicit platform classification
     )
     create_session_record(db, user.id, session_id)
     db.commit()
@@ -936,6 +938,7 @@ def google_auth(
         session_token,
         expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
         persist_to_db=False,  # Platform sessions use UserSession, not BrokerToken
+        kind="platform",  # Round 9: explicit platform classification
     )
     create_session_record(db, user.id, session_id)
     db.commit()

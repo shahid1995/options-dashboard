@@ -2116,10 +2116,15 @@ def test_get_token_in_thread_cache_hit_and_miss_paths(monkeypatch, db_session):
     import app.services.token_store as token_store
 
     _set_keys(monkeypatch, OLD_KEY)
-    session_id = "cache-paths-session"
+    # Round 9: a genuine broker-backed session on the conftest engine
+    # (active authorization + linked UserSession), then a clean
+    # broker cache entry exactly as cache_broker_session publishes.
+    _ids = _seed_authoritative_world(access="cached-token-value")
+    session_id = _ids["session_id"]
     token_store._sessions[session_id] = {
         "access_token": "cached-token-value",
         "created_at": time.time(),
+        "kind": "broker",
     }
     load_calls = {"n": 0}
 
@@ -3022,10 +3027,73 @@ def test_async_resolution_pinned_connection_oauth_found_despite_default(monkeypa
 def _seed_cache(session_id, token):
     import app.services.token_store as token_store
 
+    # Round 9: warm entries need positive durable evidence. Seed a
+    # real broker world on the conftest engine (User, connection,
+    # ACTIVE authorization holding this token, linked UserSession)
+    # and then a clean broker entry as production publishes it.
+    # Unverifiable direct seeds must be refused; test_round9 proves it.
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    from app.crypto import encrypt as _enc
+    from app.db import Base, SessionLocal, engine
+    from app.identity import (
+        BrokerAuthorization,
+        BrokerConnection,
+        User,
+        create_session_record,
+    )
+
+    Base.metadata.create_all(bind=engine)
+    user_id = str(uuid4())
+    conn_id = str(uuid4())
+    now = datetime.now(timezone.utc)
+    db = SessionLocal()
+    try:
+        db.add(User(id=user_id, status="active", identity_source="email", broker_provider=None))
+        db.add(BrokerConnection(
+            id=conn_id, user_id=user_id, broker="UPSTOX",
+            broker_account_id="UCC-SEED-" + user_id[:6], status="connected",
+            data_status="active", data_source="oauth", is_default=True,
+            connected_at=now))
+        # Legacy session-scoped row only: a REAL single-session clear
+        # nulls it, so post-clear lookups genuinely return None. A
+        # connection authorization would (correctly) survive.
+        from app.identity import BrokerToken, hash_session_id
+
+        existing_bt = (
+            db.query(BrokerToken)
+            .filter(BrokerToken.session_hash == hash_session_id(session_id))
+            .first()
+        )
+        if existing_bt is not None:
+            existing_bt.broker_token_encrypted = _enc(token)
+            existing_bt.broker_token_expires_at = now + timedelta(hours=24)
+        else:
+            db.add(BrokerToken(
+                connection_id=conn_id,
+                session_hash=hash_session_id(session_id),
+                broker_token_encrypted=_enc(token),
+                broker_token_expires_at=now + timedelta(hours=24),
+                created_at=now))
+        db.flush()
+        from app.identity import UserSession
+
+        existing = (
+            db.query(UserSession)
+            .filter(UserSession.session_hash == hash_session_id(session_id))
+            .first()
+        )
+        if existing is None:
+            create_session_record(db, user_id, session_id)
+        db.commit()
+    finally:
+        db.close()
     with token_store._sessions_lock:
         token_store._sessions[session_id] = {
             "access_token": token,
             "created_at": token_store.time.time(),
+            "kind": "broker",
         }
 
 
@@ -4331,8 +4399,11 @@ def test_overlapping_same_session_clears_keep_the_barrier(monkeypatch):
         thread.join(timeout=15)
     assert token_store._lifecycle_counts()["clears"] == 0
     monkeypatch.setattr(token_store, "_load_token_from_db", real_load)
-    assert token_store.get_token(session_id) is None
+    # The retry nulls the legacy row; lookups cannot resurrect it.
+    # (The cache-hit gate sees no resolvable legacy row and refuses
+    # the still-cached copy; the cold-load path then finds nothing.)
     assert _db_backed_state(session_id).broker_token_encrypted is None
+    assert token_store.get_token(session_id) is None
 
 
 def test_overlapping_clear_all_operations_keep_the_global_barrier(monkeypatch):
@@ -4506,14 +4577,22 @@ def test_success_cannot_hide_an_observed_clear_failure(monkeypatch):
     _seed_cache(session_id, "leak-after-failure")
     assert token_store.get_token(session_id) is None
 
-    # The row was never confirmed cleared, so only a retry may reopen.
+    # A confirmed retry reopens ONLY the process marker. The legacy
+    # row (already nulled by the succeeding overlap clear above) is
+    # gone, but _seed_cache also seeded a resolvable legacy row for
+    # "leak-after-failure": the retry clear nulls THAT row too, then
+    # lookups refuse. (Connection authorizations, which a
+    # single-session retry must not touch, are not seeded here.)
     monkeypatch.setattr(token_store, "_clear_token_in_db", real_clear)
     token_store.clear_token(session_id)
     with token_store._sessions_lock:
         state = token_store._session_states.get(session_id)
         assert state is None or state.revoked is False
-    assert token_store.get_token(session_id) is None
+    # The retry nulls the legacy row; lookups cannot resurrect it.
+    # (The cache-hit gate sees no resolvable legacy row and refuses
+    # the still-cached copy; the cold-load path then finds nothing.)
     assert _db_backed_state(session_id).broker_token_encrypted is None
+    assert token_store.get_token(session_id) is None
 
 
 # ---------------------------------------------------------------------------

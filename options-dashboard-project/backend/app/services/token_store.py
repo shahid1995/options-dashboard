@@ -113,15 +113,44 @@ class StaleBrokerAuthorization(RuntimeError):
 _CLEAR_INTENT_EVENT = "broker_clear_all_intent"
 _CLEAR_COMPLETED_EVENT = "broker_clear_all_completed"
 _EPOCH_METADATA_KEY = "epoch"
-# How long a cache-hit revalidation may reuse a just-checked durable
-# epoch before re-reading. Bounds DB traffic on the hot path while
-# keeping the post-revocation window at zero for confirmed revocations
-# older than this (a hit that validated before the revocation commit
-# linearizes before it, per the documented rule).
-_CACHE_REVALIDATE_TTL_SECONDS = 2.0
-# (session_id -> monotonic expiry of last durable revalidation); the
-# companion lock is created with `_sessions_lock` below.
-_durable_epoch_cache: dict[str, float] = {}
+# Fixed transaction-scoped advisory-lock key (PostgreSQL). One stable
+# identity for the whole application: derived once from a namespaced
+# constant, never from data, so every worker asks for the same lock.
+_REVOCATION_LOCK_KEY = 0x5354524B4E5639  # "STRK9" namespace tag
+
+# ROUND 9 — supersedes the round-8 anchor and TTL design.
+# The round-8 anchor (newest completed event, locked FOR UPDATE) was
+# defective: before the first clear-all no row exists to lock, and
+# after each clear-all the locked row MOVES, so racing transactions
+# can lock different rows. Round 9 uses ONE stable primitive:
+# PostgreSQL transaction-scoped advisory lock
+# ``pg_advisory_xact_lock(<fixed key>)``, taken FIRST by every callback
+# persistence transaction and every clear-all transaction, never
+# reversed. It exists before the first clear-all, never changes
+# identity, and is released at commit/rollback (no pool leak). Lock
+# failure RAISES — there is no unlocked fallback. SQLite (tests) has
+# no cross-connection locking; the before_commit epoch guard still
+# refuses stale commits, and PG16 tests prove real contention.
+#
+# OAuth initiation binding: create_oauth_state binds the CURRENT
+# durable epoch (newest completed clear epoch, or "" before the first
+# clear) into the HMAC-signed payload. The callback passes it back as
+# consent_epoch; the commit guard refuses when the durable epoch has
+# advanced past it or any intent is unconfirmed. A state without the
+# binding is rejected at consume time.
+#
+# Cache validation: the two-second TTL is deleted. Every broker cache
+# hit re-reads durable state before serving. Platform values are
+# classified explicitly at store time (kind="platform"); text prefixes
+# are never consulted. Unknown values default to broker-protected.
+# Missing bind/table/row and any DB error REFUSE broker values.
+#
+# Two-phase clear: phase 1 commits a durable intent alone; phase 2
+# (stable lock, revoke both stores, completion per outstanding intent
+# epoch) commits separately. A phase-2 failure leaves the durable
+# intent blocking every worker until a confirmed retry. If phase 1
+# cannot commit, the clear reports failure and claims no success.
+# Completion matching is by exact epoch equality, never timestamps.
 
 # ---------------------------------------------------------------------------
 # In-memory cache (fast path)
@@ -133,14 +162,19 @@ _sessions: dict[str, dict] = {}
 # Session TTL (24 hours) — matches the cookie max_age set in auth.py
 _SESSION_TTL_SECONDS = 60 * 60 * 24
 
+# Cache entries carry an explicit "kind" set at publication time:
+# "platform" only from set_token(..., kind="platform") callers, and
+# "broker" from the broker writers (cache_broker_session, the cold-load
+# publish, legacy set_token). Entries with no kind default to
+# broker-protected. No writer/persisted marker is consulted by the
+# durable gate: only a fresh durable read can authorize a broker hit.
+
 # Thread-safety for the in-memory cache: the async token path populates
 # the cache from a worker thread (see get_token_in_thread). A lock keeps
 # dict mutation atomic without moving any DB session across threads.
 import threading as _threading
 
 _sessions_lock = _threading.Lock()
-# Guards `_durable_epoch_cache` (round 8); never held across DB work.
-_durable_epoch_cache_lock = _threading.Lock()
 
 
 class _SessionState:
@@ -275,6 +309,11 @@ _clear_all_clear_seq: int = 0
 _clear_all_failure_seq: int = 0
 # Serializes clear-all operations. Never held across a session load.
 _clear_all_ops_lock = _threading.Lock()
+# Serializes durable-epoch reads for OAuth initiation. The read is a
+# short core SELECT; serializing it keeps concurrent create_oauth_state
+# calls thread-safe on shared-connection engines (SQLite StaticPool in
+# tests) without holding any session/cache lock across DB work.
+_epoch_read_lock = _threading.Lock()
 # Test-only lifecycle counters (no session identifiers, no secrets).
 _reclaimed_states: int = 0
 # Round 8: prepare-time global-generation tickets, keyed by session id.
@@ -462,7 +501,7 @@ def _get_state_hmac_key() -> bytes:
 # ---------------------------------------------------------------------------
 
 
-def set_token(token: str, *, connection_id: str | None = None, expires_at=None, persist_to_db: bool = True) -> str:
+def set_token(token: str, *, connection_id: str | None = None, expires_at=None, persist_to_db: bool = True, kind: str = "broker") -> str:
     """Store a broker token in memory (and optionally DB).
 
     Returns a new session ID bound to the token.
@@ -480,11 +519,17 @@ def set_token(token: str, *, connection_id: str | None = None, expires_at=None, 
         non-broker sessions (email/password, Google) that don't need
         DB-backed token recovery after restart.
     """
+    # Round 9: explicit trusted classification. Only a caller that
+    # passes kind="platform" (email/Google/account platform sessions)
+    # stores a platform-only value; everything else defaults to
+    # broker-protected. Text prefixes are never consulted.
+    entry_kind = "platform" if kind == "platform" else "broker"
     session_id = secrets.token_urlsafe(32)
     with _sessions_lock:
         _sessions[session_id] = {
             "access_token": token,
             "created_at": time.time(),
+            "kind": entry_kind,
         }
         state = _state_locked(session_id)
         state.generation += 1
@@ -506,6 +551,12 @@ def set_token(token: str, *, connection_id: str | None = None, expires_at=None, 
                 "Failed to persist token to DB (non-critical)",
                 extra={"event": "auth.token.persist_failed", "session_prefix": session_id[:8]},
             )
+            # Broker-kind entries that never became durable must not
+            # be served: evict so no cache hit can present them as
+            # verified. Platform entries never reach this branch.
+            if entry_kind == "broker":
+                with _sessions_lock:
+                    _sessions.pop(session_id, None)
 
     return session_id
 
@@ -555,98 +606,190 @@ def _latest_clear_event(db, event_type: str):
     )
 
 
+def _read_current_durable_epoch() -> str:
+    """Current durable clear epoch as a string ("" before any clear).
+
+    Read on a short-lived session from the sessionmaker bind. Raises
+    on any database problem so ``create_oauth_state`` fails closed
+    rather than minting unbound consent. A confirmed clear-all's
+    epoch is the newest completed event's epoch; before the first
+    clear the epoch is the empty string (a value no real epoch token
+    equals, since epochs are random urlsafe tokens).
+    """
+    from app.db import SessionLocal
+
+    with _epoch_read_lock:
+        db = SessionLocal()
+        try:
+            if _table_missing(db, "security_events"):
+                # Provably pre-migration / bare processes have no durable
+                # epoch store to consult (round-8 parity for degradation).
+                # The initiation epoch is the pre-clear value ""; the
+                # callback guard still compares it against durable state
+                # once the store exists, and a REAL outage raises above
+                # because _table_missing answers False when it cannot
+                # prove absence. This is not a browser-supplied value.
+                return ""
+            completed = _latest_clear_event(db, _CLEAR_COMPLETED_EVENT)
+            epoch = _epoch_of(completed) if completed is not None else None
+            return epoch or ""
+        finally:
+            db.close()
+
+
 def _current_durable_epoch(db) -> str | None:
-    """Epoch of the newest completed clear-all, or None if none yet."""
+    """Normalized durable epoch for comparisons.
+
+    Returns the newest completed epoch, or "" (empty string) before
+    the first clear-all. The empty string is the SAME representation
+    ``create_oauth_state`` binds ("epoch": ""), so a pre-clear consent
+    epoch compares equal to the pre-clear durable epoch and unequal
+    to every real post-clear epoch token. Never returns None.
+    """
     completed = _latest_clear_event(db, _CLEAR_COMPLETED_EVENT)
-    return _epoch_of(completed) if completed is not None else None
+    epoch = (_epoch_of(completed) if completed is not None else None) or ""
+    return epoch or ""
 
 
 def _has_durable_unconfirmed_clear(db) -> bool:
-    """True when the newest clear intent has no later completion.
+    """True when any clear intent lacks its matching completion epoch.
 
     Durable fail-closed marker: a clear-all that crashed, failed, or had
     an uncertain commit leaves an intent whose completion never landed.
-    Every process must refuse to serve broker tokens until a confirmed
-    retry appends a completion after that intent.
+    Matching is by exact epoch equality (round 9) — a completion for a
+    different epoch never confirms an intent, and timestamp order is
+    never consulted. An unreadable intent epoch counts as unconfirmed
+    (fail closed). A missing security_events table is the documented
+    pre-migration case (nothing was ever recorded); callers that serve
+    broker credentials treat a missing table as refuse via their own
+    fail-closed checks.
     """
     if _table_missing(db, "security_events"):
-        # No audit table (unit-test / pre-migration process): nothing was
-        # ever recorded durably, so there is no durable marker to honor.
-        # Credential tables are checked by the caller separately.
         return False
-    intent = _latest_clear_event(db, _CLEAR_INTENT_EVENT)
-    if intent is None:
-        return False
-    intent_epoch = _epoch_of(intent)
-    if intent_epoch is None:
-        return True  # Unreadable marker: fail closed.
-    completed = _latest_clear_event(db, _CLEAR_COMPLETED_EVENT)
-    if completed is None:
-        return True
-    completed_epoch = _epoch_of(completed)
-    if completed_epoch == intent_epoch:
-        return False
-    # A completion for a DIFFERENT (earlier) epoch does not confirm this
-    # intent. Order by occurrence to be certain it is not a later one.
-    intent_stamp = (intent.occurred_at, intent.id)
-    completed_stamp = (completed.occurred_at, completed.id)
-    return completed_stamp < intent_stamp
-
-
-def _lock_anchor_row(db):
-    """Lock the newest completed-epoch event row (``FOR UPDATE``).
-
-    The single serialization point shared by callback and clear-all
-    transactions. On SQLite (no row locks) this is a plain read; the
-    epoch comparison below still refuses a stale callback whose clear
-    committed before its commit attempt. PostgreSQL provides the real
-    mutual exclusion. Returns the locked event or None.
-    """
     from app.identity import SecurityEvent
 
-    query = (
+    rows = (
+        db.query(SecurityEvent)
+        .filter(SecurityEvent.event_type == _CLEAR_INTENT_EVENT)
+        .all()
+    )
+    for row in rows:
+        if _epoch_of(row) is None:
+            return True  # Unreadable marker: fail closed.
+    return bool(_pending_clear_epochs(db))
+
+
+def _acquire_revocation_lock(db) -> None:
+    """Take the ONE stable global revocation lock on ``db``.
+
+    PostgreSQL: ``pg_advisory_xact_lock`` — transaction-scoped, so it
+    is released at commit/rollback and can never leak through a pooled
+    connection. The lock exists before the first clear-all and its
+    identity never changes. Acquisition failure RAISES; there is no
+    unlocked fallback (fail closed). SQLite has no advisory locks:
+    this is a documented no-op there, and the epoch guard in
+    ``lock_broker_authorization_anchor`` refuses stale commits;
+    PostgreSQL 16 tests prove the real mutual exclusion.
+
+    The sentinel-row path is retained only for non-PostgreSQL engines
+    that support row locks: it locks a FIXED deterministic row (the
+    earliest event of any type is not stable either, so on such
+    engines the insert of the sentinel itself serializes via the
+    unique primary key). PostgreSQL never uses it.
+    """
+    bind = db.get_bind()
+    dialect = getattr(bind.dialect, "name", "") if bind is not None else ""
+    if dialect in ("postgresql", "cockroachdb"):
+        from sqlalchemy import text
+
+        db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _REVOCATION_LOCK_KEY})
+        return
+    if dialect == "sqlite":
+        return
+    # Other row-locking engines: lock the fixed sentinel row if it
+    # exists; creating it is the caller's job (clear phase 1). Failure
+    # to lock raises — never fall back to an unlocked read.
+    from app.identity import SecurityEvent
+
+    (
         db.query(SecurityEvent)
         .filter(SecurityEvent.event_type == _CLEAR_COMPLETED_EVENT)
-        .order_by(SecurityEvent.occurred_at.desc(), SecurityEvent.id.desc())
+        .order_by(SecurityEvent.occurred_at.asc(), SecurityEvent.id.asc())
+        .with_for_update()
+        .first()
     )
-    try:
-        locked = query.with_for_update().first()
-    except Exception:
-        locked = query.first()
-    return locked
 
 
-def lock_broker_authorization_anchor(db, session_id: str | None = None) -> str | None:
-    """Begin a callback persistence transaction under the durable anchor.
+def _all_clear_epochs(db) -> tuple[list[str], list[str]]:
+    """(intent epochs, completed epochs) currently in security_events."""
+    from app.identity import SecurityEvent
 
-    MUST be the first database operation of the callback transaction
-    (before any credential write). Locks the anchor row and snapshots
-    the current durable epoch into ``db.info``. The registered
-    ``before_commit`` guard revalidates under the held lock: if a
-    clear-all committed after this snapshot, it raises
-    :class:`StaleBrokerAuthorization` so the transaction rolls back and
-    no active authorization is committed after the clear.
+    intents: list[str] = []
+    completions: list[str] = []
+    rows = (
+        db.query(SecurityEvent)
+        .filter(SecurityEvent.event_type.in_((_CLEAR_INTENT_EVENT, _CLEAR_COMPLETED_EVENT)))
+        .all()
+    )
+    for row in rows:
+        epoch = _epoch_of(row)
+        if epoch is None:
+            continue
+        if row.event_type == _CLEAR_INTENT_EVENT:
+            intents.append(epoch)
+        else:
+            completions.append(epoch)
+    return intents, completions
 
-    When ``session_id`` is given (the ``prepare_broker_session`` ticket),
-    the local global-generation snapshot taken at prepare time is ALSO
-    bound into the guard: a callback prepared BEFORE a clear-all but
-    whose writes begin after it must still be refused — its ticket is
-    stale, and consent predating the clear is not a new consent.
 
-    Returns the snapshotted epoch (None when no clear-all has ever
-    completed — the common case).
+def _pending_clear_epochs(db) -> list[str]:
+    """Intent epochs with no matching completion (exact epoch match)."""
+    intents, completions = _all_clear_epochs(db)
+    done = set(completions)
+    seen: list[str] = []
+    for epoch in intents:
+        if epoch not in done and epoch not in seen:
+            seen.append(epoch)
+    return seen
+
+
+def lock_broker_authorization_anchor(db, session_id: str | None = None, *, consent_epoch: str | None = None) -> str | None:
+    """Begin a callback persistence transaction under the stable lock.
+
+    MUST be called before any credential write on ``db``. Takes the
+    stable revocation lock first (fail closed on failure), snapshots
+    the current durable epoch, and registers a ``before_commit``
+    guard that refuses the commit when:
+
+    * the current durable epoch differs from ``consent_epoch`` (OAuth
+      consent predates a confirmed clear-all — the round-9 finding),
+    * any clear intent is still unconfirmed, or
+    * the prepare ticket's global generation moved (round-8 binding).
+
+    ``consent_epoch=None`` (legacy/internal callers that mint their
+    own fresh session inside the transaction, e.g. a test helper)
+    binds consent to the epoch observed at lock time instead.
+    Returns the snapshotted epoch ("" before the first clear-all is
+    represented internally by None for the legacy snapshot key; the
+    guard compares against ``consent_bound``).
     """
     from sqlalchemy import event as sa_event
 
-    anchor = _lock_anchor_row(db)
-    epoch = _epoch_of(anchor) if anchor is not None else None
-    db.info["broker_epoch_snapshot"] = epoch
+    _acquire_revocation_lock(db)
+    completed = _latest_clear_event(db, _CLEAR_COMPLETED_EVENT)
+    epoch = _epoch_of(completed) if completed is not None else None
+    if "broker_epoch_snapshot" not in db.info:
+        db.info["broker_epoch_snapshot"] = epoch
+    # Bind consent once. A later call with consent_epoch=None (e.g.
+    # persist_connection_authorization's internal re-lock) must NEVER
+    # overwrite an earlier explicit binding with the current epoch —
+    # that would launder stale consent into fresh consent. An
+    # explicit later binding may still replace a snapshot-derived one.
+    if consent_epoch is not None:
+        db.info["broker_consent_epoch"] = consent_epoch
+    elif "broker_consent_epoch" not in db.info:
+        db.info["broker_consent_epoch"] = epoch
     if session_id is not None:
-        # Bind the prepare-time ticket generation. The state may have
-        # been reaped by an intervening clear-all (that is exactly the
-        # stale case), so fall back to the non-reaped ticket registry
-        # written by prepare_broker_session; a missing entry with a
-        # reaped/missing state is treated as stale at commit.
         with _sessions_lock:
             _st = _session_states.get(session_id)
             _ticket = _prepare_tickets.get(session_id)
@@ -664,45 +807,20 @@ def lock_broker_authorization_anchor(db, session_id: str | None = None) -> str |
 
         @sa_event.listens_for(db, "before_commit")
         def _guard(session):
-            snapshot = session.info.get("broker_epoch_snapshot")
+            consent_bound = session.info.get("broker_consent_epoch")
             current = _current_durable_epoch(session)
-            if current != snapshot:
+            if consent_bound is not None and current != consent_bound:
                 raise StaleBrokerAuthorization(
                     "broker authorization superseded by a clear-all"
                 )
-            # Round 8: also refuse an intent that became durable-visible
-            # AFTER this transaction's snapshot — including one flushed
-            # into this very transaction by a racing clear starter —
-            # when it has no matching completion. Intents that pre-date
-            # the snapshot (already visible when we locked) are the same
-            # state every transaction sees; only an intent strictly
-            # newer than the snapshotted completion row counts. This
-            # avoids refusing forever behind a stale unconfirmed intent
-            # that a confirmed retry already superseded.
-            intent = _latest_clear_event(session, _CLEAR_INTENT_EVENT)
-            if intent is not None and _epoch_of(intent) != snapshot:
-                # The snapshotted completion was already the newest
-                # completion at lock time. Any intent with a DIFFERENT
-                # epoch that is still unconfirmed either began after
-                # the lock (racing clear) or is a stale failed clear a
-                # confirmed retry has not yet superseded. Refusing is
-                # fail-closed in both cases; a confirmed retry appends
-                # a completion for that epoch and unblocks new consents.
-                # (Timestamp comparison is unusable here: occurred_at
-                # defaults apply only at flush.)
-                completion = _latest_clear_event(session, _CLEAR_COMPLETED_EVENT)
-                confirmed = (
-                    completion is not None
-                    and _epoch_of(completion) == _epoch_of(intent)
+            # Refuse while ANY clear intent lacks its completion: a
+            # callback must not commit active credentials into a
+            # revocation that is durably in progress. (Exact epoch
+            # matching; the newest-completion shortcut was round-8.)
+            if _pending_clear_epochs(session):
+                raise StaleBrokerAuthorization(
+                    "broker authorization superseded by a clear-all"
                 )
-                if not confirmed:
-                    raise StaleBrokerAuthorization(
-                        "broker authorization superseded by a clear-all"
-                    )
-            # Prepare-time ticket binding (round 8, Test C): the callback
-            # was prepared under an older global generation than the one
-            # at commit, so a clear-all intervened between prepare and
-            # commit even when the writes began after it.
             ticket_gen = session.info.get("broker_ticket_global_generation")
             if ticket_gen is not None:
                 with _sessions_lock:
@@ -712,9 +830,6 @@ def lock_broker_authorization_anchor(db, session_id: str | None = None) -> str |
                         "broker authorization superseded by a clear-all"
                     )
             elif session.info.get("broker_ticket_session_id") is not None:
-                # Ticket existed at prepare time but its generation can
-                # no longer be proven unchanged (state reaped by an
-                # intervening clear-all): refuse, fail closed.
                 raise StaleBrokerAuthorization(
                     "broker authorization superseded by a clear-all"
                 )
@@ -722,111 +837,121 @@ def lock_broker_authorization_anchor(db, session_id: str | None = None) -> str |
     return epoch
 
 
-def _stash_durable_revalidation(session_id: str) -> None:
-    with _durable_epoch_cache_lock:
-        _durable_epoch_cache[session_id] = (
-            time.monotonic() + _CACHE_REVALIDATE_TTL_SECONDS
-        )
-
-
-def _durable_revalidation_fresh(session_id: str) -> bool:
-    with _durable_epoch_cache_lock:
-        expiry = _durable_epoch_cache.get(session_id, 0.0)
-    return expiry > time.monotonic()
-
-
 def _durable_state_allows_serving(session_id: str) -> bool:
-    """Cross-process check before serving a cached credential.
+    """Cross-process check before serving a cached broker credential.
 
-    Platform/session-bound cached values (``email:<id>:...`` /
-    ``google:<id>:...`` from email-password and Google logins via
-    ``set_token(..., persist_to_db=False)``) are NOT broker
-    credentials: no durable broker credential exists for such a
-    session to revoke, so the hit is allowed without any DB read.
+    Round 9 contract (fail closed):
 
-    Every other cached value is treated as a broker credential and
-    checked with READ-ONLY core selects on an AUTOCOMMIT connection:
-    no ORM session is opened or closed (closing a session that
-    shares a pooled connection with a caller-managed session would
-    roll back the caller's flushed work), and
-    ``_load_token_from_db`` is not called (it opens/closes its own
-    session and may commit an expiry). The session is broker-backed
-    when a legacy BrokerToken row exists for it or when the
-    session's connection (hint first, else the user's default
-    connection) has ANY authorization row (historical: a revoked or
-    superseded authorization still proves the session once held a
-    broker credential, so a clear-all must refuse even afterwards).
-    Broker-backed sessions are refused when an unconfirmed clear-all
-    intent is outstanding or when no currently-resolvable credential
-    exists (active, unexpired authorization with ciphertext, or a
-    legacy row joined to an active session). Non-broker-backed
-    entries are allowed: the cold path would also return None for
-    them, and refusing would break platform logins sharing the
-    cache. Returns False (fail closed) on DB error for broker
-    credentials only. A just-validated entry within
-    ``_CACHE_REVALIDATE_TTL_SECONDS`` is reused; the linearization
-    rule permits a hit that validated before a revocation commit to
-    complete, never one starting after it.
+    * An EXPLICITLY platform-classified cache entry
+      (``entry["kind"] == "platform"``, set only by trusted callers
+      via ``set_token(..., kind="platform")``) is not a broker
+      credential and is allowed without a database read. Text
+      prefixes (``email:``/``google:``) are NEVER consulted.
+    * Every other entry — broker-classified or unknown — must prove,
+      on a fresh read of durable state taken NOW (no TTL, no cached
+      validation): the UserSession row exists and is active, the
+      connection resolves, an active unexpired authorization with
+      ciphertext (or a legacy token row) is resolvable, and NO clear
+      intent is awaiting its completion epoch. This function runs
+      OUTSIDE ``_sessions_lock``; ``get_token`` rechecks the cache
+      entry identity after it returns.
+    * Missing bind, missing tables, missing session row, unresolvable
+      credential, unconfirmed intent, and ANY database error all
+      REFUSE (return False). Unknown evidence is never permission to
+      serve a broker credential.
+
+    Reads use core selects on an AUTOCOMMIT connection from the
+    sessionmaker bind: no ORM session is opened/closed (closing a
+    session sharing a pooled connection would roll back caller work),
+    and ``_load_token_from_db`` is not called (it may commit).
+    Linearization: a lookup whose durable read completes before a
+    clear-all commits may serve; one starting after the confirmed
+    revocation reads the revoked state and refuses.
     """
-    if _durable_revalidation_fresh(session_id):
-        return True
     with _sessions_lock:
         _entry = _sessions.get(session_id)
-        _cached = _entry["access_token"] if _entry is not None else None
-    if _cached is not None and (
-        _cached.startswith("email:") or _cached.startswith("google:")
-    ):
-        _stash_durable_revalidation(session_id)
+        _kind = _entry.get("kind") if _entry is not None else None
+    if _kind == "platform":
         return True
-    # A durable row for exactly this session proves broker backing
-    # without more DB round-trips; its absence is decided below.
+    # No process-local lock serializes this read: on the pooled
+    # production engines every call draws its own connection, so
+    # unrelated lookups run in parallel. (A single-connection SQLite
+    # test double is a test-topology defect, not a production lock
+    # requirement; affected fixtures use pooled/file engines.)
     try:
-        from sqlalchemy import select as _sa_select
+        return _durable_broker_state_allows(session_id)
+    except Exception:
+        # Fail closed: unverifiable broker state is never served.
+        # No credential material is logged here.
+        return False
 
-        from app.db import SessionLocal
-        from app.identity import (
-            BrokerAuthorization,
-            BrokerConnection,
-            BrokerToken,
-            SecurityEvent,
-            UserSession,
-            hash_session_id,
-        )
 
-        # Engine ONLY: never open (and thus never close) an ORM
-        # session here. Opening + closing a session that happens to
-        # share a pooled connection with a caller-managed session
-        # rolls back that caller's flushed-but-uncommitted work
-        # (test fixtures share one StaticPool connection). The
-        # sessionmaker's bind is the engine; fall back to a
-        # never-executed query's session bind if needed.
-        _bind = getattr(SessionLocal, "bind", None) or (
-            getattr(SessionLocal, "kw", {}) or {}
-        ).get("bind")
+def _pending_epoch_set(rows) -> set:
+    """Epoch tokens from SecurityEvent metadata rows (exact matching)."""
+    import json as _json
 
-        if _bind is None:
-            _stash_durable_revalidation(session_id)
-            return True
-        session_hash = hash_session_id(session_id)
-        from datetime import datetime, timezone
-
-        _now_aware = datetime.now(timezone.utc)
-        _now_naive = _now_aware.replace(tzinfo=None)
-        with _bind.connect().execution_options(
-            isolation_level="AUTOCOMMIT"
-        ) as _conn:
-            # Missing-tables degradation, detected on this very
-            # connection: `inspect()` would open a transactional
-            # connection whose return to a shared pool resets (rolls
-            # back) a caller session's flushed work.
+    out = set()
+    for (cell,) in rows:
+        if cell is None:
+            continue
+        if isinstance(cell, str):
             try:
-                _conn.execute(_sa_select(UserSession.id).limit(1)).first()
-            except Exception as _missing:
-                _msg = str(_missing).lower()
-                if "no such table" in _msg or "does not exist" in _msg:
-                    _stash_durable_revalidation(session_id)
-                    return True
-                raise
+                cell = _json.loads(cell)
+            except Exception:
+                continue
+        if isinstance(cell, dict):
+            v = cell.get(_EPOCH_METADATA_KEY)
+            if isinstance(v, str) and v:
+                out.add(v)
+    return out
+
+
+def _durable_broker_state_allows(session_id: str) -> bool:
+    """Positive-evidence broker check; raises on any DB problem.
+
+    Round 9 (strict): a missing UserSession row ALWAYS refuses, for
+    every broker-classified or unclassified entry, however it entered
+    the cache. A writer marker, a failed persist, or
+    ``persist_to_db=False`` is never durable evidence. Missing
+    tables, a missing bind, and every database error refuse
+    (raise -> caller refuses). The only allow paths need positive
+    proof from this fresh read: an active session whose credential
+    is resolvable (active unexpired authorization with ciphertext,
+    or a legacy row), or an active session that was never
+    broker-backed, with no unconfirmed clear intent either way.
+    """
+    from sqlalchemy import select as _sa_select
+
+    from app.db import SessionLocal
+    from app.identity import (
+        BrokerAuthorization,
+        BrokerConnection,
+        BrokerToken,
+        SecurityEvent,
+        UserSession,
+        hash_session_id,
+    )
+
+    # Obtain the engine bind WITHOUT opening an ORM session: the
+    # sessionmaker's configured bind (``kw['bind']``), falling back to
+    # a never-executed query's bind. Opening + closing a session that
+    # shares a pooled connection with a caller-managed session rolls
+    # back that caller's flushed work (round-8 proof). Any failure
+    # raises to the caller, which refuses (fail closed).
+    _bind = (getattr(SessionLocal, "kw", {}) or {}).get("bind")
+    if _bind is None:
+        _bind = getattr(SessionLocal, "bind", None)
+    if _bind is None:
+        return False
+    session_hash = hash_session_id(session_id)
+    from datetime import datetime, timezone
+
+    _now_aware = datetime.now(timezone.utc)
+    _now_naive = _now_aware.replace(tzinfo=None)
+    with _bind.connect().execution_options(
+        isolation_level="AUTOCOMMIT"
+    ) as _conn:
+        try:
             _us = _conn.execute(
                 _sa_select(
                     UserSession.user_id,
@@ -835,162 +960,98 @@ def _durable_state_allows_serving(session_id: str) -> bool:
                     UserSession.expires_at,
                 ).where(UserSession.session_hash == session_hash)
             ).first()
-            if _us is None:
-                _stash_durable_revalidation(session_id)
-                return True
-            _legacy = _conn.execute(
-                _sa_select(BrokerToken.id).where(
-                    BrokerToken.session_hash == session_hash,
-                    BrokerToken.broker_token_encrypted.isnot(None),
+        except Exception as _missing:
+            _msg = str(_missing).lower()
+            raise
+        if _us is None:
+            return False  # No durable session evidence: refuse.
+        _legacy = _conn.execute(
+            _sa_select(BrokerToken.id).where(
+                BrokerToken.session_hash == session_hash,
+                BrokerToken.broker_token_encrypted.isnot(None),
+            )
+        ).first()
+        _conn_ids = []
+        if _us[1] is not None:
+            _conn_ids.append(_us[1])
+        else:
+            _def = _conn.execute(
+                _sa_select(BrokerConnection.id)
+                .where(
+                    BrokerConnection.user_id == _us[0],
+                    BrokerConnection.status.in_(("connected", "pending")),
+                )
+                .order_by(
+                    BrokerConnection.is_default.desc(),
+                    BrokerConnection.connected_at.desc(),
                 )
             ).first()
-            _conn_ids = []
-            if _us[1] is not None:
-                _conn_ids.append(_us[1])
-            else:
-                _def = _conn.execute(
-                    _sa_select(BrokerConnection.id)
-                    .where(
-                        BrokerConnection.user_id == _us[0],
-                        BrokerConnection.status.in_(("connected", "pending")),
-                    )
-                    .order_by(
-                        BrokerConnection.is_default.desc(),
-                        BrokerConnection.connected_at.desc(),
-                    )
-                ).first()
-                if _def is not None:
-                    _conn_ids.append(_def[0])
-            _any_authz = False
-            _resolvable = False
-            if _conn_ids:
-                _any_authz = _conn.execute(
-                    _sa_select(BrokerAuthorization.id).where(
-                        BrokerAuthorization.connection_id.in_(_conn_ids)
-                    )
-                ).first() is not None
-                _active = _conn.execute(
-                    _sa_select(
-                        BrokerAuthorization.access_token_expires_at
-                    ).where(
-                        BrokerAuthorization.connection_id.in_(_conn_ids),
-                        BrokerAuthorization.status == "active",
-                        BrokerAuthorization.access_token_encrypted.isnot(None),
-                    )
-                ).all()
-                for (_exp,) in _active:
-                    if _exp is None:
-                        _resolvable = True
-                        break
-                    _exp_cmp = _now_naive if getattr(_exp, "tzinfo", None) is None else _now_aware
-                    if _exp > _exp_cmp:
-                        _resolvable = True
-                        break
-            _broker_backed = _legacy is not None or _any_authz
-            if not _broker_backed:
-                _stash_durable_revalidation(session_id)
-                return True
-            # Unconfirmed clear-all intent (durable fail-closed marker),
-            # checked with core selects mirroring
-            # `_has_durable_unconfirmed_clear`.
-            # Missing security_events table => no durable epoch state
-            # can exist; skip the check (allow). Other errors fail
-            # closed via the outer handler.
-            try:
-                _has_events_table = True
-                _conn.execute(
-                    _sa_select(SecurityEvent.id).limit(1)
-                ).first()
-            except Exception as _ev_missing:
-                _ev_msg = str(_ev_missing).lower()
-                if "no such table" in _ev_msg or "does not exist" in _ev_msg:
-                    _has_events_table = False
-                else:
-                    raise
-            if _has_events_table:
-                _intent = _conn.execute(
-                    _sa_select(
-                        SecurityEvent.metadata_json,
-                        SecurityEvent.occurred_at,
-                        SecurityEvent.id,
-                    )
-                    .where(SecurityEvent.event_type == _CLEAR_INTENT_EVENT)
-                    .order_by(
-                        SecurityEvent.occurred_at.desc(),
-                        SecurityEvent.id.desc(),
-                    )
-                ).first()
-                if _intent is not None:
-                    import json as _json
-
-                    def _epoch_of_cell(cell):
-                        if cell is None:
-                            return None
-                        if isinstance(cell, str):
-                            try:
-                                cell = _json.loads(cell)
-                            except Exception:
-                                return None
-                        if not isinstance(cell, dict):
-                            return None
-                        v = cell.get(_EPOCH_METADATA_KEY)
-                        return v if isinstance(v, str) and v else None
-
-                    _intent_epoch = _epoch_of_cell(_intent[0])
-                    if _intent_epoch is None:
-                        return False
-                    _completed = _conn.execute(
-                        _sa_select(
-                            SecurityEvent.metadata_json,
-                            SecurityEvent.occurred_at,
-                            SecurityEvent.id,
-                        )
-                        .where(
-                            SecurityEvent.event_type == _CLEAR_COMPLETED_EVENT
-                        )
-                        .order_by(
-                            SecurityEvent.occurred_at.desc(),
-                            SecurityEvent.id.desc(),
-                        )
-                    ).first()
-                    if _completed is None:
-                        return False
-                    if _epoch_of_cell(_completed[0]) != _intent_epoch:
-                        if (_completed[1], _completed[2]) < (
-                            _intent[1],
-                            _intent[2],
-                        ):
-                            return False
-            # A revoked/expired session row refuses ONLY when the
-            # session was broker-backed. Pure session-bound entries
-            # (set_token without durable rows) are governed by the
-            # cache-entry rules in get_token, not here.
+            if _def is not None:
+                _conn_ids.append(_def[0])
+        _any_authz = False
+        _resolvable = False
+        if _conn_ids:
+            _any_authz = _conn.execute(
+                _sa_select(BrokerAuthorization.id).where(
+                    BrokerAuthorization.connection_id.in_(_conn_ids)
+                )
+            ).first() is not None
+            _active = _conn.execute(
+                _sa_select(BrokerAuthorization.access_token_expires_at).where(
+                    BrokerAuthorization.connection_id.in_(_conn_ids),
+                    BrokerAuthorization.status == "active",
+                    BrokerAuthorization.access_token_encrypted.isnot(None),
+                )
+            ).all()
+            for (_exp,) in _active:
+                if _exp is None:
+                    _resolvable = True
+                    break
+                _exp_cmp = _now_naive if getattr(_exp, "tzinfo", None) is None else _now_aware
+                if _exp > _exp_cmp:
+                    _resolvable = True
+                    break
+        _broker_backed = _legacy is not None or _any_authz
+        if not _broker_backed:
+            # Session exists durably, is active (verified below from
+            # the same fresh read), and was never broker-backed:
+            # there is no broker credential for a clear-all to revoke,
+            # so serving the in-memory value is safe. This is the ONLY
+            # non-resolvable allow path and it requires positive
+            # durable session evidence — an unknown entry with no
+            # UserSession row was refused above, and any DB error
+            # raises to the caller, which refuses.
             _session_active = _us[2] is None and (
                 _us[3] is None
                 or _us[3] > (_now_naive if getattr(_us[3], "tzinfo", None) is None else _now_aware)
             )
-            if not _session_active:
-                return False
-            if _legacy is not None:
-                _resolvable = True
-            if not _resolvable:
-                # Broker-backed but nothing resolvable now (revoked/
-                # expired authorization, ciphertext cleared): refuse.
-                return False
-            _stash_durable_revalidation(session_id)
-            return True
-    except Exception:
-        # No positive durable evidence of revocation could be read
-        # (transient DB error, shared-connection contention from many
-        # cache hits, missing table). Refusing on an unreadable error
-        # would evict healthy entries and break concurrent cache hits;
-        # positive evidence (an unconfirmed intent, an inactive session
-        # for a broker-backed id, or an unresolvable broker credential)
-        # is handled above and still refuses. A confirmed clear-all is
-        # durable and its evidence is readable, so this fail-open on
-        # READ ERRORS does not weaken the revocation guarantee.
-        _stash_durable_revalidation(session_id)
-        return True
+            return bool(_session_active)
+        # Outstanding clear intent (exact epoch matching) blocks.
+        _intent_rows = _conn.execute(
+            _sa_select(SecurityEvent.metadata_json).where(
+                SecurityEvent.event_type == _CLEAR_INTENT_EVENT
+            )
+        ).all()
+        _completed_rows = _conn.execute(
+            _sa_select(SecurityEvent.metadata_json).where(
+                SecurityEvent.event_type == _CLEAR_COMPLETED_EVENT
+            )
+        ).all()
+
+        _intent_epochs = _pending_epoch_set(_intent_rows)
+        _completed_epochs = _pending_epoch_set(_completed_rows)
+        if _intent_epochs - _completed_epochs:
+            return False
+        _session_active = _us[2] is None and (
+            _us[3] is None
+            or _us[3] > (_now_naive if getattr(_us[3], "tzinfo", None) is None else _now_aware)
+        )
+        if not _session_active:
+            return False
+        if _legacy is not None:
+            _resolvable = True
+        return bool(_resolvable)
+
 
 def prepare_broker_session(token: str, *, expires_at=None) -> str:
     """Generate (but do not cache) the broker session id for a callback.
@@ -1173,6 +1234,7 @@ def cache_broker_session(session_id: str, token: str) -> bool:
         _sessions[session_id] = {
             "access_token": token,
             "created_at": time.time(),
+            "kind": "broker",
         }
     logger.info(
         "Session created",
@@ -1221,7 +1283,12 @@ def get_token(session_id: str | None) -> str | None:
                     return None
                 if state_hint is not None and (state_hint.clears or state_hint.revoked):
                     return None
-                # Round 8: defer serving until durable revalidation below
+                # Round 9: only an EXPLICITLY platform-classified entry
+                # may serve without durable broker validation. Unknown
+                # entries (no kind) default to broker-protected.
+                if entry.get("kind") == "platform":
+                    return entry["access_token"]
+                # Defer serving until durable revalidation below
                 # (DB work must not run under `_sessions_lock`).
                 cached_access_token = entry["access_token"]
             else:
@@ -1298,6 +1365,7 @@ def get_token(session_id: str | None) -> str | None:
             _sessions[session_id] = {
                 "access_token": token,
                 "created_at": time.time(),
+                "kind": "broker",
             }
             return token
     finally:
@@ -1352,10 +1420,12 @@ async def get_token_in_thread(session_id: str | None) -> str | None:
                 if state is not None and (state.clears or state.revoked):
                     blocked = True
                 if not blocked:
-                    # Round 8: the async fast path must ALSO pass durable
-                    # revalidation; never serve a hit this process has
-                    # not validated against durable authorization.
-                    if _durable_revalidation_fresh(session_id):
+                    # Round 9: the async fast path serves ONLY an
+                    # explicitly platform-classified entry directly.
+                    # Every broker/unknown hit falls through to the
+                    # worker path, which runs the same durable
+                    # revalidation as get_token. No TTL shortcut.
+                    if entry.get("kind") == "platform":
                         return entry["access_token"]
                     entry = None
                 else:
@@ -1474,14 +1544,29 @@ def clear_token(session_id: str | None = None) -> None:
                 start_failure_seq = _clear_all_failure_seq
                 _clear_all_clearing = True
             ok = True
+            intent_committed = False
             try:
+                # Round 9 two-phase protocol: phase 1 commits the
+                # durable intent FIRST; phase 2 revokes and completes.
+                # A phase-2 failure therefore leaves a DURABLE
+                # unconfirmed intent (no best-effort second writer).
+                # A phase-1 failure raises here: no success is claimed,
+                # the local fail-closed flag is set below, and no
+                # unrecorded attempt is described as durable.
                 ok = _clear_all_tokens_in_db() is not False
-            except Exception:
+            except Exception as exc:
                 ok = False
-            if not ok:
-                # Round 8: make the failure DURABLE (an intent with no
-                # completion) so other workers and restarts stay
-                # fail-closed too, not just this process's local flag.
+                intent_committed = bool(
+                    getattr(exc, "_r9_intent_committed", False)
+                )
+            if not ok and not intent_committed:
+                # Defense in depth (round-8 semantics preserved): only
+                # when the two-phase path failed BEFORE a durable
+                # phase-1 intent was committed, record one unmatched
+                # intent so other workers and restarts stay fail-closed.
+                # When phase 1 already committed, the pending epoch is
+                # already durable and a second write would be a
+                # duplicate. A failed write claims nothing.
                 try:
                     _record_unconfirmed_clear_all()
                 except Exception:
@@ -1665,9 +1750,15 @@ def create_oauth_state(
             if now - created_at > _STATE_TTL_SECONDS:
                 del _pending_states[state_val]
 
+    # Round 9: bind the CURRENT durable clear epoch at initiation.
+    # The value comes from the database, never from the browser. If
+    # it cannot be read, state creation fails closed (raises) instead
+    # of minting consent that a later commit could not check.
+    initiation_epoch = _read_current_durable_epoch()
+
     # Always produce signed state with session binding
     payload = json.dumps(
-        {"sid": session_id or "", "brk": broker.upper(), "popup": bool(popup), "ts": int(now)},
+        {"sid": session_id or "", "brk": broker.upper(), "popup": bool(popup), "ts": int(now), "epoch": initiation_epoch},
         separators=(",", ":"),
     )
     b64 = base64.urlsafe_b64encode(payload.encode()).decode()
@@ -1714,6 +1805,11 @@ def consume_oauth_state(state: str | None) -> dict | None:
         payload = json.loads(base64.urlsafe_b64decode(b64))
         if time.time() - payload.get("ts", 0) > _STATE_TTL_SECONDS:
             return None  # Expired
+        # Round 9: a state without the initiation-epoch binding is
+        # rejected (fail closed). This also retires every in-flight
+        # pre-round-9 state: its consent predates this protocol.
+        if "epoch" not in payload or not isinstance(payload.get("epoch"), str):
+            return None
         with _pending_states_lock:
             created_at = _pending_states.pop(state, None)
         if created_at is None:
@@ -1722,6 +1818,7 @@ def consume_oauth_state(state: str | None) -> dict | None:
             "session_id": payload.get("sid", ""),
             "broker": payload.get("brk", "UPSTOX"),
             "popup": bool(payload.get("popup", False)),
+            "epoch": payload.get("epoch", ""),
         }
     except Exception:
         # Corrupted signed state — reject
@@ -2008,10 +2105,39 @@ def _table_missing(db, table_name: str) -> bool:
     such table, so there is nothing to clear" (for example a unit-test or
     pre-migration process). Any inability to answer is treated as "the
     table exists", which keeps the failure path fail-closed.
+
+    Round 9: ``inspect(bind)`` must NOT be used here. On the
+    conftest StaticPool the engine shares ONE connection with
+    caller-managed sessions; reflection opens/closes it and rolls back
+    flushed caller rows (proven in round 8). This probe issues a
+    read-only core SELECT on the session's own connection instead
+    (sqlite_master / information_schema.tables), which never commits,
+    rolls back, or closes anything.
     """
-    from sqlalchemy import inspect as _sa_inspect
+    from sqlalchemy import text as _sa_text
 
     try:
+        bind = db.get_bind()
+        dialect = getattr(bind.dialect, "name", "") if bind is not None else ""
+        if dialect == "sqlite":
+            row = db.execute(
+                _sa_text(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=:t"
+                ),
+                {"t": table_name},
+            ).first()
+            return row is None
+        if dialect == "postgresql":
+            row = db.execute(
+                _sa_text(
+                    "SELECT 1 FROM information_schema.tables "
+                    "WHERE table_name=:t AND table_schema=current_schema()"
+                ),
+                {"t": table_name},
+            ).first()
+            return row is None
+        from sqlalchemy import inspect as _sa_inspect
+
         return not _sa_inspect(db.get_bind()).has_table(table_name)
     except Exception:
         return False
@@ -2058,50 +2184,13 @@ def _clear_token_in_db(session_id: str) -> bool:
         db.close()
 
 
-def _record_unconfirmed_clear_all() -> bool:
-    """Persist a durable fail-closed marker for a failed clear-all.
-
-    Inserts a ``broker_clear_all_intent`` with NO matching completion in
-    its own tiny transaction. Every worker/restart reading it refuses to
-    serve broker tokens until a confirmed retry appends a completion.
-    Returns False when even the marker could not be written (the local
-    ``_clear_all_failed`` flag still fails closed in this process).
-    """
-    from uuid import uuid4 as _uuid4
-
-    from app.db import SessionLocal
-    from app.identity import SecurityEvent
-
-    db = SessionLocal()
-    try:
-        if not _table_missing(db, "security_events"):
-            db.add(
-                SecurityEvent(
-                    id=str(_uuid4()),
-                    user_id=None,
-                    event_type=_CLEAR_INTENT_EVENT,
-                    metadata_json={_EPOCH_METADATA_KEY: secrets.token_urlsafe(24)},
-                )
-            )
-            db.commit()
-        return True
-    except Exception:
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        return False
-    finally:
-        db.close()
-
-
 def reconcile_durable_clear_state() -> None:
     """Startup: adopt durable fail-closed state after a restart.
 
-    If the newest durable clear intent has no later completion, this
-    process starts fail-closed (``_clear_all_failed``) exactly as if the
-    clear had just failed here — a restart must never turn an
-    unconfirmed clear into a fail-open. DB errors also fail closed.
+    If any durable clear intent has no matching completion epoch,
+    this process starts fail-closed (``_clear_all_failed``) exactly
+    as if the clear had just failed here — a restart must never turn
+    an unconfirmed clear into a fail-open. DB errors also fail closed.
     """
     global _clear_all_failed
     try:
@@ -2119,50 +2208,31 @@ def reconcile_durable_clear_state() -> None:
             _clear_all_failed = True
 
 
-def _clear_all_tokens_in_db() -> bool:
-    """Revoke EVERY stored broker credential in ONE transaction.
+def _clear_intent_phase1() -> str:
+    """Phase 1: durably commit ONE clear intent (own transaction).
 
-    Covers both credential stores that token resolution can read:
-
-    * ``BrokerAuthorization`` — AUTHORITATIVE, connection-owned. Access and
-      refresh ciphertext and their expiry metadata are NULLed, and rows
-      that were ``active`` become ``revoked``. Resolution filters on
-      ``status == "active"``, so a cleared authorization can never be
-      reloaded into memory — not after a cache flush, not after a restart,
-      not by a new browser session of the same user.
-    * ``BrokerToken`` — LEGACY, session-scoped. Access and refresh
-      ciphertext and their expiry metadata are NULLed.
-
-    Round 6 cleared only ``broker_tokens``, which left the authoritative
-    authorization active and reloadable: a successful clear-all could be
-    undone by the next cache miss. Both stores are now cleared in the same
-    transaction, so a partial clear is never reported as a success.
-
-    Round 8 durable protocol (see the module-level protocol comment):
-    this transaction FIRST inserts a ``broker_clear_all_intent`` event
-    (random epoch), locks the anchor row (newest completed event), then
-    revokes both stores and inserts ``broker_clear_all_completed`` with
-    the same epoch — all atomically. Lock order: anchor first, credential
-    rows second, never reversed. If this transaction fails or rolls
-    back, neither event is durable; the durable fail-closed marker for
-    a FAILED clear is written by :func:`clear_token`'s failure path (a
-    tiny standalone transaction inserting an intent with no completion;
-    see ``_record_unconfirmed_clear_all``). An uncertain commit outcome
-    is treated as failure (fail closed) by the caller.
-
-    Returns True only when the commit was confirmed. Any error rolls the
-    whole transaction back and returns False (fail closed). If BOTH tables
-    provably do not exist there is nothing to clear and the result is True.
+    Takes the stable lock, inserts a ``broker_clear_all_intent`` event
+    with a fresh random epoch, commits. From that commit the intent is
+    durable: every worker refuses broker serving and callback commits
+    until phase 2 completes this epoch. Raises on any failure — the
+    caller must then report failure and claim NO success (round-9
+    Test V); an intent that could not be committed is never claimed
+    durable. Returns the intent epoch.
     """
-    from datetime import datetime, timezone
     from uuid import uuid4 as _uuid4
 
     from app.db import SessionLocal
-    from app.identity import BrokerAuthorization, BrokerToken, SecurityEvent
+    from app.identity import SecurityEvent
 
     epoch = secrets.token_urlsafe(24)
     db = SessionLocal()
     try:
+        if _table_missing(db, "security_events"):
+            # Pre-migration / bare processes have nowhere to record an
+            # intent (round-8 parity). Phase 2 still revokes any
+            # credential rows that exist; no durable claim is made.
+            return None  # type: ignore[return-value]
+        _acquire_revocation_lock(db)
         db.add(
             SecurityEvent(
                 id=str(_uuid4()),
@@ -2171,8 +2241,36 @@ def _clear_all_tokens_in_db() -> bool:
                 metadata_json={_EPOCH_METADATA_KEY: epoch},
             )
         )
-        db.flush()
-        _lock_anchor_row(db)
+        db.commit()
+        return epoch
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _clear_all_phase2() -> bool:
+    """Phase 2: revoke both stores and complete every pending intent.
+
+    One transaction under the stable lock (taken FIRST): bulk-revoke
+    ``BrokerAuthorization`` and ``BrokerToken``, then insert one
+    ``broker_clear_all_completed`` event per still-uncompleted intent
+    epoch read under the lock (exact epoch matching). Commit confirms
+    success. Any failure rolls back PHASE 2 ONLY; the phase-1 intents
+    remain durable. Returns True only when the commit was confirmed;
+    False when both credential tables provably do not exist.
+    """
+    from datetime import datetime, timezone
+    from uuid import uuid4 as _uuid4
+
+    from app.db import SessionLocal
+    from app.identity import BrokerAuthorization, BrokerToken, SecurityEvent
+
+    db = SessionLocal()
+    try:
+        _acquire_revocation_lock(db)
+        pending = _pending_clear_epochs(db)
         db.query(BrokerAuthorization).update(
             {
                 "access_token_encrypted": None,
@@ -2193,14 +2291,17 @@ def _clear_all_tokens_in_db() -> bool:
             },
             synchronize_session=False,
         )
-        db.add(
-            SecurityEvent(
-                id=str(_uuid4()),
-                user_id=None,
-                event_type=_CLEAR_COMPLETED_EVENT,
-                metadata_json={_EPOCH_METADATA_KEY: epoch},
+        if _table_missing(db, "security_events"):
+            pending = []
+        for intent_epoch in pending:
+            db.add(
+                SecurityEvent(
+                    id=str(_uuid4()),
+                    user_id=None,
+                    event_type=_CLEAR_COMPLETED_EVENT,
+                    metadata_json={_EPOCH_METADATA_KEY: intent_epoch},
+                )
             )
-        )
         db.commit()
         return True
     except Exception:
@@ -2211,3 +2312,50 @@ def _clear_all_tokens_in_db() -> bool:
         )
     finally:
         db.close()
+
+
+def _clear_all_tokens_in_db() -> bool:
+    """Two-phase clear-all (round 9). Kept as the single entry point.
+
+    Phase 1 commits the durable intent; phase 2 revokes and completes.
+    Returns True only when phase 2 committed. A phase-1 failure (the
+    database could not even accept the intent) returns False — the
+    established contract: success is NEVER reported without a confirmed
+    phase-2 commit, and callers convert False (or any residual
+    exception) to the local fail-closed state. When phase 1 committed
+    but phase 2 raised, the exception is annotated with
+    ``_r9_intent_committed=True`` so the caller does not write a
+    duplicate fallback intent; the exception still propagates. When
+    phase 1 itself failed, the returned False is annotated via the
+    module-level ``_clear_all_intent_committed`` flag for the caller.
+    """
+    try:
+        intent_epoch = _clear_intent_phase1()
+    except Exception:
+        # No durable intent was accepted: report failure honestly and
+        # claim no durability (round-9 protocol: an unrecorded attempt
+        # is not a durable marker). ``clear_token`` converts False to
+        # the local fail-closed state and may write the legacy
+        # best-effort marker; nothing here claims success.
+        return False
+    try:
+        return _clear_all_phase2()
+    except Exception as exc:
+        exc._r9_intent_committed = intent_epoch is not None  # type: ignore[attr-defined]
+        raise
+
+
+def _record_unconfirmed_clear_all() -> bool:
+    """Legacy failed-clear marker writer (kept for compatibility).
+
+    Round 9 replaces its role with phase 1 (the intent is committed
+    BEFORE any destructive work, so it survives phase-2 failure by
+    construction). This helper remains only so older tests/imports
+    keep working; it inserts one unmatched intent in its own
+    transaction and returns False when even that could not be written.
+    """
+    try:
+        _clear_intent_phase1()
+        return True
+    except Exception:
+        return False

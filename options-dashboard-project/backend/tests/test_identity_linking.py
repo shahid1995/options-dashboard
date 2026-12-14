@@ -49,14 +49,18 @@ from app.services import token_store
 # COMMITTED data; test helpers therefore commit their seeds).
 # ---------------------------------------------------------------------------
 @pytest.fixture
-def db_session():
+def db_session(monkeypatch):
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
     Base.metadata.create_all(bind=engine)
-    session = sessionmaker(bind=engine, autocommit=False, autoflush=False)()
+    TestSession = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    import app.db as _db_mod
+
+    monkeypatch.setattr(_db_mod, "SessionLocal", TestSession)
+    session = TestSession()
     session._linking_engine = engine  # shared with the client fixture
     try:
         yield session
@@ -111,7 +115,7 @@ def make_platform_user(db, email: str | None = None, *, stamped=None) -> User:
 def login_initiator(db, user: User) -> str:
     """Authenticated platform session for the initiating user."""
     session_id = token_store.set_token(
-        f"initiator-session-{uuid4()}", persist_to_db=False
+        f"initiator-session-{uuid4()}", persist_to_db=False, kind="platform"
     )
     create_session_record(db, user.id, session_id)
     db.commit()

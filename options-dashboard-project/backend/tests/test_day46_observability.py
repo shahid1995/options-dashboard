@@ -182,8 +182,11 @@ def two_users(db_session):
     from app.routers.auth import create_session_record
     from app.services.token_store import set_token
 
+    """Round 9: broker-backed sessions exactly as production writes
+    them (see tests/test_helpers.py contract note)."""
     def _user():
         uid = str(uuid4())
+        _uid = uid
         from app.identity import User
 
         user = User(
@@ -196,9 +199,49 @@ def two_users(db_session):
         db_session.add(user)
         db_session.commit()
         db_session.expire(user)
-        sid = set_token(f"tok-d46-{uid[:8]}")
-        create_session_record(db_session, uid, sid)
-        return sid, uid
+        _token = f"tok-d46-{uid[:8]}"
+        _sid = set_token(_token, persist_to_db=False)
+        _db = db_session
+        # Round 9: full production broker state on this session's engine
+        # (connection + active authorization ciphertext + linked session
+        # row); the cache token matches the durable ciphertext plaintext.
+        from datetime import datetime, timedelta, timezone
+
+        from app.crypto import encrypt as _enc
+        from app.identity import BrokerAuthorization, BrokerConnection
+
+
+        _now = datetime.now(timezone.utc)
+        _conn_id = str(uuid4())
+        _db.add(
+        BrokerConnection(
+            id=_conn_id,
+            user_id=_uid,
+            broker="UPSTOX",
+            broker_account_id=f"UCC-TEST-{_uid[:6]}",
+            status="connected",
+            data_status="active",
+            data_source="oauth",
+            is_default=True,
+            connected_at=_now,
+        )
+        )
+        _db.add(
+        BrokerAuthorization(
+            id=str(uuid4()),
+            connection_id=_conn_id,
+            access_token_encrypted=_enc(_token),
+            access_token_expires_at=_now + timedelta(hours=24),
+            status="active",
+            method="oauth_callback",
+            issued_at=_now,
+            created_at=_now,
+            updated_at=_now,
+        )
+        )
+        _db.flush()
+        create_session_record(_db, _uid, _sid, broker_connection_id=_conn_id)
+        return _sid, uid
 
     sid_a, uid_a = _user()
     sid_b, uid_b = _user()

@@ -33,14 +33,18 @@ FYERS_LOGIN_ID = "FYERSLOGIN-TEST-001"
 
 
 @pytest.fixture
-def db_session():
+def db_session(monkeypatch):
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
     Base.metadata.create_all(bind=engine)
-    session = sessionmaker(bind=engine, autocommit=False, autoflush=False)()
+    TestSession = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    import app.db as _db_mod
+
+    monkeypatch.setattr(_db_mod, "SessionLocal", TestSession)
+    session = TestSession()
     session._linking_engine = engine
     try:
         yield session
@@ -84,7 +88,7 @@ def make_platform_user(db: object, email: str | None = None) -> User:
 
 
 def login_initiator(db: object, user: User) -> str:
-    session_id = token_store.set_token(f"initiator-session-{uuid4()}", persist_to_db=False)
+    session_id = token_store.set_token(f"initiator-session-{uuid4()}", persist_to_db=False, kind="platform")
     create_session_record(db, user.id, session_id)
     db.commit()
     return session_id

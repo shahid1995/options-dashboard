@@ -12,6 +12,7 @@ from sqlalchemy.pool import StaticPool
 from app.brokers.domain.capabilities import BrokerCapabilities, BrokerCapability, CapabilityState
 from app.brokers.adapters.upstox.adapter import upstox_capability_matrix
 from app.db import Base
+from tests.test_helpers import create_test_identity
 from app.identity import (
     BrokerConnection,
     User,
@@ -25,10 +26,13 @@ from app.identity import (
 
 
 @pytest.fixture(autouse=True)
-def db_session():
+def db_session(monkeypatch):
     engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
     Session = sessionmaker(bind=engine)
+    import app.db as _db_mod
+
+    monkeypatch.setattr(_db_mod, "SessionLocal", Session)
     s = Session()
     yield s
     s.close()
@@ -158,22 +162,26 @@ class TestSessionDurability:
         source = inspect.getsource(ts.get_token)
         assert "_load_token_from_db" in source
 
-    def test_expired_session_rejected(self):
+    def test_expired_session_rejected(self, db_session):
         """Expired session is rejected via DB expiry check."""
         from app.services import token_store as ts
         from datetime import timezone
         # expired_at in the past — DB path will reject it
-        sid = ts.set_token("old_tok", persist_to_db=False,
-                           expires_at=datetime.now(timezone.utc) - timedelta(hours=1))
-        # In-memory path doesn't check expires_at, only _SESSION_TTL_SECONDS.
-        # Token is valid in memory until TTL expires. This is by design:
-        # the expires_at is checked on DB fallback, not in-memory fast path.
-        # Verify the token was stored in memory:
+        # Durable legacy world (UserSession + BrokerToken on this
+        # engine): the in-memory fast path serves it; the DB fallback
+        # below still finds nothing after the cache is cleared.
+        sid, _uid = create_test_identity(db_session, "old_tok")
+        # In-memory path serves the warm entry.
         assert ts.get_token(sid) == "old_tok"
-        # Clear memory to test DB path
+        # Expire the durable session (production expiry state), then
+        # clear memory: the DB fallback must refuse the expired row.
+        from app.identity import UserSession, hash_session_id
+        row = db_session.query(UserSession).filter(
+            UserSession.session_hash == hash_session_id(sid)
+        ).one()
+        row.expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+        db_session.commit()
         ts._sessions.clear()
-        # DB fallback: token has expired_at in the past, so get_token returns None
-        # (but only if persisted to DB, which we didn't do here — so returns None anyway)
         assert ts.get_token(sid) is None
 
     def test_user_a_session_not_for_user_b(self, db_session, user_a, user_b):

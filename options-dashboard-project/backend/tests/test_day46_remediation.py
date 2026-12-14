@@ -52,8 +52,48 @@ def user_session(db_session):
     db_session.add(user)
     db_session.commit()
     db_session.expire(user)
-    sid = token_store.set_token(f"tok-d46r-{uid[:8]}")
-    create_session_record(db_session, uid, sid)
+    _token = f"tok-d46r-{uid[:8]}"
+    sid = token_store.set_token(_token, persist_to_db=False)
+    _db, _uid, _sid = db_session, uid, sid
+    # Round 9: full production broker state on this session's engine
+    # (connection + active authorization ciphertext + linked session
+    # row); the cache token matches the durable ciphertext plaintext.
+    from datetime import datetime, timedelta, timezone
+
+    from app.crypto import encrypt as _enc
+    from app.identity import BrokerAuthorization, BrokerConnection
+
+
+    _now = datetime.now(timezone.utc)
+    _conn_id = str(uuid4())
+    _db.add(
+        BrokerConnection(
+            id=_conn_id,
+            user_id=_uid,
+            broker="UPSTOX",
+            broker_account_id=f"UCC-TEST-{_uid[:6]}",
+            status="connected",
+            data_status="active",
+            data_source="oauth",
+            is_default=True,
+            connected_at=_now,
+        )
+    )
+    _db.add(
+        BrokerAuthorization(
+            id=str(uuid4()),
+            connection_id=_conn_id,
+            access_token_encrypted=_enc(_token),
+            access_token_expires_at=_now + timedelta(hours=24),
+            status="active",
+            method="oauth_callback",
+            issued_at=_now,
+            created_at=_now,
+            updated_at=_now,
+        )
+    )
+    _db.flush()
+    create_session_record(_db, _uid, _sid, broker_connection_id=_conn_id)
     return sid, uid
 
 
@@ -824,8 +864,49 @@ class TestTransactionOwnership:
         tx_db.add(user)
         tx_db.commit()
         tx_db.expire(user)
-        sid = token_store.set_token(f"tok-tx-{uid[:8]}")
-        create_session_record(tx_db, uid, sid)
+        _token = f"tok-tx-{uid[:8]}"
+        sid = token_store.set_token(_token, persist_to_db=False)
+        _db, _uid, _sid = tx_db, uid, sid
+        # Round 9: full production broker state on this session's engine
+        # (connection + active authorization ciphertext + linked session
+        # row); the cache token matches the durable ciphertext plaintext.
+        from datetime import datetime, timedelta, timezone
+
+        from app.crypto import encrypt as _enc
+        from app.identity import BrokerAuthorization, BrokerConnection
+
+
+        _now = datetime.now(timezone.utc)
+        _conn_id = str(uuid4())
+        _db.add(
+        BrokerConnection(
+            id=_conn_id,
+            user_id=_uid,
+            broker="UPSTOX",
+            broker_account_id=f"UCC-TEST-{_uid[:6]}",
+            status="connected",
+            data_status="active",
+            data_source="oauth",
+            is_default=True,
+            connected_at=_now,
+        )
+        )
+        _db.add(
+        BrokerAuthorization(
+            id=str(uuid4()),
+            connection_id=_conn_id,
+            access_token_encrypted=_enc(_token),
+            access_token_expires_at=_now + timedelta(hours=24),
+            status="active",
+            method="oauth_callback",
+            issued_at=_now,
+            created_at=_now,
+            updated_at=_now,
+        )
+        )
+        _db.flush()
+        create_session_record(_db, _uid, _sid, broker_connection_id=_conn_id)
+
         # Commit the setup: during the request the caller's session must
         # hold only READ transactions. (An uncommitted fixture write would
         # block the alert's independent writer on SQLite — WAL readers

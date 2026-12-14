@@ -69,15 +69,29 @@ def db_session(engine):
 
 
 @pytest.fixture()
-def client(db_session):
+def client(db_session, monkeypatch):
     def override_get_db():
         yield db_session
 
+    # Round 9: one engine for every name. Production has ONE
+    # sessionmaker; the durable cache gate reads app.db.SessionLocal,
+    # so the fixture factory must be bound to this engine too.
+    import app.db as _db_mod
+
+    monkeypatch.setattr(
+        _db_mod,
+        "SessionLocal",
+        sessionmaker(bind=engine_of(db_session), autocommit=False, autoflush=False),
+    )
     app.dependency_overrides[get_db] = override_get_db
     try:
         yield TestClient(app)
     finally:
         app.dependency_overrides.clear()
+
+
+def engine_of(db_session):
+    return db_session.get_bind()
 
 
 def _mk_user(db, *, admin: bool = False) -> User:
@@ -106,8 +120,47 @@ def _admin_denied_body(resp) -> dict:
 
 
 def _login(db, user: User) -> str:
-    session_id = token_store.set_token(f"tok-d45-{user.id[:8]}")
-    create_session_record(db, user.id, session_id)
+    # Round 9: a broker-backed session as production creates it:
+    # connected connection + active authorization with ciphertext +
+    # linked UserSession row, all on the fixture session's engine.
+    # The cache token is the same plaintext the authorization holds.
+    from datetime import datetime, timedelta, timezone
+
+    from app.crypto import encrypt as _enc
+    from app.identity import BrokerAuthorization, BrokerConnection
+
+    token = f"tok-d45-{user.id[:8]}"
+    session_id = token_store.set_token(token, persist_to_db=False)
+    now = datetime.now(timezone.utc)
+    conn_id = str(uuid4())
+    db.add(
+        BrokerConnection(
+            id=conn_id,
+            user_id=user.id,
+            broker="UPSTOX",
+            broker_account_id=f"UCC-D45-{user.id[:6]}",
+            status="connected",
+            data_status="active",
+            data_source="oauth",
+            is_default=True,
+            connected_at=now,
+        )
+    )
+    db.add(
+        BrokerAuthorization(
+            id=str(uuid4()),
+            connection_id=conn_id,
+            access_token_encrypted=_enc(token),
+            access_token_expires_at=now + timedelta(hours=24),
+            status="active",
+            method="oauth_callback",
+            issued_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    db.flush()
+    create_session_record(db, user.id, session_id, broker_connection_id=conn_id)
     return session_id
 
 

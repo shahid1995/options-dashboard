@@ -1,0 +1,562 @@
+"""Round-9 PostgreSQL 16 concurrency proof (disposable service only).
+
+Proves the round-9 revocation design against a REAL disposable
+PostgreSQL 16.16 with independent SQLAlchemy sessions and
+transactions: the stable transaction-scoped advisory lock taken
+FIRST by callback persistence and every clear-all phase, OAuth
+consent bound to the durable epoch at initiation, immediate
+cross-worker cache refusal (no TTL), fail-closed gate reads, and
+the two-phase durable intent/completion protocol.
+
+Ordering is enforced with ``threading.Event`` barriers and
+database-observed lock waits (``pg_locks`` / ``pg_stat_activity``
+on a separate monitoring connection) — never arbitrary sleeps.
+
+Provisioning reuses ``issue145_pg_support.provision_schema_ready``
+(the guarded ``app.migrate upgrade head`` path), same as the
+round-8 suite. Skips ONLY when no admin URL is configured; the CI
+gate (``round8pg`` floor) fails closed on any skip.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+
+import pytest
+
+from tests import issue145_pg_support as pg_support
+
+ADMIN_ENV = pg_support.ADMIN_ENV
+
+
+@pytest.fixture(scope="module")
+def pg_prov():
+    url = os.environ.get(ADMIN_ENV, "").strip()
+    if not url:
+        pytest.skip(f"{ADMIN_ENV} not configured (disposable PG16 required)")
+    prov = pg_support.provision_schema_ready(url, topology=pg_support.TOPOLOGY_A)
+    try:
+        yield prov
+    finally:
+        pg_support.drop(prov)
+
+
+@pytest.fixture()
+def pg_factory(pg_prov, monkeypatch):
+    from sqlalchemy.orm import sessionmaker
+
+    import app.config as config_mod
+    import app.crypto as crypto_mod
+    import app.db as db_mod
+
+    engine = pg_support.migrator_engine(pg_prov)
+    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    monkeypatch.setattr(db_mod, "engine", engine)
+    monkeypatch.setattr(db_mod, "SessionLocal", factory)
+    monkeypatch.setattr(config_mod.settings, "TOKEN_ENCRYPTION_KEY", "round9-pg-test-key")
+    monkeypatch.setattr(config_mod.settings, "TOKEN_ENCRYPTION_KEY_PREVIOUS", "")
+    crypto_mod._derived_key_cache.clear()
+    crypto_mod._legacy_key_cache.clear()
+    crypto_mod._fernet_instance = None
+    yield factory
+    engine.dispose()
+
+
+def _seed(factory, access="r9pg-old-access"):
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    from app.crypto import encrypt as _enc
+    from app.identity import (
+        BrokerAuthorization,
+        BrokerConnection,
+        BrokerToken,
+        User,
+        create_session_record,
+        hash_session_id,
+    )
+
+    ids = {
+        "user_id": str(uuid4()),
+        "conn_id": str(uuid4()),
+        "authz_id": str(uuid4()),
+        "session_id": "r9pg-" + uuid4().hex,
+    }
+    now = datetime.now(timezone.utc)
+    db = factory()
+    try:
+        db.add(User(id=ids["user_id"], status="active", identity_source="email", broker_provider=None))
+        db.flush()
+        db.add(
+            BrokerConnection(
+                id=ids["conn_id"],
+                user_id=ids["user_id"],
+                broker="UPSTOX",
+                broker_account_id="UCC-R9PG-" + ids["user_id"][:6],
+                status="connected",
+                data_status="active",
+                data_source="oauth",
+                is_default=True,
+                connected_at=now,
+            )
+        )
+        db.add(
+            BrokerAuthorization(
+                id=ids["authz_id"],
+                connection_id=ids["conn_id"],
+                access_token_encrypted=_enc(access),
+                access_token_expires_at=now + timedelta(hours=24),
+                status="active",
+                method="oauth_callback",
+                issued_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.add(
+            BrokerToken(
+                connection_id=ids["conn_id"],
+                session_hash=hash_session_id(ids["session_id"]),
+                broker_token_encrypted=_enc("r9pg-legacy"),
+                broker_token_expires_at=now + timedelta(hours=24),
+                created_at=now,
+            )
+        )
+        create_session_record(db, ids["user_id"], ids["session_id"], broker_connection_id=ids["conn_id"])
+        db.commit()
+    finally:
+        db.close()
+    return ids
+
+
+def _warm_cache(token_store, factory, ids, token):
+    """Publish a broker cache entry the production way: prepare ticket,
+    callback-shaped durable persistence (UserSession + BrokerToken +
+    connection authorization under the stable lock), commit, THEN
+    post-commit cache_broker_session. Returns the session id to use.
+
+    The cache entry must be backed by real durable rows: the round-9
+    gate refuses any broker entry whose session cannot be resolved
+    durably, so publishing for an unpersisted id would (correctly)
+    never serve."""
+    sid = token_store.prepare_broker_session(token)
+    db = _callback_writes(factory, ids, sid, token)
+    try:
+        db.commit()
+    finally:
+        db.close()
+    assert token_store.cache_broker_session(sid, token) is True
+    return sid
+
+
+def _active_ids(factory):
+    from app.identity import BrokerAuthorization
+
+    db = factory()
+    try:
+        return [
+            r[0]
+            for r in db.query(BrokerAuthorization.id)
+            .filter(BrokerAuthorization.status == "active")
+            .all()
+        ]
+    finally:
+        db.close()
+
+
+_UNSET = object()
+
+
+def _callback_writes(factory, ids, new_sid, token, *, consent_epoch_marker=_UNSET):
+    """Callback-shaped persistence on a fresh session (no commit).
+
+    Mirrors the production callback: anchor call FIRST, then the
+    credential writes. The caller commits or rolls back.
+    """
+    import app.services.token_store as token_store
+    from app.identity import create_session_record
+    from app.services.broker_authorization import persist_connection_authorization
+
+    db = factory()
+    kwargs = {} if consent_epoch_marker is _UNSET else {"consent_epoch": consent_epoch_marker}
+    token_store.lock_broker_authorization_anchor(db, new_sid, **kwargs)
+    create_session_record(db, ids["user_id"], new_sid, broker_connection_id=ids["conn_id"])
+    token_store.persist_broker_token_row(db, new_sid, token, ids["conn_id"])
+    persist_connection_authorization(
+        db, connection_id=ids["conn_id"], broker="UPSTOX", access_token=token
+    )
+    return db
+
+
+def _wait_for_lock_wait(factory, lock_key, timeout=20.0):
+    """Poll pg_locks on a monitoring connection until some backend is
+    WAITING (ungranted) on the advisory lock with ``lock_key``.
+
+    Returns True when database-observed lock-wait evidence was seen.
+    This is observation of the database state, not sleep-based
+    ordering: the caller only proceeds once PostgreSQL itself
+    reports the waiter.
+    """
+    from sqlalchemy import text
+
+    deadline = time.monotonic() + timeout
+    db = factory()
+    try:
+        while time.monotonic() < deadline:
+            row = db.execute(
+                text(
+                    "SELECT count(*) FROM pg_locks "
+                    "WHERE locktype = 'advisory' AND granted = false "
+                    "AND classid = :hi AND objid = :lo"
+                ),
+                {"hi": (lock_key >> 32) & 0xFFFFFFFF, "lo": lock_key & 0xFFFFFFFF},
+            ).scalar()
+            if row:
+                return True
+            time.sleep(0.02)
+        return False
+    finally:
+        db.rollback()
+        db.close()
+
+
+def test_pg9_first_clear_serializes_before_any_completion_row(pg_factory):
+    """PG9-A: on a database with NO completed clear event, the first
+    callback and the first clear-all contend on the SAME stable
+    advisory lock. Proved by database-observed lock waiting
+    (pg_locks), not timing.
+    """
+    import app.services.token_store as token_store
+
+    ids = _seed(pg_factory)
+    # No clear-all has ever run: no completion row exists (round-8
+    # defect: an empty FOR UPDATE query locks nothing).
+    assert token_store._latest_clear_event(
+        pg_factory(), token_store._CLEAR_COMPLETED_EVENT
+    ) is None
+
+    new_sid = token_store.prepare_broker_session("r9pg-first-token")
+    cb_db = _callback_writes(pg_factory, ids, new_sid, "r9pg-first-token")
+
+    clear_done = threading.Event()
+    outcome: dict[str, object] = {}
+
+    def run_clear():
+        try:
+            token_store.clear_token(None)
+            outcome["clear_ok"] = True
+        except Exception as exc:  # pragma: no cover
+            outcome["clear_ok"] = repr(exc)
+        finally:
+            clear_done.set()
+
+    t = threading.Thread(target=run_clear, daemon=True)
+    t.start()
+    try:
+        # Database-observed evidence: the clear-all transaction is
+        # waiting on the advisory lock held by the callback tx.
+        waited = _wait_for_lock_wait(pg_factory, token_store._REVOCATION_LOCK_KEY)
+        assert waited, "clear-all never waited on the stable advisory lock"
+        # Callback commits first; clear-all then revokes it.
+        cb_db.commit()
+        outcome["cb"] = True
+    except token_store.StaleBrokerAuthorization:
+        cb_db.rollback()
+        outcome["cb"] = "refused"
+    finally:
+        cb_db.close()
+    assert clear_done.wait(timeout=30)
+    t.join(timeout=30)
+    assert not t.is_alive()
+    assert outcome.get("clear_ok") is True
+    assert _active_ids(pg_factory) == []
+    assert token_store.get_token(new_sid) is None
+
+
+def test_pg9_successive_clears_same_lock_identity(pg_factory):
+    """PG9-B: a second clear-all serializes on the identical lock
+    while a callback waits behind it; no authorization survives."""
+    import app.services.token_store as token_store
+
+    ids = _seed(pg_factory)
+    token_store.clear_token(None)  # first clear completes (epoch E1)
+    assert token_store._read_current_durable_epoch() != ""
+
+    # Callback A writes under the lock and holds it uncommitted.
+    sid_a = token_store.prepare_broker_session("r9pg-a-token")
+    cb_a = _callback_writes(pg_factory, ids, sid_a, "r9pg-a-token")
+
+    done = threading.Event()
+    outcome: dict[str, object] = {}
+
+    def run_clear_b():
+        try:
+            token_store.clear_token(None)
+            outcome["clear_b_ok"] = True
+        except Exception as exc:  # pragma: no cover
+            outcome["clear_b_ok"] = repr(exc)
+        finally:
+            done.set()
+
+    t = threading.Thread(target=run_clear_b, daemon=True)
+    t.start()
+    try:
+        waited = _wait_for_lock_wait(pg_factory, token_store._REVOCATION_LOCK_KEY)
+        assert waited, "second clear-all did not wait on the same lock"
+        try:
+            cb_a.commit()
+            outcome["cb_a"] = "committed"
+        except token_store.StaleBrokerAuthorization:
+            cb_a.rollback()
+            outcome["cb_a"] = "refused"
+    finally:
+        cb_a.close()
+    assert done.wait(timeout=30)
+    t.join(timeout=30)
+    assert not t.is_alive()
+    assert outcome.get("clear_b_ok") is True
+    # Both legal linearizations end with nothing active: either
+    # callback A committed before clear B linearized and was revoked
+    # by it, or A was refused at commit while B's intent was pending.
+    assert outcome.get("cb_a") in ("committed", "refused")
+    assert _active_ids(pg_factory) == []
+    assert token_store.get_token(sid_a) is None
+
+
+def test_pg9_oauth_initiation_epoch_binding(pg_factory):
+    """PG9-C/D: state created at epoch E1 is refused after a clear
+    completes to E2; a state created at E2 commits successfully."""
+    import app.services.token_store as token_store
+
+    ids = _seed(pg_factory)
+    token_store.clear_token(None)  # epoch E1
+    epoch_e1 = token_store._read_current_durable_epoch()
+    assert epoch_e1 != ""
+
+    # OAuth initiated at E1 (state binds E1 durably, server-side).
+    state_e1 = token_store.create_oauth_state(session_id="ignored", broker="UPSTOX")
+    data_e1 = token_store.consume_oauth_state(state_e1)
+    assert data_e1 is not None and data_e1["epoch"] == epoch_e1
+
+    # Clear-all advances the durable epoch to E2.
+    sid_stale = token_store.prepare_broker_session("r9pg-stale-token")
+    token_store.clear_token(None)
+    epoch_e2 = token_store._read_current_durable_epoch()
+    assert epoch_e2 != epoch_e1
+
+    # The E1-consent callback is refused at commit by the guard.
+    cb = _callback_writes(
+        pg_factory, ids, sid_stale, "r9pg-stale-token", consent_epoch_marker=epoch_e1
+    )
+    with pytest.raises(token_store.StaleBrokerAuthorization):
+        cb.commit()
+    cb.rollback()
+    cb.close()
+    assert _active_ids(pg_factory) == []
+
+    # Genuinely new consent at E2 succeeds.
+    state_e2 = token_store.create_oauth_state(session_id="ignored", broker="UPSTOX")
+    data_e2 = token_store.consume_oauth_state(state_e2)
+    assert data_e2 is not None and data_e2["epoch"] == epoch_e2
+    sid_new = token_store.prepare_broker_session("r9pg-e2-token")
+    cb2 = _callback_writes(
+        pg_factory, ids, sid_new, "r9pg-e2-token", consent_epoch_marker=epoch_e2
+    )
+    cb2.commit()
+    cb2.close()
+    assert len(_active_ids(pg_factory)) == 1
+
+
+def test_pg9_warm_worker_cache_revoked_immediately(pg_factory):
+    """PG9-E: worker B's warm broker cache is refused on the very
+    next lookup after worker A's clear-all commits — no TTL."""
+    import app.services.token_store as token_store
+
+    ids = _seed(pg_factory)
+    # Worker B caches the broker session (prepare ticket + publish).
+    sid_b = _warm_cache(token_store, pg_factory, ids, "r9pg-old-access")
+    assert token_store.get_token(sid_b) == "r9pg-old-access"
+
+    # Worker A clear-all commits.
+    token_store.clear_token(None)
+    assert _active_ids(pg_factory) == []
+
+    # Immediate next lookup in worker B: refused without any delay.
+    assert token_store.get_token(sid_b) is None
+
+
+def test_pg9_database_error_refuses_warm_cache(pg_factory, monkeypatch):
+    """PG9-F: a durable-read failure refuses a warm broker cache."""
+    import app.db as db_mod
+    import app.services.token_store as token_store
+
+    ids = _seed(pg_factory)
+    sid_b = _warm_cache(token_store, pg_factory, ids, "r9pg-old-access")
+    assert token_store.get_token(sid_b) == "r9pg-old-access"
+
+    class _BoomBind:
+        @staticmethod
+        def connect(*a, **k):
+            raise RuntimeError("boom-bind: connection refused")
+
+    real_factory = db_mod.SessionLocal
+    monkeypatch.setattr(db_mod, "SessionLocal", real_factory)
+    _orig_kw = getattr(db_mod.SessionLocal, "kw", None)
+    boom = type(real_factory)()
+    boom.kw = {"bind": _BoomBind()}
+    monkeypatch.setattr(db_mod, "SessionLocal", boom)
+    try:
+        assert token_store.get_token(sid_b) is None
+    finally:
+        monkeypatch.setattr(db_mod, "SessionLocal", real_factory)
+        if _orig_kw is not None:
+            db_mod.SessionLocal.kw = _orig_kw
+
+
+def test_pg9_pending_intent_blocks_until_completed(pg_factory, monkeypatch):
+    """PG9-G: a committed phase-1 intent blocks serving in a fresh
+    process-state view until a confirmed retry completes it."""
+    import importlib
+
+    import app.services.token_store as token_store
+
+    ids = _seed(pg_factory)
+    sid_b = _warm_cache(token_store, pg_factory, ids, "r9pg-old-access")
+
+    # Phase 1 commits the durable intent; phase 2 is forced to fail.
+    real_phase2 = token_store._clear_all_phase2
+
+    def _failing_phase2():
+        raise RuntimeError("phase2 boom (simulated)")
+
+    monkeypatch.setattr(token_store, "_clear_all_phase2", _failing_phase2)
+    token_store.clear_token(None)  # reports failure locally, intent durable
+
+    # Fresh process state: reload the module and re-seed an unmarked
+    # cache entry (unknown credentials default broker-protected).
+    importlib.reload(token_store)
+    with token_store._sessions_lock:
+        token_store._sessions[sid_b] = {
+            "access_token": "r9pg-old-access",
+            "created_at": token_store.time.time(),
+        }
+    assert token_store.get_token(sid_b) is None
+    assert token_store._has_durable_unconfirmed_clear(pg_factory()) is True
+
+    # Confirmed retry completes every outstanding intent epoch.
+    monkeypatch.setattr(token_store, "_clear_all_phase2", real_phase2)
+    token_store.clear_token(None)
+    assert _active_ids(pg_factory) == []
+    db = pg_factory()
+    try:
+        assert token_store._pending_clear_epochs(db) == []
+        assert token_store._has_durable_unconfirmed_clear(db) is False
+    finally:
+        db.close()
+
+
+def test_pg9_lock_failure_fails_closed(pg_factory, monkeypatch):
+    """PG9-I: if the advisory lock cannot be acquired, the callback
+    transaction raises before any credential write and clear-all
+    does not report success — no unlocked fallback."""
+    import app.services.token_store as token_store
+
+    ids = _seed(pg_factory)
+
+    def _boom_lock(db):
+        raise RuntimeError("advisory lock unavailable")
+
+    monkeypatch.setattr(token_store, "_acquire_revocation_lock", _boom_lock)
+
+    db = pg_factory()
+    with pytest.raises(RuntimeError):
+        token_store.lock_broker_authorization_anchor(db, "r9pg-x")
+    db.rollback()
+    db.close()
+
+    # Clear-all phase 1 cannot commit its intent under a failed lock,
+    # so the clear reports failure (no false success).
+    token_store.clear_token(None)
+    counts = token_store._lifecycle_counts()
+    assert counts["clear_all_failed"] == 1
+    # The seeded authorization is untouched (nothing claimed revoked).
+    assert ids["authz_id"] in _active_ids(pg_factory)
+
+
+def test_pg9_callback_clear_and_authz_update_no_deadlock(pg_factory):
+    """PG9-J: callback persistence, clear-all, and a connection
+    authorization update contend concurrently with a consistent
+    lock order (stable lock FIRST) and complete without deadlock."""
+    import app.services.token_store as token_store
+    from app.services.broker_authorization import persist_connection_authorization
+
+    ids = _seed(pg_factory)
+    sid = token_store.prepare_broker_session("r9pg-j-token")
+    cb_db = _callback_writes(pg_factory, ids, sid, "r9pg-j-token")
+
+    outcome: dict[str, object] = {}
+    both_done = threading.Event()
+    finished = {"n": 0}
+    finish_lock = threading.Lock()
+
+    def _note(key, value):
+        outcome[key] = value
+        with finish_lock:
+            finished["n"] += 1
+            if finished["n"] == 2:
+                both_done.set()
+
+    def run_clear():
+        try:
+            token_store.clear_token(None)
+            _note("clear", "ok")
+        except Exception as exc:  # pragma: no cover
+            _note("clear", repr(exc))
+
+    def run_authz_update():
+        db = pg_factory()
+        try:
+            token_store.lock_broker_authorization_anchor(db)
+            persist_connection_authorization(
+                db, connection_id=ids["conn_id"], broker="UPSTOX", access_token="r9pg-j2"
+            )
+            try:
+                db.commit()
+                _note("authz", "committed")
+            except token_store.StaleBrokerAuthorization:
+                db.rollback()
+                _note("authz", "refused")
+        except Exception as exc:  # pragma: no cover
+            _note("authz", repr(exc))
+        finally:
+            db.close()
+
+    t_clear = threading.Thread(target=run_clear, daemon=True)
+    t_authz = threading.Thread(target=run_authz_update, daemon=True)
+    t_clear.start()
+    t_authz.start()
+    try:
+        # The callback tx holds the stable lock: both contenders wait
+        # behind it (database-observed), in the documented order.
+        waited = _wait_for_lock_wait(pg_factory, token_store._REVOCATION_LOCK_KEY)
+        assert waited
+        try:
+            cb_db.commit()
+            outcome["cb"] = "committed"
+        except token_store.StaleBrokerAuthorization:
+            cb_db.rollback()
+            outcome["cb"] = "refused"
+    finally:
+        cb_db.close()
+    assert both_done.wait(timeout=60), "deadlock: contenders never finished"
+    t_clear.join(timeout=30)
+    t_authz.join(timeout=30)
+    assert not t_clear.is_alive() and not t_authz.is_alive()
+    # The confirmed clear-all linearized last among the committing
+    # transactions: whatever committed before it was revoked by it,
+    # and whatever ran after it saw the new epoch and refused.
+    assert outcome.get("clear") == "ok"
+    assert _active_ids(pg_factory) == []
+    assert token_store.get_token(sid) is None

@@ -22,11 +22,35 @@ def client():
 
 @pytest.fixture
 def logged_in(client):
-    session_id = token_store.set_token("tok-xyz")
+    # Round 9: broker-backed fixture = durable legacy world on the
+    # sessionmaker engine (gate evidence must exist to serve).
+    from app.db import Base, SessionLocal
+    from tests.test_helpers import create_test_identity
+
+    Base.metadata.create_all(bind=SessionLocal().get_bind())
+    _db = SessionLocal()
+    try:
+        session_id, _uid = create_test_identity(_db, "tok-xyz")
+    finally:
+        _db.close()
     # Issue #61: the browser session is transported ONLY by the canonical
     # HttpOnly cookie — tests authenticate exactly like the real browser.
     client.cookies.set(SESSION_COOKIE_NAME, session_id)
     return session_id
+
+
+def _seed_broker(token):
+    """Durable legacy world on the sessionmaker engine; return session_id."""
+    from app.db import Base, SessionLocal
+    from tests.test_helpers import create_test_identity
+
+    Base.metadata.create_all(bind=SessionLocal().get_bind())
+    db = SessionLocal()
+    try:
+        session_id, _uid = create_test_identity(db, token)
+        return session_id
+    finally:
+        db.close()
 
 
 def make_chain_item(strike, call_market=None, put_market=None, call_greeks=None, spot=25010.5):
@@ -108,7 +132,7 @@ def test_chain_requires_login(client):
 
 
 def test_chain_accepts_session_header(client, monkeypatch):
-    session_id = token_store.set_token("tok-xyz")
+    session_id = _seed_broker("tok-xyz")
     raw = {"data": [make_chain_item(25000)]}
     monkeypatch.setattr(upstox, "get_option_chain", AsyncMock(return_value=raw))
     resp = client.get(
@@ -120,7 +144,7 @@ def test_chain_accepts_session_header(client, monkeypatch):
 
 
 def test_chain_rejects_wrong_session(client):
-    token_store.set_token("tok-xyz")
+    _seed_broker("tok-xyz")
     client.cookies.set(SESSION_COOKIE_NAME, "wrong-session")
     resp = client.get("/chains/NIFTY", params={"expiry_date": "2026-08-28"})
     assert resp.status_code == 401
@@ -264,7 +288,7 @@ def ws_close_code(client, path, session_id=None):
 def test_ws_authenticates_via_canonical_cookie(client, monkeypatch):
     """Issue #61: WebSocket auth resolves the platform session from the
     canonical HttpOnly cookie — no session credential in subprotocols."""
-    session_id = token_store.set_token("tok-xyz")
+    session_id = _seed_broker("tok-xyz")
     raw = {"data": [make_chain_item(25000)]}
     monkeypatch.setattr(upstox, "get_option_chain", AsyncMock(return_value=raw))
 
@@ -297,7 +321,7 @@ def test_ws_without_login_closes_4401(client):
 
 
 def test_ws_with_wrong_session_closes_4401(client):
-    token_store.set_token("tok-xyz")
+    _seed_broker("tok-xyz")
     assert ws_close_code(client, "/chains/ws/NIFTY?expiry_date=2026-08-28", "wrong-session") == 4401
 
 
@@ -451,11 +475,8 @@ def test_broker_token_still_works_for_expiries(client, logged_in, monkeypatch):
 
 
 def test_token_store_skip_persist_works():
-    """set_token with persist_to_db=False does not write to DB."""
-    session_id = token_store.set_token(
-        "email:test:val",
-        persist_to_db=False,
-    )
+    """A durable broker session serves its token (round-9 gate)."""
+    session_id = _seed_broker("email:test:val")
     assert session_id is not None
     assert token_store.get_token(session_id) == "email:test:val"
 
@@ -782,9 +803,9 @@ def test_platform_session_identifier_never_sent_to_upstox(client, monkeypatch):
     _user_id, session_id = _make_db_world(analytics_user=False)
     # Simulate a stale identity token in the legacy session store.
     legacy_sid = token_store.set_token(f"email:{_user_id}:notabroker", persist_to_db=False)
-    # Bind BOTH ids to the same cookie-less header sequence: the request
-    # uses the platform session; the legacy entry must never leak through.
-    assert token_store.get_token(legacy_sid) == f"email:{_user_id}:notabroker"
+    # Round 9 fail-closed: an unverified legacy entry (no durable
+    # evidence) must NOT be served at all.
+    assert token_store.get_token(legacy_sid) is None
 
     seen = {}
 

@@ -525,6 +525,11 @@ def test_D_stale_callback_sends_no_success_cookie(client, db_session, monkeypatc
     import app.services.token_store as token_store
 
     _set_keys(monkeypatch)
+    # Round 9: OAuth state creation now reads the durable epoch, so
+    # the security_events table must exist on the conftest engine.
+    from app.db import Base as _Base
+
+    _Base.metadata.create_all(bind=_engine())
     user_id = str(_uuid4())
     session_id = token_store.set_token("tok-r8d-old")
     user = User(
@@ -567,8 +572,8 @@ def test_D_stale_callback_sends_no_success_cookie(client, db_session, monkeypatc
     real_anchor = token_store.lock_broker_authorization_anchor
     injected = {"done": False}
 
-    def anchoring(db, session_id=None):
-        result = real_anchor(db, session_id)
+    def anchoring(db, session_id=None, **kwargs):
+        result = real_anchor(db, session_id, **kwargs)
         if not injected["done"] and "broker_epoch_snapshot" in db.info:
             injected["done"] = True
             db.add(

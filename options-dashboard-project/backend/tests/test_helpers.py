@@ -3,11 +3,37 @@
 Every test that authenticates via the API must have matching ``users``
 and ``user_sessions`` rows in the test database.  This module provides
 the ``create_test_identity()`` helper used by affected test files.
+
+Round 9 fixture contract: the token is a BROKER credential (every
+caller treats it as one), so the helper writes the full durable
+state a legacy-compatible broker session carries, on the caller's
+own session/engine: User + BrokerConnection + a session-scoped
+BrokerToken row with ciphertext + the UserSession row. (No
+connection BrokerAuthorization: those survive single-session clears
+by design, and helpers' callers exercise session resolution and
+single-clear semantics; authorization-backed worlds are seeded by
+the round-8/round-9 and broker-authorization suites.) The cache
+entry is then a genuine production
+warm entry (``kind="broker"`` via ``set_token(persist_to_db=False)``
+— persistence already happened atomically above on the same
+engine), never an unverifiable in-memory-only value. The durable
+vision gate reads ``app.db.SessionLocal``'s bind, so callers must
+keep that factory on the same engine (the auth/broker-authorization
+fixtures already patch both names, as production has one).
 """
 
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from app.identity import User, UserSession, create_session_record
+from app.crypto import encrypt as _encrypt
+from app.identity import (
+    BrokerConnection,
+    BrokerToken,
+    User,
+    UserSession,
+    create_session_record,
+    hash_session_id,
+)
 from app.services import token_store
 
 
@@ -22,7 +48,8 @@ def create_test_identity(db, token: str = "tok-test") -> tuple[str, str]:
         (session_id, user_id) — session_id for headers, user_id for assertions.
     """
     user_id = str(uuid4())
-    session_id = token_store.set_token(token)
+    conn_id = str(uuid4())
+    session_id = token_store.set_token(token, persist_to_db=False)
 
     user = User(
         id=user_id,
@@ -34,8 +61,40 @@ def create_test_identity(db, token: str = "tok-test") -> tuple[str, str]:
     db.add(user)
     db.flush()
 
+    now = datetime.now(timezone.utc)
+    db.add(
+        BrokerConnection(
+            id=conn_id,
+            user_id=user_id,
+            broker="UPSTOX",
+            broker_account_id=f"UCC-TEST-{user_id[:6]}",
+            status="connected",
+            data_status="active",
+            data_source="oauth",
+            is_default=True,
+            connected_at=now,
+        )
+    )
+    # Legacy session-scoped row: the row a single-session clear removes.
+    # (Connection authorizations are deliberately NOT created here: they
+    # survive single-session clears by design, and these fixtures
+    # exercise identity/session resolution and single-clear semantics.)
+    db.add(
+        BrokerToken(
+            connection_id=conn_id,
+            session_hash=hash_session_id(session_id),
+            broker_token_encrypted=_encrypt(token),
+            broker_token_expires_at=now + timedelta(hours=24),
+            created_at=now,
+        )
+    )
+    db.flush()
     create_session_record(db, user_id, session_id)
-
+    # Commit: the round-9 gate reads durable state on a FRESH
+    # connection (AUTOCOMMIT), so flushed-but-uncommitted rows are
+    # invisible to it — production rows are always committed by the
+    # callback before the cache entry is published.
+    db.commit()
     # Store user_id on the db session for test assertions
     db._test_user_id = user_id
 

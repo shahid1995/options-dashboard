@@ -82,12 +82,20 @@ def client(db_session, monkeypatch):
     engine = db_session._linking_engine
     factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
     auth_mod.SessionLocal = factory
+    # Round 9: keep ``app.db.SessionLocal`` on the same engine (in
+    # production both names are the same sessionmaker) so the durable
+    # cache gate reads the fixture's tables.
+    import app.db as _db_mod
+
+    _orig_db_session_local = _db_mod.SessionLocal
+    _db_mod.SessionLocal = factory
     app.dependency_overrides[get_db] = override_get_db
     try:
         yield TestClient(app)
     finally:
         app.dependency_overrides.clear()
         auth_mod.SessionLocal = _real_session_local
+        _db_mod.SessionLocal = _orig_db_session_local
 
 
 def make_user(db, email: str | None = None) -> User:
@@ -106,7 +114,8 @@ def make_user(db, email: str | None = None) -> User:
 
 def new_session_for(db, user: User) -> str:
     """Create an ADDITIONAL (fresh) platform session for an existing user."""
-    session_id = token_store.set_token(f"session-{uuid4()}", persist_to_db=False)
+    # Platform session (email user) — explicit production classification.
+    session_id = token_store.set_token(f"session-{uuid4()}", persist_to_db=False, kind="platform")
     create_session_record(db, user.id, session_id)
     db.commit()
     return session_id

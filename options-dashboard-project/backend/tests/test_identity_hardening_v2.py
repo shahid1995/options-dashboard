@@ -22,6 +22,7 @@ from app.identity import (
     create_session_record, hash_session_id,
 )
 from app.services import token_store
+from tests.test_helpers import create_test_identity
 from app.crypto import encrypt
 
 
@@ -71,13 +72,13 @@ class TestGexOAuthTokenLookupBug:
     """_get_oauth_token_for_gex passes session_hash to get_token()
     which expects plaintext session_id — double-hashing."""
 
-    def test_get_token_expects_plaintext_session_id(self):
+    def test_get_token_expects_plaintext_session_id(self, db_session):
         """get_token() hashes its input internally.
         If you pass a session_hash, it double-hashes and finds nothing."""
         from app.services.token_store import get_token
 
         # Create a broker session — set_token returns the session_id
-        session_id = token_store.set_token("broker-tok-123", persist_to_db=False)
+        session_id, _uid = create_test_identity(db_session, "broker-tok-123")
 
         # get_token expects plaintext session_id
         result = get_token(session_id)
