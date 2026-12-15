@@ -1,6 +1,6 @@
 # StrikeNova — Staging Credential Rotation Runbook (Final)
 
-**Status:** READY FOR SEPARATE FOUNDER AUTHORIZATIONS — DO NOT EXECUTE WITHOUT THEM
+**Status:** READY FOR SEPARATE FOUNDER AUTHORIZATIONS — PHASE 1 BLOCKED ON RENDER STOP/RESUME GATE
 **Date:** 2026-12-15
 **Scope:** Staging only. Repository documentation only in this mission. No credential
 operation is authorized by this document.
@@ -15,6 +15,12 @@ saved **before** the multi-key code is deployed, and the two steps share **one**
 deploy of the exact approved SHA. There is no intermediate-build deploy. See the
 combined Phase 1 in section 10. Do not deploy any build — old or new — against
 values whose host class is unproven, and never against the lease project.
+**Stop/resume correction (2026-12-15):** the actual staging service is a
+Free-plan web service. Official Render docs do not establish that a manual
+Suspend is stable on the Free plan or what Resume does to saved environment
+values. Phase 1 is blocked on the Render stop/resume gate in section 10 until
+reliable evidence exists. Do not reset credentials while the service cannot be
+provably stopped.
 
 This document contains variable names only. It contains no secret value.
 
@@ -26,8 +32,9 @@ This document contains variable names only. It contains no secret value.
 authorization.**
 
 The four corrections in section 2 remove the unsafe points in earlier plans.
-Execution still waits on the Phase 0 founder checks in section 11. Production is a
-separate confirmed incident (section 4). Staging rotation does not fix production.
+Execution still waits on the Phase 0 founder checks and the Render stop/resume
+gate in section 11. Production is a separate confirmed incident (section 4).
+Staging rotation does not fix production.
 
 ## 2. The four corrections
 
@@ -38,7 +45,7 @@ does not change the endpoint or the project. The runbook must verify the host,
 database, and username for each variable. It must never reconnect staging to
 `strikenova-staging-lease`. See section 5.
 
-### Correction 2 — Render save, deploy, and restart are different operations
+### Correction 2 — Render save, deploy, restart, and stop are different operations
 
 Official Render behaviour (verified 2026-12-15):
 
@@ -61,6 +68,16 @@ A plain restart never applies saved values. One exception: in the stopped
 window of Phase 1 the new database values are **Save only** and wait for the
 single combined deploy of the exact approved SHA. They are never applied by
 an intermediate deploy. See sections 6 and 10.
+
+**Stop/resume is not established for this service.** Official Render docs
+describe Dashboard/API suspend/resume actions and service events, but do not
+say whether manual Suspend is available and stable on a Free web service, what
+Resume does to a web service, or whether Resume applies saved environment
+values. The actual staging service is a Free-plan web service, and Render's
+Free-plan docs state that Render "might restart a Free web service at any
+time." Do not assume Resume, Restart, or a Free-plan idle spin-up is
+deployment-neutral. Phase 1 requires the Render stop/resume gate in section 10
+before any reset. See section 6.
 
 ### Correction 3 — the encryption rollback boundary is at promotion, not at the job
 
@@ -175,13 +192,14 @@ re-authentication. Resets are branch-scoped; reset only on branch `main`.
 A Console/CLI/API reset changes only the password; attributes, memberships, and
 grants stay.
 
-- **Runtime (`strikenova_staging_app`): controlled in-place reset.** Stop Render
-  staging first so it cannot retry with the old password. Founder resets in the
-  Neon Console and pastes the new value directly into Render, **Save only**.
-  Restart the Neon compute. The value goes live only on the single Phase 1
-  deploy of the exact approved SHA (section 10). No intermediate build is
-  deployed with the new value. Verify health and identity after that deploy.
-  Downtime: minutes, inside the stopped window.
+- **Runtime (`strikenova_staging_app`): controlled in-place reset.** Suspend
+  Render staging first under the Render stop/resume gate in section 10 so it
+  cannot retry with the old password. Founder resets in the Neon Console and
+  pastes the new value directly into Render, **Save only**. Restart the Neon
+  compute. The value goes live only on the single Phase 1 deploy of the exact
+  approved SHA (section 10). No intermediate build is deployed with the new
+  value. Verify health and identity after that deploy. Downtime: minutes,
+  inside the stopped window.
 - **Migrator (`strikenova_staging_migrator`): controlled in-place reset.** Same
   method. A parallel migrator is **prohibited**: the migrator owns the tables,
   sequences, and indexes (per prior audit evidence), and default privileges
@@ -202,9 +220,38 @@ allowed, and only before the reset completes.
 Proof the old password is dead: the founder tests the old password from a local
 tool and reports only yes/no. The agent never receives any password.
 
-## 6. Render save/deploy semantics (staging service `srv-daj4vetg1s2s739ecvfg`)
+## 6. Render save/deploy/restart/stop semantics (staging service `srv-daj4vetg1s2s739ecvfg`)
 
-Five distinct operations. Do not mix them.
+Read-only service metadata verified 2026-12-15:
+
+| Property | Verified value |
+|---|---|
+| Name / ID | `strikenova-api-staging` / `srv-daj4vetg1s2s739ecvfg` |
+| Type | `web_service` (Python, uvicorn, health path `/health`) |
+| Compute plan / instances | `free` / 1 |
+| Region | Singapore |
+| Linked branch | `feat/strikenova-day35-portfolio-intelligence` |
+| Auto-deploy | `no` (`autoDeployTrigger: off`) |
+| Suspended state / suspenders | `not_suspended` / none |
+| Current live deploy | `dep-dccdh6nf3r2c73f6fru0`, commit `bf6cbf5b6b97125370ddb5a717e51a398b6d6073` |
+
+Read-only events for 2026-12-01 to 2026-12-15 show `server_failed` /
+`server_available` restarts (2026-12-10) and no `service_suspended` or
+`service_resumed` event. Official Render docs state: a Free web service spins
+down after 15 minutes idle and spins up on the next request; Render "might
+restart a Free web service at any time"; Free services can be suspended by
+usage limits; Dashboard bulk Suspend/Resume and API suspend/resume exist; service
+events include `service_suspended` and `service_resumed`. The official docs do
+not state whether manual Suspend is available or stable on a Free web service,
+what Resume does to a web service, whether Resume triggers a deploy or restart,
+or whether Resume applies saved environment values.
+
+**Conclusion:** stop/resume behavior for this exact service is **NOT VERIFIED**.
+Do not assume Resume, Restart, or Free-plan spin-up is deployment-neutral.
+Phase 1 is blocked until the Render stop/resume gate in section 10 passes.
+
+Five distinct apply operations. Do not mix them. Suspend/Resume is a separate
+lifecycle action with the uncertainty above.
 
 | # | Operation | Effect on live service |
 |---|---|---|
@@ -213,17 +260,24 @@ Five distinct operations. Do not mix them.
 | 3 | Manual Deploy → Deploy a specific commit (exact SHA) | Builds and deploys that SHA with current saved values. Dashboard method disables auto-deploys (already off) |
 | 4 | Manual Deploy → Restart service | Same commit, same values as running deploy. Does **not** apply saved-but-undeployed values |
 | 5 | Rollback to a previous deploy | Old build **and old environment values** go live. Prohibited after Phase 5 promotion, and prohibited to any pre-Phase-1 deploy after the database reset (its saved values hold dead passwords; see section 8) |
+| 6 | Suspend / Resume service | Suspend is the intended stop control. Resume behavior for this Free web service is **not documented**: it may start, deploy, or apply saved values. Do not use Resume until the section 10 gate proves it is safe |
 
 Rules for every phase:
 
 - Auto-deploy is off. A merged commit does not deploy itself. Each phase names
   its exact Render operation.
+- Free-plan caveat: official docs say Render might restart a Free web service
+  at any time. A stopped/suspended Free service is not assumed stable until the
+  section 10 gate proves it.
 - To apply saved values without a code change: **Save and deploy** (existing
   build) — or Save only, then Manual Deploy → Deploy latest commit. Never
   "save only, then restart" and expect the new values. **Exception (Phase 1):**
   the new database values are Save only inside the stopped window, and neither
   Save and deploy nor Deploy latest commit is used there. The only deploy in
   that window is the exact-SHA deploy below, which uses the saved values.
+  Nothing may resume or start the old build with saved values; Resume is not
+  used unless the gate proves it reuses the running deploy's old commit and old
+  environment snapshot.
 - To change code: Manual Deploy → Deploy a specific commit with the exact SHA.
 - After any deploy, verify the live SHA on the Deploys page (and/or
   `RENDER_GIT_COMMIT`) equals the approved SHA before health checks count.
@@ -231,20 +285,23 @@ Rules for every phase:
   deployment recovery path. It is not a credential rollback path.
 - If a deploy fails: stop, read the build/start logs (they contain no secrets
 by policy), fix the cause, redeploy the same approved SHA. Do not improvise
-a different SHA inside a rotation phase. In Phase 1 the service stays stopped
-while the cause is fixed: prepare another fresh credential if needed, Save
-only, then redeploy the same exact SHA. A failed Phase 1 deploy must never be
-"recovered" by starting the old build or by pointing a variable at the lease
-project to make it connect.
+a different SHA inside a rotation phase. In Phase 1 the service stays suspended
+under the gate while the cause is fixed: prepare another fresh credential if
+needed, Save only, then redeploy the same exact SHA. A failed Phase 1 deploy
+must never be "recovered" by resuming or starting the old build or by pointing
+a variable at the lease project to make it connect.
 
-Combined Phase 1 deploy (exact): first stop the service and Save only both new
-database values (section 10, Phase 1). Then Manual Deploy → Deploy a specific
-commit → `e5e151e01b398d750c7b66f577a90d127d82f5ed` (or a founder-approved
-successor SHA recorded before the window). That deploy uses the saved values.
-There is no earlier deploy in the window: no Save and deploy of the old build,
-no Deploy latest commit, no restart. Verify live SHA, then `/health`, then
-startup identity proof. Keep `TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED=false`
-(code default; do not set it true in this rotation).
+Combined Phase 1 deploy (exact): first pass the stop/resume gate, suspend the
+service, and Save only both new database values (section 10, Phase 1). Then
+Manual Deploy → Deploy a specific commit → full SHA
+`e5e151e01b398d750c7b66f577a90d127d82f5ed` (or a founder-approved successor SHA
+recorded before the window). That deploy uses the saved values and must be the
+first deploy/build after Save only. There is no earlier deploy in the
+window: no Save and deploy of the old build, no Deploy latest commit, no
+restart, no Resume unless the gate proves it is safe. Verify live SHA, then
+`/health`, then startup identity proof. Keep
+`TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED=false` (code default; do not set it true
+in this rotation).
 
 ## 7. Brevo replacement and recovery
 
@@ -341,8 +398,9 @@ stored values. It is prohibited for the same reason as a code rollback. The
 same prohibition applies to any rollback to a pre-Phase-1 deploy after the
 database reset: that deploy's stored values contain the compromised database
 passwords (now dead) and may name an unapproved host. Recovery in that window
-is always forward: service stopped, another fresh credential if needed, Save
-only, redeploy the same exact approved SHA.
+is always forward: service stays suspended under the section 10 gate, another
+fresh credential if needed, Save only, redeploy the same exact full approved
+SHA. Never resume or restart the old build with saved values.
 
 ## 9. Upstox OAuth and Analytics Token treatment
 
@@ -393,9 +451,10 @@ revoke old). Default until proof: short cutover.
 ## 10. Integrated execution runbook
 
 Phases stop-start. Phase 5 needs Phases 1, 3 and 4 closed. Phase 1 needs
-Phase 0. One stopped window contains the database reset and the code deploy
-together (Phase 1); no phase deploys an intermediate build to "test" values.
-Do not combine independent provider revocations into one unverified batch.
+Phase 0 and the Render stop/resume gate below. One stopped window contains the
+database reset and the code deploy together (Phase 1); no phase deploys an
+intermediate build to "test" values. Do not combine independent provider
+revocations into one unverified batch.
 
 ### Phase 0 — Preconditions
 
@@ -408,6 +467,8 @@ Do not combine independent provider revocations into one unverified batch.
   that credential here.
 - Inventory Upstox apps; confirm overlap behaviour or record UNKNOWN.
 - Inventory Analytics Token consumers (section 9). Name the holder.
+- Confirm the evidence path for the Render stop/resume gate (section 10)
+  before scheduling the maintenance window.
 - Confirm Brevo replacement readiness (console access, permissions).
 - Confirm the secret-safe handoff: founder pastes values directly in provider
   consoles and Render fields. No value passes through chat, logs, files, reports,
@@ -422,67 +483,131 @@ This phase replaces the old separate phases "code readiness" and "database
 rotation". The order is mandatory: **credentials first, code second, one
 deploy**. The current live build is single-key and predates the approved SHA,
 so it must never be the build that first runs with the fresh database values
-(it could be redeployed by Save and deploy, Deploy latest commit, or Rollback
-with the new values, and it cannot read v2 ciphertext after B2). No build is
-deployed against the lease project or against a host/database/username whose
-target is unproven.
+(it could be redeployed by Save and deploy, Deploy latest commit, a Resume, or
+Rollback with the new values, and it cannot read v2 ciphertext after B2). No
+build is deployed against the lease project or against a
+host/database/username whose target is unproven.
+
+**Render stop/resume gate — hard blocker before any reset:**
+
+Current verified facts (read-only metadata, 2026-12-15): the staging service is
+a `web_service` on the `free` plan, 1 instance, Singapore, auto-deploy `no`
+(`autoDeployTrigger: off`), state `not_suspended`, no suspenders. Official
+Render docs say a Free web service spins down on idle and spins up on request,
+and that Render "might restart a Free web service at any time." Dashboard
+bulk Suspend/Resume and API suspend/resume exist, and events include
+`service_suspended`/`service_resumed`, but the official docs read do not state
+whether manual Suspend is available and stable on a Free web service, what
+Resume does to a web service, or whether Resume applies saved environment
+values. **Do not assume Resume, Restart, or Free-plan spin-up is
+deployment-neutral.**
+
+Before any password reset, record reliable evidence for this exact service,
+with old credentials still valid and no values changed:
+- **Option A — written Render support confirmation** (date/ticket recorded, no
+  secrets): manual Suspend stops the instance and blocks idle spin-up,
+  platform restarts, auto-deploys, queued deploys, and Resume until explicitly
+  invoked; Save only while suspended triggers no deploy; and the stated
+  Resume/deploy behavior for this service.
+- **Option B — founder-observed pre-change control test on this exact service**
+  (separate authorization, old credentials still valid): record live deploy and
+  SHA; Suspend; verify `suspended: suspended` in read-only metadata and a
+  `service_suspended` event; wait long enough to show no idle spin-up or
+  platform restart; then observe whether a Manual Deploy → Deploy a specific
+  commit of the current live SHA `bf6cbf5b6b97125370ddb5a717e51a398b6d6073`
+  starts directly as that commit or requires Resume; record every event and
+  confirm no other build started. Do not use new credentials in this test.
+
+The evidence must prove all four points, or Phase 1 stays **BLOCKED**:
+1. Suspend takes effect and stays effective on this Free web service; no
+   platform restart, idle spin-up, or automatic deploy can start it.
+2. Save only while suspended triggers no deploy, restart, or resume.
+3. After Save only, the first deploy/build is Manual Deploy → Deploy a
+   specific commit of the full approved SHA below. A Resume is allowed only if
+   the evidence proves it does not deploy or build and does not apply saved
+   values (it reuses the running deploy's old commit and old environment
+   snapshot); otherwise Resume is prohibited. Record any permitted Resume and
+   verify no deploy event.
+4. Auto-deploy remains off, and no deploy hook, CI trigger, or queued deploy is
+   pending.
+
+If the Free plan cannot satisfy point 1, stop. A founder-approved change to a
+paid compute plan is a separate authorization and does not by itself satisfy
+this gate for this service: the same evidence is still required. Do not reset
+any password and do not save any new value until the gate passes.
 
 Run order inside the window:
 
 1. **Pre-checks (service still running; no value changed):** Phase 0 complete
    (host/database/username mapping proven from the current values, production
    sharing classified, owner excluded, maintenance window, founder
-   authorizations for stop, resets, saves, deploy). Verify the exact approved
-   SHA `e5e151e0…` (or recorded successor). Confirm
+   authorizations for suspend, resets, saves, deploy). Confirm the Render
+   stop/resume gate above is PASS with evidence recorded. Verify the exact
+   approved SHA `e5e151e01b398d750c7b66f577a90d127d82f5ed` (or recorded
+   successor) is the exact SHA that will be entered in step 6. Confirm
    `TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED=false` (code default; do not set
    it true in this rotation) and that the old token key stays current.
-2. **Stop Render staging** (founder operation, authorized). The app cannot
-   retry with the old password during the reset. Keep it stopped until step 7
-   verification passes. Do not start, restart, Save-and-deploy, or manually
-   deploy anything yet.
+2. **Suspend Render staging** (founder operation, authorized, using the
+   confirmed method from the gate). The app cannot retry with the old password
+   during the reset. Confirm `suspended: suspended` in read-only metadata, a
+   `service_suspended` event, and no running instance. Keep it suspended until
+   step 7 verification passes. Do not resume, start, restart, Save-and-deploy,
+   or manually deploy anything yet.
 3. **Reset the runtime password** (`strikenova_staging_app`) in the Neon
    Console: project `strikenova-staging` only, branch `main` only. Founder
    installs the fresh value directly in Render as `DATABASE_URL`, using
    **Save only** (no deploy). The value must target the original `c-3`
    endpoint host, database `strikenova_staging`, user
-   `strikenova_staging_app`. Restart the Neon compute (drops old sessions;
-   harmless when a reset already dropped them).
+   `strikenova_staging_app`. Confirm the service is still suspended and no
+   deploy/restart/resume event appeared. Restart the Neon compute (drops old
+   sessions; harmless when a reset already dropped them).
 4. **Reset the migrator password** (`strikenova_staging_migrator`) the same
    way: project and branch as above. Founder installs the fresh value
    directly in Render as `STRIKENOVA_MIGRATION_DATABASE_URL`, **Save only**.
    Target: same `c-3` host and database, user `strikenova_staging_migrator`.
-   Restart the Neon compute again. Runtime and migrator stay separate
-   throughout; a parallel migrator is prohibited (section 5).
-5. **Entry gate to the deploy — all must hold, or do not deploy:**
-   both variables show host = original `c-3` endpoint, database =
+   Confirm the service is still suspended and no deploy/restart/resume event
+   appeared. Restart the Neon compute again. Runtime and migrator stay
+   separate throughout; a parallel migrator is prohibited (section 5).
+5. **Entry gate to the deploy — all must hold, or do not deploy:** the Render
+   stop/resume gate is PASS with evidence recorded; the service is still
+   suspended; no deploy, restart, or resume occurred after Save only; both
+   variables show host = original `c-3` endpoint, database =
    `strikenova_staging`, correct distinct usernames (parts only, no password
-   shown); neither variable names the lease project or any other host; the
-   service is stopped; auto-deploy is off; the exact SHA is recorded.
-   If any check fails: fix the **variable value** (a password reset never
-   changes host, project, or role), or generate another fresh password.
-   Never deploy to "see if it connects".
-6. **The single deploy:** Manual Deploy → Deploy a specific commit →
+   shown); neither variable names the lease project or any other host;
+   auto-deploy is off; the exact full SHA
+   `e5e151e01b398d750c7b66f577a90d127d82f5ed` (or recorded successor) is
+   recorded and matches step 1. If a database-variable check fails: fix the
+   **variable value** (a password reset never changes host, project, or role),
+   or generate another fresh password. Never deploy to "see if it connects".
+6. **The single deploy (first deploy after Save only):** Manual Deploy →
+   Deploy a specific commit →
    `e5e151e01b398d750c7b66f577a90d127d82f5ed` (or the recorded successor SHA).
    This deploy, and only this deploy, applies the Save-only database values.
    There is no intermediate deploy: no Save and deploy of the old build with
-   the new values, and no deploy of the new code with the old values.
+   the new values, no Deploy latest commit, no restart, and no Resume unless
+   the gate proved under point 3 that it does not deploy or apply saved values.
 7. **Verify, in this order:** live SHA on the Deploys page (and/or
-   `RENDER_GIT_COMMIT`) equals the approved SHA; `/health` passes; startup
+   `RENDER_GIT_COMMIT`) equals the full approved SHA
+   `e5e151e01b398d750c7b66f577a90d127d82f5ed`; `/health` passes; startup
    identity proof passes with **both** role names — runtime
    `strikenova_staging_app` and migrator `strikenova_staging_migrator`,
    distinct; migration head as expected. Founder tests each **old** database
    password from a local tool and reports only yes/no (rejected = yes).
-8. **If the deploy or verification fails:** keep the service stopped. Read the
-   build/start logs (they contain no secrets by policy). Fix the cause;
-   prepare another fresh credential if needed and Save only; redeploy the
-   **same** exact SHA. Rollback to the pre-Phase-1 deploy is prohibited from
-   the first reset onward: it restores the old build **and** the compromised
-   (now dead) database values, and cannot be the recovery path. Never point
-   either variable at the lease project to make a failed deploy connect.
-9. **Stop if:** any entry-gate check fails; live SHA differs; identity proof
-   fails; roles not distinct; an old password is still accepted; any sign of
-   the lease project. On stop: service stays stopped, record the failed
-   check, return to owner. Do not proceed to Phases 2–5.
+8. **If the deploy or verification fails:** keep the service suspended under
+   the gate. Read the build/start logs (they contain no secrets by policy). Fix
+   the cause; prepare another fresh credential if needed and Save only;
+   redeploy the **same** exact SHA. Never Resume, Restart, or Rollback to the
+   pre-Phase-1 deploy from the first reset onward: Restart/Rollback restores
+   the old build **and** the compromised (now dead) database values, and
+   Resume is not proven safe. Never point either variable at the lease project
+   to make a failed deploy connect.
+9. **Stop if:** the Render stop/resume gate is not PASS; suspension is not
+   confirmed; any deploy, restart, resume, idle spin-up, or instance start
+   appears after Save only and before the exact-SHA deploy; any entry-gate
+   check fails; live SHA differs; identity proof fails; roles not distinct; an
+   old password is still accepted; any sign of the lease project. On stop:
+   service stays suspended, record the failed check, return to owner. Do not
+   proceed to Phases 2–5.
 
 ### Phase 2 — Owner
 
@@ -548,7 +673,9 @@ No gate is PASS without evidence. Unknown is not PASS.
 | Migrator identity safe | UNKNOWN | Same |
 | Owner excluded from app traffic | BLOCKED | Phase 0 check |
 | Render save/deploy semantics verified | PASS | Official Render docs, 2026-12-15 (section 6) |
-| Multi-key code deploy authorization | NOT STARTED | Founder decision; one deploy inside Phase 1, after both resets and Save only |
+| Render stop/resume behavior verified for actual staging Free web service | BLOCKED | Read-only metadata 2026-12-15: `web_service`, plan `free`, `suspended: not_suspended`; official docs silent on manual Suspend/Resume behavior for Free web services and allow restarts at any time. Phase 1 stop/resume gate required before any reset (section 10) |
+| Exact approved full SHA used at pre-check and deploy | PASS (design) | `e5e151e01b398d750c7b66f577a90d127d82f5ed` recorded in Phase 1 steps 1, 5, 6, 7 and section 6 |
+| Multi-key code deploy authorization | NOT STARTED | Founder decision; one deploy inside Phase 1, after stop/resume gate, suspension, both resets, and Save only |
 | Multi-key code live and tested | NOT STARTED | Live build predates multi-key code; first runs only on the Phase 1 deploy, with fresh credentials already saved |
 | Brevo replacement path verified (design) | PASS (design) | Official Brevo docs (section 7) |
 | Upstox app-limit behaviour verified | BLOCKED | Official pages silent; console/support check needed |
@@ -558,10 +685,12 @@ No gate is PASS without evidence. Unknown is not PASS.
 | Secret-safe handoff designed | PASS (design) | Founder-only pastes (Phases 0, 3) |
 | Encryption boundary B1 marked | PASS (design) | Section 8, source-backed |
 | Token re-encryption acceptance evidence defined | PASS (design) | Section 8 |
-| Render reconnection prerequisites | BLOCKED | Phase 0 map + Phase 1 close (stopped window, one exact-SHA deploy, identity proof) |
+| Render reconnection prerequisites | BLOCKED | Phase 0 map + Render stop/resume gate + Phase 1 close (stopped window, one exact-SHA deploy, identity proof) |
 | Production incident plan separated | PASS (separated) | Section 4 |
 
-Overall: **CONDITIONALLY READY**. Blockers are Phase 0 founder checks, not design gaps.
+Overall: **CONDITIONALLY READY — PHASE 1 BLOCKED**. Blockers are the Phase 0
+founder checks and the Render stop/resume gate for the actual Free web service.
+Phase 1 cannot start until both pass.
 
 ## 12. Authorization matrix
 
@@ -571,8 +700,11 @@ authorizes another row. This document authorizes nothing.
 | Action | Approval |
 |---|---|
 | Phase 0 console checks (read-only) | Founder performs; no agent action |
-| Deploy exact SHA to staging (Phase 1, after both resets, Save only) | Yes — deploy approval with SHA; must not be separated from the credential window |
-| Stop/start Render staging | Yes |
+| Render stop/resume pre-change control test (if Option B) | Yes — before any reset; old credentials stay valid; no value change |
+| Deploy exact SHA to staging (Phase 1, after stop/resume gate, suspension, both resets, Save only) | Yes — deploy approval with the full SHA; must not be separated from the credential window |
+| Suspend Render staging | Yes — only after stop/resume gate passes |
+| Resume Render staging | Yes — only if gate proves it is deployment-neutral; not default and not used to apply values |
+| Change staging compute plan (only if required by stop/resume gate) | Yes — separate authorization; not authorized here |
 | Create Brevo key; deactivate compromised key; delete old key | Yes, each |
 | Send one authorized test email | Yes |
 | Reset runtime / migrator / owner Neon password | Yes, each |
@@ -588,6 +720,7 @@ authorizes another row. This document authorizes nothing.
 | Run job dry-run; run apply (each window) | Yes |
 | Clear compromised key from previous list | Yes, after acceptance evidence |
 | Render rollback to a previous deploy | Prohibited after B1 and after the Phase 1 database reset (restores dead passwords). Before both: yes, explicit |
+| Render Restart service, or Resume used to apply saved values | Prohibited in Phase 1; Restart never applies saved values; Resume only per the stop/resume gate |
 | Any production action | Separate mission. Not authorized here |
 
 ## 13. Official provider sources
@@ -600,6 +733,14 @@ authorizes another row. This document authorizes nothing.
 - Render deploys, manual deploy, specific commit, restart semantics:
   https://render.com/docs/deploys
 - Render rollbacks (environment values reuse): https://render.com/docs/rollbacks
+- Render Free plan (spins down on idle, may restart at any time, suspension):
+  https://render.com/docs/free
+- Render API suspend/resume and service fields:
+  https://api-docs.render.com/reference/suspend-service-1
+  and https://api-docs.render.com/reference/resume-service-1
+  and https://api-docs.render.com/reference/service-fields
+- Render Dashboard bulk suspend/resume changelog:
+  https://render.com/changelog/suspend-and-resume-services-in-bulk-from-the-render-dashboard
 - Brevo API keys (coexist, deactivate/reactivate, delete permanent, compromised lock):
   https://help.brevo.com/hc/en-us/articles/209467485-Create-and-manage-your-API-keys
 - Upstox authentication (OAuth flow, single-use code): https://upstox.com/developer/api-documentation/authentication
@@ -612,11 +753,15 @@ authorizes another row. This document authorizes nothing.
 | Conclusion | Evidence | Class |
 |---|---|---|
 | Branch `br-old-lab-azh0l76s` ready; database `strikenova_staging`; owner name in metadata | Neon read-only metadata, 2026-12-15 ~13:12 UTC | Verified |
-| Day-35 tip `e5e151e0…` | GitHub branch ref, 2026-12-15 ~13:11 UTC | Verified |
+| Day-35 tip `e5e151e01b398d750c7b66f577a90d127d82f5ed` | GitHub branch ref, 2026-12-15 ~13:11 UTC | Verified |
 | Multi-key decrypt; current-only encrypt; v2 gate default false; job scope, CAS updates, exit codes | `app/crypto.py`, `app/config.py`, `app/tools/rotate_token_encryption_key.py` at tip (read 2026-12-15, worktree `staging189`) | Verified (source) |
 | B1/B2 boundaries; forward-only rollback; compromised key never current | Same source files, module docstrings | Verified (source) |
 | Analytics token stored encrypted per connection; platform pair is fallback | `app/identity.py`, `app/services/upstox.py` | Verified (source) |
 | Render Save only / Save and deploy / rebuild; restart reuses running values; specific-commit deploy; rollback reuses old env values | Render official docs listed in section 13, read 2026-12-15 | Verified (official) |
+| Staging Render metadata: `strikenova-api-staging` = `web_service`, plan `free`, 1 instance, Singapore, branch `feat/strikenova-day35-portfolio-intelligence`, auto-deploy `no` (`autoDeployTrigger: off`), `suspended: not_suspended`, no suspenders | Render read-only service metadata, 2026-12-15 ~14:10 UTC | Verified |
+| Staging live deploy `dep-dccdh6nf3r2c73f6fru0` at `bf6cbf5b6b97125370ddb5a717e51a398b6d6073`; recent events show restarts and no suspend/resume event | Render read-only deploys/events, 2026-12-15 | Verified |
+| Render Free web service: idle spin-down/spin-up, "might restart ... at any time", suspension on usage limits; manual Suspend/Resume behavior and Resume effect not documented | Render official docs in section 13, read 2026-12-15 | Verified (official) — behavior UNKNOWN |
+| Render stop/resume behavior for actual staging service | No suspend/resume performed; official docs silent | Unknown — Phase 1 blocker |
 | Neon reset timing, session survival, compute restart, branch scope, parallel role | Neon official docs in section 13 | Verified (official) |
 | Brevo coexist, deactivate/reactivate, delete permanent, compromised lock read-only | Brevo official help in section 13 | Verified (official) |
 | Upstox OAuth flow; IP change invalidates token; Analytics Token one-per-account, new revokes old | Upstox official docs in section 13 | Verified (official) |
