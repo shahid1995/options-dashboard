@@ -175,7 +175,7 @@ def upstox(monkeypatch):
 
 
 @pytest.fixture()
-def db_session():
+def db_session(monkeypatch):
     """Isolated in-memory SQLite database (project convention)."""
     engine = create_engine(
         "sqlite://",
@@ -183,7 +183,11 @@ def db_session():
         poolclass=StaticPool,
     )
     Base.metadata.create_all(engine)
-    session = sessionmaker(bind=engine, autocommit=False, autoflush=False)()
+    TestSession = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    import app.db as _db_mod
+
+    monkeypatch.setattr(_db_mod, "SessionLocal", TestSession)
+    session = TestSession()
     try:
         yield session
     finally:
@@ -248,6 +252,20 @@ def make_connection(
     return conn
 
 
+def _seed_user_session_only(db, token):
+    """User + durable session + warm cache entry, NO broker connection.
+
+    The analytics connection is created by ``make_connection`` right
+    after; a helper-created default OAuth connection here would
+    shadow it (``store_analytics_token`` reuses the default)."""
+    user_id = str(uuid4())
+    db.add(User(id=user_id, status="active", identity_source="email", broker_provider=None))
+    db.flush()
+    session_id = token_store.set_token(token, persist_to_db=False)
+    create_session_record(db, user_id, session_id)
+    return session_id, user_id
+
+
 def seed_user(
     db, *, platform_session: bool = False, analytics_token: str | None = ANALYTICS_TOKEN
 ) -> tuple[str, str]:
@@ -268,10 +286,18 @@ def seed_user(
             )
         )
         db.flush()
-        session_id = token_store.set_token(PLATFORM_TOKEN)
+        session_id = token_store.set_token(PLATFORM_TOKEN, persist_to_db=False, kind="platform")
         create_session_record(db, user_id, session_id)
     else:
-        session_id, user_id = create_test_identity(db, SESSION_TOKEN)
+        # Broker-token session WITHOUT a default connection: the
+        # round-9 helper's oauth connection would shadow the
+        # analytics connection this helper is about to create.
+        # Seed user + session only; make_connection below creates
+        # the (single) analytics connection.
+        if analytics_token is not None:
+            session_id, user_id = _seed_user_session_only(db, SESSION_TOKEN)
+        else:
+            session_id, user_id = create_test_identity(db, SESSION_TOKEN)
 
     if analytics_token is not None:
         make_connection(db, user_id, analytics_token=analytics_token)
@@ -1191,6 +1217,23 @@ def test_rejected_analytics_token_is_not_replaced_by_an_active_oauth_authorizati
     connection = make_connection(db_session, user_id, oauth_token=OAUTH_BROKER_TOKEN)
     store_analytics_token(db_session, user_id, "UPSTOX", ANALYTICS_TOKEN)
     db_session.commit()
+
+    # store_analytics_token reuses the DEFAULT connection (the one
+    # create_test_identity seeded); the oauth authorization sits on
+    # the second connection make_connection created. Production
+    # shape for "both on one connection" is: analytics token on the
+    # SAME connection as the authorization. Point the authorization
+    # at the default connection and drop the duplicate.
+    default_conn = db_session.scalars(
+        select(BrokerConnection).where(
+            BrokerConnection.broker_analytics_token_encrypted.isnot(None)
+        )
+    ).one()
+    for authz in db_session.scalars(select(BrokerAuthorization)).all():
+        authz.connection_id = default_conn.id
+    db_session.delete(connection)
+    db_session.commit()
+    connection = default_conn
 
     # Both credentials are genuinely available and valid at the DB level.
     connection = db_session.get(BrokerConnection, connection.id)

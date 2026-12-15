@@ -91,6 +91,20 @@ def _all_route_paths():
     return paths
 
 
+def _seed_broker(token):
+    """Durable legacy world on the sessionmaker engine; return session_id."""
+    from app.db import Base, SessionLocal
+    from tests.test_helpers import create_test_identity
+
+    Base.metadata.create_all(bind=SessionLocal().get_bind())
+    db = SessionLocal()
+    try:
+        session_id, _uid = create_test_identity(db, token)
+        return session_id
+    finally:
+        db.close()
+
+
 def _seed_platform_identity(db, *, identity_source="email"):
     """Create a platform-only user + session; return session_id."""
     import secrets
@@ -133,7 +147,7 @@ class TestApiVersionRouting:
         monkeypatch.setattr(upstox, "get_option_contracts", AsyncMock(return_value={
             "data": [{"expiry": "2026-08-28"}, {"expiry": "2026-09-24"}],
         }))
-        session_id = token_store.set_token("tok-xyz")
+        session_id = _seed_broker("tok-xyz")
         client.cookies.set("strikenova_session", session_id)
 
         resp = client.get("/api/v1/chains/NIFTY/expiries")
@@ -178,7 +192,7 @@ class TestDomainSchemaBoundary:
     def test_chain_response_is_schema_validated(self, client, monkeypatch):
         from app.services import upstox
 
-        session_id = token_store.set_token("tok-xyz")
+        session_id = _seed_broker("tok-xyz")
         client.cookies.set("strikenova_session", session_id)
         # Mock the RAW Upstox payload (the adapter transforms it) — exactly
         # the shape the real broker returns.
@@ -215,7 +229,7 @@ class TestDomainSchemaBoundary:
         loudly (500), never silently reshape the public contract."""
         from app.services import upstox
 
-        session_id = token_store.set_token("tok-xyz")
+        session_id = _seed_broker("tok-xyz")
         client.cookies.set("strikenova_session", session_id)
         monkeypatch.setattr(upstox, "get_option_chain", AsyncMock(return_value={
             "data": [{
@@ -236,7 +250,7 @@ class TestDomainSchemaBoundary:
     def test_expiries_response_shape_is_stable(self, client, monkeypatch):
         from app.services import upstox
 
-        session_id = token_store.set_token("tok-xyz")
+        session_id = _seed_broker("tok-xyz")
         client.cookies.set("strikenova_session", session_id)
         monkeypatch.setattr(upstox, "get_option_contracts", AsyncMock(return_value={"data": []}))
 
@@ -289,7 +303,7 @@ class TestErrorEnvelope:
         from app.services import upstox
         from app.services.upstox import UpstoxError
 
-        session_id = token_store.set_token("tok-xyz")
+        session_id = _seed_broker("tok-xyz")
         client.cookies.set("strikenova_session", session_id)
         monkeypatch.setattr(
             upstox, "get_option_contracts",
@@ -305,7 +319,7 @@ class TestErrorEnvelope:
     def test_internal_errors_do_not_leak_internals(self, client, monkeypatch):
         from app.api.v1 import chains as v1_chains
 
-        session_id = token_store.set_token("tok-xyz")
+        session_id = _seed_broker("tok-xyz")
         client.cookies.set("strikenova_session", session_id)
 
         monkeypatch.setattr(v1_chains, "gateway", type("G", (), {
@@ -448,7 +462,7 @@ class TestBackwardCompatibility:
     def test_unversioned_expiries_unchanged(self, client, monkeypatch, symbol):
         from app.services import upstox
 
-        session_id = token_store.set_token("tok-xyz")
+        session_id = _seed_broker("tok-xyz")
         client.cookies.set("strikenova_session", session_id)
         monkeypatch.setattr(upstox, "get_option_contracts", AsyncMock(return_value={"data": []}))
         resp = client.get(f"/chains/{symbol}/expiries")
@@ -499,7 +513,7 @@ class TestBackwardCompatibility:
         VERSIONED surface produces the canonical INTERNAL_ERROR envelope."""
         from app.api.v1 import chains as v1_chains
 
-        session_id = token_store.set_token("tok-xyz")
+        session_id = _seed_broker("tok-xyz")
         client.cookies.set("strikenova_session", session_id)
         monkeypatch.setattr(v1_chains, "gateway", type("G", (), {
             "create": staticmethod(lambda *a, **k: (_ for _ in ()).throw(

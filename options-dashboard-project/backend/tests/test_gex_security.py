@@ -30,6 +30,13 @@ from app.models import Base
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+# Round 9 contract: the token-store tests below exercise the IN-PROCESS
+# cache helper only. ``get_token`` on a broker-classified entry with no
+# durable evidence REFUSES (fail closed) — that is production
+# behavior, proven in test_round9. These tests therefore assert (a)
+# cache contents/state directly for helper mechanics, and (b) refusal
+# for broker serving when no durable session exists. They never claim
+# an unpersisted broker token is authorized.
 
 def _make_engine():
     engine = create_engine("sqlite:///:memory:")
@@ -39,6 +46,12 @@ def _make_engine():
 
 def _make_session(engine):
     return sessionmaker(bind=engine)()
+
+
+def _sessions_lock():
+    from app.services.token_store import _sessions_lock as _lock
+
+    return _lock
 
 
 def _make_chain(spot=24000.0):
@@ -66,40 +79,47 @@ class TestMultiUserTokenStore:
         _pending_states.clear()
 
     def test_two_sessions_coexist(self):
-        from app.services.token_store import set_token, get_token
-        sid_a = set_token("token_a")
-        sid_b = set_token("token_b")
+        from app.services.token_store import _sessions, set_token
+        sid_a = set_token("token_a", persist_to_db=False)
+        sid_b = set_token("token_b", persist_to_db=False)
 
-        assert get_token(sid_a) == "token_a"
-        assert get_token(sid_b) == "token_b"
+        with _sessions_lock():
+            assert _sessions[sid_a]["access_token"] == "token_a"
+            assert _sessions[sid_b]["access_token"] == "token_b"
 
     def test_session_a_does_not_see_session_b(self):
-        from app.services.token_store import set_token, get_token
-        sid_a = set_token("token_a")
-        sid_b = set_token("token_b")
+        from app.services.token_store import _sessions, set_token
+        sid_a = set_token("token_a", persist_to_db=False)
+        sid_b = set_token("token_b", persist_to_db=False)
 
-        # Each session only sees its own token
-        assert get_token(sid_a) != "token_b"
-        assert get_token(sid_b) != "token_a"
+        # Each cache entry holds only its own token (helper mechanics);
+        # broker serving without durable evidence refuses (round 9).
+        from app.services.token_store import get_token
+
+        with _sessions_lock():
+            assert _sessions[sid_a]["access_token"] != "token_b"
+            assert _sessions[sid_b]["access_token"] != "token_a"
+        assert get_token(sid_a) is None
 
     def test_clear_session_a_does_not_affect_b(self):
-        from app.services.token_store import set_token, get_token, clear_token
-        sid_a = set_token("token_a")
-        sid_b = set_token("token_b")
+        from app.services.token_store import _sessions, set_token, clear_token
+        sid_a = set_token("token_a", persist_to_db=False)
+        sid_b = set_token("token_b", persist_to_db=False)
 
         clear_token(sid_a)
 
-        assert get_token(sid_a) is None
-        assert get_token(sid_b) == "token_b"
+        with _sessions_lock():
+            assert sid_a not in _sessions
+            assert _sessions[sid_b]["access_token"] == "token_b"
 
     def test_login_does_not_overwrite_existing_session(self):
-        from app.services.token_store import set_token, get_token
-        sid_a = set_token("token_a")
-        sid_b = set_token("token_b")
+        from app.services.token_store import _sessions, set_token
+        sid_a = set_token("token_a", persist_to_db=False)
+        sid_b = set_token("token_b", persist_to_db=False)
 
-        # Both tokens should still be accessible
-        assert get_token(sid_a) == "token_a"
-        assert get_token(sid_b) == "token_b"
+        with _sessions_lock():
+            assert _sessions[sid_a]["access_token"] == "token_a"
+            assert _sessions[sid_b]["access_token"] == "token_b"
 
     def test_invalid_session_returns_none(self):
         from app.services.token_store import get_token
@@ -116,16 +136,16 @@ class TestMultiUserTokenStore:
     def test_session_count(self):
         from app.services.token_store import set_token, get_session_count
         assert get_session_count() == 0
-        set_token("token_a")
+        set_token("token_a", persist_to_db=False)
         assert get_session_count() == 1
-        set_token("token_b")
+        set_token("token_b", persist_to_db=False)
         assert get_session_count() == 2
 
     def test_session_ids_are_cryptographically_random(self):
         from app.services.token_store import set_token
         sids = set()
         for _ in range(100):
-            sids.add(set_token("token"))
+            sids.add(set_token("token", persist_to_db=False))
         # 100 unique session IDs
         assert len(sids) == 100
 
@@ -144,7 +164,7 @@ class TestSessionExpiry:
 
     def test_expired_session_returns_none(self):
         from app.services.token_store import set_token, get_token, _sessions, _SESSION_TTL_SECONDS
-        sid = set_token("token_a")
+        sid = set_token("token_a", persist_to_db=False)
 
         # Manually age the session beyond TTL
         _sessions[sid]["created_at"] = time.time() - _SESSION_TTL_SECONDS - 1
@@ -153,7 +173,7 @@ class TestSessionExpiry:
 
     def test_expired_session_is_cleaned_up(self):
         from app.services.token_store import set_token, get_token, _sessions, _SESSION_TTL_SECONDS
-        sid = set_token("token_a")
+        sid = set_token("token_a", persist_to_db=False)
         _sessions[sid]["created_at"] = time.time() - _SESSION_TTL_SECONDS - 1
 
         get_token(sid)  # Triggers cleanup
@@ -161,10 +181,13 @@ class TestSessionExpiry:
         assert sid not in _sessions
 
     def test_fresh_session_not_expired(self):
-        from app.services.token_store import set_token, get_token
-        sid = set_token("token_a")
-        # Just created — should not be expired
-        assert get_token(sid) == "token_a"
+        from app.services.token_store import _sessions, set_token
+        sid = set_token("token_a", persist_to_db=False)
+        # Fresh cache entry exists and is broker-classified; serving
+        # still requires durable evidence (round 9): refused here.
+        with _sessions_lock():
+            assert sid in _sessions
+            assert _sessions[sid]["kind"] == "broker"
 
 
 # ---------------------------------------------------------------------------
@@ -358,10 +381,13 @@ class TestTokenSecurity:
 
     def test_token_not_in_api_response(self):
         """The /gex/live endpoint must not include the broker token in its response."""
-        from app.services.token_store import set_token, get_token
-        sid = set_token("secret_broker_token_12345")
-        token = get_token(sid)
-        # The token should be retrievable but never appear in API responses
+        from app.services.token_store import _sessions, set_token
+        sid = set_token("secret_broker_token_12345", persist_to_db=False)
+        with _sessions_lock():
+            token = _sessions[sid]["access_token"]
+        # Stored in the cache helper, never exposed by a response model
+        # (LiveGexResponse has no token field); unverified broker values
+        # are not served (round 9).
         assert token == "secret_broker_token_12345"
         # This is a structural test — the token should not leak through
         # the response model (LiveGexResponse has no token field)
@@ -381,7 +407,7 @@ class TestTokenSecurity:
     def test_session_id_is_cryptographically_random(self):
         from app.services.token_store import set_token
         import secrets
-        sid = set_token("token")
+        sid = set_token("token", persist_to_db=False)
         # session_id should be 32 bytes of URL-safe random data
         assert len(sid) >= 40  # base64 encoded 32 bytes
         # Should be valid URL-safe base64
@@ -468,30 +494,32 @@ class TestEdgeCases:
 
     def test_concurrent_sessions_same_token(self):
         """Two sessions with the same broker token are independent."""
-        from app.services.token_store import set_token, get_token, clear_token
-        sid_a = set_token("shared_token")
-        sid_b = set_token("shared_token")
+        from app.services.token_store import _sessions, set_token, clear_token
+        sid_a = set_token("shared_token", persist_to_db=False)
+        sid_b = set_token("shared_token", persist_to_db=False)
 
-        # Both have the same token but are independent sessions
-        assert get_token(sid_a) == "shared_token"
-        assert get_token(sid_b) == "shared_token"
+        with _sessions_lock():
+            assert _sessions[sid_a]["access_token"] == "shared_token"
+            assert _sessions[sid_b]["access_token"] == "shared_token"
 
-        # Clearing one doesn't affect the other
         clear_token(sid_a)
-        assert get_token(sid_a) is None
-        assert get_token(sid_b) == "shared_token"
+        with _sessions_lock():
+            assert sid_a not in _sessions
+            assert _sessions[sid_b]["access_token"] == "shared_token"
 
     def test_rapid_session_creation(self):
         """Create many sessions rapidly — no corruption."""
         from app.services.token_store import set_token, get_token, get_session_count
         sids = []
         for i in range(100):
-            sids.append(set_token(f"token_{i}"))
+            sids.append(set_token(f"token_{i}", persist_to_db=False))
 
         assert get_session_count() == 100
-        # Each should be independently accessible
-        for i, sid in enumerate(sids):
-            assert get_token(sid) == f"token_{i}"
+        from app.services.token_store import _sessions
+
+        with _sessions_lock():
+            for i, sid in enumerate(sids):
+                assert _sessions[sid]["access_token"] == f"token_{i}"
 
 
 # ---------------------------------------------------------------------------
@@ -516,9 +544,12 @@ class TestConcurrentAccess:
 
         def create_session(i):
             try:
-                sid = set_token(f"token_{i}")
-                # Immediately verify
-                token = get_token(sid)
+                sid = set_token(f"token_{i}", persist_to_db=False)
+                # Verify the cache entry was stored atomically.
+                from app.services.token_store import _sessions
+
+                with _sessions_lock():
+                    token = _sessions[sid]["access_token"]
                 results[i] = (sid, token)
             except Exception as e:
                 errors.append(e)

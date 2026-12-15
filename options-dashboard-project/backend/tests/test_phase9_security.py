@@ -30,26 +30,45 @@ def setup_method():
 # ---------------------------------------------------------------------------
 
 class TestClearTokenIsolation:
-    """Verify clear_token(session_id) only affects the specified session."""
+    """Verify clear_token(session_id) only affects the specified session.
+
+    Round 9: sessions are seeded as durable legacy worlds (UserSession +
+    BrokerToken on the conftest engine) so the fail-closed cache gate
+    has real evidence to validate; single-session clear then removes
+    exactly that session's legacy row.
+    """
+
+    def _seed(self, token):
+        from app.db import Base, SessionLocal
+        from tests.test_helpers import create_test_identity
+
+        Base.metadata.create_all(bind=SessionLocal().get_bind())
+        db = SessionLocal()
+        try:
+            session_id, _uid = create_test_identity(db, token)
+            return session_id
+        finally:
+            db.close()
+
 
     def test_clear_a_does_not_affect_b(self):
-        sid_a = set_token("token_a")
-        sid_b = set_token("token_b")
+        sid_a = self._seed("token_a")
+        sid_b = self._seed("token_b")
         clear_token(sid_a)
         assert get_token(sid_a) is None
         assert get_token(sid_b) == "token_b"
 
     def test_clear_b_does_not_affect_a(self):
-        sid_a = set_token("token_a")
-        sid_b = set_token("token_b")
+        sid_a = self._seed("token_a")
+        sid_b = self._seed("token_b")
         clear_token(sid_b)
         assert get_token(sid_a) == "token_a"
         assert get_token(sid_b) is None
 
     def test_logout_a_does_not_logout_b(self):
         """Simulate: User A logs out, User B remains authenticated."""
-        sid_a = set_token("token_a")
-        sid_b = set_token("token_b")
+        sid_a = self._seed("token_a")
+        sid_b = self._seed("token_b")
 
         # Simulate auth.py logout for User A
         clear_token(sid_a)
@@ -59,8 +78,8 @@ class TestClearTokenIsolation:
 
     def test_broker_401_for_a_does_not_invalidate_b(self):
         """Simulate: User A's broker token expires, User B is unaffected."""
-        sid_a = set_token("token_a")
-        sid_b = set_token("token_b")
+        sid_a = self._seed("token_a")
+        sid_b = self._seed("token_b")
 
         # Simulate chains.py handling broker 401 for User A
         clear_token(sid_a)
@@ -70,8 +89,8 @@ class TestClearTokenIsolation:
 
     def test_websocket_auth_failure_for_a_does_not_invalidate_b(self):
         """Simulate: User A's WebSocket auth fails, User B is unaffected."""
-        sid_a = set_token("token_a")
-        sid_b = set_token("token_b")
+        sid_a = self._seed("token_a")
+        sid_b = self._seed("token_b")
 
         # Simulate chains.py WebSocket auth failure for User A
         clear_token(sid_a)

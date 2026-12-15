@@ -37,7 +37,7 @@ from sqlalchemy.orm import Session
 from app.brokers.domain.errors import BrokerError
 from app.brokers.gateway import gateway
 from app.identity import BrokerConnection
-from app.identity import resolve_user_credentials
+from app.identity import resolve_user_credentials_async
 from app.routers.deps import AuthenticatedUser, CurrentUser, get_db
 
 logger = logging.getLogger(__name__)
@@ -121,7 +121,7 @@ async def fyers_diagnostics(
     out.broker_account_id_masked = _mask(conn.broker_account_id)
 
     try:
-        credentials = resolve_user_credentials(user.user_id, "FYERS", db)
+        credentials = await resolve_user_credentials_async(user.user_id, "FYERS", db)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 

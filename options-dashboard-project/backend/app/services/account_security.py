@@ -286,6 +286,7 @@ def token_store_set(session_token: str) -> str:
         session_token,
         expires_at=_utcnow() + SESSION_TTL,
         persist_to_db=False,  # Platform sessions use UserSession, not BrokerToken
+        kind="platform",  # Round 9: explicit platform classification
     )
 
 

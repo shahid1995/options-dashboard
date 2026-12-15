@@ -31,7 +31,7 @@ from app.identity import (
     hash_session_id,
     remove_analytics_token,
     resolve_platform_user,
-    resolve_user_credentials,
+    resolve_user_credentials_async,
     revoke_session,
     store_analytics_token,
     store_credentials,
@@ -211,6 +211,8 @@ def login(
                 detail="Session expired or invalid. Please log in again.",
             )
         try:
+            from app.identity import resolve_user_credentials
+
             user_credentials = resolve_user_credentials(
                 session.user_id, broker_id, db
             )
@@ -291,6 +293,7 @@ async def callback(
     if not code:
         raise HTTPException(status_code=400, detail="Missing authorization code")
 
+    consent_epoch = state_data.get("epoch", "")
     bound_session_id = state_data.get("session_id", "")
     # Day 3: broker comes ONLY from the signed state, never from the query param.
     broker_id = state_data.get("broker", "UPSTOX")
@@ -317,7 +320,9 @@ async def callback(
             )
         user_id_for_connection = session.user_id
         try:
-            user_credentials = resolve_user_credentials(
+            # Async-safe (finding C): the DB query stays on this handler's
+            # session/thread; only decryption runs in a worker thread.
+            user_credentials = await resolve_user_credentials_async(
                 user_id_for_connection, broker_id, pre_db
             )
         except ValueError:
@@ -344,6 +349,20 @@ async def callback(
         if popup:
             return _popup_error_response(e.message)
         return RedirectResponse(f"{settings.FRONTEND_ORIGIN}?login_error={quote(e.message)}")
+
+    # Encrypt-before-persist (finding C): the token material is
+    # encrypted off the event loop BEFORE _persist_broker_link runs;
+    # the sync persist helpers then write the prepared ciphertext on
+    # this handler's own session/transaction (never moved across
+    # threads). BrokerAuthorization is only persisted when a connection
+    # exists, but encrypting its access token up front is harmless (the
+    # value is discarded if no connection was resolved).
+    from app.crypto import encrypt_in_thread
+
+    _enc_access = await encrypt_in_thread(access_token)
+    _refresh_raw = getattr(adapter, "_refresh_token", None)
+    _refresh_raw = _refresh_raw if isinstance(_refresh_raw, str) and _refresh_raw else None
+    _enc_refresh = await encrypt_in_thread(_refresh_raw) if _refresh_raw else None
 
     # Session-bound linking (UPSTOX_IDENTITY_LINKING_DESIGN.md §7/§17):
     # the state-bound initiating session's user is the ONLY platform
@@ -380,6 +399,16 @@ async def callback(
         """
         nonlocal session_id
         db.rollback()  # discard any half-flushed state from a prior attempt
+        # Round 8 durable serialization: lock the clear-all anchor FIRST
+        # (before any credential write). The before_commit guard refuses
+        # this transaction if a clear-all committed after the snapshot,
+        # so a stale callback can never commit an active authorization
+        # after a confirmed clear-all (see token_store module protocol).
+        # NOTE: the prepare ticket (session_id) is minted below, after
+        # connection resolution; the durable guard bound at that point
+        # (lock_broker_authorization_anchor in broker_authorization.py
+        # and the explicit re-lock after prepare) covers the ticket.
+        token_store.lock_broker_authorization_anchor(db, consent_epoch=consent_epoch)
         ensure_broker_stamp(db, user, broker_id, broker_identity)
 
         connection = None
@@ -408,6 +437,10 @@ async def callback(
             )
 
         session_id = token_store.prepare_broker_session(access_token)
+        # Round 8: bind the prepare-time ticket into the durable guard
+        # (idempotent re-lock; first anchor lock above already excludes
+        # a concurrent clear-all commit on PostgreSQL).
+        token_store.lock_broker_authorization_anchor(db, session_id, consent_epoch=consent_epoch)
         create_session_record(
             db, user.id, session_id,
             broker_connection_id=connection.id if connection else None,
@@ -422,15 +455,17 @@ async def callback(
             access_token,
             connection.id if connection else None,
             expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+            encrypted_token=_enc_access,
         )
         # FYERS: preserve the refresh token (never silently discarded) —
         # encrypted at rest on the session's token row. Daily re-auth
         # remains the baseline (AD-11); this is best-effort persistence,
         # not a session-persistence strategy.
-        refresh_token = getattr(adapter, "_refresh_token", None)
-        refresh_token = refresh_token if isinstance(refresh_token, str) and refresh_token else None
+        refresh_token = _refresh_raw
         if refresh_token:
-            token_store.persist_fyers_refresh_token(db, session_id, refresh_token)
+            token_store.persist_fyers_refresh_token(
+                db, session_id, refresh_token, encrypted_refresh_token=_enc_refresh
+            )
         # BrokerAuthorization — AUTHORITATIVE token source (architecture
         # refactor): belongs to the BrokerConnection, NOT to this browser
         # session. The initiating session proved WHO connected; the
@@ -448,6 +483,8 @@ async def callback(
                     datetime.now(timezone.utc) + timedelta(days=15)
                 ) if refresh_token else None,
                 method="oauth_callback",
+                encrypted_access_token=_enc_access,
+                encrypted_refresh_token=_enc_refresh,
             )
         db.commit()
 
@@ -497,6 +534,19 @@ async def callback(
         _persist_broker_link()
     except HTTPException:
         raise
+    except token_store.StaleBrokerAuthorization:
+        # Round 8: this callback overlapped a confirmed clear-all. The
+        # transaction rolled back; report failure WITHOUT a success
+        # cookie or popup success. Never disclose another user's state:
+        # the message is generic and identical for every broker/user.
+        db.rollback()
+        session_id = None
+        logger.warning("OAuth callback refused as stale after clear-all")
+        if popup:
+            return _popup_error_response("invalid_grant")
+        return RedirectResponse(
+            f"{settings.FRONTEND_ORIGIN}?login_error=invalid_grant"
+        )
     except BrokerIdentityInUse as e:
         db.rollback()
         logger.warning("Broker identity ownership conflict: %s", e)
@@ -531,6 +581,15 @@ async def callback(
         # recover — re-run the link persistence exactly once.
         try:
             _persist_broker_link()
+        except token_store.StaleBrokerAuthorization:
+            db.rollback()
+            session_id = None
+            logger.warning("OAuth callback refused as stale after clear-all")
+            if popup:
+                return _popup_error_response("invalid_grant")
+            return RedirectResponse(
+                f"{settings.FRONTEND_ORIGIN}?login_error=invalid_grant"
+            )
         except Exception:
             db.rollback()
             session_id = None
@@ -555,7 +614,19 @@ async def callback(
     # Design §10 Phase 2: populate the in-memory token cache ONLY after the
     # link transaction committed. Idempotent; a rollback path never reaches
     # this line, so no cached session can reference a rolled-back connection.
-    token_store.cache_broker_session(session_id, access_token)
+    # Round 8: a REFUSED publication means this callback's store ticket
+    # was invalidated while its transaction ran (e.g. a clear-all). The
+    # callback must not report success — no cookie, no popup success —
+    # even though the transaction committed before the invalidation was
+    # observed locally; the durable anchor guard is the authoritative
+    # refusal, and this is its local fast-path companion.
+    if not token_store.cache_broker_session(session_id, access_token):
+        logger.warning("OAuth callback cache publication refused")
+        if popup:
+            return _popup_error_response("invalid_grant")
+        return RedirectResponse(
+            f"{settings.FRONTEND_ORIGIN}?login_error=invalid_grant"
+        )
 
     if popup:
         return _popup_success_response(broker_id)
@@ -741,6 +812,7 @@ def login_email(
         session_token,
         expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
         persist_to_db=False,  # Platform sessions use UserSession, not BrokerToken
+        kind="platform",  # Round 9: explicit platform classification
     )
     create_session_record(db, user.id, session_id)
     db.commit()
@@ -866,6 +938,7 @@ def google_auth(
         session_token,
         expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
         persist_to_db=False,  # Platform sessions use UserSession, not BrokerToken
+        kind="platform",  # Round 9: explicit platform classification
     )
     create_session_record(db, user.id, session_id)
     db.commit()

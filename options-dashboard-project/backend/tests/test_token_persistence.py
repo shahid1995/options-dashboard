@@ -127,6 +127,16 @@ def connection(user):
 # ---------------------------------------------------------------------------
 
 
+def _record_session(user, connection, session_id):
+    """Production set_token callers always have a UserSession row."""
+    db = _get_db()
+    try:
+        create_session_record(db, str(user.id), session_id, broker_connection_id=connection.id)
+        db.commit()
+    finally:
+        db.close()
+
+
 class TestTokenDBPersistence:
     """Verify token persistence to broker_tokens table."""
 
@@ -137,6 +147,7 @@ class TestTokenDBPersistence:
             connection_id=connection.id,
             expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
         )
+        _record_session(user, connection, session_id)
         # Verify token is in memory
         assert token_store.get_token(session_id) == "test-access-token-xyz"
 
@@ -197,6 +208,7 @@ class TestDualLayer:
     def test_get_token_returns_from_memory(self, user, connection):
         """Fast path: token found in memory."""
         session_id = token_store.set_token("mem-token", connection_id=connection.id)
+        _record_session(user, connection, session_id)
         token = token_store.get_token(session_id)
         assert token == "mem-token"
 
@@ -232,6 +244,7 @@ class TestDualLayer:
             connection_id=connection.id,
             expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
         )
+        _record_session(user, connection, session_id)
         assert token_store.get_token(session_id) == "clear-test"
 
         token_store.clear_token(session_id)

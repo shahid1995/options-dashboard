@@ -195,11 +195,41 @@ jobs:
           echo "$rc" > issue145-regression.rc
           exit 0
 
+      - name: Round-8 callback/clear-all PostgreSQL concurrency suite
+        # Real independent SQLAlchemy transactions on the disposable
+        # PostgreSQL 16.16 service above: OAuth callback vs clear-all
+        # ordering in both directions, stale-ticket refusal at commit,
+        # anchor row-lock serialization, durable failed-clear intent,
+        # and new-consent-after-clear. Gated below by the same
+        # fail-closed pytest_gate.py mechanism (floor in
+        # scripts/pytest_floors.json, key "round8pg"), so a missing
+        # service, a skip, or a vanished test fails the job. The suite
+        # provisions its own disposable database via
+        # issue145_pg_support.provision_schema_ready; it never touches
+        # a hosted database. Round 8 floor: 6. Round 9 raises it to
+        # 14 by adding tests/test_round9_pg_concurrency.py (8 tests:
+        # first-clear advisory-lock wait on an empty database,
+        # successive clears on the same lock identity, initiation-
+        # epoch binding, warm-cache immediate revocation, database-
+        # error refusal, pending-intent blocking, lock-failure fail-
+        # closed, and lock-order/no-deadlock under contention).
+        env:
+          STRIKENOVA_ENV: ""
+        run: |
+          set +e
+          python -m pytest -q -rs \
+              tests/test_round8_pg_concurrency.py \
+              tests/test_round9_pg_concurrency.py \
+              --junitxml=round8pg.xml > round8pg.log 2>&1
+          rc=$?
+          echo "$rc" > round8pg.rc
+          exit 0
+
       - name: Gate on the actual test results
         if: always()
         run: |
           set -uo pipefail
-          for stem in issue145-application issue145-regression; do
+          for stem in issue145-application issue145-regression round8pg; do
             rc=$(cat "$stem.rc" 2>/dev/null || echo "missing")
             echo "===== $stem (exit $rc) ====="
             tail -n 60 "$stem.log" 2>/dev/null || echo "no log produced"
@@ -231,7 +261,8 @@ jobs:
           # pass.
           python scripts/pytest_gate.py \
             --suite "integration|issue145-application.xml|issue145-application.rc" \
-            --suite "regression|issue145-regression.xml|issue145-regression.rc"
+            --suite "regression|issue145-regression.xml|issue145-regression.rc" \
+            --suite "round8pg|round8pg.xml|round8pg.rc"
 
       - name: Drop leftover test databases and roles
         if: always()
@@ -252,8 +283,11 @@ jobs:
             options-dashboard-project/backend/issue145-application.xml
             options-dashboard-project/backend/issue145-regression.log
             options-dashboard-project/backend/issue145-regression.xml
+            options-dashboard-project/backend/round8pg.log
+            options-dashboard-project/backend/round8pg.xml
             options-dashboard-project/backend/issue145-application.rc
             options-dashboard-project/backend/issue145-regression.rc
+            options-dashboard-project/backend/round8pg.rc
             options-dashboard-project/backend/scripts/pytest_gate.py
             options-dashboard-project/backend/scripts/pytest_floors.json
           # ``error``, not ``warn``: a run that fails before writing its log,
@@ -320,6 +354,55 @@ jobs:
           echo "$rc" > issue145-support.rc
           exit 0
 
+      - name: Token-key rotation regression suite
+        # PR #189 / PR #190 contract: crypto rotation, async credential
+        # resolution (service- and router-level autoflush and writer
+        # tests), caller transaction ownership, token-store
+        # concurrency (unrelated sessions progress independently;
+        # load-vs-clear generation protection), OAuth pending-state
+        # thread safety and restart rejection, the complete token
+        # invalidation lifecycle (clear racing a lookup before/after the DB
+        # commit, unconfirmed-clear fail-closed behavior, state
+        # reclamation), the v2 write gate, and the pre-v2 downgrade
+        # format preflight. Disposable SQLite
+        # only: every test builds its own database in a tmp_path and
+        # needs no server, broker credential, or real key. This suite
+        # lives in this database-less job (round-5) so a PostgreSQL
+        # service failure in the application-integration job cannot
+        # block it. Gated below by the same fail-closed
+        # pytest_gate.py mechanism (floor in
+        # scripts/pytest_floors.json, key "tokenrotation"), so a
+        # skipped or vanished test fails the job. Round 7 raised the
+        # floor to 168 (authoritative-revocation, real store/clear
+        # ordering, fail-closed cache-hit and overlapping-clear tests).
+        # Round 8 raised it to 175 by adding
+        # tests/test_round8_callback_clearall.py (7 tests): the callback
+        # vs clear-all orderings on real independent transactions,
+        # cross-process-state cache hits, and durable failed-clear
+        # behavior. The PostgreSQL proof of the same orderings lives in
+        # the application-integration job (tests/test_round8_pg_concurrency.py,
+        # floor key "round8pg"), because SQLite cannot prove row-lock
+        # serialization. Round 9 adds
+        # tests/test_round9_revocation_serialization.py (16 SQLite
+        # regression tests) and tests/test_round9_pg_concurrency.py
+        # (8 PostgreSQL tests, floor key "round8pg" raised to the true
+        # combined collected population of 14).
+        env:
+          STRIKENOVA_ENV: ""
+        run: |
+          set +e
+          python -m pytest -q -rs \
+              tests/test_token_key_rotation.py \
+              tests/test_day46_remediation.py \
+              tests/test_session_token_separation.py \
+              tests/test_gex_ownership.py \
+              tests/test_round8_callback_clearall.py \
+              tests/test_round9_revocation_serialization.py \
+              --junitxml=tokenrotation.xml > tokenrotation.log 2>&1
+          rc=$?
+          echo "$rc" > tokenrotation.rc
+          exit 0
+
       - name: Gate on the support results
         if: always()
         run: |
@@ -337,8 +420,11 @@ jobs:
           # ``tests/test_workflow_sn145_cleanup.py`` covers the shared cleanup
           # script the workflows call, and ``tests/test_wait_for_postgres.py``
           # covers the readiness helper: none of them needs a server.
+          echo "===== tokenrotation (exit $(cat tokenrotation.rc 2>/dev/null || echo missing)) ====="
+          tail -n 60 tokenrotation.log 2>/dev/null || echo "no log produced"
           python scripts/pytest_gate.py \
-            --suite "support|issue145-support.xml|issue145-support.rc"
+            --suite "support|issue145-support.xml|issue145-support.rc" \
+            --suite "tokenrotation|tokenrotation.xml|tokenrotation.rc"
 
       - name: Upload sanitized evidence
         if: always()
@@ -349,6 +435,9 @@ jobs:
             options-dashboard-project/backend/issue145-support.log
             options-dashboard-project/backend/issue145-support.xml
             options-dashboard-project/backend/issue145-support.rc
+            options-dashboard-project/backend/tokenrotation.log
+            options-dashboard-project/backend/tokenrotation.xml
+            options-dashboard-project/backend/tokenrotation.rc
           if-no-files-found: error
           retention-days: 14
 

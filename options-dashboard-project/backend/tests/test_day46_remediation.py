@@ -52,8 +52,14 @@ def user_session(db_session):
     db_session.add(user)
     db_session.commit()
     db_session.expire(user)
-    sid = token_store.set_token(f"tok-d46r-{uid[:8]}")
-    create_session_record(db_session, uid, sid)
+    _token = f"tok-d46r-{uid[:8]}"
+    sid = token_store.set_token(_token, persist_to_db=False)
+    # Round 9: full production broker state on this session's engine
+    # (connection + active authorization ciphertext + linked session
+    # row); the cache token matches the durable ciphertext plaintext.
+    from tests.test_helpers import seed_full_broker_state
+
+    seed_full_broker_state(db_session, uid, sid, _token)
     return sid, uid
 
 
@@ -824,8 +830,13 @@ class TestTransactionOwnership:
         tx_db.add(user)
         tx_db.commit()
         tx_db.expire(user)
-        sid = token_store.set_token(f"tok-tx-{uid[:8]}")
-        create_session_record(tx_db, uid, sid)
+        _token = f"tok-tx-{uid[:8]}"
+        sid = token_store.set_token(_token, persist_to_db=False)
+        # Round 9: full production broker state on this session's engine.
+        from tests.test_helpers import seed_full_broker_state
+
+        seed_full_broker_state(tx_db, uid, sid, _token)
+
         # Commit the setup: during the request the caller's session must
         # hold only READ transactions. (An uncommitted fixture write would
         # block the alert's independent writer on SQLite — WAL readers

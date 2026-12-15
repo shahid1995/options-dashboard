@@ -91,12 +91,14 @@ def chain_mock():
 
 
 @pytest.fixture
-def db_session():
+def db_session(monkeypatch):
     engine = create_engine(
         "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
     )
     Base.metadata.create_all(engine)
     TestSession = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    import app.db as _db_mod
+    monkeypatch.setattr(_db_mod, "SessionLocal", TestSession)
     session = TestSession()
     try:
         yield session

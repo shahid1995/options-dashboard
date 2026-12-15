@@ -38,13 +38,13 @@ _live_gex_service = LiveGexService()
 # Auth helpers (consistent with chains.py / gex.py)
 # ---------------------------------------------------------------------------
 
-def _require_token(session_id: str | None) -> str:
+async def _require_token(session_id: str | None) -> str:
     """Validate session and return the broker access token.
 
     Raises 401 if session is invalid/expired (not logged in).
     Raises 403 if session is valid but no broker token is available.
     """
-    token = token_store.get_token(session_id) if session_id else None
+    token = await token_store.get_token_in_thread(session_id) if session_id else None
     if token:
         return token
 
@@ -87,9 +87,9 @@ async def _fetch_chain(symbol: str, expiry_date: str, token: str, session_id: st
         if e.code in BrokerErrorCode.SESSION_CODES:
             # Defense-in-depth: only clear real broker tokens.
             # Platform session tokens (email:..., google:...) must survive broker failures.
-            existing = token_store.get_token(session_id)
+            existing = await token_store.get_token_in_thread(session_id)
             if not is_platform_session_token(existing):
-                token_store.clear_token(session_id)
+                await token_store.clear_token_in_thread(session_id)
             raise HTTPException(
                 status_code=401,
                 detail="Upstox session expired. Please log in again.",
@@ -157,7 +157,7 @@ async def get_live_gex(
     """
     symbol = _resolve_symbol(symbol)
     expiry_date = _validate_expiry_date(expiry_date)
-    token = _require_token(session_id)
+    token = await _require_token(session_id)
 
     # Phase 9B: rate limit check
     from app.services.rate_limiter import rate_limiter

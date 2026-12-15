@@ -279,8 +279,10 @@ class TestWebSocketIntegration:
         create_session_record(db_session, uid, sid)
         db_session.commit()
         token_store._sessions.pop(sid, None)
+        import asyncio
+
         with pytest.raises(Exception) as exc_info:
-            _require_token(sid)
+            asyncio.run(_require_token(sid))
         assert exc_info.value.status_code == 403
 
     def test_ws_live_gex_broker_session_accepted(self, db_session):
@@ -298,7 +300,9 @@ class TestWebSocketIntegration:
         db_session.add(bt)
         db_session.commit()
         token_store._sessions.pop(sid, None)
-        assert _require_token(sid) == "live-gex-tok"
+        import asyncio
+
+        assert asyncio.run(_require_token(sid)) == "live-gex-tok"
 
     def test_ws_chains_platform_session_rejected(self, db_session):
         """chains market-data resolution must reject platform-only sessions."""

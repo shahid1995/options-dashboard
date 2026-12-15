@@ -300,8 +300,10 @@ class TestWebSocketIntegration:
         from app.routers.live_gex import _require_token
         sid = secrets.token_urlsafe(32)
         # No DB session created — should fail
+        import asyncio
+
         with pytest.raises(Exception) as exc_info:
-            _require_token(sid)
+            asyncio.run(_require_token(sid))
         assert exc_info.value.status_code == 401
 
     def test_ws_live_gex_rejects_no_broker_token(self, db_session):
@@ -312,8 +314,10 @@ class TestWebSocketIntegration:
         create_session_record(db_session, uid, sid)
         db_session.commit()
         token_store._sessions.pop(sid, None)
+        import asyncio
+
         with pytest.raises(Exception) as exc_info:
-            _require_token(sid)
+            asyncio.run(_require_token(sid))
         assert exc_info.value.status_code == 403
 
     def test_ws_live_gex_accepts_broker_token(self, db_session):
@@ -331,7 +335,9 @@ class TestWebSocketIntegration:
         db_session.add(bt)
         db_session.commit()
         token_store._sessions.pop(sid, None)
-        token = _require_token(sid)
+        import asyncio
+
+        token = asyncio.run(_require_token(sid))
         assert token == "live-gex-token"
 
 

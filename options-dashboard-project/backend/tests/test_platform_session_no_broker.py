@@ -61,6 +61,7 @@ def email_session(client):
         session_id = token_store.set_token(
             platform_token,
             persist_to_db=False,  # Matches login_email behavior
+            kind="platform",  # Round 9: production login_email classification
         )
         create_session_record(db, user_id, session_id)
         db.commit()
@@ -93,6 +94,7 @@ def google_session(client):
         session_id = token_store.set_token(
             platform_token,
             persist_to_db=False,
+            kind="platform",  # Round 9: production Google login classification
         )
         create_session_record(db, user_id, session_id)
         db.commit()
@@ -104,8 +106,57 @@ def google_session(client):
 
 @pytest.fixture
 def broker_session(client):
-    """Create a real broker session (simulated Upstox OAuth)."""
-    session_id = token_store.set_token("real-upstox-access-token-xyz")
+    """Real broker session (simulated Upstox OAuth), round 9 durable form.
+
+    Production OAuth writes User + BrokerConnection + an active
+    BrokerAuthorization (ciphertext) + the linked UserSession row,
+    then publishes the cache entry. The genuine-valid and
+    genuine-expiry tests exercise that shape on the app's
+    SessionLocal engine (the conftest engine the gate reads).
+    """
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    from app.db import Base, SessionLocal
+    from app.crypto import encrypt as _enc
+    from app.identity import (
+        BrokerAuthorization,
+        BrokerConnection,
+        User,
+        create_session_record,
+    )
+
+    Base.metadata.create_all(bind=SessionLocal().get_bind())
+    token = "real-upstox-access-token-xyz"
+    session_id = token_store.set_token(token, persist_to_db=False)
+    user_id = str(uuid4())
+    conn_id = str(uuid4())
+    now = datetime.now(timezone.utc)
+    db = SessionLocal()
+    try:
+        db.add(User(id=user_id, status="active", identity_source="upstox",
+                    broker_provider="UPSTOX", broker_user_id=f"plat-{user_id[:8]}"))
+        db.add(BrokerConnection(
+            id=conn_id, user_id=user_id, broker="UPSTOX",
+            broker_account_id=f"UCC-PLAT-{user_id[:6]}", status="connected",
+            data_status="active", data_source="oauth", is_default=True,
+            connected_at=now))
+        # Legacy session-scoped row: genuine-expiry tests assert the
+        # session clear removes access; a connection authorization
+        # would survive a single-session clear by design.
+        from app.identity import BrokerToken, hash_session_id
+
+        db.add(BrokerToken(
+            connection_id=conn_id,
+            session_hash=hash_session_id(session_id),
+            broker_token_encrypted=_enc(token),
+            broker_token_expires_at=now + timedelta(hours=24),
+            created_at=now))
+        db.flush()
+        create_session_record(db, user_id, session_id)
+        db.commit()
+    finally:
+        db.close()
     return session_id
 
 
@@ -347,7 +398,11 @@ class TestGenuineBrokerTokenExpiry:
             headers={"X-Session-Id": broker_session},
         )
         assert resp.status_code == 401
-        # Broker token SHOULD be cleared for genuine expiry
+        # Genuine expiry clears the CACHE entry (call_upstox boundary);
+        # the connection authorization stays (single-session rule).
+        # get_token also refuses, but the cache-entry fact is direct.
+        with token_store._sessions_lock:
+            assert broker_session not in token_store._sessions
         assert token_store.get_token(broker_session) is None
 
     def test_genuine_broker_token_works_when_valid(self, client, broker_session, monkeypatch):
@@ -393,7 +448,7 @@ class TestCrossUserIsolation:
             ))
             db.flush()
             platform_token_b = f"email:{user_id_b}:{secrets.token_urlsafe(24)}"
-            session_id_b = token_store.set_token(platform_token_b, persist_to_db=False)
+            session_id_b = token_store.set_token(platform_token_b, persist_to_db=False, kind="platform")
             create_session_record(db, user_id_b, session_id_b)
             db.commit()
         finally:

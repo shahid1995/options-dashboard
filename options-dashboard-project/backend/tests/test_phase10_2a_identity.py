@@ -38,18 +38,23 @@ from tests.test_helpers import create_test_identity
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
-def db_session():
+def db_session(monkeypatch):
     engine = create_engine(
         "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
     )
     Base.metadata.create_all(engine)
     TestSession = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    # Round 9: durable gate reads app.db.SessionLocal — one engine.
+    import app.db as _db_mod
+
+    monkeypatch.setattr(_db_mod, "SessionLocal", TestSession)
     session = TestSession()
     try:
         yield session
     finally:
         session.close()
         Base.metadata.drop_all(engine)
+        engine.dispose()
 
 
 @pytest.fixture

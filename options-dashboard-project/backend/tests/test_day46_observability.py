@@ -182,8 +182,11 @@ def two_users(db_session):
     from app.routers.auth import create_session_record
     from app.services.token_store import set_token
 
+    """Round 9: broker-backed sessions exactly as production writes
+    them (see tests/test_helpers.py contract note)."""
     def _user():
         uid = str(uuid4())
+        _uid = uid
         from app.identity import User
 
         user = User(
@@ -196,9 +199,13 @@ def two_users(db_session):
         db_session.add(user)
         db_session.commit()
         db_session.expire(user)
-        sid = set_token(f"tok-d46-{uid[:8]}")
-        create_session_record(db_session, uid, sid)
-        return sid, uid
+        _token = f"tok-d46-{uid[:8]}"
+        _sid = set_token(_token, persist_to_db=False)
+        # Round 9: full production broker state on this session's engine.
+        from tests.test_helpers import seed_full_broker_state
+
+        seed_full_broker_state(db_session, uid, _sid, _token)
+        return _sid, uid
 
     sid_a, uid_a = _user()
     sid_b, uid_b = _user()

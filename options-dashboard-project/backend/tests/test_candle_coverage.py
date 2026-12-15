@@ -43,7 +43,7 @@ from app.services.token_store import set_token, clear_token
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
-def db():
+def db(monkeypatch):
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -51,6 +51,9 @@ def db():
     )
     Base.metadata.create_all(engine)
     TestSession = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    import app.db as _db_mod
+
+    monkeypatch.setattr(_db_mod, "SessionLocal", TestSession)
     session = TestSession()
     try:
         yield session
@@ -62,7 +65,10 @@ def db():
 @pytest.fixture
 def client(db):
     """FastAPI test client with DB override and session."""
-    session_id = set_token("test-token-78E")
+    # Round 9: durable legacy world on this engine (gate evidence).
+    from tests.test_helpers import create_test_identity
+
+    session_id, _uid = create_test_identity(db, "test-token-78E")
     app.dependency_overrides[get_db] = lambda: db
 
     class _Headers:
