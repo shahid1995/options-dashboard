@@ -955,3 +955,337 @@ def test_r91_phase2_false_keeps_single_pending_intent_no_duplicate(
         assert epoch not in token_store._pending_clear_epochs(db)
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# Round 9.2 — legacy expiry and malformed intent epochs (fail closed)
+# ---------------------------------------------------------------------------
+
+
+def _set_legacy_expiry(session_id, expiry):
+    from app.identity import BrokerToken, hash_session_id
+
+    db = _factory()()
+    try:
+        rows = (
+            db.query(BrokerToken)
+            .filter(BrokerToken.session_hash == hash_session_id(session_id))
+            .all()
+        )
+        assert len(rows) == 1, rows
+        rows[0].broker_token_expires_at = expiry
+        db.commit()
+    finally:
+        db.close()
+
+
+def _now_utc():
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc)
+
+
+def _delete_all_authz():
+    from app.identity import BrokerAuthorization
+
+    db = _factory()()
+    try:
+        db.query(BrokerAuthorization).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+
+
+def _insert_event_raw(event_type, raw_metadata):
+    """Insert one security_events row with raw metadata text (no ORM JSON)."""
+    from uuid import uuid4
+
+    from sqlalchemy import text
+
+    db = _factory()()
+    try:
+        db.execute(
+            text(
+                "INSERT INTO security_events "
+                "(id, user_id, event_type, occurred_at, metadata_json) "
+                "VALUES (:id, :uid, :etype, :occ, :meta)"
+            ),
+            {
+                "id": str(uuid4()),
+                "uid": "r92-user",
+                "etype": event_type,
+                "occ": _now_utc().replace(tzinfo=None),
+                "meta": raw_metadata,
+            },
+        )
+        db.commit()
+    finally:
+        db.close()
+
+
+def _gate_and_python_pending():
+    """(SQL gate result via warm cache, Python durable pending flag)."""
+    import app.services.token_store as token_store
+
+    db = _factory()()
+    try:
+        pending = token_store._has_durable_unconfirmed_clear(db)
+    finally:
+        db.close()
+    return pending
+
+
+def test_r92_valid_legacy_expiry_serves(monkeypatch, db_session):
+    """Valid legacy expiry (only evidence) still serves from warm cache."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _r92_reset_global_flags(token_store)
+    ids = _seed_world()
+    _delete_all_authz()
+    sid = ids["session_id"]
+    _set_legacy_expiry(sid, _now_utc() + __import__("datetime").timedelta(hours=1))
+    _warm_cache(token_store, sid, "cached-value")
+    assert token_store.get_token(sid) == "cached-value"
+
+
+def test_r92_expired_legacy_token_refused_without_authorization(monkeypatch, db_session):
+    """Expired legacy row is NOT positive evidence (old code ignored it).
+
+    Old head: FAIL — expired BrokerToken still qualified `_legacy_exists`.
+    """
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _r92_reset_global_flags(token_store)
+    ids = _seed_world()
+    _delete_all_authz()
+    sid = ids["session_id"]
+    _set_legacy_expiry(sid, _now_utc() - __import__("datetime").timedelta(hours=1))
+    sid = ids["session_id"]
+    _warm_cache(token_store, sid, "cached-value")
+    assert token_store.get_token(sid) is None
+
+
+def test_r92_legacy_expiry_equal_to_now_refused(monkeypatch, db_session):
+    """Boundary: expiry at the validation instant is expired (<=).
+
+    Old head: FAIL — expiry was never compared at all.
+    """
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _r92_reset_global_flags(token_store)
+    ids = _seed_world()
+    _delete_all_authz()
+    # Fixed past instant is safely <= any later captured "now".
+    sid = ids["session_id"]
+    _set_legacy_expiry(sid, _now_utc())
+    sid = ids["session_id"]
+    _warm_cache(token_store, sid, "cached-value")
+    assert token_store.get_token(sid) is None
+
+
+def test_r92_null_legacy_expiry_preserves_established_semantics(monkeypatch, db_session):
+    """NULL legacy expiry = no expiry recorded, following the
+    BrokerAuthorization rule (`expiry is None` is usable in
+    `_load_token_from_db` and `_gate_unexpired`). Legacy-only world."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _r92_reset_global_flags(token_store)
+    ids = _seed_world()
+    _delete_all_authz()
+    sid = ids["session_id"]
+    _set_legacy_expiry(sid, None)
+    _warm_cache(token_store, sid, "cached-value")
+    assert token_store.get_token(sid) == "cached-value"
+
+
+def test_r92_expired_legacy_with_valid_authorization_serves_via_authz(monkeypatch, db_session):
+    """Expired legacy row does not qualify, but a separate valid
+    authoritative authorization may still authorize (hinted path)."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _r92_reset_global_flags(token_store)
+    ids = _seed_world()
+    sid = ids["session_id"]
+    _set_legacy_expiry(sid, _now_utc() - __import__("datetime").timedelta(hours=1))
+    sid = ids["session_id"]
+    _warm_cache(token_store, sid, "cached-value")
+    assert token_store.get_token(sid) == "cached-value"
+
+
+def test_r92_expired_legacy_warm_cache_checked_on_every_lookup(monkeypatch, db_session):
+    """Warm-cache expiry enforcement on every durable validation."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _r92_reset_global_flags(token_store)
+    ids = _seed_world()
+    _delete_all_authz()
+    sid = ids["session_id"]
+    _warm_cache(token_store, sid, "cached-value")
+    assert token_store.get_token(sid) == "cached-value"
+    _set_legacy_expiry(sid, _now_utc() - __import__("datetime").timedelta(seconds=1))
+    _warm_cache(token_store, sid, "cached-value")
+    assert token_store.get_token(sid) is None
+
+
+def _r92_reset_global_flags(token_store):
+    """Earlier tests in this file intentionally leave the module's
+    global clear-all failure latch set (simulated restart state) and
+    durable clear events in the shared conftest engine. R92 tests
+    insert raw rows and read them back through the gate, so clear
+    both the process-local latch and any stale clear events; the SQL
+    decision on THIS test's rows is what is under test."""
+    token_store._clear_all_failed = False
+    token_store._clear_all_active = 0
+    from app.identity import SecurityEvent
+
+    db = _factory()()
+    try:
+        db.query(SecurityEvent).filter(
+            SecurityEvent.event_type.in_(
+                ("broker_clear_all_intent", "broker_clear_all_completed")
+            )
+        ).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+
+
+def _r92_cleanup_events():
+    """Remove this suite's raw clear events from the shared engine so
+    a deliberately malformed pending intent cannot poison later suites
+    that share the conftest database."""
+    from app.identity import SecurityEvent
+
+    db = _factory()()
+    try:
+        db.query(SecurityEvent).filter(
+            SecurityEvent.event_type.in_(
+                ("broker_clear_all_intent", "broker_clear_all_completed")
+            )
+        ).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+
+
+_R92_MALFORMED_INTENTS = [
+    ("missing-metadata-key", "{}"),
+    ("empty-epoch", '{"epoch": ""}'),
+    ("whitespace-epoch", '{"epoch": "   "}'),
+    ("numeric-epoch", '{"epoch": 123}'),
+    ("boolean-epoch", '{"epoch": true}'),
+    ("array-epoch", '{"epoch": ["e1"]}'),
+    ("object-epoch", '{"epoch": {"v": "e1"}}'),
+    ("malformed-json", "{not valid json"),
+    ("json-array-top", "[1, 2, 3]"),
+    ("json-string-top", '"hello"'),
+]
+
+
+def test_r92_malformed_intent_epochs_stay_pending_sqlite(monkeypatch, db_session):
+    """Every malformed/missing intent epoch must refuse (fail closed).
+
+    Old head: FAIL — extraction mapped missing values to "" and an
+    intent/completion "" = "" match could resolve them; malformed
+    JSON errored the whole statement (and SQL json_extract raised).
+    """
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _r92_reset_global_flags(token_store)
+    ids = _seed_world()
+    sid = ids["session_id"]
+    for label, raw in _R92_MALFORMED_INTENTS:
+        token_store._sessions.pop(sid, None)
+        db = _factory()()
+        try:
+            from app.identity import SecurityEvent
+
+            db.query(SecurityEvent).filter(
+                SecurityEvent.event_type.in_(
+                    ("broker_clear_all_intent", "broker_clear_all_completed")
+                )
+            ).delete(synchronize_session=False)
+            db.commit()
+        finally:
+            db.close()
+        _insert_event_raw("broker_clear_all_intent", raw)
+        # A completion carrying the same normalized empty value must
+        # never resolve a malformed intent.
+        _insert_event_raw("broker_clear_all_completed", '{"epoch": ""}')
+        _warm_cache(token_store, sid, "cached-value")
+        assert token_store.get_token(sid) is None, label
+        assert _gate_and_python_pending() is True, label
+        token_store._sessions.pop(sid, None)
+    _r92_cleanup_events()
+
+
+def test_r92_invalid_completion_never_resolves_valid_intent_sqlite(monkeypatch, db_session):
+    """Valid intent + invalid/mismatched completion stays pending."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _r92_reset_global_flags(token_store)
+    ids = _seed_world()
+    sid = ids["session_id"]
+    _insert_event_raw("broker_clear_all_intent", '{"epoch": "r92-valid-epoch"}')
+    for raw in ("", "{}", '{"epoch": ""}', '{"epoch": "   "}', '{"epoch": 42}', "{bad json", '{"epoch": "other-epoch"}'):
+        db = _factory()()
+        try:
+            from app.identity import SecurityEvent
+
+            db.query(SecurityEvent).filter(
+                SecurityEvent.event_type == "broker_clear_all_completed"
+            ).delete(synchronize_session=False)
+            db.commit()
+        finally:
+            db.close()
+        _insert_event_raw("broker_clear_all_completed", raw)
+        _warm_cache(token_store, sid, "cached-value")
+        assert token_store.get_token(sid) is None, repr(raw)
+        assert _gate_and_python_pending() is True, repr(raw)
+
+
+def test_r92_exact_valid_completion_resolves_only_its_intent_sqlite(monkeypatch, db_session):
+    """Exact valid completion resolves its own intent; a second
+    unresolved intent still refuses. SQL gate and Python agree."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _r92_reset_global_flags(token_store)
+    ids = _seed_world()
+    sid = ids["session_id"]
+    _insert_event_raw("broker_clear_all_intent", '{"epoch": "r92-epoch-a"}')
+    _insert_event_raw("broker_clear_all_intent", '{"epoch": "r92-epoch-b"}')
+    _insert_event_raw("broker_clear_all_completed", '{"epoch": "r92-epoch-a"}')
+    _warm_cache(token_store, sid, "cached-value")
+    assert token_store.get_token(sid) is None
+    assert _gate_and_python_pending() is True
+
+    _insert_event_raw("broker_clear_all_completed", '{"epoch": "r92-epoch-b"}')
+    _warm_cache(token_store, sid, "cached-value")
+    assert token_store.get_token(sid) == "cached-value"
+    assert _gate_and_python_pending() is False
+
+
+def test_r92_multiple_intents_with_malformed_mixed_sqlite(monkeypatch, db_session):
+    """Resolved valid + malformed unresolved together still refuse."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _r92_reset_global_flags(token_store)
+    ids = _seed_world()
+    sid = ids["session_id"]
+    _insert_event_raw("broker_clear_all_intent", '{"epoch": "r92-ok"}')
+    _insert_event_raw("broker_clear_all_completed", '{"epoch": "r92-ok"}')
+    _insert_event_raw("broker_clear_all_intent", "{malformed")
+    _warm_cache(token_store, sid, "cached-value")
+    assert token_store.get_token(sid) is None
+    assert _gate_and_python_pending() is True
+    _r92_cleanup_events()

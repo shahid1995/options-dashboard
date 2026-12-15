@@ -696,3 +696,224 @@ def test_pg91_single_session_clear_preserves_authorization(pg_factory):
         assert row.access_token_encrypted
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# Round 9.2 — legacy expiry and malformed intent epochs on PostgreSQL 16
+# ---------------------------------------------------------------------------
+
+
+def _pg_set_legacy_expiry(factory, session_id, expiry):
+    from app.identity import BrokerToken, hash_session_id
+
+    db = factory()
+    try:
+        rows = (
+            db.query(BrokerToken)
+            .filter(BrokerToken.session_hash == hash_session_id(session_id))
+            .all()
+        )
+        assert len(rows) == 1, rows
+        rows[0].broker_token_expires_at = expiry
+        db.commit()
+    finally:
+        db.close()
+
+
+def _pg_delete_authz(factory):
+    from app.identity import BrokerAuthorization
+
+    db = factory()
+    try:
+        db.query(BrokerAuthorization).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+
+
+def _pg_insert_event_raw(factory, event_type, raw_metadata):
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    from sqlalchemy import text
+
+    db = factory()
+    try:
+        db.execute(
+            text(
+                "INSERT INTO security_events "
+                "(id, user_id, event_type, occurred_at, metadata_json) "
+                "VALUES (:id, :uid, :etype, :occ, :meta)"
+            ),
+            {
+                "id": str(uuid4()),
+                "uid": "r92pg-user",
+                "etype": event_type,
+                "occ": datetime.now(timezone.utc).replace(tzinfo=None),
+                "meta": raw_metadata,
+            },
+        )
+        db.commit()
+    finally:
+        db.close()
+
+
+def _pg_clear_events(factory):
+    from app.identity import SecurityEvent
+
+    db = factory()
+    try:
+        db.query(SecurityEvent).filter(
+            SecurityEvent.event_type.in_(
+                ("broker_clear_all_intent", "broker_clear_all_completed")
+            )
+        ).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+
+
+
+def _pg92_reset_global_flags(token_store):
+    token_store._clear_all_failed = False
+    token_store._clear_all_active = 0
+
+
+def test_pg92_legacy_expiry_enforced_on_postgres(pg_factory):
+    """PG16: valid legacy expiry serves; expired/boundary refusal;
+    NULL keeps established semantics; warm cache re-checked."""
+    import app.services.token_store as token_store
+    from datetime import datetime, timedelta, timezone
+
+    ids = _seed(pg_factory)
+    _pg_delete_authz(pg_factory)
+    sid = ids["session_id"]
+    now = datetime.now(timezone.utc)
+
+    _pg_set_legacy_expiry(pg_factory, sid, now + timedelta(hours=1))
+    _warm_manual(token_store, sid, "r9pg-old-access")
+    assert token_store.get_token(sid) == "r9pg-old-access"
+
+    _pg_set_legacy_expiry(pg_factory, sid, now - timedelta(hours=1))
+    _warm_manual(token_store, sid, "r9pg-old-access")
+    assert token_store.get_token(sid) is None
+
+    _pg_set_legacy_expiry(pg_factory, sid, now - timedelta(seconds=1))
+    _warm_manual(token_store, sid, "r9pg-old-access")
+    assert token_store.get_token(sid) is None
+
+    _pg_set_legacy_expiry(pg_factory, sid, None)
+    _warm_manual(token_store, sid, "r9pg-old-access")
+    assert token_store.get_token(sid) == "r9pg-old-access"
+
+
+def test_pg92_expired_legacy_with_valid_authorization_serves(pg_factory):
+    """PG16: expired legacy row falls through to a valid authorization."""
+    import app.services.token_store as token_store
+    from datetime import datetime, timedelta, timezone
+
+    ids = _seed(pg_factory)
+    sid = ids["session_id"]
+    _pg_set_legacy_expiry(
+        pg_factory, sid, datetime.now(timezone.utc) - timedelta(hours=1)
+    )
+    _warm_manual(token_store, sid, "r9pg-old-access")
+    assert token_store.get_token(sid) == "r9pg-old-access"
+
+
+def test_pg92_malformed_intent_epochs_stay_pending_on_postgres(pg_factory):
+    """PG16: malformed/missing intent epochs refuse; no SQL error."""
+    import app.services.token_store as token_store
+
+    ids = _seed(pg_factory)
+    sid = ids["session_id"]
+    cases = [
+        "{}",
+        '{"epoch": ""}',
+        '{"epoch": "   "}',
+        '{"epoch": 123}',
+        '{"epoch": true}',
+        '{"epoch": ["e1"]}',
+        "{not valid json",
+        "[1, 2, 3]",
+        '"hello"',
+        "",
+    ]
+    for raw in cases:
+        _pg_clear_events(pg_factory)
+        _pg_insert_event_raw(pg_factory, "broker_clear_all_intent", raw)
+        _pg_insert_event_raw(pg_factory, "broker_clear_all_completed", '{"epoch": ""}')
+        _warm_manual(token_store, sid, "r9pg-old-access")
+        assert token_store.get_token(sid) is None, repr(raw)
+        db = pg_factory()
+        try:
+            assert token_store._has_durable_unconfirmed_clear(db) is True, repr(raw)
+        finally:
+            db.close()
+
+
+def test_pg92_invalid_and_mismatched_completion_never_resolves(pg_factory):
+    """PG16: only an exact valid completion resolves its intent."""
+    import app.services.token_store as token_store
+
+    _pg_clear_events(pg_factory)
+    ids = _seed(pg_factory)
+    sid = ids["session_id"]
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_intent", '{"epoch": "r92pg-valid"}')
+    for raw in ("", "{}", '{"epoch": ""}', '{"epoch": 42}', "{bad json", '{"epoch": "other"}'):
+        db = pg_factory()
+        try:
+            from app.identity import SecurityEvent
+
+            db.query(SecurityEvent).filter(
+                SecurityEvent.event_type == "broker_clear_all_completed"
+            ).delete(synchronize_session=False)
+            db.commit()
+        finally:
+            db.close()
+        _pg_insert_event_raw(pg_factory, "broker_clear_all_completed", raw)
+        _warm_manual(token_store, sid, "r9pg-old-access")
+        assert token_store.get_token(sid) is None, repr(raw)
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_completed", '{"epoch": "r92pg-valid"}')
+    _warm_manual(token_store, sid, "r9pg-old-access")
+    assert token_store.get_token(sid) == "r9pg-old-access"
+
+
+def test_pg92_mixed_multiple_intents_and_one_statement(pg_factory):
+    """PG16: resolved + malformed together refuse; gate stays 1 statement."""
+    import app.services.token_store as token_store
+    from sqlalchemy import event
+
+    _pg_clear_events(pg_factory)
+    ids = _seed(pg_factory)
+    sid = ids["session_id"]
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_intent", '{"epoch": "r92pg-ok"}')
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_completed", '{"epoch": "r92pg-ok"}')
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_intent", "{malformed")
+    engine = _gate_engine(pg_factory)
+    statements: list[str] = []
+
+    def _count(conn, cursor, statement, parameters, context, executemany):
+        text = statement.lower()
+        if (
+            any(
+                t in text
+                for t in (
+                    "user_sessions",
+                    "broker_tokens",
+                    "broker_authorizations",
+                    "security_events",
+                    "broker_connections",
+                )
+            )
+            and text.lstrip().startswith(("select", "with"))
+        ):
+            statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _count)
+    try:
+        _warm_manual(token_store, sid, "r9pg-old-access")
+        assert token_store.get_token(sid) is None
+    finally:
+        event.remove(engine, "before_cursor_execute", _count)
+    assert len(statements) == 1, statements

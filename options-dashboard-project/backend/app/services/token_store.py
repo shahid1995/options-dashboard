@@ -628,7 +628,7 @@ def _epoch_of(event) -> str | None:
         value = meta.get(_EPOCH_METADATA_KEY)
     except Exception:
         return None
-    return value if isinstance(value, str) and value else None
+    return value if isinstance(value, str) and value.strip() else None
 
 
 def _latest_clear_event(db, event_type: str):
@@ -703,15 +703,9 @@ def _has_durable_unconfirmed_clear(db) -> bool:
     """
     if _table_missing(db, "security_events"):
         return False
-    from app.identity import SecurityEvent
 
-    rows = (
-        db.query(SecurityEvent)
-        .filter(SecurityEvent.event_type == _CLEAR_INTENT_EVENT)
-        .all()
-    )
-    for row in rows:
-        if _epoch_of(row) is None:
+    for event_type, epoch in _raw_clear_rows(db):
+        if event_type == _CLEAR_INTENT_EVENT and epoch is None:
             return True  # Unreadable marker: fail closed.
     return bool(_pending_clear_epochs(db))
 
@@ -757,22 +751,56 @@ def _acquire_revocation_lock(db) -> None:
     )
 
 
+def _valid_epoch_from_cell(cell) -> str | None:
+    """Valid nonempty string epoch from one raw metadata cell, else None.
+
+    Round 9.2: missing/NULL/malformed JSON, a non-object document, and
+    a missing/empty/whitespace/non-string ``epoch`` are all invalid.
+    Invalid intent epochs stay pending; invalid completion epochs
+    never resolve anything. This mirrors the SQL gate expression.
+    """
+    import json as _json
+
+    if cell is None:
+        return None
+    if isinstance(cell, str):
+        try:
+            cell = _json.loads(cell)
+        except Exception:
+            return None
+    if isinstance(cell, dict):
+        value = cell.get(_EPOCH_METADATA_KEY)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def _raw_clear_rows(db):
+    """(event_type, valid_epoch_or_None) for every clear event, raw text.
+
+    Reads ``metadata_json`` as TEXT via a core statement so malformed
+    rows never crash the JSONText result processor; they simply yield
+    a None epoch (fail closed for intents)."""
+    from sqlalchemy import text as _sa_text
+
+    rows = db.execute(
+        _sa_text(
+            "SELECT event_type, metadata_json FROM security_events "
+            "WHERE event_type IN (:intent, :completed)"
+        ),
+        {"intent": _CLEAR_INTENT_EVENT, "completed": _CLEAR_COMPLETED_EVENT},
+    ).all()
+    return [(row[0], _valid_epoch_from_cell(row[1])) for row in rows]
+
+
 def _all_clear_epochs(db) -> tuple[list[str], list[str]]:
     """(intent epochs, completed epochs) currently in security_events."""
-    from app.identity import SecurityEvent
-
     intents: list[str] = []
     completions: list[str] = []
-    rows = (
-        db.query(SecurityEvent)
-        .filter(SecurityEvent.event_type.in_((_CLEAR_INTENT_EVENT, _CLEAR_COMPLETED_EVENT)))
-        .all()
-    )
-    for row in rows:
-        epoch = _epoch_of(row)
+    for event_type, epoch in _raw_clear_rows(db):
         if epoch is None:
             continue
-        if row.event_type == _CLEAR_INTENT_EVENT:
+        if event_type == _CLEAR_INTENT_EVENT:
             intents.append(epoch)
         else:
             completions.append(epoch)
@@ -943,55 +971,61 @@ def _pending_epoch_set(rows) -> set:
                 continue
         if isinstance(cell, dict):
             v = cell.get(_EPOCH_METADATA_KEY)
-            if isinstance(v, str) and v:
+            if isinstance(v, str) and v.strip():
                 out.add(v)
     return out
 
 
-def _gate_epoch_expr(dialect_name: str, metadata_column):
-    """Dialect epoch expression over one ``metadata_json`` cell.
+def _valid_epoch_expr(dialect_name: str, metadata_column):
+    """SQL expression: the valid epoch string for one metadata cell, else NULL.
 
-    PostgreSQL/CockroachDB store that cell as TEXT (JSONText), so the
-    epoch is read with a ``::jsonb`` cast -- malformed metadata yields
-    NULL (the row is excluded), never a torn read. SQLite likewise
-    stores TEXT; ``json_extract`` (SQLite >= 3.38, bundled with
-    standard Python builds) reads the same key. Other engines fall
-    back to returning the raw cell for Python-side parsing.
+    Round 9.2: a valid epoch is a JSON object whose ``epoch`` value is
+    a nonempty, non-whitespace string. Missing/NULL metadata, broken
+    JSON, a non-object document, and a missing/empty/whitespace/
+    non-string epoch all yield NULL -- never a shared empty-string
+    sentinel, so two invalid cells can never compare equal.
+
+    PostgreSQL/CockroachDB: ``pg_input_is_valid`` (PG16+) proves the
+    text is JSON before any ``CAST(... AS jsonb)`` runs; the CASE
+    guard then short-circuits broken text to NULL. The column is
+    rendered through SQLAlchemy's compiler so aliased tables keep
+    their alias. CockroachDB has no pg_input_is_valid; its jsonb cast
+    errors on broken text, which fails the whole gate statement
+    closed (caller refuses) -- still never a false match. SQLite:
+    ``json_valid`` + ``json_type`` read the same shape without
+    raising. Other engines return the raw cell (NULL-safe compare).
     """
     from sqlalchemy import func, text
 
     if dialect_name in ("postgresql", "cockroachdb"):
-        # CASE guards the cast: malformed JSON yields NULL, never an
-        # error that would abort the whole snapshot statement. The
-        # column is rendered through SQLAlchemy's compiler so aliased
-        # tables keep their alias; str(column) would not.
         _col_sql = str(metadata_column.compile(compile_kwargs={"literal_binds": False}))
-        return func.coalesce(
-            text(
-                "CASE WHEN %s ~ '^\\s*[\\[{]'"
-                " THEN CAST(%s AS jsonb) ->> 'epoch' END"
-                % (_col_sql, _col_sql)
-            ),
-            text("''"),
+        if dialect_name == "postgresql":
+            _valid = "pg_input_is_valid(%s, 'jsonb')" % _col_sql
+        else:
+            _valid = "%s ~ '^\\s*[\\[{]'" % _col_sql
+        return text(
+            "CASE WHEN %s"
+            " AND jsonb_typeof(CAST(%s AS jsonb)) = 'object'"
+            " AND jsonb_typeof(CAST(%s AS jsonb) -> 'epoch') = 'string'"
+            " AND btrim(CAST(%s AS jsonb) ->> 'epoch') <> ''"
+            " THEN CAST(%s AS jsonb) ->> 'epoch' END"
+            % (_valid, _col_sql, _col_sql, _col_sql, _col_sql)
         )
     if dialect_name == "sqlite":
-        return func.json_extract(metadata_column, "$.epoch")
+        # Text CASE (not func.* compositions): the same column is
+        # referenced many times; composed funcs collide on generated
+        # bind names when the expression is reused in one statement.
+        _col_sql = str(metadata_column.compile(compile_kwargs={"literal_binds": False}))
+        return text(
+            "CASE WHEN json_valid(%s) = 1"
+            " AND json_type(%s) = 'object'"
+            " AND json_type(%s, '$.epoch') = 'text'"
+            " AND trim(json_extract(%s, '$.epoch')) <> ''"
+            " THEN json_extract(%s, '$.epoch') END"
+            % (_col_sql, _col_sql, _col_sql, _col_sql, _col_sql)
+        )
     return metadata_column
 
-
-def _gate_unexpired(max_exp, now_naive, now_aware) -> bool:
-    """True when a MAX(expires_at) aggregate proves a live credential.
-
-    ``max_exp`` is the newest ``access_token_expires_at`` among the
-    active ciphertext-bearing rows in the snapshot. No expiry at all
-    (None) means every such row has no recorded expiry, so the
-    credential is usable. Otherwise the newest expiry must still be
-    in the future (aware/naive compared like-for-like).
-    """
-    if max_exp is None:
-        return True
-    cmp_now = now_naive if getattr(max_exp, "tzinfo", None) is None else now_aware
-    return bool(max_exp > cmp_now)
 
 
 def _durable_broker_state_allows(session_id: str) -> bool:
@@ -1030,6 +1064,8 @@ def _durable_broker_state_allows(session_id: str) -> bool:
     from sqlalchemy.orm import aliased as _sa_aliased
     from sqlalchemy import func as _sa_func
     from sqlalchemy import literal as _sa_literal
+    from sqlalchemy import or_ as _sa_or
+    from sqlalchemy import text as _sa_literal_text
     from sqlalchemy import select as _sa_select
 
     from app.db import SessionLocal
@@ -1063,33 +1099,43 @@ def _durable_broker_state_allows(session_id: str) -> bool:
     _usable = ("connected", "pending")
 
     def _authz_evidence(conn_expr):
-        """(exists ciphertext, max expiry) for active rows of a connection."""
-        _exists = _sa_select(_sa_literal(1)).where(
-            BrokerAuthorization.connection_id == conn_expr,
-            BrokerAuthorization.status == "active",
-            BrokerAuthorization.access_token_encrypted.isnot(None),
-        ).exists()
-        _max_exp = _sa_select(
-            _sa_func.max(BrokerAuthorization.access_token_expires_at)
-        ).where(
-            BrokerAuthorization.connection_id == conn_expr,
-            BrokerAuthorization.status == "active",
-            BrokerAuthorization.access_token_encrypted.isnot(None),
-        ).scalar_subquery()
-        return _exists, _max_exp
+        """EXISTS any active ciphertext-bearing row for a connection.
 
+        Round 9.2: expiry is folded into the EXISTS (NULL = usable,
+        else strictly future at the captured instant) instead of a
+        MAX() aggregate, whose datetime bind type made SQLite refuse
+        a text-only comparison. Same semantics, one statement.
+        """
+        return _sa_select(_sa_literal(1)).where(
+            BrokerAuthorization.connection_id == conn_expr,
+            BrokerAuthorization.status == "active",
+            BrokerAuthorization.access_token_encrypted.isnot(None),
+            _sa_or(
+                BrokerAuthorization.access_token_expires_at.is_(None),
+                BrokerAuthorization.access_token_expires_at > _now_aware,
+            ),
+        ).exists()
+
+    # Round 9.2 (Finding A): the legacy row counts only when its own
+    # expiry also proves usability at the SAME captured instant.
+    # NULL expiry keeps the established authorization rule (no expiry
+    # recorded = usable); a non-NULL expiry must be strictly after
+    # now (expiry at the instant is expired). Compared in SQL so the
+    # decision stays inside the one statement/one snapshot.
     _legacy_exists = _sa_select(_sa_literal(1)).where(
         BrokerToken.session_hash == UserSession.session_hash,
         BrokerToken.broker_token_encrypted.isnot(None),
+        _sa_or(
+            BrokerToken.broker_token_expires_at.is_(None),
+            BrokerToken.broker_token_expires_at > _now_aware,
+        ),
     ).exists()
     _hint_conn_ok = _sa_select(_sa_literal(1)).where(
         BrokerConnection.id == UserSession.broker_connection_id,
         BrokerConnection.user_id == UserSession.user_id,
         BrokerConnection.status.in_(_usable),
     ).exists()
-    _hint_exists, _hint_max_exp = _authz_evidence(
-        UserSession.broker_connection_id
-    )
+    _hint_exists = _authz_evidence(UserSession.broker_connection_id)
     _user_conn_ids = _sa_select(BrokerConnection.id).where(
         BrokerConnection.user_id == UserSession.user_id,
         BrokerConnection.status.in_(_usable),
@@ -1098,23 +1144,34 @@ def _durable_broker_state_allows(session_id: str) -> bool:
         BrokerAuthorization.connection_id.in_(_user_conn_ids),
         BrokerAuthorization.status == "active",
         BrokerAuthorization.access_token_encrypted.isnot(None),
+        _sa_or(
+            BrokerAuthorization.access_token_expires_at.is_(None),
+            BrokerAuthorization.access_token_expires_at > _now_aware,
+        ),
     ).exists()
-    _user_max_exp = _sa_select(
-        _sa_func.max(BrokerAuthorization.access_token_expires_at)
-    ).where(
-        BrokerAuthorization.connection_id.in_(_user_conn_ids),
-        BrokerAuthorization.status == "active",
-        BrokerAuthorization.access_token_encrypted.isnot(None),
-    ).scalar_subquery()
-
+    # Round 9.2 (Finding B): an intent is pending when its valid
+    # epoch is NULL (missing/malformed/non-string/empty) OR when no
+    # completion carries the SAME valid epoch. Valid epochs are
+    # never NULL, so invalid == invalid can never match.
     _completion = _sa_aliased(SecurityEvent)
+    _intent_epoch = _valid_epoch_expr(_dialect, SecurityEvent.metadata_json)  # type: ignore[assignment]
+    from sqlalchemy import text as _sa_text_t
+    _intent_epoch_sql = str(_intent_epoch.compile(compile_kwargs={"literal_binds": False}))
     _pending_exists = _sa_select(_sa_literal(1)).where(
         SecurityEvent.event_type == _CLEAR_INTENT_EVENT,
-        ~_sa_select(_sa_literal(1)).where(
-            _completion.event_type == _CLEAR_COMPLETED_EVENT,
-            _gate_epoch_expr(_dialect, _completion.metadata_json)
-            == _gate_epoch_expr(_dialect, SecurityEvent.metadata_json),
-        ).exists(),
+        _sa_or(
+            _sa_literal_text("(%s) IS NULL" % _intent_epoch),
+            ~_sa_select(_sa_literal(1)).where(
+                _completion.event_type == _CLEAR_COMPLETED_EVENT,
+                _sa_literal_text(
+                    "(%s) = (%s)"
+                    % (
+                        _valid_epoch_expr(_dialect, _completion.metadata_json),
+                        _intent_epoch_sql,
+                    )
+                ),
+            ).exists(),
+        ),
     ).exists()
 
     _stmt = (
@@ -1126,9 +1183,7 @@ def _durable_broker_state_allows(session_id: str) -> bool:
             _legacy_exists.label("legacy_ok"),
             _hint_conn_ok.label("hint_conn_ok"),
             _hint_exists.label("hint_authz_ok"),
-            _hint_max_exp.label("hint_max_exp"),
             _user_exists.label("user_authz_ok"),
-            _user_max_exp.label("user_max_exp"),
             _pending_exists.label("pending_clear"),
         )
         .select_from(UserSession)
@@ -1148,9 +1203,7 @@ def _durable_broker_state_allows(session_id: str) -> bool:
         _legacy_ok,
         _hint_conn_ok,
         _hint_authz_ok,
-        _hint_max_exp,
         _user_authz_ok,
-        _user_max_exp,
         _pending_clear,
     ) = _row
     if _pending_clear:
@@ -1165,12 +1218,8 @@ def _durable_broker_state_allows(session_id: str) -> bool:
     if _legacy_ok:
         return True
     if _hint_id is not None:
-        if not (_hint_conn_ok and _hint_authz_ok):
-            return False
-        return _gate_unexpired(_hint_max_exp, _now_naive, _now_aware)
-    if not _user_authz_ok:
-        return False
-    return _gate_unexpired(_user_max_exp, _now_naive, _now_aware)
+        return bool(_hint_conn_ok and _hint_authz_ok)
+    return bool(_user_authz_ok)
 
 def prepare_broker_session(token: str, *, expires_at=None) -> str:
     """Generate (but do not cache) the broker session id for a callback.
