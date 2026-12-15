@@ -527,10 +527,7 @@ def _verify_state(b64: str, sig: str) -> bool:
 
 def _get_state_hmac_key() -> bytes:
     """Current signing key (first of the verify set; kept for existing callers)."""
-    global _state_hmac_key
-    keys = _get_state_hmac_keys()
-    _state_hmac_key = keys[0]
-    return keys[0]
+    return _get_state_hmac_keys()[0]
 
 
 # ---------------------------------------------------------------------------

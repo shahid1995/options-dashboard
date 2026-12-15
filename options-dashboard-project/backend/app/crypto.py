@@ -108,6 +108,7 @@ import binascii
 import json
 import logging
 import hashlib
+import hmac
 import secrets
 from collections import OrderedDict
 
@@ -122,9 +123,15 @@ logger = logging.getLogger(__name__)
 # Module-level cache for the legacy Fernet instance (expensive to derive).
 _fernet_instance: Fernet | None = None
 
-# Bounded cache of v2 derivation results. The key includes a fingerprint of
-# the current secret, so rotating TOKEN_ENCRYPTION_KEY cannot serve a Fernet
-# built from the previous secret, and each salt gets its own entry.
+# Bounded cache of v2 derivation results. The cache key is a keyed
+# fingerprint (HMAC under a process-random salt) of the secret plus
+# the derivation salt, so rotating TOKEN_ENCRYPTION_KEY cannot serve
+# a Fernet built from the previous secret, each salt gets its own
+# entry, and no offline-brute-forceable digest of the secret is
+# retained: the HMAC salting key is random per process and never
+# stored next to the keys it protects. Cached Fernet objects hold
+# derived key material only, never a secret string, and never enter
+# an error.
 #: How many (secret, salt) derivations to keep. Every v2 ciphertext carries
 #: its own salt, so the bound must exceed the number of ACTIVE credentials: a
 #: deployment with more tokens than entries evicted the entry each request
@@ -134,7 +141,7 @@ _fernet_instance: Fernet | None = None
 _MAX_DERIVED_KEYS = 256
 _derived_key_cache: "OrderedDict[tuple[bytes, bytes], Fernet]" = OrderedDict()
 # Legacy (fixed-salt) derivations live in their own small cache, keyed by
-# secret fingerprint only. They are few (one per configured key), so they
+# the fixed public salt only. They are few (one per configured key), so they
 # must not compete with the churning per-ciphertext v2 entries for the
 # 256 slots above: evicting a hot v2 entry, or the legacy entry, would
 # reintroduce the cold-cache 480,000-iteration derivation cost.
@@ -260,20 +267,40 @@ def _configured_keys() -> list[str]:
     return keys
 
 
+# Process-random salting key for cache fingerprints. Generated once at
+# import; it never leaves the process and is never logged, persisted or
+# compared. Because it is random, a dumped cache key cannot be used for
+# offline dictionary attacks against low-entropy secrets, and two
+# distinct secrets collide only at full HMAC-SHA256 collision strength
+# (the full 32-byte tag is retained in the key, never truncated).
+_CACHE_FINGERPRINT_KEY = secrets.token_bytes(32)
+
+
 def _secret_fingerprint(secret: str) -> bytes:
-    return hashlib.sha256(secret.encode("utf-8")).digest()[:16]
+    """Keyed cache fingerprint of ``secret`` (full HMAC-SHA256 tag).
+
+    Used only as an LRU cache key. The HMAC key is process-random and
+    in-memory only, so the retained value is not an offline oracle.
+    """
+    return hmac.new(
+        _CACHE_FINGERPRINT_KEY, secret.encode("utf-8"), hashlib.sha256
+    ).digest()
 
 
-def _derive_fernet(secret: str, salt: bytes) -> Fernet:
-    """Derive a Fernet instance from ``secret`` and a derivation ``salt``."""
+def _derived_key_bytes(secret: str, salt: bytes) -> bytes:
+    """The 32 derived key bytes for (secret, salt), via PBKDF2."""
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
         length=32,
         salt=salt,
         iterations=_PBKDF2_ITERATIONS,
     )
-    derived = kdf.derive(secret.encode("utf-8"))
-    return Fernet(base64.urlsafe_b64encode(derived))
+    return kdf.derive(secret.encode("utf-8"))
+
+
+def _derive_fernet(secret: str, salt: bytes) -> Fernet:
+    """Derive a Fernet instance from ``secret`` and a derivation ``salt``."""
+    return Fernet(base64.urlsafe_b64encode(_derived_key_bytes(secret, salt)))
 
 
 def _legacy_fernet_for(secret: str) -> Fernet:
