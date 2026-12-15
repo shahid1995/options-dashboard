@@ -1810,3 +1810,181 @@ def test_r94_valid_completion_path_no_diag_and_commits_sqlite(monkeypatch, db_se
     assert not [r for r in caplog.records if "clear intent malformed" in r.getMessage() or "guard read failed" in r.getMessage()]
     assert token_store._malformed_intent_diag_count == 0
     _r93_cleanup()
+
+
+# ---------------------------------------------------------------------------
+# Round 9.4 follow-up — a valid unresolved intent must not suppress the
+# malformed-intent diagnostic (row order is not guaranteed by SQL).
+# ---------------------------------------------------------------------------
+
+def _r945_reset_diag(token_store):
+    token_store._malformed_intent_last_logged_at = None
+    token_store._malformed_intent_diag_count = 0
+
+
+def _r945_diag_records(caplog):
+    return [
+        r for r in caplog.records
+        if r.getMessage().startswith("broker clear intent malformed")
+    ]
+
+
+def test_r945_valid_pending_before_malformed_still_logs_sqlite(monkeypatch, db_session, caplog):
+    """Case A: valid pending intent first must not hide malformed intent.
+
+    Old head (abd42dd7): FAIL — early return on the valid unresolved
+    intent skipped the later malformed row; diagnostic count 0.
+    Also covers the real DB-backed query path with the same mixed set.
+    """
+    import logging
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _seed_world()
+    _r92_reset_global_flags(token_store)
+    intent = token_store._CLEAR_INTENT_EVENT
+    rows = [(intent, "r945-secret-pending-epoch"), (intent, None)]
+    monkeypatch.setattr(token_store, "_raw_clear_rows", lambda db: list(rows))
+    _r945_reset_diag(token_store)
+    db = _factory()()
+    try:
+        with caplog.at_level(logging.WARNING, logger="app.services.token_store"):
+            assert token_store._has_any_unresolved_intent(db) is True
+    finally:
+        db.close()
+    assert token_store._malformed_intent_diag_count == 1
+    records = _r945_diag_records(caplog)
+    assert len(records) == 1
+    assert "malformed_invalid_epoch" in records[0].getMessage()
+    assert records[0].__dict__.get("event") == "auth.token.clear_intent_malformed"
+    assert records[0].__dict__.get("clear_event_type") == intent
+    blob = records[0].getMessage() + str(records[0].__dict__)
+    assert "r945-secret-pending-epoch" not in blob
+    assert _R94_SECRET not in blob
+
+    # Real DB-backed path: valid pending intent inserted before a
+    # malformed intent in the shared test database. Callback refused.
+    monkeypatch.undo()
+    _r92_cleanup_events()
+    _insert_event_raw("broker_clear_all_intent", '{"epoch": "r945-db-pending"}')
+    _insert_event_raw("broker_clear_all_intent", "{malformed-r945")
+    _r945_reset_diag(token_store)
+    caplog.clear()
+    new_sid = "r945-db-" + __import__("uuid").uuid4().hex
+    with caplog.at_level(logging.WARNING, logger="app.services.token_store"):
+        db2 = _r94_callback_db(token_store, new_sid)
+        with pytest.raises(token_store.StaleBrokerAuthorization):
+            db2.commit()
+        db2.rollback()
+        db2.close()
+    assert token_store._malformed_intent_diag_count == 1
+    records = _r945_diag_records(caplog)
+    assert len(records) == 1
+    blob = records[0].getMessage() + str(records[0].__dict__)
+    assert "r945-db-pending" not in blob and "{malformed-r945" not in blob
+    _r93_cleanup()
+
+
+def test_r945_malformed_before_valid_and_completed_plus_malformed_sqlite(monkeypatch, db_session, caplog):
+    """Cases B and D: reversed order, and completed valid + malformed.
+
+    Old head: Case B passed (malformed first), Case D passed only
+    because the completed intent did not trigger the early return;
+    both must keep passing after the full-set evaluation fix.
+    """
+    import logging
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _seed_world()
+    _r92_reset_global_flags(token_store)
+    intent = token_store._CLEAR_INTENT_EVENT
+    completed = token_store._CLEAR_COMPLETED_EVENT
+
+    # Case B: malformed before valid pending.
+    rows_b = [(intent, None), (intent, "r945-pending-b")]
+    monkeypatch.setattr(token_store, "_raw_clear_rows", lambda db: list(rows_b))
+    _r945_reset_diag(token_store)
+    caplog.clear()
+    db = _factory()()
+    try:
+        with caplog.at_level(logging.WARNING, logger="app.services.token_store"):
+            assert token_store._has_any_unresolved_intent(db) is True
+    finally:
+        db.close()
+    assert token_store._malformed_intent_diag_count == 1
+    assert len(_r945_diag_records(caplog)) == 1
+
+    # Case D: valid intent resolved by exact completion, malformed remains.
+    rows_d = [
+        (intent, "r945-ok"),
+        (completed, "r945-ok"),
+        (intent, None),
+    ]
+    monkeypatch.setattr(token_store, "_raw_clear_rows", lambda db: list(rows_d))
+    _r945_reset_diag(token_store)
+    caplog.clear()
+    db = _factory()()
+    try:
+        with caplog.at_level(logging.WARNING, logger="app.services.token_store"):
+            assert token_store._has_any_unresolved_intent(db) is True
+    finally:
+        db.close()
+    assert token_store._malformed_intent_diag_count == 1
+    assert len(_r945_diag_records(caplog)) == 1
+    _r93_cleanup()
+
+
+def test_r945_only_valid_pending_no_diag_and_multiple_malformed_throttled_sqlite(monkeypatch, db_session, caplog):
+    """Cases C and E: valid-only emits nothing; many malformed emit once.
+
+    Old head: Case C passed (no malformed row), Case E passed for the
+    first malformed row; the throttle assertions must be preserved.
+    """
+    import logging
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _seed_world()
+    _r92_reset_global_flags(token_store)
+    intent = token_store._CLEAR_INTENT_EVENT
+
+    # Case C: only a valid pending intent.
+    monkeypatch.setattr(
+        token_store, "_raw_clear_rows",
+        lambda db: [(intent, "r945-only-valid")],
+    )
+    _r945_reset_diag(token_store)
+    caplog.clear()
+    db = _factory()()
+    try:
+        with caplog.at_level(logging.WARNING, logger="app.services.token_store"):
+            assert token_store._has_any_unresolved_intent(db) is True
+    finally:
+        db.close()
+    assert token_store._malformed_intent_diag_count == 0
+    assert _r945_diag_records(caplog) == []
+
+    # Case E: multiple malformed intents, two calls, one record total.
+    monkeypatch.setattr(
+        token_store, "_raw_clear_rows",
+        lambda db: [(intent, "r945-valid-first"), (intent, None), (intent, None)],
+    )
+    _r945_reset_diag(token_store)
+    caplog.clear()
+    db = _factory()()
+    try:
+        with caplog.at_level(logging.WARNING, logger="app.services.token_store"):
+            assert token_store._has_any_unresolved_intent(db) is True
+            assert token_store._has_any_unresolved_intent(db) is True
+    finally:
+        db.close()
+    assert token_store._malformed_intent_diag_count == 1
+    records = _r945_diag_records(caplog)
+    assert len(records) == 1
+    blob = records[0].getMessage() + str(records[0].__dict__)
+    assert "r945-valid-first" not in blob
+    _r93_cleanup()

@@ -896,15 +896,24 @@ def _has_any_unresolved_intent(db) -> bool:
         for event_type, epoch in rows
         if event_type == _CLEAR_COMPLETED_EVENT and epoch is not None
     }
+    # Round 9.4 follow-up: evaluate the ENTIRE intent set before
+    # deciding. The raw query has no ORDER BY, so row order is not
+    # guaranteed; an early return on a valid unresolved intent would
+    # suppress the malformed-intent diagnostic when a malformed row
+    # appears later. Track both facts independently.
+    unresolved = False
+    malformed_seen = False
     for event_type, epoch in rows:
         if event_type != _CLEAR_INTENT_EVENT:
             continue
         if epoch is None:
-            _log_malformed_clear_intent()
-            return True
-        if epoch not in done:
-            return True
-    return False
+            malformed_seen = True
+            unresolved = True
+        elif epoch not in done:
+            unresolved = True
+    if malformed_seen:
+        _log_malformed_clear_intent()
+    return unresolved
 
 
 def _latest_completed_epoch_raw(db) -> str | None:

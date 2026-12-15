@@ -1235,3 +1235,36 @@ def test_pg94_malformed_intent_safe_diag_and_guard_chains(pg_factory, monkeypatc
     assert _R94_PG_SECRET not in gblob
     db2.rollback()
     db2.close()
+
+
+def test_pg945_mixed_valid_pending_and_malformed_emits_diag(pg_factory, caplog):
+    """PG16: valid pending intent + malformed intent -> diagnostic emitted.
+
+    The database may return either row first (no ORDER BY in the raw
+    query); the diagnostic must appear regardless of physical order.
+    Old head: FAIL when the valid pending row came first (early return).
+    Callback stays refused (fail closed); no secret/raw epoch in the log.
+    """
+    import logging
+
+    import app.services.token_store as token_store
+
+    _seed(pg_factory)
+    _pg_clear_events(pg_factory)
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_intent", '{"epoch": "r945pg-pending"}')
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_intent", "{malformed-r945pg")
+    token_store._malformed_intent_last_logged_at = None
+    token_store._malformed_intent_diag_count = 0
+    db = pg_factory()
+    try:
+        with caplog.at_level(logging.WARNING, logger="app.services.token_store"):
+            assert token_store._has_any_unresolved_intent(db) is True
+    finally:
+        db.close()
+    assert token_store._malformed_intent_diag_count == 1
+    records = [r for r in caplog.records if r.getMessage().startswith("broker clear intent malformed")]
+    assert len(records) == 1
+    assert "malformed_invalid_epoch" in records[0].getMessage()
+    blob = records[0].getMessage() + str(records[0].__dict__)
+    assert "r945pg-pending" not in blob and "{malformed-r945pg" not in blob
+    _pg_clear_events(pg_factory)
