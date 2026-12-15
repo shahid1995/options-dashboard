@@ -625,6 +625,13 @@ def set_token(token: str, *, connection_id: str | None = None, expires_at=None, 
 
 
 def _epoch_of(event) -> str | None:
+    """Valid epoch from an ORM-loaded event row, or None.
+
+    Retained for callers that already hold an ORM row. Epoch reads
+    on the security paths use the raw-text helpers instead: the
+    ``JSONText`` ORM type raises on malformed cells, so an ORM read
+    of a corrupt row crashes rather than failing closed.
+    """
     meta = getattr(event, "metadata_json", None) or {}
     try:
         value = meta.get(_EPOCH_METADATA_KEY)
@@ -634,7 +641,12 @@ def _epoch_of(event) -> str | None:
 
 
 def _latest_clear_event(db, event_type: str):
-    """Newest event of ``event_type`` (occurred_at, then id as tiebreak)."""
+    """Newest event of ``event_type`` (occurred_at, then id as tiebreak).
+
+    ORM read: raises on a malformed metadata cell (``JSONText``).
+    Security-path epoch reads use ``_latest_completed_epoch_raw``;
+    this helper remains for tests/diagnostics only.
+    """
     from app.identity import SecurityEvent
 
     return (
@@ -669,8 +681,7 @@ def _read_current_durable_epoch() -> str:
                 # because _table_missing answers False when it cannot
                 # prove absence. This is not a browser-supplied value.
                 return ""
-            completed = _latest_clear_event(db, _CLEAR_COMPLETED_EVENT)
-            epoch = _epoch_of(completed) if completed is not None else None
+            epoch = _latest_completed_epoch_raw(db)
             return epoch or ""
         finally:
             db.close()
@@ -685,8 +696,9 @@ def _current_durable_epoch(db) -> str | None:
     epoch compares equal to the pre-clear durable epoch and unequal
     to every real post-clear epoch token. Never returns None.
     """
-    completed = _latest_clear_event(db, _CLEAR_COMPLETED_EVENT)
-    epoch = (_epoch_of(completed) if completed is not None else None) or ""
+    if _table_missing(db, "security_events"):
+        return ""
+    epoch = _latest_completed_epoch_raw(db)
     return epoch or ""
 
 
@@ -706,10 +718,7 @@ def _has_durable_unconfirmed_clear(db) -> bool:
     if _table_missing(db, "security_events"):
         return False
 
-    for event_type, epoch in _raw_clear_rows(db):
-        if event_type == _CLEAR_INTENT_EVENT and epoch is None:
-            return True  # Unreadable marker: fail closed.
-    return bool(_pending_clear_epochs(db))
+    return _has_any_unresolved_intent(db)
 
 
 def _acquire_revocation_lock(db) -> None:
@@ -796,7 +805,13 @@ def _raw_clear_rows(db):
 
 
 def _all_clear_epochs(db) -> tuple[list[str], list[str]]:
-    """(intent epochs, completed epochs) currently in security_events."""
+    """(valid intent epochs, valid completed epochs) in security_events.
+
+    Invalid-epoch rows are EXCLUDED here (they have no epoch to
+    return); authorization decisions must use
+    ``_has_any_unresolved_intent``, which counts them as pending.
+    This helper feeds only the phase-2 completion list.
+    """
     intents: list[str] = []
     completions: list[str] = []
     for event_type, epoch in _raw_clear_rows(db):
@@ -818,6 +833,58 @@ def _pending_clear_epochs(db) -> list[str]:
         if epoch not in done and epoch not in seen:
             seen.append(epoch)
     return seen
+
+
+def _has_any_unresolved_intent(db) -> bool:
+    """True when ANY clear intent lacks an exact valid completion.
+
+    Round 9.3: this is the single authoritative pending-intent
+    definition shared by the cache gate (restart reconciliation)
+    and the callback commit guard. An intent whose epoch is
+    missing, empty, whitespace-only, non-string, or unreadable
+    JSON yields a None epoch here and counts as unresolved --
+    permanently, until the row no longer exists (append-only
+    history is never rewritten). A completion resolves an intent
+    only when both epochs are valid and exactly equal; two
+    invalid cells can never match through a shared sentinel.
+    Raises on any database read error so callers fail closed.
+    """
+    rows = _raw_clear_rows(db)
+    done = {
+        epoch
+        for event_type, epoch in rows
+        if event_type == _CLEAR_COMPLETED_EVENT and epoch is not None
+    }
+    for event_type, epoch in rows:
+        if event_type != _CLEAR_INTENT_EVENT:
+            continue
+        if epoch is None or epoch not in done:
+            return True
+    return False
+
+
+def _latest_completed_epoch_raw(db) -> str | None:
+    """Valid epoch of the NEWEST completed event, from raw text.
+
+    Mirrors the former ORM read (newest by occurred_at, then id;
+    invalid or absent epoch -> None) without crashing on a
+    malformed metadata cell: ``JSONText`` would raise
+    ``JSONDecodeError`` on broken text. Only the newest row is
+    consulted, exactly as :func:`_latest_clear_event` callers did.
+    """
+    from sqlalchemy import text as _sa_text
+
+    row = db.execute(
+        _sa_text(
+            "SELECT metadata_json FROM security_events "
+            "WHERE event_type = :completed "
+            "ORDER BY occurred_at DESC, id DESC LIMIT 1"
+        ),
+        {"completed": _CLEAR_COMPLETED_EVENT},
+    ).first()
+    if row is None:
+        return None
+    return _valid_epoch_from_cell(row[0])
 
 
 def lock_broker_authorization_anchor(db, session_id: str | None = None, *, consent_epoch: str | None = None) -> str | None:
@@ -845,8 +912,7 @@ def lock_broker_authorization_anchor(db, session_id: str | None = None, *, conse
     from sqlalchemy import event as sa_event
 
     _acquire_revocation_lock(db)
-    completed = _latest_clear_event(db, _CLEAR_COMPLETED_EVENT)
-    epoch = _epoch_of(completed) if completed is not None else None
+    epoch = _latest_completed_epoch_raw(db) if not _table_missing(db, "security_events") else None
     if "broker_epoch_snapshot" not in db.info:
         db.info["broker_epoch_snapshot"] = epoch
     # Bind consent once. A later call with consent_epoch=None (e.g.
@@ -876,17 +942,36 @@ def lock_broker_authorization_anchor(db, session_id: str | None = None, *, conse
 
         @sa_event.listens_for(db, "before_commit")
         def _guard(session):
-            consent_bound = session.info.get("broker_consent_epoch")
-            current = _current_durable_epoch(session)
-            if consent_bound is not None and current != consent_bound:
-                raise StaleBrokerAuthorization(
-                    "broker authorization superseded by a clear-all"
-                )
-            # Refuse while ANY clear intent lacks its completion: a
-            # callback must not commit active credentials into a
-            # revocation that is durably in progress. (Exact epoch
-            # matching; the newest-completion shortcut was round-8.)
-            if _pending_clear_epochs(session):
+            # Round 9.3: the pending check uses the SAME
+            # authoritative definition as the cache gate
+            # (_has_any_unresolved_intent): an intent with an
+            # invalid epoch (missing/empty/whitespace/non-string/
+            # malformed JSON) is unresolved and refuses here too.
+            # The former _pending_clear_epochs-only check silently
+            # dropped such intents. Any read error also refuses --
+            # there is no permissive fallback.
+            try:
+                consent_bound = session.info.get("broker_consent_epoch")
+                current = _current_durable_epoch(session)
+                if consent_bound is not None and current != consent_bound:
+                    raise StaleBrokerAuthorization(
+                        "broker authorization superseded by a clear-all"
+                    )
+                # Refuse while ANY clear intent lacks its exact
+                # valid completion: a callback must not commit
+                # active credentials into a revocation that is
+                # durably in progress (newest-completion shortcut
+                # was round-8; valid-only filtering was the
+                # round-9.2/9.3 defect).
+                if not _table_missing(session, "security_events") and (
+                    _has_any_unresolved_intent(session)
+                ):
+                    raise StaleBrokerAuthorization(
+                        "broker authorization superseded by a clear-all"
+                    )
+            except StaleBrokerAuthorization:
+                raise
+            except Exception:
                 raise StaleBrokerAuthorization(
                     "broker authorization superseded by a clear-all"
                 )
@@ -1077,6 +1162,30 @@ def _durable_broker_state_allows(session_id: str) -> bool:
     _now_naive = _now_aware.replace(tzinfo=None)
     _dialect = getattr(getattr(_bind, "dialect", None), "name", "") or ""
 
+    # Round 9.3 (Finding B): SQLite stores DateTime values as TEXT.
+    # The production writer stores aware datetimes in their original
+    # offset (e.g. +05:30), so a raw text comparison against the naive
+    # UTC instant would judge an equal instant "greater" purely by
+    # its offset suffix. Normalize with datetime(...) inside the SAME
+    # statement (UTC-normalized, offset-aware parsing) so the strict
+    # > boundary is exact for every stored form. The captured
+    # instant is bound as an explicit ISO string, never as a bare
+    # datetime: a bare value's SQLAlchemy bind type is inferred from
+    # its Python class, and a datetime SUBCLASS instance (exactly
+    # what a monkeypatched clock returns) infers NullType, whose
+    # SQLite rendering truncates to midnight -- silently widening
+    # the window by up to a day. The string form is class-immune.
+    # PostgreSQL compares timestamp columns natively and needs no
+    # normalization.
+    def _expiry_after(column):
+        if _dialect == "sqlite":
+            from sqlalchemy import func as _sa_func
+
+            return _sa_func.datetime(column) > _sa_func.datetime(
+                _now_naive.strftime("%Y-%m-%d %H:%M:%S.%f")
+            )
+        return column > _now_naive
+
     _usable = ("connected", "pending")
 
     def _authz_evidence(conn_expr):
@@ -1093,7 +1202,7 @@ def _durable_broker_state_allows(session_id: str) -> bool:
             BrokerAuthorization.access_token_encrypted.isnot(None),
             _sa_or(
                 BrokerAuthorization.access_token_expires_at.is_(None),
-                BrokerAuthorization.access_token_expires_at > _now_naive,
+                _expiry_after(BrokerAuthorization.access_token_expires_at),
             ),
         ).exists()
 
@@ -1109,9 +1218,10 @@ def _durable_broker_state_allows(session_id: str) -> bool:
         _sa_or(
             BrokerToken.broker_token_expires_at.is_(None),
             # Naive column (app.identity): compare against the naive
-            # form of the same captured instant. Binding the aware
-            # value would rely on driver/session-timezone conversion.
-            BrokerToken.broker_token_expires_at > _now_naive,
+            # form of the same captured instant (normalized on
+            # SQLite, round 9.3). Binding the aware value would rely
+            # on driver/session-timezone conversion.
+            _expiry_after(BrokerToken.broker_token_expires_at),
         ),
     ).exists()
     _hint_conn_ok = _sa_select(_sa_literal(1)).where(
@@ -1132,7 +1242,7 @@ def _durable_broker_state_allows(session_id: str) -> bool:
             BrokerAuthorization.access_token_expires_at.is_(None),
             # Naive column (app.identity): bound with the naive form
             # of the same captured instant, as for BrokerToken above.
-            BrokerAuthorization.access_token_expires_at > _now_naive,
+            _expiry_after(BrokerAuthorization.access_token_expires_at),
         ),
     ).exists()
     # Round 9.2 (Finding B): an intent is pending when its valid
@@ -2421,7 +2531,11 @@ def _clear_all_phase2() -> bool:
     ``BrokerAuthorization`` and ``BrokerToken``, then insert one
     ``broker_clear_all_completed`` event per still-uncompleted intent
     epoch read under the lock (exact epoch matching). Commit confirms
-    success. Any failure rolls back PHASE 2 ONLY; the phase-1 intents
+    the revocation; success is reported only when no INVALID-epoch
+    intent remains (round 9.3 -- such an intent can never complete,
+    stays pending forever, and phase 2 returns False after still
+    committing the revocation). Any failure rolls back PHASE 2 ONLY;
+    the phase-1 intents
     remain durable. Returns True only when the commit was confirmed;
     False when both credential tables provably do not exist.
     """
@@ -2435,6 +2549,20 @@ def _clear_all_phase2() -> bool:
     try:
         _acquire_revocation_lock(db)
         pending = _pending_clear_epochs(db)
+        # Round 9.3: an intent with an invalid epoch can never be
+        # completed by exact matching, and append-only history is
+        # never rewritten. Phase 2 still revokes every credential
+        # in this transaction, but it must NOT report success
+        # while such an intent remains: the commit below lands the
+        # revocation, then this returns False so callers stay
+        # fail-closed (permanent until an operator removes the
+        # corrupt row outside this protocol -- see report).
+        _invalid_intent_pending = False
+        if not _table_missing(db, "security_events"):
+            _invalid_intent_pending = any(
+                event_type == _CLEAR_INTENT_EVENT and epoch is None
+                for event_type, epoch in _raw_clear_rows(db)
+            )
         db.query(BrokerAuthorization).update(
             {
                 "access_token_encrypted": None,
@@ -2467,7 +2595,9 @@ def _clear_all_phase2() -> bool:
                 )
             )
         db.commit()
-        return True
+        # Revocation committed; success is claimed only when no
+        # invalid intent remains unresolved (round 9.3).
+        return not _invalid_intent_pending
     except Exception:
         db.rollback()
         # Nothing stored can exist if neither table exists.

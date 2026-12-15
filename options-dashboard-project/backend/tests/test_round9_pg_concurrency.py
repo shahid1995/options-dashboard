@@ -917,3 +917,253 @@ def test_pg92_mixed_multiple_intents_and_one_statement(pg_factory):
     finally:
         event.remove(engine, "before_cursor_execute", _count)
     assert len(statements) == 1, statements
+
+
+# ---------------------------------------------------------------------------
+# Round 9.3 — malformed-intent callback guard, exact expiry boundary (PG16)
+# ---------------------------------------------------------------------------
+
+
+def _pg93_reset(token_store):
+    token_store._clear_all_failed = False
+    token_store._clear_all_active = 0
+
+
+R93_PG_MALFORMED_INTENTS = [
+    "{}",
+    '{"epoch": ""}',
+    '{"epoch": "   "}',
+    '{"epoch": 123}',
+    '{"epoch": true}',
+    '{"epoch": ["e1"]}',
+    '{"epoch": {"k": 1}}',
+    "{not valid json",
+    "[1, 2, 3]",
+    '"hello"',
+    "",
+    "null",
+]
+
+
+def test_pg93_malformed_intent_blocks_callback_commit_on_postgres(pg_factory):
+    """PG16 R93 (Finding A): every malformed/unresolvable intent form
+    blocks the callback commit guard in an INDEPENDENT session, exactly
+    as it blocks warm-cache serving. A valid intent with only a
+    mismatched (or invalid) completion and a resolved pair mixed with
+    one malformed intent both block. An exact valid pair allows."""
+    import app.services.token_store as token_store
+    _pg93_reset(token_store)
+    _pg_clear_events(pg_factory)
+    ids = _seed(pg_factory)
+
+    def attempt():
+        new_sid = token_store.prepare_broker_session("r93pg-new-token")
+        db = _callback_writes(pg_factory, ids, new_sid, "r93pg-new-token")
+        try:
+            db.commit()
+        except token_store.StaleBrokerAuthorization:
+            db.rollback()
+            return False
+        finally:
+            db.close()
+        return True
+
+    # Each malformed intent independently blocks.
+    for raw in R93_PG_MALFORMED_INTENTS:
+        _pg_clear_events(pg_factory)
+        _pg93_reset(token_store)
+        _pg_insert_event_raw(pg_factory, "broker_clear_all_intent", raw)
+        assert attempt() is False, repr(raw)
+
+    # Invalid==invalid must never resolve: empty completion stays blocked.
+    _pg_clear_events(pg_factory)
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_intent", '{"epoch": ""}')
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_completed", '{"epoch": ""}')
+    assert attempt() is False
+
+    # Valid intent + mismatched completion stays blocked.
+    _pg_clear_events(pg_factory)
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_intent", '{"epoch": "r93pg-e1"}')
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_completed", '{"epoch": "r93pg-other"}')
+    assert attempt() is False
+
+    # Resolved pair + one malformed intent still blocks.
+    _pg_clear_events(pg_factory)
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_intent", '{"epoch": "r93pg-ok"}')
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_completed", '{"epoch": "r93pg-ok"}')
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_intent", '{"epoch": 42}')
+    assert attempt() is False
+
+    # Exact valid pair alone allows the commit.
+    _pg_clear_events(pg_factory)
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_intent", '{"epoch": "r93pg-ok2"}')
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_completed", '{"epoch": "r93pg-ok2"}')
+    assert attempt() is True
+
+    _pg_clear_events(pg_factory)
+
+
+def test_pg93_malformed_callback_waits_on_stable_lock_then_refused(pg_factory):
+    """PG16 R93: with a malformed intent pending, a callback on an
+    independent session takes the stable advisory lock (database-
+    observed via pg_locks on a monitor connection) and its commit is
+    then refused fail-closed -- the guard fires under the lock, not
+    before it, so the lock protocol is preserved."""
+    import app.services.token_store as token_store
+
+    _pg93_reset(token_store)
+    _pg_clear_events(pg_factory)
+    ids = _seed(pg_factory)
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_intent", '{"epoch": "   "}')
+
+    # Park the stable advisory lock in a second transaction; the
+    # callback must be observed waiting in pg_locks, then, once the
+    # lock frees, its commit must be refused by the guard.
+    lock_db = pg_factory()
+    from sqlalchemy import text as _text
+
+    lock_db.execute(
+        _text("SELECT pg_advisory_xact_lock(:k)"),
+        {"k": token_store._REVOCATION_LOCK_KEY},
+    )
+    done = threading.Event()
+    outcome: dict[str, object] = {}
+
+    def run_callback():
+        try:
+            new_sid = token_store.prepare_broker_session("r93pg-locked-token")
+            db = _callback_writes(pg_factory, ids, new_sid, "r93pg-locked-token")
+            try:
+                db.commit()
+                outcome["cb"] = "committed"
+            except token_store.StaleBrokerAuthorization:
+                db.rollback()
+                outcome["cb"] = "refused"
+            finally:
+                db.close()
+        except Exception as exc:  # pragma: no cover
+            outcome["cb"] = repr(exc)
+        finally:
+            done.set()
+
+    t = threading.Thread(target=run_callback, daemon=True)
+    t.start()
+    try:
+        waited = _wait_for_lock_wait(pg_factory, token_store._REVOCATION_LOCK_KEY)
+        assert waited, "callback never waited on the stable advisory lock"
+        lock_db.rollback()
+    finally:
+        lock_db.close()
+    assert done.wait(timeout=30)
+    t.join(timeout=30)
+    assert not t.is_alive()
+    assert outcome.get("cb") == "refused", outcome
+    _pg_clear_events(pg_factory)
+
+
+def test_pg93_exact_expiry_boundary_on_postgres(pg_factory, monkeypatch):
+    """PG16 R93 (Finding B): deterministic fixed validation instant.
+    Strictly future usable; exactly equal expired; past expired; NULL
+    usable (established loader semantics); expired legacy still
+    authorizes via a separate valid BrokerAuthorization; every warm
+    lookup rechecks."""
+    import app.services.token_store as token_store
+    from datetime import datetime, timedelta, timezone
+
+    import datetime as _dtmod
+
+    _pg93_reset(token_store)
+    _pg_clear_events(pg_factory)
+    ids = _seed(pg_factory)
+    sid = ids["session_id"]
+    fixed = datetime(2030, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    _real = _dtmod.datetime
+
+    class _FixedDatetime(_real):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed if tz is not None else fixed.replace(tzinfo=None)
+
+    # UserSession seeded with 24h TTL would be expired under the 2030
+    # clock; extend it so only the BrokerToken expiry decides.
+    from app.identity import UserSession, hash_session_id
+
+    db = pg_factory()
+    try:
+        row = (
+            db.query(UserSession)
+            .filter(UserSession.session_hash == hash_session_id(sid))
+            .one()
+        )
+        row.expires_at = fixed + timedelta(days=30)
+        db.commit()
+    finally:
+        db.close()
+
+    _pg_delete_authz(pg_factory)
+    monkeypatch.setattr(_dtmod, "datetime", _FixedDatetime, raising=False)
+    try:
+        _pg_set_legacy_expiry(pg_factory, sid, fixed + timedelta(seconds=1))
+        _warm_manual(token_store, sid, "r9pg-old-access")
+        assert token_store.get_token(sid) == "r9pg-old-access"
+
+        _pg_set_legacy_expiry(pg_factory, sid, fixed)
+        _warm_manual(token_store, sid, "r9pg-old-access")
+        assert token_store.get_token(sid) is None
+
+        _pg_set_legacy_expiry(pg_factory, sid, fixed - timedelta(seconds=1))
+        _warm_manual(token_store, sid, "r9pg-old-access")
+        assert token_store.get_token(sid) is None
+
+        _pg_set_legacy_expiry(pg_factory, sid, None)
+        _warm_manual(token_store, sid, "r9pg-old-access")
+        assert token_store.get_token(sid) == "r9pg-old-access"
+
+        # Aware IST equal instant: the ORM stores it on the naive PG
+        # timestamp column. PG keeps the wall text 17:30, so a raw
+        # 17:30 > 12:00 comparison would PERMIT an expired token --
+        # exactly the permissive timezone mismatch Finding B forbids.
+        #(_pg_set_legacy_expiry binds the aware value via SQLAlchemy,
+        #  which renders it for the naive column.)
+        _pg_set_legacy_expiry(
+            pg_factory, sid, fixed.astimezone(timezone(timedelta(hours=5, minutes=30)))
+        )
+        _warm_manual(token_store, sid, "r9pg-old-access")
+        if token_store.get_token(sid) is not None:
+            # Inspect what PG actually stored before asserting.
+            from sqlalchemy import text as _text
+
+            db = pg_factory()
+            try:
+                stored = db.execute(
+                    _text(
+                        "SELECT broker_token_expires_at::text, "
+                        "broker_token_expires_at > TIMESTAMP '2030-01-01 12:00:00' "
+                        "FROM broker_tokens WHERE session_hash = :h"
+                    ),
+                    {"h": hash_session_id(sid)},
+                ).one()
+            finally:
+                db.close()
+            raise AssertionError(f"IST-equal instant served; stored={stored!r}")
+    finally:
+        pass
+
+    # Expired legacy row + separate valid authorization still serves
+    # (authoritative authorization independently authorizes).
+    monkeypatch.setattr(_dtmod, "datetime", _real, raising=False)
+    _pg_set_legacy_expiry(pg_factory, sid, _real.now(timezone.utc) - timedelta(hours=1))
+    from app.services.broker_authorization import persist_connection_authorization
+
+    db = pg_factory()
+    try:
+        persist_connection_authorization(
+            db, connection_id=ids["conn_id"], broker="UPSTOX", access_token="r9pg-old-access"
+        )
+        db.commit()
+    finally:
+        db.close()
+    _warm_manual(token_store, sid, "r9pg-old-access")
+    assert token_store.get_token(sid) == "r9pg-old-access"
+    _pg_clear_events(pg_factory)

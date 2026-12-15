@@ -1289,3 +1289,390 @@ def test_r92_multiple_intents_with_malformed_mixed_sqlite(monkeypatch, db_sessio
     assert token_store.get_token(sid) is None
     assert _gate_and_python_pending() is True
     _r92_cleanup_events()
+
+# ---------------------------------------------------------------------------
+# Round 9.3 — malformed-intent callback guard, exact expiry boundary
+# ---------------------------------------------------------------------------
+
+
+def _r93_callback_commit(token_store, new_sid):
+    """Anchor-first callback writes; True iff the commit succeeded."""
+    from app.identity import create_session_record
+    from app.services.broker_authorization import persist_connection_authorization
+
+    from uuid import uuid4
+
+    db = _factory()()
+    try:
+        # Production callback shape: prepare first (mints the store
+        # ticket and the session id), then anchor with that id.
+        new_sid = token_store.prepare_broker_session("r93-new-token")
+        token_store.lock_broker_authorization_anchor(db, new_sid)
+        create_session_record(
+            db, "r93-user-" + uuid4().hex[:8], new_sid, broker_connection_id=None
+        )
+        token_store.persist_broker_token_row(db, new_sid, "r93-new-token", None)
+        db.commit()
+        return True
+    except token_store.StaleBrokerAuthorization:
+        db.rollback()
+        return False
+    finally:
+        db.close()
+
+
+def _r93_cleanup():
+    try:
+        _r92_cleanup_events()
+    except Exception:
+        pass
+    import app.services.token_store as token_store
+
+    token_store._clear_all_failed = False
+    token_store._clear_all_active = 0
+
+
+_R93_MALFORMED_INTENTS = [
+    ("missing-epoch-key", "{}"),
+    ("empty-epoch", '{"epoch": ""}'),
+    ("whitespace-epoch", '{"epoch": "   "}'),
+    ("numeric-epoch", '{"epoch": 42}'),
+    ("boolean-epoch", '{"epoch": true}'),
+    ("array-epoch", '{"epoch": ["e1"]}'),
+    ("object-epoch", '{"epoch": {"v": "e1"}}'),
+    ("null-epoch", '{"epoch": null}'),
+    ("malformed-json", "{not valid json"),
+    ("json-array-top", "[1, 2, 3]"),
+    ("json-string-top", '"hello"'),
+    ("empty-text", ""),
+]
+
+
+def test_r93_malformed_intent_blocks_callback_commit_sqlite(monkeypatch, db_session):
+    """Any invalid intent epoch refuses the callback commit guard.
+
+    Old head (558a85eb): FAIL — the guard checked
+    ``_pending_clear_epochs`` only, which drops invalid epochs, so a
+    malformed intent allowed the callback commit while the warm-cache
+    gate (via ``_has_durable_unconfirmed_clear``) refused. The invalid
+    intent/completion pair loop catches shared-sentinel matching:
+    a both-invalid pair must still refuse.
+    """
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _seed_world()
+    _r92_reset_global_flags(token_store)
+    new_sid = "r93-new-" + __import__("uuid").uuid4().hex
+    for label, raw in _R93_MALFORMED_INTENTS:
+        _insert_event_raw("broker_clear_all_intent", raw)
+        assert _r93_callback_commit(token_store, new_sid) is False, label
+        _r92_cleanup_events()
+    # Valid intent + invalid completion must stay blocked.
+    _insert_event_raw("broker_clear_all_intent", '{"epoch": "r93-valid"}')
+    for raw in ("", "{}", '{"epoch": ""}', '{"epoch": 42}', "{bad json"):
+        _insert_event_raw("broker_clear_all_completed", raw)
+        assert _r93_callback_commit(token_store, new_sid) is False, repr(raw)
+    _r93_cleanup()
+
+
+def test_r93_mixed_intents_block_callback_valid_pair_allows_sqlite(monkeypatch, db_session):
+    """Resolved pairs do not hide one malformed intent; exact pair allows."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _seed_world()
+    _r92_reset_global_flags(token_store)
+    new_sid = "r93-new-" + __import__("uuid").uuid4().hex
+    _insert_event_raw("broker_clear_all_intent", '{"epoch": "r93-ok"}')
+    _insert_event_raw("broker_clear_all_completed", '{"epoch": "r93-ok"}')
+    assert _r93_callback_commit(token_store, new_sid) is True
+    _r92_cleanup_events()
+    _insert_event_raw("broker_clear_all_intent", '{"epoch": "r93-ok"}')
+    _insert_event_raw("broker_clear_all_completed", '{"epoch": "r93-ok"}')
+    _insert_event_raw("broker_clear_all_intent", "{malformed")
+    assert _r93_callback_commit(token_store, new_sid) is False
+    _r93_cleanup()
+
+
+def test_r93_callback_refused_with_fresh_oauth_consent_sqlite(monkeypatch, db_session):
+    """A NEW OAuth initiation does not launder a malformed intent."""
+    import app.services.token_store as token_store
+    from app.identity import create_session_record
+    from app.services.broker_authorization import persist_connection_authorization
+
+    _set_keys(monkeypatch)
+    ids = _seed_world()
+    _r92_reset_global_flags(token_store)
+    _insert_event_raw("broker_clear_all_intent", "{malformed")
+    state = token_store.create_oauth_state(
+        session_id=ids["session_id"], broker="UPSTOX", popup=False
+    )
+    consumed = token_store.consume_oauth_state(state)
+    assert consumed is not None
+    consent_epoch = consumed.get("epoch")
+    new_sid = "r93-fresh-" + __import__("uuid").uuid4().hex
+    db = _factory()()
+    committed = True
+    try:
+        token_store.lock_broker_authorization_anchor(
+            db, new_sid, consent_epoch=consent_epoch
+        )
+        create_session_record(
+            db, ids["user_id"], new_sid, broker_connection_id=ids["conn_id"]
+        )
+        token_store.persist_broker_token_row(
+            db, new_sid, "r93-fresh-token", ids["conn_id"]
+        )
+        persist_connection_authorization(
+            db, connection_id=ids["conn_id"], broker="UPSTOX",
+            access_token="r93-fresh-token",
+        )
+        db.commit()
+    except token_store.StaleBrokerAuthorization:
+        committed = False
+        db.rollback()
+    finally:
+        db.close()
+    assert committed is False
+    _r93_cleanup()
+
+
+def test_r93_malformed_intent_survives_restart_sqlite(monkeypatch, db_session):
+    """Restart reconciliation re-adopts the fail-closed state."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _seed_world()
+    _r92_reset_global_flags(token_store)
+    _insert_event_raw("broker_clear_all_intent", "{malformed")
+    token_store._clear_all_failed = False
+    token_store.reconcile_durable_clear_state()
+    assert token_store._clear_all_failed is True
+    _r93_cleanup()
+
+
+def test_r93_phase2_revokes_but_never_claims_malformed_resolved_sqlite(monkeypatch, db_session):
+    """Phase 2 revokes credentials yet reports not-ok while a malformed
+    intent remains; the malformed intent is never marked completed.
+
+    Old head: FAIL — ``phase2_committed`` was True (only valid epochs
+    were completed), so the outcome claimed full success.
+    """
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _r92_reset_global_flags(token_store)
+    ids = _seed_world()
+    _insert_event_raw("broker_clear_all_intent", "{malformed")
+    outcome = token_store._clear_all_tokens_in_db()
+    # Revocation really happened in the same transaction.
+    assert _active_authz_ids() == []
+    # But success was NOT claimed while the malformed intent remains.
+    assert outcome.phase2_committed is False
+    assert outcome.ok is False
+    # No completion event resolves the malformed row (append-only:
+    # its raw text is unchanged and no valid completion names it).
+    db = _factory()()
+    try:
+        assert token_store._has_durable_unconfirmed_clear(db) is True
+    finally:
+        db.close()
+    # Retry also revokes-and-refuses; it neither duplicates a
+    # resolution nor claims success. The phase-1 epoch of each retry
+    # is completed; the malformed row stays pending.
+    outcome2 = token_store._clear_all_tokens_in_db()
+    assert outcome2.ok is False
+    db = _factory()()
+    try:
+        assert token_store._has_durable_unconfirmed_clear(db) is True
+        intents, completions = token_store._all_clear_epochs(db)
+        assert set(intents) <= set(completions), (intents, completions)
+    finally:
+        db.close()
+    _r93_cleanup()
+
+
+def test_r93_db_read_error_in_guard_fails_closed_sqlite(monkeypatch, db_session):
+    """A guard read error refuses the commit (no permissive fallback)."""
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _r92_reset_global_flags(token_store)
+    _seed_world()
+    real = token_store._raw_clear_rows
+
+    def _boom(db):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(token_store, "_raw_clear_rows", _boom)
+    new_sid = "r93-err-" + __import__("uuid").uuid4().hex
+    db = _factory()()
+    refused = False
+    try:
+        token_store.lock_broker_authorization_anchor(db, new_sid)
+        db.commit()
+    except token_store.StaleBrokerAuthorization:
+        refused = True
+        db.rollback()
+    except RuntimeError:
+        refused = True
+        db.rollback()
+    finally:
+        db.close()
+    assert refused is True
+    monkeypatch.setattr(token_store, "_raw_clear_rows", real)
+    _r93_cleanup()
+
+
+def test_r93_exact_expiry_boundary_with_fixed_validation_instant_sqlite(
+    monkeypatch, db_session
+):
+    """Deterministic boundary: expiry == captured instant is expired.
+
+    The gate instant is monkeypatched to a fixed value, so the test
+    proves exact equality — not "already expired by evaluation time".
+    Stored values include a +05:30 offset cell (the production writer
+    stores aware datetimes shifted to a non-UTC offset in SQLite), which
+    must compare equal, not greater, at the boundary.
+
+    Old head: FAIL for the offset-equal cell (raw text compare) and
+    the test could not express exact equality at all.
+    """
+    import app.services.token_store as token_store
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import text
+
+    _set_keys(monkeypatch)
+    # ISOLATION: this file shares one conftest engine for the whole
+    # run, and SQLAlchemy caches compiled statements on it. The gate
+    # statement compiled during earlier tests binds the wall-clock
+    # instant as a literal-shaped parameter; under the fixed clock
+    # below that cached compilation serves a STALE instant (observed:
+    # midnight-of-fixed-date binds). Use a FRESH engine for this test
+    # so the fixed-clock compilation is the one cached. Production is
+    # unaffected (one process, real clock, monotonically consistent
+    # binds); this is purely a test-harness isolation requirement.
+    from sqlalchemy import create_engine as _ce
+    from sqlalchemy.pool import StaticPool as _SP
+    from sqlalchemy.orm import sessionmaker as _sm
+
+    import app.db as _dbm
+
+    _fresh_engine = _ce(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=_SP,
+    )
+    from app.db import Base as _Base
+
+    _Base.metadata.create_all(bind=_fresh_engine)
+    monkeypatch.setattr(_dbm, "engine", _fresh_engine)
+    monkeypatch.setattr(
+        _dbm, "SessionLocal", _sm(bind=_fresh_engine, autocommit=False, autoflush=False)
+    )
+    ids = _seed_world()
+    _r92_reset_global_flags(token_store)
+    _delete_all_authz()
+    sid = ids["session_id"]
+    fixed = datetime(2030, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    ist = timezone(timedelta(hours=5, minutes=30))
+    import datetime as _dtmod
+
+    _real_datetime = _dtmod.datetime
+
+    class _FixedDatetime(_real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed if tz is not None else fixed.replace(tzinfo=None)
+
+    monkeypatch.setattr(_dtmod, "datetime", _FixedDatetime, raising=False)
+    try:
+        # The fixed clock is in 2030, so the seeded UserSession (24h
+        # TTL from seeding) would look expired. Extend its durable
+        # expiry so only the BrokerToken expiry decides below.
+        from app.identity import UserSession, hash_session_id as _h
+
+        _db = _factory()()
+        try:
+            _row = (
+                _db.query(UserSession)
+                .filter(UserSession.session_hash == _h(sid))
+                .one()
+            )
+            _row.expires_at = fixed + timedelta(days=30)
+            _db.commit()
+        finally:
+            _db.close()
+        # Strictly after -> usable.
+        _set_legacy_expiry(sid, fixed + timedelta(seconds=1))
+        _warm_cache(token_store, sid, "cached-value")
+        assert token_store.get_token(sid) == "cached-value"
+        # Exactly equal (naive stored form) -> expired. NOTE: the
+        # naive form is stored via raw SQL text, not the ORM: the
+        # ORM DateTime type on SQLite binds aware datetimes by
+        # dropping tzinfo (wall-time storage), which would store
+        # 17:30 for the IST case below and make "equal instant"
+        # unrepresentable through the ORM. Raw text rows are the
+        # honest stored forms (as production writes them).
+        _set_legacy_expiry(sid, fixed.replace(tzinfo=None))
+        _warm_cache(token_store, sid, "cached-value")
+        assert token_store.get_token(sid) is None
+        # Exactly equal (aware IST stored form) -> expired, not greater.
+        # Stored as raw "+05:30" text (see note above): an aware ORM
+        # write would lose the offset on SQLite.
+        from app.identity import hash_session_id as _hsid2
+
+        db2 = _factory()()
+        try:
+            db2.execute(
+                text(
+                    "UPDATE broker_tokens SET broker_token_expires_at = :v "
+                    "WHERE session_hash = :h"
+                ),
+                {"v": "2030-01-01 17:30:00+05:30", "h": _hsid2(sid)},
+            )
+            db2.commit()
+        finally:
+            db2.close()
+        _warm_cache(token_store, sid, "cached-value")
+        assert token_store.get_token(sid) is None
+        # Strictly before -> expired.
+        _set_legacy_expiry(sid, fixed - timedelta(seconds=1))
+        _warm_cache(token_store, sid, "cached-value")
+        assert token_store.get_token(sid) is None
+        # Raw offset rows: equal instant with +05:30 and Z suffixes.
+        from app.identity import BrokerToken, hash_session_id
+
+        db = _factory()()
+        try:
+            for raw in ("2030-01-01 17:30:00+05:30", "2030-01-01 12:00:00Z"):
+                db.execute(
+                    text(
+                        "UPDATE broker_tokens SET broker_token_expires_at = :v "
+                        "WHERE session_hash = :h"
+                    ),
+                    {"v": raw, "h": hash_session_id(sid)},
+                )
+                db.commit()
+                _warm_cache(token_store, sid, "cached-value")
+                assert token_store.get_token(sid) is None, raw
+            db.execute(
+                text(
+                    "UPDATE broker_tokens SET broker_token_expires_at = :v "
+                    "WHERE session_hash = :h"
+                ),
+                {"v": "2030-01-01 17:30:01+05:30", "h": hash_session_id(sid)},
+            )
+            db.commit()
+            _warm_cache(token_store, sid, "cached-value")
+            assert token_store.get_token(sid) == "cached-value"
+        finally:
+            db.close()
+        # NULL keeps established semantics.
+        _set_legacy_expiry(sid, None)
+        _warm_cache(token_store, sid, "cached-value")
+        assert token_store.get_token(sid) == "cached-value"
+    finally:
+        monkeypatch.setattr(_dtmod, "datetime", _real_datetime, raising=False)
+    _r93_cleanup()
