@@ -10,6 +10,11 @@ operation is authorized by this document.
 (branch `feat/strikenova-day35-portfolio-intelligence`, PR #190 merge).
 **Last verified live staging build:** `bf6cbf5b6b97125370ddb5a717e51a398b6d6073`
 (single-key code; predates multi-key support).
+**Sequencing correction (2026-12-15):** the database credentials are prepared and
+saved **before** the multi-key code is deployed, and the two steps share **one**
+deploy of the exact approved SHA. There is no intermediate-build deploy. See the
+combined Phase 1 in section 10. Do not deploy any build — old or new — against
+values whose host class is unproven, and never against the lease project.
 
 This document contains variable names only. It contains no secret value.
 
@@ -52,7 +57,10 @@ Official Render behaviour (verified 2026-12-15):
 
 Because auto-deploy is off, every value change in this runbook ends with an
 explicit deploy operation, and every deploy ends with an exact-SHA check.
-A plain restart never applies saved values. See section 6.
+A plain restart never applies saved values. One exception: in the stopped
+window of Phase 1 the new database values are **Save only** and wait for the
+single combined deploy of the exact approved SHA. They are never applied by
+an intermediate deploy. See sections 6 and 10.
 
 ### Correction 3 — the encryption rollback boundary is at promotion, not at the job
 
@@ -95,7 +103,7 @@ credentials stay separate (section 9).
 | `UPSTOX_API_SECRET` | Upstox platform app (client secret), fallback pair | Confirmed direct |
 | `BREVO_API_KEY` | Brevo email, staging | Confirmed direct |
 | Upstox Analytics Token (stored value) | Account-level read-only token, stored encrypted per connection | **Potential indirect** |
-| User-owned BYOB broker pairs (stored, encrypted) | Per-user apps | Not directly exposed; covered by re-encryption (Phase 6) |
+| User-owned BYOB broker pairs (stored, encrypted) | Per-user apps | Not directly exposed; covered by re-encryption (Phase 5) |
 
 The exposed-names list may not be complete. Treat every value returned by that
 listing as compromised.
@@ -169,8 +177,10 @@ grants stay.
 
 - **Runtime (`strikenova_staging_app`): controlled in-place reset.** Stop Render
   staging first so it cannot retry with the old password. Founder resets in the
-  Neon Console and pastes the new value directly into Render. Restart the Neon
-  compute. Apply through a deploy (section 6). Verify health and identity.
+  Neon Console and pastes the new value directly into Render, **Save only**.
+  Restart the Neon compute. The value goes live only on the single Phase 1
+  deploy of the exact approved SHA (section 10). No intermediate build is
+  deployed with the new value. Verify health and identity after that deploy.
   Downtime: minutes, inside the stopped window.
 - **Migrator (`strikenova_staging_migrator`): controlled in-place reset.** Same
   method. A parallel migrator is **prohibited**: the migrator owns the tables,
@@ -202,7 +212,7 @@ Five distinct operations. Do not mix them.
 | 2 | Save and deploy / Save, rebuild, and deploy | New values go live on (re)deployed build |
 | 3 | Manual Deploy → Deploy a specific commit (exact SHA) | Builds and deploys that SHA with current saved values. Dashboard method disables auto-deploys (already off) |
 | 4 | Manual Deploy → Restart service | Same commit, same values as running deploy. Does **not** apply saved-but-undeployed values |
-| 5 | Rollback to a previous deploy | Old build **and old environment values** go live. Prohibited after Phase 6 promotion |
+| 5 | Rollback to a previous deploy | Old build **and old environment values** go live. Prohibited after Phase 5 promotion, and prohibited to any pre-Phase-1 deploy after the database reset (its saved values hold dead passwords; see section 8) |
 
 Rules for every phase:
 
@@ -210,21 +220,31 @@ Rules for every phase:
   its exact Render operation.
 - To apply saved values without a code change: **Save and deploy** (existing
   build) — or Save only, then Manual Deploy → Deploy latest commit. Never
-  "save only, then restart" and expect the new values.
+  "save only, then restart" and expect the new values. **Exception (Phase 1):**
+  the new database values are Save only inside the stopped window, and neither
+  Save and deploy nor Deploy latest commit is used there. The only deploy in
+  that window is the exact-SHA deploy below, which uses the saved values.
 - To change code: Manual Deploy → Deploy a specific commit with the exact SHA.
 - After any deploy, verify the live SHA on the Deploys page (and/or
   `RENDER_GIT_COMMIT`) equals the approved SHA before health checks count.
 - A failed deploy leaves the last successful deploy running. That is the
   deployment recovery path. It is not a credential rollback path.
 - If a deploy fails: stop, read the build/start logs (they contain no secrets
-  by policy), fix the cause, redeploy the same approved SHA. Do not improvise
-  a different SHA inside a rotation phase.
+by policy), fix the cause, redeploy the same approved SHA. Do not improvise
+a different SHA inside a rotation phase. In Phase 1 the service stays stopped
+while the cause is fixed: prepare another fresh credential if needed, Save
+only, then redeploy the same exact SHA. A failed Phase 1 deploy must never be
+"recovered" by starting the old build or by pointing a variable at the lease
+project to make it connect.
 
-Phase 1 deploy (exact): Manual Deploy → Deploy a specific commit →
-`e5e151e01b398d750c7b66f577a90d127d82f5ed` (or a founder-approved successor SHA
-recorded before the window). Verify live SHA, then `/health`, then startup
-identity proof. Keep `TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED=false` (code
-default; do not set it true in this rotation).
+Combined Phase 1 deploy (exact): first stop the service and Save only both new
+database values (section 10, Phase 1). Then Manual Deploy → Deploy a specific
+commit → `e5e151e01b398d750c7b66f577a90d127d82f5ed` (or a founder-approved
+successor SHA recorded before the window). That deploy uses the saved values.
+There is no earlier deploy in the window: no Save and deploy of the old build,
+no Deploy latest commit, no restart. Verify live SHA, then `/health`, then
+startup identity proof. Keep `TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED=false`
+(code default; do not set it true in this rotation).
 
 ## 7. Brevo replacement and recovery
 
@@ -279,10 +299,16 @@ Source facts at the approved tip (`app/crypto.py`,
 
 ### Procedure (staged; no step skipped or reordered)
 
-Before B1 (old build may still be a rollback target only while the old key is
-current and no incompatible ciphertext exists):
+Before B1: keep the multi-key code live with the old key current and no
+incompatible ciphertext written (the old single-key build is then only a code
+rollback *shape* — but see the recovery note below: after the Phase 1 database
+reset, a Render rollback to a pre-Phase-1 deploy restores dead database
+passwords and is never the recovery path):
 
-1. Phase 1 live: multi-key code serving staging, old key current, V2 gate false.
+1. Phase 1 live: the combined stopped-window deploy (section 10) put the
+   multi-key code on the exact approved SHA with fresh database credentials.
+   Old token key still current, V2 gate false. Brevo (Phase 3) and Upstox
+   (Phase 4) run only after Phase 1 verification passes.
 2. Stage the fresh key as previous (decrypt-only). Old key stays current.
    Restart/redeploy. Prove both-key reads.
 3. **Promote (crosses B1):** fresh key → `TOKEN_ENCRYPTION_KEY`; compromised key
@@ -311,7 +337,12 @@ current. Never deploy the old single-key build. Users sign in again after
 restarts; do not keep the compromised key live to preserve sessions.
 
 Note: a Render rollback after B1 would restore the old build **and** the old
-stored values. It is prohibited for the same reason as a code rollback.
+stored values. It is prohibited for the same reason as a code rollback. The
+same prohibition applies to any rollback to a pre-Phase-1 deploy after the
+database reset: that deploy's stored values contain the compromised database
+passwords (now dead) and may name an unapproved host. Recovery in that window
+is always forward: service stopped, another fresh credential if needed, Save
+only, redeploy the same exact approved SHA.
 
 ## 9. Upstox OAuth and Analytics Token treatment
 
@@ -319,8 +350,8 @@ Keep four components separate. Do not mix them.
 
 | Component | Facts (source class) | Treatment |
 |---|---|---|
-| Platform API key/secret | App `client_id`/`client_secret`. In code, fallback only: used when a user connection has no own pair | Rotate in Phase 5 |
-| User-owned BYOB pairs | Per-user apps, stored encrypted in the database | Do not revoke user apps. Covered by Phase 6 re-encryption only |
+| Platform API key/secret | App `client_id`/`client_secret`. In code, fallback only: used when a user connection has no own pair | Rotate in Phase 4 |
+| User-owned BYOB pairs | Per-user apps, stored encrypted in the database | Do not revoke user apps. Covered by Phase 5 re-encryption only |
 | OAuth access tokens | Issued per app flow; authorization code is single-use; tokens are short-lived (daily) | Users log in again after cutover. No refresh-token behaviour is documented in the sources read |
 | Analytics Token | Account-level, read-only, 1-year validity. One per account: a new token revokes the previous (official). Static IPs are user-level; an IP change kills the current access token (official) | **Potentially compromised** (Correction 4). Inventory consumers, then regenerate only under separate authorization |
 
@@ -343,7 +374,7 @@ holder installs the new value through the app's normal encrypted storage path �
 verify with one read-only market-data call (quote/profile/market status).
 Regeneration without the inventory is prohibited: it silently breaks consumers.
 
-### Platform pair procedure (Phase 5)
+### Platform pair procedure (Phase 4)
 
 1. Non-trading window. Founder creates the replacement app or regenerates the
    secret in the console. Same redirect address. Same static IPs. Do not change
@@ -361,7 +392,9 @@ revoke old). Default until proof: short cutover.
 
 ## 10. Integrated execution runbook
 
-Phases stop-start. Phase 6 needs Phases 1 and 3 closed. Phase 3 needs Phase 0.
+Phases stop-start. Phase 5 needs Phases 1, 3 and 4 closed. Phase 1 needs
+Phase 0. One stopped window contains the database reset and the code deploy
+together (Phase 1); no phase deploys an intermediate build to "test" values.
 Do not combine independent provider revocations into one unverified batch.
 
 ### Phase 0 — Preconditions
@@ -383,69 +416,102 @@ Do not combine independent provider revocations into one unverified batch.
 - **Stop if:** mapping unclear; any credential shared with production; endpoint
   is not the original `c-3` host; Upstox overlap unknown and no cutover window.
 
-### Phase 1 — Code readiness
+### Phase 1 — Database credentials, then the single code deploy (one stopped window)
 
-- Verify exact approved SHA `e5e151e0…` (or recorded successor).
-- Deploy with Manual Deploy → Deploy a specific commit, after separate founder
-  deploy authorization. Auto-deploy stays off.
-- Keep `TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED=false`. Old key still current.
-- Verify: live SHA equals approved SHA; `/health` passes; startup identity
-  proof passes; runtime and migrator identities distinct; migration head as
-  expected.
-- **Recovery:** a failed deploy leaves the prior build live (safe here: no key
-  change yet). Fix and redeploy the same SHA.
-- **Stop if:** live SHA differs; identity proof fails; roles not distinct.
+This phase replaces the old separate phases "code readiness" and "database
+rotation". The order is mandatory: **credentials first, code second, one
+deploy**. The current live build is single-key and predates the approved SHA,
+so it must never be the build that first runs with the fresh database values
+(it could be redeployed by Save and deploy, Deploy latest commit, or Rollback
+with the new values, and it cannot read v2 ciphertext after B2). No build is
+deployed against the lease project or against a host/database/username whose
+target is unproven.
 
-### Phase 2 — Brevo
+Run order inside the window:
 
-Section 7. Interruption: mail only. Recovery: second fresh key. Never the
-compromised key. Depends on: Phase 0 readiness. Independent of Phases 3–6 timing,
-but do not batch its revocation with other providers.
+1. **Pre-checks (service still running; no value changed):** Phase 0 complete
+   (host/database/username mapping proven from the current values, production
+   sharing classified, owner excluded, maintenance window, founder
+   authorizations for stop, resets, saves, deploy). Verify the exact approved
+   SHA `e5e151e0…` (or recorded successor). Confirm
+   `TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED=false` (code default; do not set
+   it true in this rotation) and that the old token key stays current.
+2. **Stop Render staging** (founder operation, authorized). The app cannot
+   retry with the old password during the reset. Keep it stopped until step 7
+   verification passes. Do not start, restart, Save-and-deploy, or manually
+   deploy anything yet.
+3. **Reset the runtime password** (`strikenova_staging_app`) in the Neon
+   Console: project `strikenova-staging` only, branch `main` only. Founder
+   installs the fresh value directly in Render as `DATABASE_URL`, using
+   **Save only** (no deploy). The value must target the original `c-3`
+   endpoint host, database `strikenova_staging`, user
+   `strikenova_staging_app`. Restart the Neon compute (drops old sessions;
+   harmless when a reset already dropped them).
+4. **Reset the migrator password** (`strikenova_staging_migrator`) the same
+   way: project and branch as above. Founder installs the fresh value
+   directly in Render as `STRIKENOVA_MIGRATION_DATABASE_URL`, **Save only**.
+   Target: same `c-3` host and database, user `strikenova_staging_migrator`.
+   Restart the Neon compute again. Runtime and migrator stay separate
+   throughout; a parallel migrator is prohibited (section 5).
+5. **Entry gate to the deploy — all must hold, or do not deploy:**
+   both variables show host = original `c-3` endpoint, database =
+   `strikenova_staging`, correct distinct usernames (parts only, no password
+   shown); neither variable names the lease project or any other host; the
+   service is stopped; auto-deploy is off; the exact SHA is recorded.
+   If any check fails: fix the **variable value** (a password reset never
+   changes host, project, or role), or generate another fresh password.
+   Never deploy to "see if it connects".
+6. **The single deploy:** Manual Deploy → Deploy a specific commit →
+   `e5e151e01b398d750c7b66f577a90d127d82f5ed` (or the recorded successor SHA).
+   This deploy, and only this deploy, applies the Save-only database values.
+   There is no intermediate deploy: no Save and deploy of the old build with
+   the new values, and no deploy of the new code with the old values.
+7. **Verify, in this order:** live SHA on the Deploys page (and/or
+   `RENDER_GIT_COMMIT`) equals the approved SHA; `/health` passes; startup
+   identity proof passes with **both** role names — runtime
+   `strikenova_staging_app` and migrator `strikenova_staging_migrator`,
+   distinct; migration head as expected. Founder tests each **old** database
+   password from a local tool and reports only yes/no (rejected = yes).
+8. **If the deploy or verification fails:** keep the service stopped. Read the
+   build/start logs (they contain no secrets by policy). Fix the cause;
+   prepare another fresh credential if needed and Save only; redeploy the
+   **same** exact SHA. Rollback to the pre-Phase-1 deploy is prohibited from
+   the first reset onward: it restores the old build **and** the compromised
+   (now dead) database values, and cannot be the recovery path. Never point
+   either variable at the lease project to make a failed deploy connect.
+9. **Stop if:** any entry-gate check fails; live SHA differs; identity proof
+   fails; roles not distinct; an old password is still accepted; any sign of
+   the lease project. On stop: service stays stopped, record the failed
+   check, return to owner. Do not proceed to Phases 2–5.
 
-### Phase 3 — Neon runtime and migrator (original project only)
-
-For each role (`strikenova_staging_app`, then `strikenova_staging_migrator`):
-
-1. Stop Render staging (founder operation). The app cannot retry with the old
-   password during the window. Render must not reconnect until step 5 verifies.
-2. Founder resets the role password in the Neon Console, branch `main` only,
-   project `strikenova-staging` only.
-3. Founder installs the fresh connection value directly in Render. The value
-   must target the original `c-3` endpoint, database `strikenova_staging`, and
-   the correct username. Use **Save only** at this point if a deploy must wait
-   for step 4; saved-but-undeployed values are not live yet.
-4. Restart the Neon compute (drops old sessions). Required when the reset method
-   in use does not drop sessions; harmless when it does.
-5. Apply values through the correct Render operation: **Save and deploy**
-   (existing build) if only values changed. Restart service does **not** apply
-   saved values — do not use it for this step.
-6. Verify: live SHA unchanged and correct; `/health`; startup identity proof with
-   the correct role name; founder confirms the old password is rejected (yes/no
-   only).
-7. Repeat for the second role. Keep runtime and migrator separate throughout.
-
-- **Recovery:** generate another fresh password; install it; redeploy values.
-  Never restore the compromised password. A password reset never changes the
-  endpoint — if the host is wrong, fix the variable value, not the password.
-- **Stop if:** health or identity proof fails; wrong host/database/username;
-  old password still accepted; any sign of the lease project.
-
-### Phase 4 — Owner
+### Phase 2 — Owner
 
 - Confirm (Phase 0 map + session evidence) no app service uses
   `strikenova_staging_owner`.
-- Founder resets the owner password on branch `main`. Founder stores it in own
-  vault. Break-glass only.
+- Founder resets the owner password on branch `main` of project
+  `strikenova-staging` only. Founder stores it in own vault. Break-glass only.
+  This is a value change with no app consumer: install it wherever the founder
+  keeps it; do not add it to a running service, and do not deploy anything
+  for it.
 - Do not alter ownership, grants, or memberships.
-- **Stop if:** any app traffic uses the owner → return to Phase 0/3 mapping fix.
+- **Stop if:** any app traffic uses the owner → return to Phase 0/Phase 1
+  mapping fix (Phase 1 is already closed; its mapping evidence is the input).
 
-### Phase 5 — Upstox
+### Phase 3 — Brevo
+
+Section 7. Interruption: mail only. Recovery: second fresh key. Never the
+compromised key. Depends on: Phase 0 readiness **and Phase 1 closed** (the
+service is running the approved multi-key build on fresh database
+credentials; Brevo proves mail on that build). Do not batch its revocation
+with other providers.
+
+### Phase 4 — Upstox
 
 Section 9. Platform pair first (window cutover or proven overlap). Analytics
 Token only after consumer inventory + separate authorization. Read-only paper
 verification only. No orders. BYOB user credentials untouched.
 
-### Phase 6 — Token encryption
+### Phase 5 — Token encryption
 
 Section 8. Mark B1 (promotion) and B2 (first rewrite) on the deployment
 checklist before starting. Stage → prove both-key reads → promote (B1) →
@@ -454,7 +520,7 @@ clear compromised previous key only after all acceptance evidence passes.
 Recovery after B1: forward-only fresh fallback key. Never single-key rollback.
 Never compromised key as current. Never clear previous keys on a failed run.
 
-### Phase 7 — Closeout
+### Phase 6 — Closeout
 
 - Old database passwords rejected (founder yes/no per role).
 - Old Brevo key deactivated, then deleted; new key proven by test mail.
@@ -463,7 +529,8 @@ Never compromised key as current. Never clear previous keys on a failed run.
   inventoried); consumers reconnected; read-only verification passed.
 - Compromised token key removed from every store; no compromised credential
   operational anywhere in staging.
-- `/health` and app checks pass on the exact approved SHA.
+- `/health` and app checks pass on the exact approved SHA, with the new
+  database credentials live (Phase 1).
 - Evidence recorded without secrets: times, role names, SHAs, counts, exit codes.
 - Confirm staging-only scope in writing. Production remains NO-GO, separate.
 
@@ -474,15 +541,15 @@ No gate is PASS without evidence. Unknown is not PASS.
 | Gate | Status | Basis / needed evidence |
 |---|---|---|
 | Exact staging target verified (original project/branch/endpoint) | PASS | Neon read-only metadata, 2026-12-15 |
-| Both DB variables retargeted to original project (design) | PASS (design) | Section 5 requirements. Execution: Phase 3 |
+| Both DB variables retargeted to original project (design) | PASS (design) | Section 5 requirements. Execution: combined Phase 1 (Save only, then the single exact-SHA deploy) |
 | Production exposure separately identified | PASS (identified) | Incident record §E. Remediation: separate mission |
 | Variable → role mapping established | BLOCKED | Phase 0 founder check |
 | Runtime identity safe | UNKNOWN | Prior audit evidence; no live SQL proof in plan missions |
 | Migrator identity safe | UNKNOWN | Same |
 | Owner excluded from app traffic | BLOCKED | Phase 0 check |
 | Render save/deploy semantics verified | PASS | Official Render docs, 2026-12-15 (section 6) |
-| Multi-key code deploy authorization | NOT STARTED | Founder decision |
-| Multi-key code live and tested | NOT STARTED | Live build predates multi-key code |
+| Multi-key code deploy authorization | NOT STARTED | Founder decision; one deploy inside Phase 1, after both resets and Save only |
+| Multi-key code live and tested | NOT STARTED | Live build predates multi-key code; first runs only on the Phase 1 deploy, with fresh credentials already saved |
 | Brevo replacement path verified (design) | PASS (design) | Official Brevo docs (section 7) |
 | Upstox app-limit behaviour verified | BLOCKED | Official pages silent; console/support check needed |
 | Analytics Token consumers inventoried | NOT STARTED | Phase 0 holder inventory |
@@ -491,7 +558,7 @@ No gate is PASS without evidence. Unknown is not PASS.
 | Secret-safe handoff designed | PASS (design) | Founder-only pastes (Phases 0, 3) |
 | Encryption boundary B1 marked | PASS (design) | Section 8, source-backed |
 | Token re-encryption acceptance evidence defined | PASS (design) | Section 8 |
-| Render reconnection prerequisites | BLOCKED | Phase 0 map + Phase 3 close |
+| Render reconnection prerequisites | BLOCKED | Phase 0 map + Phase 1 close (stopped window, one exact-SHA deploy, identity proof) |
 | Production incident plan separated | PASS (separated) | Section 4 |
 
 Overall: **CONDITIONALLY READY**. Blockers are Phase 0 founder checks, not design gaps.
@@ -504,7 +571,7 @@ authorizes another row. This document authorizes nothing.
 | Action | Approval |
 |---|---|
 | Phase 0 console checks (read-only) | Founder performs; no agent action |
-| Deploy exact SHA to staging (Phase 1) | Yes — deploy approval with SHA |
+| Deploy exact SHA to staging (Phase 1, after both resets, Save only) | Yes — deploy approval with SHA; must not be separated from the credential window |
 | Stop/start Render staging | Yes |
 | Create Brevo key; deactivate compromised key; delete old key | Yes, each |
 | Send one authorized test email | Yes |
@@ -520,7 +587,7 @@ authorizes another row. This document authorizes nothing.
 | Promote fresh token key to current (crosses B1) | Yes — explicit boundary approval |
 | Run job dry-run; run apply (each window) | Yes |
 | Clear compromised key from previous list | Yes, after acceptance evidence |
-| Render rollback to a previous deploy | Prohibited after B1. Before B1: yes, explicit |
+| Render rollback to a previous deploy | Prohibited after B1 and after the Phase 1 database reset (restores dead passwords). Before both: yes, explicit |
 | Any production action | Separate mission. Not authorized here |
 
 ## 13. Official provider sources
