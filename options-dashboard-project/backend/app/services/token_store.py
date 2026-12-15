@@ -538,6 +538,11 @@ def _get_state_hmac_key() -> bytes:
 def set_token(token: str, *, connection_id: str | None = None, expires_at=None, persist_to_db: bool = True, kind: str = "broker") -> str:
     """Store a broker token in memory (and optionally DB).
 
+    The in-memory ``kind`` defaults to ``broker`` (protected by the
+    durable gate); platform-only callers pass ``kind="platform"``
+    explicitly. Legacy set_token callers therefore can never bypass
+    durable validation by omission (round-9 finding B).
+
     Returns a new session ID bound to the token.
 
     Parameters
@@ -953,26 +958,6 @@ def _durable_state_allows_serving(session_id: str) -> bool:
         return False
 
 
-def _pending_epoch_set(rows) -> set:
-    """Epoch tokens from SecurityEvent metadata rows (exact matching)."""
-    import json as _json
-
-    out = set()
-    for (cell,) in rows:
-        if cell is None:
-            continue
-        if isinstance(cell, str):
-            try:
-                cell = _json.loads(cell)
-            except Exception:
-                continue
-        if isinstance(cell, dict):
-            v = cell.get(_EPOCH_METADATA_KEY)
-            if isinstance(v, str) and v.strip():
-                out.add(v)
-    return out
-
-
 def _valid_epoch_expr(dialect_name: str, metadata_column):
     """SQL expression: the valid epoch string for one metadata cell, else NULL.
 
@@ -1059,7 +1044,6 @@ def _durable_broker_state_allows(session_id: str) -> bool:
     function (see :func:`_durable_state_allows_serving`).
     """
     from sqlalchemy.orm import aliased as _sa_aliased
-    from sqlalchemy import func as _sa_func
     from sqlalchemy import literal as _sa_literal
     from sqlalchemy import or_ as _sa_or
     from sqlalchemy import text as _sa_literal_text
@@ -1109,7 +1093,7 @@ def _durable_broker_state_allows(session_id: str) -> bool:
             BrokerAuthorization.access_token_encrypted.isnot(None),
             _sa_or(
                 BrokerAuthorization.access_token_expires_at.is_(None),
-                BrokerAuthorization.access_token_expires_at > _now_aware,
+                BrokerAuthorization.access_token_expires_at > _now_naive,
             ),
         ).exists()
 
@@ -1124,7 +1108,10 @@ def _durable_broker_state_allows(session_id: str) -> bool:
         BrokerToken.broker_token_encrypted.isnot(None),
         _sa_or(
             BrokerToken.broker_token_expires_at.is_(None),
-            BrokerToken.broker_token_expires_at > _now_aware,
+            # Naive column (app.identity): compare against the naive
+            # form of the same captured instant. Binding the aware
+            # value would rely on driver/session-timezone conversion.
+            BrokerToken.broker_token_expires_at > _now_naive,
         ),
     ).exists()
     _hint_conn_ok = _sa_select(_sa_literal(1)).where(
@@ -1143,7 +1130,9 @@ def _durable_broker_state_allows(session_id: str) -> bool:
         BrokerAuthorization.access_token_encrypted.isnot(None),
         _sa_or(
             BrokerAuthorization.access_token_expires_at.is_(None),
-            BrokerAuthorization.access_token_expires_at > _now_aware,
+            # Naive column (app.identity): bound with the naive form
+            # of the same captured instant, as for BrokerToken above.
+            BrokerAuthorization.access_token_expires_at > _now_naive,
         ),
     ).exists()
     # Round 9.2 (Finding B): an intent is pending when its valid
@@ -1152,7 +1141,6 @@ def _durable_broker_state_allows(session_id: str) -> bool:
     # never NULL, so invalid == invalid can never match.
     _completion = _sa_aliased(SecurityEvent)
     _intent_epoch = _valid_epoch_expr(_dialect, SecurityEvent.metadata_json)  # type: ignore[assignment]
-    from sqlalchemy import text as _sa_text_t
     _intent_epoch_sql = str(_intent_epoch.compile(compile_kwargs={"literal_binds": False}))
     _pending_exists = _sa_select(_sa_literal(1)).where(
         SecurityEvent.event_type == _CLEAR_INTENT_EVENT,
@@ -1723,8 +1711,10 @@ def clear_token(session_id: str | None = None) -> None:
                     intent_committed = _outcome.intent_committed
                 else:
                     # Compatibility shim for test doubles that still
-                    # return the old Boolean/None contract.
-                    ok = _outcome is not False
+                    # return the old Boolean contract. Only an explicit
+                    # True claims a confirmed clear-all; None (or any
+                    # other value) is NOT success (fail closed).
+                    ok = _outcome is True
                     intent_committed = False
             except Exception as exc:
                 ok = False
@@ -2380,7 +2370,7 @@ def reconcile_durable_clear_state() -> None:
             _clear_all_failed = True
 
 
-def _clear_intent_phase1() -> str:
+def _clear_intent_phase1() -> str | None:
     """Phase 1: durably commit ONE clear intent (own transaction).
 
     Takes the stable lock, inserts a ``broker_clear_all_intent`` event
@@ -2389,7 +2379,9 @@ def _clear_intent_phase1() -> str:
     until phase 2 completes this epoch. Raises on any failure — the
     caller must then report failure and claim NO success (round-9
     Test V); an intent that could not be committed is never claimed
-    durable. Returns the intent epoch.
+    durable. Returns the intent epoch, or None when the
+    security_events table does not exist (pre-migration): no durable
+    intent can be recorded then, so no durability is claimed.
     """
     from uuid import uuid4 as _uuid4
 
@@ -2403,7 +2395,7 @@ def _clear_intent_phase1() -> str:
             # Pre-migration / bare processes have nowhere to record an
             # intent (round-8 parity). Phase 2 still revokes any
             # credential rows that exist; no durable claim is made.
-            return None  # type: ignore[return-value]
+            return None
         _acquire_revocation_lock(db)
         db.add(
             SecurityEvent(

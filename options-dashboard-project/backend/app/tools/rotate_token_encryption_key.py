@@ -355,6 +355,11 @@ def _reencrypt_value(value: str) -> str | None:
     staged sequence has proven every reader accepts both keys and both
     formats, so a v2 envelope is safe to write. Request paths never
     force v2 (see app/crypto.encrypt and the v2-write gate).
+
+    A rewrite VERIFICATION failure (the rewritten value does not
+    prove current-key) returns the empty string as a distinct
+    sentinel. A decryption failure of the stored value itself
+    returns None. The caller counts the two cases separately.
     """
     from app.crypto import decrypt, encrypt, is_current_key_value
 
@@ -367,12 +372,10 @@ def _reencrypt_value(value: str) -> str | None:
         return None
     rewritten = encrypt(plaintext, force_v2=True)
     if not is_current_key_value(rewritten):
-        return None
+        # Verification failure: decrypted fine, but the rewrite does
+        # not prove current-key. Distinct sentinel; see docstring.
+        return ""
     return rewritten
-
-
-#: Row count per batch. Snapshot and recount reads use keyset
-#: pagination (``WHERE pk > :last_pk ORDER BY pk LIMIT _BATCH_SIZE``),
 #: so a large table is processed in bounded memory (one batch of
 #: ciphertexts at a time) instead of one full-table snapshot, and
 #: concurrent inserts/deletes before the cursor cannot shift the
@@ -413,8 +416,9 @@ def _scan(session_factory, *, apply: bool) -> dict:
                 "values": 0,
                 "already_current": 0,
                 "stale": 0,
-                "stale_remaining": 0,
+                "    stale_remaining": 0,
                 "undecryptable": 0,
+                "write_verification_failed": 0,
                 "conflicts": 0,
                 "unexpected_matches": 0,
                 "rewritten": 0,
@@ -470,7 +474,18 @@ def _scan(session_factory, *, apply: bool) -> dict:
                             continue
                         rewritten = _reencrypt_value(value)
                         if rewritten is None:
+                            # Stored value could not decrypt: corrupt
+                            # or previous-key-absent row.
                             stats["undecryptable"] += 1
+                            continue
+                        if rewritten == "":
+                            # Decrypted fine but the rewrite did not
+                            # verify under the current key -- a real
+                            # write defect, not a corrupt row. Counted
+                            # separately so the operator can tell
+                            # them apart; the row stays stale and the
+                            # recount keeps safe_to_clear False.
+                            stats["write_verification_failed"] += 1
                             continue
                         column_attr = getattr(model, column)
                         update_values: dict = {column: rewritten}
@@ -595,6 +610,9 @@ def run(*, apply: bool, session_factory=None) -> tuple[dict, int]:
     tables = _scan(factory, apply=apply)
     total_stale_remaining = sum(t["stale_remaining"] for t in tables.values())
     total_undecryptable = sum(t["undecryptable"] for t in tables.values())
+    total_write_verification_failed = sum(
+        t["write_verification_failed"] for t in tables.values()
+    )
     total_conflicts = sum(t["conflicts"] for t in tables.values())
     total_unexpected = sum(t.get("unexpected_matches", 0) for t in tables.values())
     # safe_to_clear_previous_key is true only when the independent
@@ -606,6 +624,7 @@ def run(*, apply: bool, session_factory=None) -> tuple[dict, int]:
     safe = (
         total_stale_remaining == 0
         and total_undecryptable == 0
+        and total_write_verification_failed == 0
         and total_conflicts == 0
         and total_unexpected == 0
     )
@@ -615,6 +634,7 @@ def run(*, apply: bool, session_factory=None) -> tuple[dict, int]:
         "tables": tables,
         "stale_remaining": total_stale_remaining,
         "undecryptable": total_undecryptable,
+        "write_verification_failed": total_write_verification_failed,
         "conflicts": total_conflicts,
         "unexpected_matches": total_unexpected,
         "safe_to_clear_previous_key": safe,
@@ -663,6 +683,7 @@ def _check_legacy_format(session_factory) -> dict:
                 "v2_envelope": 0,
                 "unknown_or_malformed": 0,
                 "undecryptable": 0,
+                "write_verification_failed": 0,
             }
             last_pk = None
             while True:
@@ -693,7 +714,13 @@ def _check_legacy_format(session_factory) -> dict:
                             continue
                         try:
                             legacy_fernet.decrypt(value.encode("utf-8"))
-                        except _InvalidToken:
+                        except (_InvalidToken, UnicodeEncodeError):
+                            # InvalidToken: not a current-key legacy
+                            # value. UnicodeEncodeError: not encodable
+                            # text (e.g. lone surrogates) -- mirror
+                            # is_current_key_value(): a per-value
+                            # failure, counted undecryptable, never an
+                            # abort of the whole preflight.
                             stats["undecryptable"] += 1
                             continue
                         stats["legacy_compatible"] += 1

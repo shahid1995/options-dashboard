@@ -18,7 +18,6 @@ from app.routers.chains import (
     INSTRUMENT_KEYS,
     call_upstox,
     gateway,
-    require_market_data_token,
     require_market_data_token_async,
     resolve_symbol,
     validate_expiry_date,
