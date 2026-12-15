@@ -1676,3 +1676,137 @@ def test_r93_exact_expiry_boundary_with_fixed_validation_instant_sqlite(
     finally:
         monkeypatch.setattr(_dtmod, "datetime", _real_datetime, raising=False)
     _r93_cleanup()
+
+# ---------------------------------------------------------------------------
+# Round 9.4 — safe diagnostics for malformed/clear-intent and guard reads
+# ---------------------------------------------------------------------------
+
+_R94_SECRET = "r94-must-never-appear-in-logs"
+
+
+def _r94_callback_db(token_store, new_sid):
+    """Anchor-first callback writes on a fresh session."""
+    from app.identity import create_session_record
+
+    db = _factory()()
+    token_store.lock_broker_authorization_anchor(db, new_sid)
+    create_session_record(db, "r94-user-" + __import__("uuid").uuid4().hex[:8], new_sid, broker_connection_id=None)
+    token_store.persist_broker_token_row(db, new_sid, "r94-token", None)
+    return db
+
+
+def test_r94_malformed_intent_emits_safe_diagnostic_once_sqlite(monkeypatch, db_session, caplog):
+    """Malformed intent: blocks, logs one safe record, no secrets, no flood.
+
+    Old head: no diagnostic record at all.
+    """
+    import logging
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _seed_world()
+    _r92_reset_global_flags(token_store)
+    _insert_event_raw("broker_clear_all_intent", "{malformed")
+    token_store._malformed_intent_last_logged_at = None
+    token_store._malformed_intent_diag_count = 0
+    new_sid = "r94-diag-" + __import__("uuid").uuid4().hex
+    with caplog.at_level(logging.WARNING, logger="app.services.token_store"):
+        db = _r94_callback_db(token_store, new_sid)
+        with pytest.raises(token_store.StaleBrokerAuthorization):
+            db.commit()
+        db.rollback()
+        db.close()
+        # Second callback attempt must not flood the log.
+        db2 = _r94_callback_db(token_store, new_sid)
+        with pytest.raises(token_store.StaleBrokerAuthorization):
+            db2.commit()
+        db2.rollback()
+        db2.close()
+    assert token_store._malformed_intent_diag_count == 1
+    records = [r for r in caplog.records if r.getMessage().startswith("broker clear intent malformed")]
+    assert len(records) == 1, [r.getMessage() for r in caplog.records]
+    rec = records[0]
+    assert "malformed_invalid_epoch" in rec.getMessage()
+    assert rec.__dict__.get("event") == "auth.token.clear_intent_malformed"
+    blob = rec.getMessage() + str(rec.__dict__)
+    assert _R94_SECRET not in blob
+    assert "{malformed" not in blob
+    _r93_cleanup()
+
+
+def test_r94_guard_read_error_logs_safe_diag_and_chains_sqlite(monkeypatch, db_session, caplog):
+    """Real DB-layer failure: guard refuses, logs class name only, chains cause.
+
+    Failure is injected at the connection/execution boundary (the
+    connection event raises), not by replacing the whole helper.
+    Old head: no log record and no __cause__.
+    """
+    import logging
+    from sqlalchemy import event as sa_event
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _seed_world()
+    _r92_reset_global_flags(token_store)
+    new_sid = "r94-err-" + __import__("uuid").uuid4().hex
+    db = _r94_callback_db(token_store, new_sid)
+    engine = _engine()
+
+    def _fail(conn, cursor, statement, parameters, context, executemany):
+        if "security_events" in statement:
+            raise RuntimeError(_R94_SECRET)
+
+    sa_event.listen(engine, "before_cursor_execute", _fail)
+    try:
+        with caplog.at_level(logging.WARNING, logger="app.services.token_store"):
+            with pytest.raises(token_store.StaleBrokerAuthorization) as ei:
+                db.commit()
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", _fail)
+    assert ei.value.__cause__ is not None
+    assert type(ei.value.__cause__).__name__ == "RuntimeError"
+    records = [r for r in caplog.records if r.getMessage().startswith("broker authorization guard read failed")]
+    assert len(records) >= 1
+    blob = " ".join(r.getMessage() + str(r.__dict__) for r in records)
+    assert "guard_read_failed" in blob
+    assert "RuntimeError" in blob
+    assert _R94_SECRET not in blob
+    db.rollback()
+    db.close()
+    _r93_cleanup()
+
+
+def test_r94_valid_completion_path_no_diag_and_commits_sqlite(monkeypatch, db_session, caplog):
+    """Valid completed intent: normal authorization, no diagnostic records."""
+    import logging
+
+    import app.services.token_store as token_store
+
+    _set_keys(monkeypatch)
+    _seed_world()
+    _r92_reset_global_flags(token_store)
+    _insert_event_raw("broker_clear_all_intent", '{"epoch": "r94-ok"}')
+    _insert_event_raw("broker_clear_all_completed", '{"epoch": "r94-ok"}')
+    token_store._malformed_intent_last_logged_at = None
+    token_store._malformed_intent_diag_count = 0
+    new_sid = token_store.prepare_broker_session("r94-token")
+    # Consent is bound to the newest completed epoch at initiation.
+    db0 = _factory()()
+    try:
+        consent_epoch = token_store._current_durable_epoch(db0)
+    finally:
+        db0.close()
+    db = _factory()()
+    token_store.lock_broker_authorization_anchor(db, new_sid, consent_epoch=consent_epoch)
+    from app.identity import create_session_record as _csr
+
+    _csr(db, "r94-user-" + __import__("uuid").uuid4().hex[:8], new_sid, broker_connection_id=None)
+    token_store.persist_broker_token_row(db, new_sid, "r94-token", None)
+    with caplog.at_level(logging.WARNING, logger="app.services.token_store"):
+        db.commit()
+    db.close()
+    assert not [r for r in caplog.records if "clear intent malformed" in r.getMessage() or "guard read failed" in r.getMessage()]
+    assert token_store._malformed_intent_diag_count == 0
+    _r93_cleanup()

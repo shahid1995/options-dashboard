@@ -35,6 +35,47 @@ import time
 
 logger = logging.getLogger(__name__)
 
+# Round 9.4: safe operational diagnostics. A malformed (invalid-epoch)
+# clear intent blocks broker use forever by design, so log ONE safe
+# record per 300-second window per process. The record carries ONLY a
+# stable reason code and the event type. It never carries the raw
+# epoch, ciphertext, DSN, SQL, or exception payload. No operator may
+# delete or update the SecurityEvent row to recover; recovery needs a
+# future authorized append-only recovery protocol (see PR #190 docs).
+_MALFORMED_INTENT_LOG_INTERVAL_SECONDS = 300.0
+_malformed_intent_last_logged_at: float | None = None
+_malformed_intent_diag_count = 0
+import threading as _threading_diag
+_malformed_intent_diag_lock = _threading_diag.Lock()
+
+
+def _log_malformed_clear_intent() -> None:
+    """Emit at most one safe diagnostic per interval (process-local).
+
+    Safe by construction: the message and extra fields contain only
+    the fixed reason code ``malformed_invalid_epoch`` and the fixed
+    event type. No epoch value, no exception text, no DB content.
+    """
+    global _malformed_intent_last_logged_at, _malformed_intent_diag_count
+    now = time.time()
+    with _malformed_intent_diag_lock:
+        if (
+            _malformed_intent_last_logged_at is not None
+            and now - _malformed_intent_last_logged_at < _MALFORMED_INTENT_LOG_INTERVAL_SECONDS
+        ):
+            return
+        _malformed_intent_last_logged_at = now
+        _malformed_intent_diag_count += 1
+    logger.warning(
+        "broker clear intent malformed reason=malformed_invalid_epoch event_type=%s",
+        _CLEAR_INTENT_EVENT,
+        extra={
+            "event": "auth.token.clear_intent_malformed",
+            "reason": "malformed_invalid_epoch",
+            "clear_event_type": _CLEAR_INTENT_EVENT,
+        },
+    )
+
 
 class SessionTokenCleared(RuntimeError):
     """A store tried to write into a session whose token was cleared.
@@ -858,7 +899,10 @@ def _has_any_unresolved_intent(db) -> bool:
     for event_type, epoch in rows:
         if event_type != _CLEAR_INTENT_EVENT:
             continue
-        if epoch is None or epoch not in done:
+        if epoch is None:
+            _log_malformed_clear_intent()
+            return True
+        if epoch not in done:
             return True
     return False
 
@@ -971,10 +1015,25 @@ def lock_broker_authorization_anchor(db, session_id: str | None = None, *, conse
                     )
             except StaleBrokerAuthorization:
                 raise
-            except Exception:
+            except Exception as exc:
+                # Round 9.4: distinguish infrastructure failure from
+                # genuine stale consent in logs WITHOUT leaking detail.
+                # Log only the fixed reason code and the exception class
+                # name. Never log str(exc), repr(exc), SQL, parameters,
+                # DSNs, or tracebacks (no exc_info). Preserve the fixed
+                # outward exception and chain the original cause.
+                logger.warning(
+                    "broker authorization guard read failed reason=guard_read_failed error_type=%s",
+                    type(exc).__name__,
+                    extra={
+                        "event": "auth.token.guard_read_failed",
+                        "reason": "guard_read_failed",
+                        "error_type": type(exc).__name__,
+                    },
+                )
                 raise StaleBrokerAuthorization(
                     "broker authorization superseded by a clear-all"
-                )
+                ) from exc
             ticket_gen = session.info.get("broker_ticket_global_generation")
             if ticket_gen is not None:
                 with _sessions_lock:
@@ -2555,8 +2614,9 @@ def _clear_all_phase2() -> bool:
         # in this transaction, but it must NOT report success
         # while such an intent remains: the commit below lands the
         # revocation, then this returns False so callers stay
-        # fail-closed (permanent until an operator removes the
-        # corrupt row outside this protocol -- see report).
+        # fail-closed. The malformed row stays forever; recovery
+        # needs a future authorized append-only recovery protocol,
+        # not deletion or update of the original event (Round 9.4).
         _invalid_intent_pending = False
         if not _table_missing(db, "security_events"):
             _invalid_intent_pending = any(

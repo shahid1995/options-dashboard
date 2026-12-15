@@ -1167,3 +1167,71 @@ def test_pg93_exact_expiry_boundary_on_postgres(pg_factory, monkeypatch):
     _warm_manual(token_store, sid, "r9pg-old-access")
     assert token_store.get_token(sid) == "r9pg-old-access"
     _pg_clear_events(pg_factory)
+
+# ---------------------------------------------------------------------------
+# Round 9.4 — safe diagnostics on PostgreSQL 16
+# ---------------------------------------------------------------------------
+
+_R94_PG_SECRET = "r94pg-must-never-appear-in-logs"
+
+
+def test_pg94_malformed_intent_safe_diag_and_guard_chains(pg_factory, monkeypatch, caplog):
+    """PG16: malformed intent logs one safe record and blocks; a real
+    DB-layer read failure logs error_type only and chains the cause.
+
+    Old head: no diagnostic records and no __cause__.
+    """
+    import logging
+    from sqlalchemy import event as sa_event
+
+    import app.services.token_store as token_store
+
+    ids = _seed(pg_factory)
+    # Malformed intent blocks the callback commit and logs safely.
+    _pg_insert_event_raw(pg_factory, "broker_clear_all_intent", "{malformed")
+    token_store._malformed_intent_last_logged_at = None
+    token_store._malformed_intent_diag_count = 0
+    new_sid = token_store.prepare_broker_session("r94pg-token")
+    db = _callback_writes(pg_factory, ids, new_sid, "r94pg-token")
+    with caplog.at_level(logging.WARNING, logger="app.services.token_store"):
+        with pytest.raises(token_store.StaleBrokerAuthorization):
+            db.commit()
+    db.rollback()
+    db.close()
+    records = [r for r in caplog.records if r.getMessage().startswith("broker clear intent malformed")]
+    assert len(records) == 1
+    assert token_store._malformed_intent_diag_count == 1
+    blob = records[0].getMessage() + str(records[0].__dict__)
+    assert _R94_PG_SECRET not in blob and "{malformed" not in blob
+
+    # Clear the malformed row (test-only cleanup helper deletes events
+    # for THIS disposable database; production is append-only).
+    _pg_clear_events(pg_factory)
+
+    # Real DB-layer failure inside the guard: refuse, log class name
+    # only, chain the cause, leak nothing.
+    caplog.clear()
+    new_sid2 = token_store.prepare_broker_session("r94pg-token-2")
+    db2 = _callback_writes(pg_factory, ids, new_sid2, "r94pg-token-2")
+    engine = pg_factory().get_bind()
+
+    def _fail(conn, cursor, statement, parameters, context, executemany):
+        if "security_events" in statement:
+            raise RuntimeError(_R94_PG_SECRET)
+
+    sa_event.listen(engine, "before_cursor_execute", _fail)
+    try:
+        with caplog.at_level(logging.WARNING, logger="app.services.token_store"):
+            with pytest.raises(token_store.StaleBrokerAuthorization) as ei:
+                db2.commit()
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", _fail)
+    assert ei.value.__cause__ is not None
+    assert type(ei.value.__cause__).__name__ == "RuntimeError"
+    grecs = [r for r in caplog.records if r.getMessage().startswith("broker authorization guard read failed")]
+    assert len(grecs) >= 1
+    gblob = " ".join(r.getMessage() + str(r.__dict__) for r in grecs)
+    assert "guard_read_failed" in gblob and "RuntimeError" in gblob
+    assert _R94_PG_SECRET not in gblob
+    db2.rollback()
+    db2.close()

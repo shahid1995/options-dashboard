@@ -117,6 +117,36 @@ credential handling above is unchanged.)*
 - Security-relevant events are logged **without exposing secrets** (session
   prefixes only).
 
+### 8.1 Malformed clear-intent events and guard read failures (Round 9.4)
+
+- **Fail closed forever until a future protocol exists.** A
+  `broker_clear_all_intent` security event whose `epoch` is missing,
+  empty, whitespace-only, non-string, or unreadable JSON can never be
+  matched by a valid completion. The broker guard and the cache gate
+  therefore refuse broker credentials permanently while such a row
+  exists. This is intentional, not a bug.
+- **Never delete or update the original event.** `security_events` is
+  append-only audit history. Deleting or editing a malformed row to
+  restore broker access is prohibited. No operator workaround exists.
+- **Safe diagnostic.** The process logs at most one record per 300
+  seconds per process: `auth.token.clear_intent_malformed`,
+  `reason=malformed_invalid_epoch`, event type
+  `broker_clear_all_intent`. The record contains no epoch value, no
+  token, no ciphertext, no DSN, and no SQL.
+- **Guard read failures.** If the guard cannot read durable state
+  (database outage), it logs `auth.token.guard_read_failed`,
+  `reason=guard_read_failed`, and the exception class name only. It
+  never logs the exception message, parameters, or a traceback. The
+  outward result stays `StaleBrokerAuthorization`, chained from the
+  original error, so operators can tell infrastructure failure apart
+  from genuine stale consent.
+- **Future recovery (not implemented).** Recovery requires a
+  separately designed and authorized append-only recovery protocol: a
+  new durable recovery event bound to the original immutable event
+  identity, with its own evidence and authorization, before broker
+  access is restored. Until that protocol exists and is authorized,
+  the system stays fail-closed.
+
 ## 9. Reporting
 
 Security issues are filed as **Security** issues on the GitHub Project
