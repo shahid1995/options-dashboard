@@ -170,7 +170,15 @@ Authoritative staging database:
 | Endpoint host | `ep-shy-sea-az899irl.c-3.ap-southeast-1.aws.neon.tech` |
 | Runtime role | `strikenova_staging_app` |
 | Migration role | `strikenova_staging_migrator` |
-| Owner role (Topology B only; NOLOGIN DDL object owner, absent in Topology A) | `strikenova_staging_owner` |
+| Neon provisioning/admin login (password-reset target; not the optional DDL-owner setting) | `strikenova_staging_owner` |
+| Optional DDL object-owner role (`STRIKENOVA_OWNER_ROLE`; Topology B only; NOLOGIN) | Exact non-secret setting value; must be distinct from the provisioning login |
+
+The privileged Neon provisioning/admin login `strikenova_staging_owner` is
+separate from the application's optional `STRIKENOVA_OWNER_ROLE`. ADR-017
+Topology B's DDL object-owner is a distinct NOLOGIN role; never configure the
+provisioning login as `STRIKENOVA_OWNER_ROLE`. Topology A leaves that setting
+empty. Read and record the exact non-secret setting in Phase 0; do not infer it
+from the provisioning role name.
 
 `strikenova-staging-lease` (`weathered-bread-91530244`) is **not approved**.
 Never point either staging variable at it.
@@ -219,8 +227,12 @@ grants stay.
   sequences, and indexes (per prior audit evidence), and default privileges
   follow the creating role. A replacement migrator would need ownership or
   membership that weakens the security model.
-- **Owner (`strikenova_staging_owner`): in-place reset.** After Phase 0 proves no
-  app traffic uses it. Break-glass only. Do not alter its grants or ownership.
+- **Neon provisioning/admin login (`strikenova_staging_owner`): in-place
+  password reset.** After Phase 0 proves no application or operator process
+  authenticates as it. It is a privileged Neon provisioning identity, not the
+  optional `STRIKENOVA_OWNER_ROLE` DDL object-owner setting and never an
+  application or migration credential. Preserve its Neon-managed memberships,
+  grants, and ownership; do not repurpose it as the Topology B NOLOGIN owner.
 
 Parallel-role rotation for runtime only is possible (new role by SQL, same grants,
 migrate consumers, reset old last) but is not the default: one consumer does not
@@ -601,6 +613,10 @@ Verified facts:
   initiated as the full approved SHA; no queued deploy, deploy hook, CI
   trigger, or other mechanism can start an unintended build.
 
+**Founder-selected path:** Option A (written Render Support confirmation) is
+the selected gate path. Option B is not the current plan and must not be
+performed unless the founder explicitly changes that choice.
+
 Before any password reset, record reliable evidence for this exact service,
 with old credentials still valid and no new values saved:
 - **Option A — written Render support confirmation** (date/ticket recorded, no
@@ -860,7 +876,8 @@ authorizes another row. This document authorizes nothing.
 | Action | Approval |
 |---|---|
 | Phase 0 console checks (read-only) | Founder performs; no agent action |
-| Render stop/resume pre-change control test (if Option B) | Yes — before any reset; old credentials stay valid; no value change |
+| Render Support written confirmation (Option A, founder-selected path) | Founder obtains and records written response, ticket/date; no live service operation |
+| Render stop/resume pre-change control test (Option B, not selected) | Only after a separate founder decision changes the selected path; before any reset; old credentials stay valid; no value change |
 | Deploy exact SHA to staging (Phase 1, after stop/resume gate, suspension, both resets, Save only) | Yes — deploy approval with the full SHA; must not be separated from the credential window |
 | Suspend Render staging | Yes — only after stop/resume gate passes |
 | Resume Render staging | Yes — only as permitted by the section 10 gate. Documented Free-plan behaviour (render-mcp-server, commit 63c776087a9104a1d37b9be3c0d8e9c0dbfba665) says Resume does not trigger a new deploy; whether it starts or restarts an instance, and which build and values it uses, is unproven. It is not documented to apply saved values, and on this actual service it is not proven safe; treat as potentially restarting, deploying, or applying saved values until proven; verify no old-build start and no unintended deploy/build/restart/Resume event |
@@ -953,7 +970,7 @@ ADR-017, ADR-018), `NEON_STAGING_EXECUTION_PLAN.md`,
 `reports/issue177-security-remediation-2026-12-10.md`,
 `reports/issue189-final-security-correction-2026-12-10.md`, PR #190 evidence.
 
-## Appendix A — Source-level credential architecture audit (agent-verified 2026-12-16)
+## Appendix A — Source-level credential architecture audit (source-reviewed against the Day-35 branch tip 2026-12-16)
 
 This appendix records what the repository source proves. It does not assert runtime
 behaviour. Provider and infrastructure claims are recorded separately in sections
@@ -994,9 +1011,13 @@ behaviour. Provider and infrastructure claims are recorded separately in section
   as a candidate, but that candidate never executes a PostgreSQL
   migration. SQLite keeps its historical single-identity behaviour and
   ignores the migration URL.
-- Startup connections: the lifespan in `app/main.py` calls `init_db()` (which
-  uses the migration URL) and then a token health check. No other startup task
-  opens a database connection unless `GEX_CAPTURE_ENABLED` is explicitly true.
+- Startup connections: the lifespan in `app/main.py` calls `init_db()` through
+  the migration identity, then runs the durable token health/reconciliation
+  checks through the runtime database session. The optional background GEX
+  capture loop starts only when both `GEX_CAPTURE_ENABLED` and
+  `GEX_USER_ID` are configured; it also opens runtime database sessions while
+  running. No CLI backfill/job worker is automatically scheduled by this
+  lifespan.
 - Standalone CLI database paths (source-verified at this branch tip):
   `run_jobs.py` and `run_daily.py` are manual commands, not server-scheduled
   jobs, but neither uses `STRIKENOVA_MIGRATION_DATABASE_URL`. Both construct a
@@ -1034,10 +1055,14 @@ behaviour. Provider and infrastructure claims are recorded separately in section
   The encryption key is `TOKEN_ENCRYPTION_KEY`. `TOKEN_ENCRYPTION_KEY_PREVIOUS`
   (comma-separated legacy form or JSON array of strings) enables decryption of
   values written under older keys during a rotation window.
-- Read/write paths: `app/services/token_store.py` (read, write, rotate),
-  `app/services/upstox.py` (consume both tokens), `app/crypto.py` (encrypt and
-  decrypt primitives), `app/tools/rotate_token_encryption_key.py` (re-encryption
-  job).
+- Read/write paths: `app/identity.py` owns the encrypted Analytics Token
+  resolution/decryption path; `app/services/market_data_authorization.py`
+  prefers that user-owned Analytics Token for read-only market data and falls
+  back to the user's active OAuth authorization; `app/services/token_store.py`
+  handles the separate legacy/session OAuth token path; `app/crypto.py`
+  supplies encryption/decryption; `app/tools/rotate_token_encryption_key.py`
+  rewrites the seven encrypted columns. The generic Upstox API adapter receives
+  the selected bearer token; it does not decide which credential type is used.
 - Current-key and previous-key behaviour: decryption tries the current key first,
   then the previous key when it is set. Encryption always uses the current key.
   When the previous key is unset, values written under the old key cannot be
@@ -1066,19 +1091,27 @@ behaviour. Provider and infrastructure claims are recorded separately in section
 - Required restart and verification conditions: restart the application after
   saving the new key; verify token health at startup; verify each consumer can
   read its token; then clear the previous key only after verification passes.
-- Upstox Analytics Token precedence: the Analytics Token is used for market data
-  (option chain REST and WebSocket, paper market data, valuation, GEX). The
-  OAuth access token is used for account and order operations. They are distinct
-  credentials with distinct consumers.
+- Upstox Analytics Token precedence: the source-reviewed market-data resolver
+  prefers the user's connected Analytics Token and falls back to that user's
+  active OAuth authorization when an Analytics Token is unavailable. The
+  option-chain HTTP/WebSocket path uses this resolver. The background GEX loop
+  first tries the user's Analytics Token and then falls back to OAuth. These
+  are read-only data credentials; account/order operations remain separate.
 - Source-proven consumers of the Analytics Token:
-  - `app/services/upstox.py` — option chain REST and WebSocket, market data,
-    valuation inputs, GEX capture loop.
-  - `app/main.py` — GEX capture loop (only when `GEX_CAPTURE_ENABLED` is true).
-  - `app/tools/run_jobs.py` and `app/tools/run_daily.py` — manual CLI jobs that
-    call the same service layer.
-  - Operator scripts under `app/tools/` that read market data.
-  - UI settings routes that expose token status (read-only status, not the
-    token value).
+  - `app/services/market_data_authorization.py` and
+    `app/routers/chains.py` — preferred Analytics Token resolution for the
+    option-chain REST and WebSocket paths, with OAuth fallback.
+  - `app/main.py` — background GEX capture when both
+    `GEX_CAPTURE_ENABLED` and `GEX_USER_ID` are configured; it tries the
+    Analytics Token first and then OAuth.
+  - `app/identity.py` — storage, validity and decryption authority (supporting
+    path, not itself an external token consumer).
+- The root `run_jobs.py` / `run_daily.py` CLIs use the separate
+  `TokenBridge` path, which checks the file-backed `UpstoxTokenManager` OAuth
+  cache and then the legacy/session OAuth token store. They are **not proven
+  Analytics Token consumers** and are not counted as such here. Any other
+  operator script must be inventoried by exact call site before it is counted.
+  UI status routes that display token status are not token-consuming processes.
 - Components that can silently lose access after regeneration: any process that
   holds a cached Analytics Token or that starts with a stale key. Because tokens
   are read from the store at request time, a regeneration takes effect on the
