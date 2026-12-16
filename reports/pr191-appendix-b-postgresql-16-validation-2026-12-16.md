@@ -222,7 +222,7 @@ NULL `defaclacl` note: supported DDL (`ALTER DEFAULT PRIVILEGES ... GRANT/REVOKE
 - Unauthorized CREATE on `public` granted to the runtime app: `has_schema_privilege(app, public, CREATE)` → `true` (detected); restored to `false`.
 - Lease routine created without `SECURITY DEFINER`: `prosecdef` → `false` (detected); routine dropped.
 - `aclexplode(NULL::aclitem[])` → 0 rows; `aclexplode('{}'::aclitem[])` → error `ACL arrays must be one-dimensional`.
-- Topology A/B membership and ownership requirements: verified via B.1–B.3 blocks (0 errors); incoming members of the protected roles are limited to `cloud_admin`, `postgres`, and `strikenova_staging_owner` (owner → ddl_owner in Topology B). Stray roles from prior test runs were dropped before this run, so no unexpected effective admin path remains in the fixture.
+- **Membership evidence qualification:** B.1–B.3 blocks executed with zero SQL errors, but the earlier interpretation of the reverse `pg_has_role(..., 'MEMBER')` output is withdrawn. PostgreSQL 16 treats a superuser in the member argument as a member of every role for this function, even without a `pg_auth_members` grant. Therefore the appearance of `cloud_admin` and `postgres` in the earlier reverse-query output is not evidence of actual membership edges. The retained evidence summary does not contain the complete direct-edge rows/options or the fixture's `rolsuper` values needed to distinguish every returned row. This run therefore does **not** establish a PASS for the reverse incoming-membership contract or prove the absence of an unexpected non-superuser path. The earlier claim that no unexpected effective admin path remained in the fixture is withdrawn pending a corrected fixture run.
 
 ### 10.6 Limitations (new run)
 
@@ -230,3 +230,32 @@ NULL `defaclacl` note: supported DDL (`ALTER DEFAULT PRIVILEGES ... GRANT/REVOKE
 - The fixture roles (`cloud_admin`, `neon_superuser`) approximate but do not replicate Neon's managed contracts.
 - No NULL `defaclacl` row was producible via supported DDL; that specific branch of the Fail criterion is reasoned from query structure plus the verified `aclexplode(NULL)` behavior, not from a live NULL row.
 - The original `/tmp/pgtest` harness is not committed; the new harness lives in `pgval/` (untracked) and is reproducible via `setup_topo.py` + `setup_db.py` + `run_blocks.py` + `negtest.py`.
+
+### 10.7 Post-review correction status (after the recorded execution)
+
+A subsequent CodeRabbit review identified two SQL-audit defects and one stale
+status statement in the runbook. The runbook was corrected at commit
+`4add896098613357ed8ec9f12b25a617216ad1a7`:
+
+- B.2 now separates the superuser inventory from membership edges and excludes
+  `rolsuper = true` roles from the reverse `pg_has_role(..., 'MEMBER')`
+  membership result. PostgreSQL 16 treats a superuser as a member of every
+  role for that function even without a membership grant.
+- B.4 now uses `LEFT JOIN LATERAL aclexplode(...)` for the migration-control
+  schema and routine checks where the parent schema/routine must remain visible
+  even when its explicit ACL array is empty.
+- The Appendix B introduction now correctly states that seven B.5 negative
+  controls per topology were executed, including both missing-default cases;
+  only the NULL `defaclacl` row remains reasoned rather than directly executed.
+
+These corrections were made **after** the disposable execution recorded in
+sections 10.1–10.6. The revised B.2 and B.4 queries have not yet been executed
+in a fresh disposable PostgreSQL 16.16 fixture. The prior B.1–B.3 execution
+count is not evidence that the corrected membership semantics pass. The B.5
+seven-case execution remains applicable to the B.5 SQL because that SQL was not
+changed by this correction. Do not claim the revised B.2/B.4 checks are
+fixture-validated until their exact revised text is executed and the sanitized
+results are recorded. Neon and live staging remain untouched.
+
+- The B.2 reverse incoming-membership interpretation is withdrawn because PostgreSQL 16's `pg_has_role(..., 'MEMBER')` includes superuser semantics; the execution evidence does not preserve the complete direct membership rows/options or `rolsuper` values needed to independently assert that check passed.
+- The corrected B.2 non-superuser incoming query, separate superuser inventory, and B.4 empty-ACL-preserving LEFT JOINs were added to the runbook after this execution. They were **not executed** in the run documented above. A fresh disposable PostgreSQL 16.16 run must validate those corrected queries before B.2/B.4 are described as passing. The seven B.5 negative controls remain evidence for the B.5 SQL tested at the recorded runbook head; no B.5 query change was made in the later review corrections.
