@@ -170,7 +170,7 @@ Authoritative staging database:
 | Endpoint host | `ep-shy-sea-az899irl.c-3.ap-southeast-1.aws.neon.tech` |
 | Runtime role | `strikenova_staging_app` |
 | Migration role | `strikenova_staging_migrator` |
-| Owner role (break-glass only) | `strikenova_staging_owner` |
+| Owner role (Topology B only; NOLOGIN DDL object owner, absent in Topology A) | `strikenova_staging_owner` |
 
 `strikenova-staging-lease` (`weathered-bread-91530244`) is **not approved**.
 Never point either staging variable at it.
@@ -975,9 +975,12 @@ behaviour. Provider and infrastructure claims are recorded separately in section
 - `STRIKENOVA_RUNTIME_ROLE` and `STRIKENOVA_MIGRATOR_ROLE` must both be set on
   PostgreSQL. `_create_runtime_engine` raises when either is missing, so the
   application cannot start with a single-role configuration.
-- `STRIKENOVA_OWNER_ROLE` is optional and defaults to empty. The code never
-  connects as the owner. A non-empty value is used only for identity comparison
-  and documentation; setting it does not create a connection.
+- `STRIKENOVA_OWNER_ROLE` is optional and defaults to empty. The runtime
+  application engine never authenticates as the owner. In Topology B, the
+  guarded migration path may issue an explicit `SET ROLE` into the configured
+  NOLOGIN object-owner role only for the DDL window; there is no owner
+  connection URL or separate owner login. In Topology A, the setting remains
+  empty and the migration identity owns the objects it creates.
 - `_engine()` never falls back to the migrator or owner role. There is no silent
   upgrade path from runtime to migrator.
 - Operations requiring migrator privileges: Alembic migrations (`init_db()` at
@@ -994,9 +997,21 @@ behaviour. Provider and infrastructure claims are recorded separately in section
 - Startup connections: the lifespan in `app/main.py` calls `init_db()` (which
   uses the migration URL) and then a token health check. No other startup task
   opens a database connection unless `GEX_CAPTURE_ENABLED` is explicitly true.
-- Background jobs: `run_jobs.py` and `run_daily.py` are manual CLI commands. The
-  server process does not schedule them. They use the same settings as the
-  server, including both database URLs.
+- Standalone CLI database paths (source-verified at this branch tip):
+  `run_jobs.py` and `run_daily.py` are manual commands, not server-scheduled
+  jobs, but neither uses `STRIKENOVA_MIGRATION_DATABASE_URL`. Both construct a
+  separate SQLAlchemy engine directly from `DATABASE_URL` (or the local SQLite
+  fallback); neither uses the guarded `app.db` runtime-engine factory for that
+  connection. Do not describe them as using both database identities or as
+  inheriting the server's per-connection role proof.
+- **Do not run `run_daily.py` against PostgreSQL staging in its current
+  source state.** Its `_get_db_session()` calls `Base.metadata.create_all()`,
+  conflicting with the repository invariant that Alembic is the sole schema
+  authority. This is a source-level follow-up requiring its own issue and
+  authorized code change; this documentation PR does not change application
+  code. The `run_jobs.py` command has no `create_all()` path, but its
+  standalone `DATABASE_URL` engine still needs separate identity/guard review
+  before it is relied on for a staging operation.
 - Hidden or legacy paths: `app/_migration_lease.py` exists for the retired
   lease project. ADR-019 retires CockroachDB. The application keeps a historical
   engine branch for `cockroachdb+psycopg` URLs, but that branch is not the
@@ -1095,8 +1110,16 @@ behaviour. Provider and infrastructure claims are recorded separately in section
   deploy is triggered by a push. Deploys are manual or API-triggered.
 - Scheduled workflows: none in the repository. No cron job is defined in the
   application or in GitHub Actions.
-- Manual CLI commands: `run_jobs.py`, `run_daily.py`, `alembic`, and the tools
-  under `app/tools/`. These are operator-run and use the same settings.
+- Manual CLI commands include `run_jobs.py`, `run_daily.py`, `alembic`, and
+  tools under `app/tools/`. Their connection paths are not interchangeable:
+  `run_jobs.py` and `run_daily.py` each build a direct engine from
+  `DATABASE_URL` (or local SQLite), do not consume the migration URL, and do
+  not use the guarded runtime-engine factory for that connection.
+  `run_daily.py` additionally calls `Base.metadata.create_all()`; do not run
+  it against PostgreSQL staging until that invariant conflict is resolved by a
+  separately authorized code change. The token-key rotation job is different:
+  it uses the runtime identity for row reads/conditional updates and the
+  migration identity for target proof, as described in A.2.
 - Application startup and lifespan tasks: `init_db()` (migrations) and the token
   health check. The GEX capture loop runs only when explicitly enabled.
 - Background processes: none beyond the GEX loop. No separate worker process is
@@ -1146,9 +1169,11 @@ WHERE rolname IN ('strikenova_staging_owner',
 Pass: app and migrator have `rolcanlogin = true`; neither has `rolsuper`,
 `rolcreaterole`, `rolcreatedb`, or `rolbypassrls`; `rolinherit` is interpreted
 alongside the per-membership `inherit_option` values in B.2 and is not treated as
-a substitute for them; owner has only the privileges ADR-017 assigns to
-break-glass. Fail: any role has superuser or bypass-RLS, or app and migrator
-are the same login.
+a substitute for them. In Topology A (`STRIKENOVA_OWNER_ROLE` empty), the
+configured owner role is absent. In Topology B, it exists as a NOLOGIN,
+non-elevated object-owner role. Fail: any app/migrator role has superuser or
+bypass-RLS, the app and migrator are the same login, or the owner-role state
+does not match the configured topology.
 
 ### B.2 Membership and role inheritance
 
@@ -1460,13 +1485,139 @@ WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
                     'strikenova_staging_app');
 ```
 
+### Database-level privileges, migration schema and lease-function ACLs
+
+Current-database effective privileges (the TEMPORARY result is recorded; do
+not assume it must be false because PostgreSQL's built-in database default
+grants TEMPORARY to PUBLIC):
+
+```sql
+SELECT d.datname,
+       pg_get_userbyid(d.datdba) AS database_owner,
+       r.rolname AS role_name,
+       has_database_privilege(r.rolname, d.oid, 'CONNECT') AS can_connect,
+       has_database_privilege(r.rolname, d.oid, 'CREATE') AS can_create,
+       has_database_privilege(r.rolname, d.oid, 'TEMPORARY') AS can_temp
+FROM pg_database d
+CROSS JOIN pg_roles r
+WHERE d.datname = current_database()
+  AND r.rolname IN ('strikenova_staging_owner',
+                    'strikenova_staging_migrator',
+                    'strikenova_staging_app');
+```
+
+Raw current-database ACL, expanding PostgreSQL's built-in default when
+`pg_database.datacl` is NULL (this is not an empty-array fallback):
+
+```sql
+SELECT d.datname,
+       pg_get_userbyid(d.datdba) AS database_owner,
+       CASE WHEN acl.grantee = 0::oid
+            THEN 'PUBLIC'
+            ELSE pg_get_userbyid(acl.grantee) END AS grantee,
+       pg_get_userbyid(acl.grantor) AS grantor,
+       acl.privilege_type,
+       acl.is_grantable
+FROM pg_database d
+CROSS JOIN LATERAL aclexplode(
+    COALESCE(d.datacl, acldefault('d', d.datdba))
+) AS acl
+WHERE d.datname = current_database()
+ORDER BY grantee, acl.privilege_type;
+```
+
+Effective and raw ACL checks for the migration-control schema:
+
+```sql
+SELECT n.nspname AS schema_name,
+       pg_get_userbyid(n.nspowner) AS schema_owner,
+       CASE WHEN acl.grantee = 0::oid
+            THEN 'PUBLIC'
+            ELSE pg_get_userbyid(acl.grantee) END AS grantee,
+       pg_get_userbyid(acl.grantor) AS grantor,
+       acl.privilege_type,
+       acl.is_grantable,
+       has_schema_privilege('strikenova_staging_app', n.oid, 'USAGE')
+           AS app_can_use,
+       has_schema_privilege('strikenova_staging_app', n.oid, 'CREATE')
+           AS app_can_create
+FROM pg_namespace n
+CROSS JOIN LATERAL aclexplode(
+    COALESCE(n.nspacl, acldefault('n', n.nspowner))
+) AS acl
+WHERE n.nspname = 'migration_internal'
+ORDER BY grantee, acl.privilege_type;
+```
+
+Raw ACL and effective execution checks for every routine in
+`migration_internal`:
+
+```sql
+SELECT n.nspname AS schema_name,
+       p.proname AS routine_name,
+       pg_get_function_identity_arguments(p.oid) AS identity_arguments,
+       pg_get_userbyid(p.proowner) AS routine_owner,
+       p.prosecdef AS is_security_definer,
+       p.proconfig AS routine_settings,
+       CASE WHEN acl.grantee = 0::oid
+            THEN 'PUBLIC'
+            ELSE pg_get_userbyid(acl.grantee) END AS grantee,
+       pg_get_userbyid(acl.grantor) AS grantor,
+       acl.privilege_type,
+       acl.is_grantable,
+       has_function_privilege(
+           'strikenova_staging_migrator', p.oid, 'EXECUTE'
+       ) AS migrator_can_execute,
+       has_function_privilege(
+           'strikenova_staging_app', p.oid, 'EXECUTE'
+       ) AS app_can_execute
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+CROSS JOIN LATERAL aclexplode(
+    COALESCE(p.proacl, acldefault('f', p.proowner))
+) AS acl
+WHERE n.nspname = 'migration_internal'
+ORDER BY p.proname, identity_arguments, grantee;
+```
+
+The `acldefault` calls above expand PostgreSQL's documented object defaults
+for a NULL ACL: database (`d`), schema (`n`), and function/procedure (`f`).
+They return valid one-dimensional ACL arrays; do not replace them with
+`'{}'::aclitem[]`. PostgreSQL's built-in database defaults include PUBLIC
+CONNECT and TEMPORARY, while built-in function/procedure defaults include
+PUBLIC EXECUTE. The raw results must therefore be reviewed, not assumed safe
+merely because an ACL column is NULL.
+
+Pass: the runtime app can CONNECT to the current database but cannot CREATE
+there; the migrator can CONNECT and CREATE there (or is the database owner).
+In Topology A, the migrator is the database owner. In Topology B, the
+migrator has database CREATE (or is database owner), and the configured
+NOLOGIN owner is the separate DDL object owner. TEMPORARY is recorded and
+compared with the approved role contract; it is not failed solely because
+PostgreSQL's built-in PUBLIC default grants it. In `migration_internal`,
+PUBLIC and the runtime app have neither effective USAGE nor CREATE; the raw
+schema ACL shows no PUBLIC or app grant. Each lease routine is SECURITY
+DEFINER with `search_path=pg_catalog`, the migrator can EXECUTE it, the app
+cannot, and no PUBLIC EXECUTE grant exists. The routine owner and any other
+grantee must match the active ADR-017 topology; retain the full output for
+review. Fail: app has database CREATE, migrator cannot perform the
+topology-required database/schema operations, PUBLIC or app has prohibited
+`migration_internal` access or routine EXECUTE, a routine is not SECURITY
+DEFINER / lacks the fixed search path, or an unexpected grantee/grant option
+appears.
+
 Effective privileges inherited through role membership are covered by the
 `has_*_privilege` functions above, which account for inheritance.
 
-Pass: app has only the privileges ADR-018 assigns to the runtime role; migrator
-has DDL and migration privileges; owner has break-glass privileges only; no
-unexpected PUBLIC grant exists. Fail: app has INSERT/UPDATE/DELETE/DDL beyond
-its contract, or migrator lacks a required privilege.
+Pass: the runtime app has only the ADR-018 runtime matrix in B.6 (SELECT,
+INSERT, UPDATE, DELETE on application tables; USAGE only on sequences), has
+USAGE but not CREATE on schema `public`, and has no migration_internal
+access. The migrator satisfies the active ADR-017 topology and lease-function
+requirements above; the configured owner role is absent in Topology A or
+NOLOGIN/object-owner only in Topology B. No unexpected PUBLIC grant exists.
+Fail: the app has privileges beyond its contract, the migrator lacks a
+required migration privilege, or ownership/ACLs do not match the active
+topology.
 
 ### B.5 Default privileges
 
@@ -1598,8 +1749,9 @@ Phase 1 or belongs to the production incident.
 - Why it is safety-critical: role names alone do not prove privileges; ADR-017
   and ADR-018 depend on this evidence.
 - Where to inspect: run Appendix B queries against the approved staging branch.
-- Evidence to record: query results for B.1 to B.6, with the table name used in
-  B.6.
+- Evidence to record: query results for B.1 to B.6, including the database ACL,
+  `migration_internal` schema ACL and lease-routine ACL outputs under B.4,
+  plus the table name used in B.6.
 - Pass: results match the pass criteria in Appendix B.
 - Fail: any result matches a fail criterion.
 - If unknown: mark UNKNOWN and keep Phase 1 NO-GO.
@@ -1607,20 +1759,30 @@ Phase 1 or belongs to the production incident.
 
 ### C.3 Owner-role exclusion
 
-- Question: Is the owner role used by any application traffic, external job, or
-  operational script?
-- Why it is safety-critical: the owner role is break-glass only. Its exclusion
-  from app traffic must be proven before Phase 1. Its password reset occurs in
-  Phase 2, after Phase 1 closes.
+- Question: Does any application, external job, or operator process
+  authenticate as the configured owner role?
+- Why it is safety-critical: Topology A requires the owner role to be absent.
+  Topology B requires it to be a NOLOGIN DDL object-owner role reached only
+  through the migrator's explicit `SET ROLE` window. Neither topology permits
+  an application or external process to authenticate as the owner. Phase 1
+  requires this exclusion proof; the separate owner-role password action (if
+  applicable to the current topology) is handled only in its authorized phase.
 - Where to inspect: application logs, Render logs, scheduled job records,
   operator scripts, and Neon connection logs.
-- Evidence to record: a written statement listing every process that connects to
-  the staging database and the role each uses.
-- Pass: only the app and migrator roles appear in connection records; the owner
-  role appears only in break-glass or migration records.
+- Evidence to record: a written statement listing every process that
+  authenticates to the staging database, its `session_user`, and, where
+  applicable, its `current_user` after a guarded migration `SET ROLE`.
+- Pass: application/runtime and operator processes authenticate only as the
+  intended app or migrator login. In Topology B, the owner role is NOLOGIN and
+  appears only as `current_user` during the authorized migrator DDL window;
+  in Topology A, the owner role is absent.
 - Fail: any application or scheduled process connects as the owner.
-- If unknown: treat as FAIL; do not reset the owner password until resolved.
-- Blocks: Phase 1 (exclusion proof) and Phase 2 (password reset).
+- If unknown: treat as FAIL and do not perform an owner-role credential
+  operation. If Topology B is active, verify the NOLOGIN owner object role and
+  its guarded SET ROLE path; if Topology A is active, verify that the owner role
+  is absent.
+- Blocks: Phase 1 (topology and exclusion proof); any applicable owner action
+  remains separately authorized.
 
 ### C.4 Upstox
 
