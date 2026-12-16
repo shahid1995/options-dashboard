@@ -1275,12 +1275,27 @@ and [PR comment #7769562187](https://github.com/shahid1995/options-dashboard/pul
 This is disposable PostgreSQL fixture execution, not live Neon validation.
 The fixtures do not prove Neon-managed role, grantor, membership or service
 contracts, and they do not prove the live staging catalog matches either
-topology. The original harness was temporary and is not committed. In
-addition, the B.5 missing/NULL expected-default failure condition below was not
-one of the two recorded negative controls; it must be exercised in a fresh
-disposable PostgreSQL 16.16 run before final acceptance. Live Neon catalog
-evidence remains outstanding and founder-only. Do not claim that a green CI
-job or the fixture results constitute a Neon security audit.
+topology. The original harness was temporary and is not committed.
+
+The new B.5 execution record documents seven negative controls per topology:
+removal of each of the five expected grants, removal of all expected defaults,
+and no matching `pg_default_acl` entries. The two missing-default cases were
+executed and detected in both topologies. A catalog row whose `defaclacl`
+value is actually NULL was not produced by supported DDL; that branch remains
+reasoned from the query's LEFT JOIN behavior and the verified
+`aclexplode(NULL::aclitem[])` result, not directly executed. Do not mutate
+system catalogs to manufacture such a row. Direct execution of that NULL-row
+case is not a precondition while supported DDL cannot produce it, but the
+limitation must remain explicit and be accepted by the independent reviewer
+before founder acceptance.
+
+A separate review has also identified PostgreSQL 16 superuser semantics in
+the reverse `pg_has_role(..., 'MEMBER')` query and the need to preserve
+routines with empty ACL arrays in the routine inventory. The corrected B.2
+and B.4 queries below require a fresh disposable PostgreSQL 16.16 run before
+their results may be treated as validated. Live Neon catalog evidence remains
+outstanding and founder-only. Do not claim that a green CI job or the fixture
+results constitute a Neon security audit.
 
 Run them only during the maintenance window, against the approved staging
 branch, by the founder. They are read-only. They do not modify data or schema.
@@ -1414,10 +1429,44 @@ WHERE r.rolname IN ('strikenova_staging_owner',
   AND g.rolname NOT IN ('pg_database_owner');
 ```
 
-Incoming effective membership of every role into the protected identities
-(provisioning login, migrator, runtime app). This reverse-direction check is
-required because a scan seeded only by the protected roles cannot prove that
-an otherwise-unlisted role has no direct or transitive path into them:
+Superuser inventory (review separately from membership edges):
+
+```sql
+SELECT rolname,
+       rolcanlogin,
+       rolcreaterole,
+       rolcreatedb,
+       rolreplication,
+       rolbypassrls
+FROM pg_roles
+WHERE rolsuper
+ORDER BY rolname;
+```
+
+Pass: for live Neon staging, the superuser inventory must match the
+provider-managed superuser contract recorded in ADR-017/018 (currently
+`cloud_admin`). The provisioning login, migrator, runtime app, and optional
+DDL-owner must not be superusers. A disposable local PostgreSQL fixture may
+also have the local `postgres` role as a superuser; that fixture role is not
+evidence that Neon staging has a `postgres` superuser. Any unexpected live
+superuser identity is a stop/fail requiring provider-contract reconciliation,
+not an allowed membership exception.
+
+**Important PostgreSQL 16 behavior:** `pg_has_role(member, role, 'MEMBER')`
+returns true when the `member` argument is a superuser, even without a
+`pg_auth_members` grant. Therefore superusers must not be interpreted as
+membership edges in the reverse-direction result. The direct-edge query above
+remains the source for explicit grants, grantors, and membership options; the
+superuser inventory above audits the identities that bypass membership-based
+permission checks. See the PostgreSQL 16 implementation of role membership
+resolution:
+[PostgreSQL 16 acl.c](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/utils/adt/acl.c).
+
+Incoming effective membership of every non-superuser role into the protected
+identities (provisioning login, migrator, runtime app). This reverse-direction
+check is required because a scan seeded only by the protected roles cannot
+prove that an otherwise-unlisted non-superuser role has no direct or
+transitive path into them:
 
 ```sql
 SELECT r.rolname AS potential_member,
@@ -1434,15 +1483,18 @@ WHERE g.rolname IN ('strikenova_staging_owner',
                     'strikenova_staging_migrator',
                     'strikenova_staging_app')
   AND r.oid <> g.oid
+  AND NOT r.rolsuper
   AND pg_has_role(r.rolname, g.rolname, 'MEMBER')
 ORDER BY g.rolname, r.rolname;
 ```
 
-This output lists every direct or transitive incoming member, including
-intermediate roles and the exact membership options visible through PostgreSQL's
-effective resolver. Compare every row with the explicitly permitted Neon
-bootstrap and application-topology rows below. Any unrecognized member is a
-failure.
+This output lists direct or transitive incoming **non-superuser** members,
+including intermediate roles and the exact membership options visible through
+PostgreSQL's effective resolver. Superusers are intentionally excluded here
+because `pg_has_role(..., 'MEMBER')` treats them as members of every role;
+review them in the separate superuser inventory above. Compare every returned
+row with the explicitly permitted Neon bootstrap and application-topology
+rows below. Any unrecognized non-superuser member is a failure.
 
 Effective ADMIN OPTION (whether a role can administer membership in another
 role, directly or through an effective membership path):
@@ -1850,12 +1902,16 @@ SELECT n.nspname AS schema_name,
        has_schema_privilege('public', n.oid, 'CREATE')
            AS public_can_create
 FROM pg_namespace n
-CROSS JOIN LATERAL aclexplode(
+LEFT JOIN LATERAL aclexplode(
     COALESCE(n.nspacl, acldefault('n', n.nspowner))
-) AS acl
+) AS acl ON true
 WHERE n.nspname = 'migration_internal'
 ORDER BY grantee, acl.privilege_type;
 ```
+
+The LEFT JOIN preserves the migration-control schema row if its explicit ACL
+array is empty, so the schema owner and effective privilege checks remain
+visible even when there are no explicit ACL entries.
 
 Topology B only — replace the placeholder with the exact non-secret
 `STRIKENOVA_OWNER_ROLE` value. The DDL object-owner must not access the
@@ -1923,12 +1979,19 @@ SELECT n.nspname AS schema_name,
        ) AS provisioner_can_execute
 FROM pg_proc p
 JOIN pg_namespace n ON n.oid = p.pronamespace
-CROSS JOIN LATERAL aclexplode(
+LEFT JOIN LATERAL aclexplode(
     COALESCE(p.proacl, acldefault('f', p.proowner))
-) AS acl
+) AS acl ON true
 WHERE n.nspname = 'migration_internal'
 ORDER BY p.proname, identity_arguments, grantee;
 ```
+
+The LEFT JOIN preserves every routine in `migration_internal` when its
+explicit `proacl` is an empty ACL array. For such a routine the raw ACL
+columns are NULL, but the routine owner, SECURITY DEFINER flag, settings, and
+effective EXECUTE checks remain visible. A false required EXECUTE flag or an
+unexpected owner/security setting is a failure; an empty ACL must not make the
+routine disappear from this audit.
 
 Topology B only — replace the placeholder with the exact non-secret
 `STRIKENOVA_OWNER_ROLE` value. The DDL object-owner must not execute lease
