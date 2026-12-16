@@ -1660,7 +1660,13 @@ SELECT d.datname,
        r.rolname AS role_name,
        has_database_privilege(r.rolname, d.oid, 'CONNECT') AS can_connect,
        has_database_privilege(r.rolname, d.oid, 'CREATE') AS can_create,
-       has_database_privilege(r.rolname, d.oid, 'TEMPORARY') AS can_temp
+       has_database_privilege(r.rolname, d.oid, 'TEMPORARY') AS can_temp,
+       has_database_privilege('public', d.oid, 'CONNECT')
+           AS public_can_connect,
+       has_database_privilege('public', d.oid, 'CREATE')
+           AS public_can_create,
+       has_database_privilege('public', d.oid, 'TEMPORARY')
+           AS public_can_temp
 FROM pg_database d
 CROSS JOIN pg_roles r
 WHERE d.datname = current_database()
@@ -1821,13 +1827,15 @@ CONNECT and TEMPORARY, while built-in function/procedure defaults include
 PUBLIC EXECUTE. The raw results must therefore be reviewed, not assumed safe
 merely because an ACL column is NULL.
 
-Pass: `strikenova_staging_owner` is the database owner and the Neon
+Pass: `strikenova_staging_owner` is the database owner and Neon
 provisioning/admin identity; it is not used by application or migration
-connections. The runtime app and migrator can CONNECT; app cannot CREATE on
-the database; migrator can CREATE on the database so it can create/own
-`migration_internal`. TEMPORARY is recorded and compared with the approved
-role contract; it is not failed solely because PostgreSQL's built-in PUBLIC
-default grants it.
+connections. Runtime app and migrator can CONNECT; app cannot CREATE on the
+database; migrator can CREATE on the database so it can create/own
+`migration_internal`. PUBLIC has CONNECT and TEMPORARY only, no CREATE, and
+no grant option. The raw database ACL lists no unexpected grantee, grantor or
+privilege. TEMPORARY for the three named identities is recorded and compared
+with the approved role contract; it is not failed solely because PostgreSQL's
+built-in PUBLIC default grants it.
 
 The `migration_internal` schema owner is exactly
 `strikenova_staging_migrator` in both topologies. Migrator has effective
