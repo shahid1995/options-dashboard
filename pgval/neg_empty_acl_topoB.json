@@ -1,0 +1,91 @@
+{
+ "topology": "B",
+ "database": "staging_topo_b",
+ "server_version_num": "160016",
+ "empty_schema_acl": {
+  "nspacl_raw": "[]",
+  "nspacl_is_empty_array": true,
+  "query_error": null,
+  "row_count": 1,
+  "rows": [
+   [
+    "migration_internal",
+    "strikenova_staging_migrator",
+    null,
+    null,
+    null,
+    null,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false
+   ]
+  ],
+  "schema_row_present": true,
+  "owner_visible": true,
+  "acl_grantee_null": true,
+  "effective_migrator_can_use_present": true,
+  "migrator_can_use": false,
+  "migrator_can_create": false,
+  "app_can_use": false,
+  "app_can_create": false,
+  "provisioner_can_use": false,
+  "provisioner_can_create": false
+ },
+ "empty_routine_acl": {
+  "proacl_raw": "[]",
+  "proacl_is_empty_array": true,
+  "query_error": null,
+  "row_count": 1,
+  "rows": [
+   [
+    "migration_internal",
+    "acquire_lease",
+    "",
+    "strikenova_staging_migrator",
+    true,
+    [
+     "search_path=pg_catalog"
+    ],
+    null,
+    null,
+    null,
+    null,
+    false,
+    false,
+    false
+   ]
+  ],
+  "routine_present": true,
+  "routine_owner": "strikenova_staging_migrator",
+  "is_security_definer": true,
+  "routine_settings": "['search_path=pg_catalog']",
+  "migrator_can_execute": false,
+  "app_can_execute": false,
+  "provisioner_can_execute": false,
+  "acl_grantee_null": true
+ },
+ "negative_missing_migrator_execute": {
+  "query_error": null,
+  "routine_present": true,
+  "row_count_for_routine": 1,
+  "migrator_can_execute_values": [
+   false
+  ],
+  "detected": true,
+  "routine_visible_while_defect": true
+ },
+ "null_vs_empty": {
+  "null_probe_proacl": "None",
+  "null_probe_proacl_is_None": true,
+  "probe_routine_present": true,
+  "probe_grantees": [
+   "PUBLIC",
+   "postgres"
+  ],
+  "empty_acl_uses_acldefault_public_execute": true,
+  "note": "NULL proacl triggers acldefault('f', owner) which includes PUBLIC EXECUTE; empty array [] produces zero acl rows but routine remains via LEFT JOIN."
+ }
+}
