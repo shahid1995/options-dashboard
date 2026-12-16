@@ -16,16 +16,18 @@ deploy of the exact approved SHA. There is no intermediate-build deploy. See the
 combined Phase 1 in section 10. Do not deploy any build — old or new — against
 values whose host class is unproven, and never against the lease project.
 **Stop/resume correction (2026-12-16):** the actual staging service is a
-Free-plan web service. Documented Render behaviour: Suspend takes a service
-offline and preserves its configuration; Resume restores it without a new
-deployment; Save only saves values without a deploy and applies them only to
-deployments started after the save. Documented Free-plan behaviour still says
-Render may restart a Free web service at any time and spins a Free web service
-back up on request after idle spin-down. What is not yet proven is that manual
-Suspend remains effective on this actual service throughout the credential
-window. Phase 1 is blocked on the Render stop/resume gate in section 10 until
-reliable evidence exists. Do not reset credentials while the service cannot be
-provably stopped.
+Free-plan web service. Official Render docs confirm that Suspend and Resume
+actions exist and that Save only saves values without a deploy, applying them
+only to deployments started after the save. Official docs do not state that
+Resume is deployment-neutral; the connected Render tool describes Resume as
+restarting a previously suspended service. Real-service Resume behaviour
+(whether it restarts, deploys, or applies saved values) is not proven. Documented
+Free-plan behaviour also says Render may restart a Free web service at any time
+and spins it back up on request after idle spin-down. Manual Suspend durability
+and Resume behaviour on this actual service are unproven. Phase 1 is blocked on
+the Render stop/resume gate in section 10 until reliable evidence exists. Do not
+reset credentials while the service cannot be provably stopped and no safe
+bring-up path is proven.
 
 This document contains variable names only. It contains no secret value.
 
@@ -75,7 +77,7 @@ window of Phase 1 the new database values are **Save only** and wait for the
 single combined deploy of the exact approved SHA. They are never applied by
 an intermediate deploy. See sections 6 and 10.
 
-**Suspend and Resume are documented; durability of suspension on this service is not proven.** Official Render docs and connected Render tool docs describe Suspend as taking a service offline and preserving its configuration, and Resume as restoring the suspended service without a new deployment. They describe Save only as saving values without a deploy, with saved values used by deployments started after the save. The actual staging service is a Free-plan web service. Render's Free-plan docs state that Render "might restart a Free web service at any time" and that a Free web service spins back up on the next request after idle spin-down. Documented resume semantics therefore do not prove that manual Suspend stays effective on this service during the credential window. Phase 1 requires the Render stop/resume gate in section 10 before any reset. See section 6.
+**Suspend and Resume actions exist; their effect on deployment is not proven.** Official Render API docs and the Dashboard changelog confirm Suspend/Resume actions. They do not state that Resume is deployment-neutral or that it avoids a restart, a deploy, or applying saved environment values. The connected Render tool describes Resume as restarting a previously suspended service. Official docs do state Save only behaviour and Free-plan idle spin-down/spin-up and that Render "might restart a Free web service at any time". Treat Resume as potentially deploy-affecting until the section 10 gate proves otherwise. Phase 1 requires the Render stop/resume gate in section 10 before any reset. See section 6.
 
 ### Correction 3 — the encryption rollback boundary is at promotion, not at the job
 
@@ -220,7 +222,8 @@ tool and reports only yes/no. The agent never receives any password.
 
 ## 6. Render save/deploy/restart/stop semantics (staging service `srv-daj4vetg1s2s739ecvfg`)
 
-Read-only service metadata verified 2026-12-15:
+Read-only service metadata verified 2026-12-16 ~07:12 UTC (and earlier
+2026-12-15):
 
 | Property | Verified value |
 |---|---|
@@ -231,38 +234,44 @@ Read-only service metadata verified 2026-12-15:
 | Linked branch | `feat/strikenova-day35-portfolio-intelligence` |
 | Auto-deploy | `no` (`autoDeployTrigger: off`) |
 | Suspended state / suspenders | `not_suspended` / none |
-| Current live deploy | `dep-dccdh6nf3r2c73f6fru0`, commit `bf6cbf5b6b97125370ddb5a717e51a398b6d6073` |
+| Running instances | none returned (read-only metadata, 2026-12-16 ~07:12 UTC) |
+| Current live deploy | `dep-dccdh6nf3r2c73f6fru0`, commit `bf6cbf5b6b97125370ddb5a717e51a398b6d6073`, status `live`, trigger `api` |
 
 Read-only events for 2026-12-01 to 2026-12-15 show `server_failed` /
 `server_available` restarts (2026-12-10) and no `service_suspended` or
 `service_resumed` event.
 
-**Documented platform behaviour (verified 2026-12-16, official Render docs and
-connected Render tool docs):**
+**Official Render facts (verified 2026-12-16):**
 
 - **Save only** saves environment values without triggering a deploy. The
   service does not use the values until its next deploy; saved values apply to
   deployments started after the save.
-- **Suspend** takes the service offline and preserves its configuration.
-- **Resume** restores a suspended service without a new deployment. It is a
-  lifecycle action, not a deploy, and it does not apply saved environment
-  values.
-- Dashboard bulk Suspend/Resume and API suspend/resume exist; service events
-  include `service_suspended` and `service_resumed`.
+- The API and Dashboard provide Suspend/Resume actions; service events include
+  `service_suspended` and `service_resumed`.
+- Official API docs define Suspend as "Suspend the service with the provided
+  ID" and Resume as "Resume the service with the provided ID (if it's currently
+  suspended)." They do not state whether Resume starts, restarts, deploys, or
+  applies saved environment values. The connected Render tool describes Resume
+  as restarting a previously suspended service. Treat Resume as potentially
+  deploy-affecting.
 - Free-plan caveat: a Free web service spins down after 15 minutes idle and
   spins up on the next request; Render "might restart a Free web service at any
   time"; Render may suspend a Free web service on usage limits.
+- Official docs do not state that manual Suspend overrides idle spin-up or
+  platform restarts.
 
-**Conclusion:** the documented platform semantics are clear. What is **NOT
-VERIFIED** is whether manual Suspend remains effective on this exact Free web
-service throughout the credential window against idle spin-up and unexpected
-platform restarts, and whether Save only while suspended starts no deployment
-or restart on this service. Documented behaviour and read-only metadata do not
-prove that. Phase 1 is blocked until the Render stop/resume gate in section 10
+**Conclusion:** read-only metadata confirms the actual staging service is a
+Free web service, `not_suspended`, with no suspenders, no running instance, and
+auto-deploy off. Official docs and metadata do **NOT** establish: that manual
+Suspend works on this service and remains effective throughout the credential
+window; that Save only while suspended starts nothing; what Resume does to the
+running build or saved values; that the first deploy/build can be the exact
+approved SHA; or that no queued deploy/hook/CI trigger can start an unintended
+build. Phase 1 is blocked until the Render stop/resume gate in section 10
 passes.
 
-Six distinct operations. Do not mix them. Suspend/Resume is a documented
-lifecycle action; actual-service durability of suspension is gated in section 10.
+Six distinct operations. Do not mix them. Suspend/Resume actions exist; their
+actual-service effect is gated in section 10.
 
 | # | Operation | Effect on live service |
 |---|---|---|
@@ -271,25 +280,26 @@ lifecycle action; actual-service durability of suspension is gated in section 10
 | 3 | Manual Deploy → Deploy a specific commit (exact SHA) | Builds and deploys that SHA with current saved values. Dashboard method disables auto-deploys (already off) |
 | 4 | Manual Deploy → Restart service | Same commit, same values as running deploy. Does **not** apply saved-but-undeployed values |
 | 5 | Rollback to a previous deploy | Old build **and old environment values** go live. Prohibited after Phase 5 promotion, and prohibited to any pre-Phase-1 deploy after the database reset (its saved values hold dead passwords; see section 8) |
-| 6 | Suspend / Resume service | Suspend takes the service offline and preserves its configuration. Resume restores it without a new deployment and does not apply saved values. Documented platform behaviour; actual-service durability of suspension is gated in section 10 |
+| 6 | Suspend / Resume service | Suspend/Resume actions exist in the API and Dashboard. Their effect on this Free web service is not proven: Suspend durability and whether Resume starts, restarts, deploys, or applies saved values are gated in section 10. Never use Resume to start the old build before the exact-SHA deploy |
 
 Rules for every phase:
 
 - Auto-deploy is off. A merged commit does not deploy itself. Each phase names
   its exact Render operation.
 - Free-plan caveat: official docs say Render might restart a Free web service
-  at any time and spins it up on request after idle spin-down. Documented
-  Suspend semantics do not by themselves prove this service stays suspended;
-  the section 10 gate must prove it.
+  at any time and spins it up on request after idle spin-down. Read-only
+  metadata and docs do not prove this service stays suspended, nor what Resume
+  does; the section 10 gate must prove both.
 - To apply saved values without a code change: **Save and deploy** (existing
   build) — or Save only, then Manual Deploy → Deploy latest commit. Never
   "save only, then restart" and expect the new values. **Exception (Phase 1):**
   the new database values are Save only inside the stopped window, and neither
   Save and deploy nor Deploy latest commit is used there. The only deploy in
   that window is the exact-SHA deploy below, which uses the saved values.
-  Resume is a lifecycle action, not a deploy, and does not apply saved values.
-  Do not use it to start the old build before the exact-SHA deploy; inside the
-  stopped window it is used only as the section 10 gate permits.
+  Resume is not proven to be deployment-neutral. Do not use it to start the old
+  build before the exact-SHA deploy; inside the stopped window it is used only
+  if the section 10 gate proves it cannot start the old build or apply saved
+  values, and only at the point the gate identifies.
 - To change code: Manual Deploy → Deploy a specific commit with the exact SHA.
 - After any deploy, verify the live SHA on the Deploys page (and/or
   `RENDER_GIT_COMMIT`) equals the approved SHA before health checks count.
@@ -306,14 +316,14 @@ a variable at the lease project to make it connect.
 Combined Phase 1 deploy (exact): first pass the stop/resume gate, suspend the
 service, and Save only both new database values (section 10, Phase 1). Then
 Manual Deploy → Deploy a specific commit → full SHA
-`e5e151e01b398d750c7b66f577a90d127d82f5ed` (or a founder-approved successor SHA
-recorded before the window). That deploy uses the saved values and must be the
-first deploy/build after Save only. There is no earlier deploy in the
-window: no Save and deploy of the old build, no Deploy latest commit, and no
-restart. Resume is a lifecycle action, not a deploy, and does not apply saved
-values; use it only as the section 10 gate permits to bring the instance
-online, and verify that no deploy or build event starts. Verify live SHA, then
-`/health`, then startup identity proof. Keep
+`e5e151e01b398d750c7b66f577a90d127d82f5ed`. That deploy uses the saved values
+and must be the first deploy/build after Save only. There is no earlier deploy
+in the window: no Save and deploy of the old build, no Deploy latest commit, and
+no restart. Resume is not proven to be deployment-neutral. Use it only as the
+section 10 gate permits, and only if the gate proves it cannot start the old
+build or apply saved values; verify that no deploy or build event starts. If the
+gate cannot prove a safe bring-up path, stop. Verify live SHA, then `/health`,
+then startup identity proof. Keep
 `TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED=false` (code default; do not set it true
 in this rotation).
 
@@ -507,41 +517,47 @@ host/database/username whose target is unproven.
 **Render stop/resume gate — hard blocker before any reset:**
 
 Verified facts:
-- Read-only metadata (2026-12-15): `web_service`, plan `free`, 1 instance,
-  Singapore, auto-deploy `no` (`autoDeployTrigger: off`), state
-  `not_suspended`, no suspenders.
-- Documented platform behaviour (2026-12-16): Suspend takes the service offline
-  and preserves its configuration; Resume restores it without a new
-  deployment; Save only saves values without a deploy and applies them only to
-  deployments started after the save.
-- Documented Free-plan behaviour: idle spin-down after 15 minutes and spin-up
-  on request; Render "might restart a Free web service at any time";
-  usage-limit suspension.
-- Not yet proven on this service: manual Suspend remains effective throughout
-  the credential window; Save only while suspended causes no deploy, restart,
-  or unintended start; the first deploy after Save only can be explicitly
-  initiated as the exact SHA; no queued deploy, deploy hook, CI trigger, or
-  other mechanism can start an unintended build.
+- Read-only metadata (2026-12-16 ~07:12 UTC): `web_service`, plan `free`,
+  1 instance, Singapore, auto-deploy `no` (`autoDeployTrigger: off`), state
+  `not_suspended`, no suspenders, no running instance; live deploy
+  `dep-dccdh6nf3r2c73f6fru0` at `bf6cbf5b6b97125370ddb5a717e51a398b6d6073`.
+- Official Render docs (2026-12-16): Save only saves values without a deploy
+  and applies them only to deployments started after the save; Free-plan
+  services spin down after 15 minutes idle and spin up on request; Render
+  "might restart a Free web service at any time"; usage limits can suspend a
+  Free web service.
+- Official API docs and the Dashboard changelog confirm Suspend/Resume actions
+  exist. They do not state that Resume is deployment-neutral. The connected
+  Render tool describes Resume as restarting a previously suspended service.
+  Treat Resume as potentially restarting, deploying, or applying saved values.
+- Not yet proven on this service: manual Suspend works and remains effective
+  throughout the credential window; Save only while suspended causes no
+  deploy, restart, or unintended start; what Resume does to the running build
+  or saved values; the first deploy after Save only can be explicitly initiated
+  as the full approved SHA; no queued deploy, deploy hook, CI trigger, or other
+  mechanism can start an unintended build.
 
 Before any password reset, record reliable evidence for this exact service,
 with old credentials still valid and no new values saved:
 - **Option A — written Render support confirmation** (date/ticket recorded, no
   secrets): manual Suspend stops the instance and remains effective against
   idle spin-up, platform restarts, auto-deploys, queued deploys, deploy hooks,
-  CI triggers, and Resume until explicitly invoked; Save only while suspended
-  triggers no deploy or restart; and the service can be brought online after
-  saving only by an explicit deployment of the exact approved SHA (state
-  whether Resume is needed to start the instance after that deploy).
+  CI triggers, and any Resume until explicitly invoked; Save only while
+  suspended triggers no deploy, restart, or Resume; Resume behaviour is stated
+  exactly (whether it starts, restarts, deploys, or applies saved values);
+  whether Resume is required before or after an exact-SHA deploy; and how the
+  old live build is prevented from starting with saved new values.
 - **Option B — founder-observed pre-change control test on this exact service**
   (separate authorization, old credentials still valid): record live deploy and
   SHA; Suspend; verify `suspended: suspended` in read-only metadata and a
   `service_suspended` event; wait long enough to show no idle spin-up or
   platform restart; perform a harmless Save only check (no new credential) and
-  confirm no deploy or restart starts; then observe whether a Manual Deploy →
-  Deploy a specific commit of the current live SHA
+  confirm no deploy, restart, or Resume starts; then observe whether a Manual
+  Deploy → Deploy a specific commit of the current live SHA
   `bf6cbf5b6b97125370ddb5a717e51a398b6d6073` starts directly as that commit or
-  requires Resume; record every event and confirm no other build started. Do
-  not use new credentials in this test.
+  requires Resume; if Resume is used or required, record its exact effect and
+  verify it does not start the old build with saved values; record every event
+  and confirm no other build started. Do not use new credentials in this test.
 
 The evidence must prove all five points, or Phase 1 stays **BLOCKED**:
 1. Manual Suspend works on this actual service: it takes effect, the service
@@ -549,19 +565,21 @@ The evidence must prove all five points, or Phase 1 stays **BLOCKED**:
    instance).
 2. Suspension remains effective against Free-plan idle spin-up and unexpected
    platform restarts throughout the required window.
-3. Save only while suspended triggers no deploy, restart, or resume.
-4. After Save only, the first deploy/build is Manual Deploy → Deploy a
-   specific commit of the full approved SHA below. Record whether the deploy
-   starts the instance directly or requires Resume. Resume is documented not
-   to deploy and not to apply saved values; use it only after the exact-SHA
-   deploy if the evidence confirms no deploy or build event starts.
+3. Save only while suspended triggers no deploy, restart, or Resume.
+4. The safe bring-up path is proven: after Save only, the first deploy/build is
+   Manual Deploy → Deploy a specific commit of the full approved SHA below.
+   Record whether that deploy starts directly while suspended or requires
+   Resume. If Resume is required or used, prove it cannot start, restart, or
+   deploy the old live build and cannot apply saved values to it; confirm no
+   deploy/build/restart event other than the exact-SHA deploy occurs.
 5. Auto-deploy remains off, and no queued deploy, deploy hook, CI trigger, or
    other mechanism can start an unintended build.
 
-If the Free plan cannot satisfy point 2, stop. A founder-approved change to a
-paid compute plan is a separate authorization and does not by itself satisfy
-this gate for this service: the same evidence is still required. Do not reset
-any password and do not save any new value until the gate passes.
+If the Free plan cannot satisfy point 2, stop. If Resume cannot be proven safe
+under point 4, stop. A founder-approved change to a paid compute plan is a
+separate authorization and does not by itself satisfy this gate for this
+service: the same evidence is still required. Do not reset any password and do
+not save any new value until the gate passes.
 
 Run order inside the window:
 
@@ -569,9 +587,10 @@ Run order inside the window:
    (host/database/username mapping proven from the current values, production
    sharing classified, owner excluded, maintenance window, founder
    authorizations for suspend, resets, saves, deploy). Confirm the Render
-   stop/resume gate above is PASS with evidence recorded. Verify the exact
-   approved SHA `e5e151e01b398d750c7b66f577a90d127d82f5ed` (or recorded
-   successor) is the exact SHA that will be entered in step 6. Confirm
+   stop/resume gate above is PASS with evidence recorded. Record the exact
+   approved full 40-character SHA
+   `e5e151e01b398d750c7b66f577a90d127d82f5ed`; this exact string, with no
+   abbreviation, is the only commit SHA permitted in step 6. Confirm
    `TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED=false` (code default; do not set
    it true in this rotation) and that the old token key stays current.
 2. **Suspend Render staging** (founder operation, authorized, using the
@@ -601,19 +620,23 @@ Run order inside the window:
    variables show host = original `c-3` endpoint, database =
    `strikenova_staging`, correct distinct usernames (parts only, no password
    shown); neither variable names the lease project or any other host;
-   auto-deploy is off; the exact full SHA
-   `e5e151e01b398d750c7b66f577a90d127d82f5ed` (or recorded successor) is
-   recorded and matches step 1. If a database-variable check fails: fix the
-   **variable value** (a password reset never changes host, project, or role),
-   or generate another fresh password. Never deploy to "see if it connects".
+   auto-deploy is off; the full 40-character SHA
+   `e5e151e01b398d750c7b66f577a90d127d82f5ed` is recorded exactly as the commit
+   to be pasted in step 6 and matches step 1 character-for-character. Do not
+   accept an abbreviated SHA or any other commit. If a database-variable check
+   fails: fix the **variable value** (a password reset never changes host,
+   project, or role), or generate another fresh password. Never deploy to "see
+   if it connects".
 6. **The single deploy (first deploy after Save only):** Manual Deploy →
-   Deploy a specific commit →
-   `e5e151e01b398d750c7b66f577a90d127d82f5ed` (or the recorded successor SHA).
-   This deploy, and only this deploy, applies the Save-only database values.
-   There is no intermediate deploy: no Save and deploy of the old build with
-   the new values, no Deploy latest commit, and no restart. Resume is documented
-   not to deploy or apply saved values; use it only as the gate permits and
-   confirm no deploy or build event starts.
+   Deploy a specific commit → paste the full 40-character SHA
+   `e5e151e01b398d750c7b66f577a90d127d82f5ed`. Before clicking Deploy Commit,
+   verify the commit field or selected commit ID is exactly this same
+   40-character SHA recorded in steps 1 and 5. This deploy, and only this
+   deploy, applies the Save-only database values. There is no intermediate
+   deploy: no Save and deploy of the old build with the new values, no Deploy
+   latest commit, and no restart. Resume is not proven to be deployment-neutral;
+   use it only as the gate permits and confirm that no other deploy, build, or
+   old-build start occurs.
 7. **Verify, in this order:** live SHA on the Deploys page (and/or
    `RENDER_GIT_COMMIT`) equals the full approved SHA
    `e5e151e01b398d750c7b66f577a90d127d82f5ed`; `/health` passes; startup
@@ -624,13 +647,13 @@ Run order inside the window:
 8. **If the deploy or verification fails:** keep the service suspended under
    the gate. Read the build/start logs (they contain no secrets by policy). Fix
    the cause; prepare another fresh credential if needed and Save only;
-   redeploy the **same** exact SHA. Never Restart or Rollback to the
+   redeploy the **same** exact full SHA. Never Restart or Rollback to the
    pre-Phase-1 deploy from the first reset onward: Restart/Rollback restores
    the old build **and** the compromised (now dead) database values. Keep the
-   service suspended under the gate; Resume is documented not to deploy or
-   apply saved values, but use it only as the gate permits and confirm no
-   deploy or build event starts. Never point either variable at the lease
-   project to make a failed deploy connect.
+   service suspended under the gate; Resume is not proven to be
+   deployment-neutral, so use it only as the gate permits and confirm that no
+   other deploy, build, or old-build start occurs. Never point either variable
+   at the lease project to make a failed deploy connect.
 9. **Stop if:** the Render stop/resume gate is not PASS; suspension is not
    confirmed; any deploy, restart, resume, idle spin-up, or instance start
    appears after Save only and before the exact-SHA deploy; any entry-gate
@@ -703,9 +726,9 @@ No gate is PASS without evidence. Unknown is not PASS.
 | Migrator identity safe | UNKNOWN | Same |
 | Owner excluded from app traffic | BLOCKED | Phase 0 check |
 | Render save/deploy semantics verified | PASS | Official Render docs, 2026-12-16 (section 6) |
-| Render Suspend/Resume documented semantics verified | PASS (documented) | Official Render docs and connected Render tool docs, 2026-12-16: Suspend takes the service offline and preserves configuration; Resume restores without a new deployment; Save only applies to deployments started after the save (section 6) |
-| Manual Suspend durability and no-unintended-build behaviour verified on actual staging Free web service | BLOCKED | Read-only metadata 2026-12-15: `web_service`, plan `free`, `suspended: not_suspended`. Documented semantics and metadata do not prove manual Suspend remains effective against idle spin-up or platform restarts during the window, that Save only while suspended starts nothing, that the first deploy can be the exact SHA, and that no queued deploy/hook/CI trigger exists. Phase 1 stop/resume gate required before any reset (section 10) |
-| Exact approved full SHA used at pre-check and deploy | PASS (design) | `e5e151e01b398d750c7b66f577a90d127d82f5ed` recorded in Phase 1 steps 1, 5, 6, 7 and section 6 |
+| Render Suspend/Resume actions exist; deployment effect not documented | PASS (actions only) | Official Render API docs and Dashboard changelog, 2026-12-16: Suspend/Resume endpoints/actions exist; docs do not state Resume is deployment-neutral. Connected Render tool describes Resume as restarting a previously suspended service. Treat Resume as potentially deploy-affecting (section 6) |
+| Manual Suspend durability, Resume behaviour, and no-unintended-build behaviour verified on actual staging Free web service | BLOCKED | Read-only metadata 2026-12-16 ~07:12 UTC: `web_service`, plan `free`, `suspended: not_suspended`, no suspenders, no running instance. Official docs and metadata do not prove manual Suspend remains effective against idle spin-up/platform restarts, that Save only while suspended starts nothing, what Resume does, that the first deploy can be the exact SHA, or that no queued deploy/hook/CI trigger exists. Phase 1 stop/resume gate required before any reset (section 10) |
+| Exact approved full SHA used at pre-check and deploy | PASS (design) | `e5e151e01b398d750c7b66f577a90d127d82f5ed` at Phase 1 steps 1, 5, 6, 7; step 5 requires a character-for-character 40-character match with step 6; section 6 uses the same full SHA |
 | Multi-key code deploy authorization | NOT STARTED | Founder decision; one deploy inside Phase 1, after stop/resume gate, suspension, both resets, and Save only |
 | Multi-key code live and tested | NOT STARTED | Live build predates multi-key code; first runs only on the Phase 1 deploy, with fresh credentials already saved |
 | Brevo replacement path verified (design) | PASS (design) | Official Brevo docs (section 7) |
@@ -734,7 +757,7 @@ authorizes another row. This document authorizes nothing.
 | Render stop/resume pre-change control test (if Option B) | Yes — before any reset; old credentials stay valid; no value change |
 | Deploy exact SHA to staging (Phase 1, after stop/resume gate, suspension, both resets, Save only) | Yes — deploy approval with the full SHA; must not be separated from the credential window |
 | Suspend Render staging | Yes — only after stop/resume gate passes |
-| Resume Render staging | Yes — only as permitted by the section 10 gate; documented not to deploy or apply saved values; verify no deploy or build event |
+| Resume Render staging | Yes — only as permitted by the section 10 gate; Resume is not proven deployment-neutral; treat as potentially restarting, deploying, or applying saved values; verify no old-build start and no unintended deploy/build event |
 | Change staging compute plan (only if required by stop/resume gate) | Yes — separate authorization; not authorized here |
 | Create Brevo key; deactivate compromised key; delete old key | Yes, each |
 | Send one authorized test email | Yes |
@@ -752,7 +775,7 @@ authorizes another row. This document authorizes nothing.
 | Clear compromised key from previous list | Yes, after acceptance evidence |
 | Render rollback to a previous deploy | Prohibited after B1 and after the Phase 1 database reset (restores dead passwords). Before both: yes, explicit |
 | Render Restart service | Prohibited in Phase 1 (restarts the old build with its old values) |
-| Render Resume service | Only as permitted by the section 10 gate; documented not to deploy or apply saved values; verify no deploy or build event |
+| Render Resume service | Only as permitted by the section 10 gate; Resume is not proven deployment-neutral; treat as potentially restarting, deploying, or applying saved values; verify no old-build start and no unintended deploy/build event |
 | Any production action | Separate mission. Not authorized here |
 
 ## 13. Official provider sources
@@ -767,6 +790,9 @@ authorizes another row. This document authorizes nothing.
 - Render rollbacks (environment values reuse): https://render.com/docs/rollbacks
 - Render Free plan (spins down on idle, may restart at any time, suspension):
   https://render.com/docs/free
+- Render service events (webhooks; includes `service_suspended` and
+  `service_resumed`): https://render.com/docs/webhooks
+- Render deploying a specific commit: https://render.com/docs/deploying-a-commit
 - Render API suspend/resume and service fields:
   https://api-docs.render.com/reference/suspend-service-1
   and https://api-docs.render.com/reference/resume-service-1
@@ -791,11 +817,12 @@ authorizes another row. This document authorizes nothing.
 | Multi-key decrypt; current-only encrypt; v2 gate default false; job scope, CAS updates, exit codes | `app/crypto.py`, `app/config.py`, `app/tools/rotate_token_encryption_key.py` at tip (read 2026-12-15, worktree `staging189`) | Verified (source) |
 | B1/B2 boundaries; forward-only rollback; compromised key never current | Same source files, module docstrings | Verified (source) |
 | Analytics token stored encrypted per connection; platform pair is fallback | `app/identity.py`, `app/services/upstox.py` | Verified (source) |
-| Render Save only / Save and deploy / rebuild; saved values apply to deployments started after save; Suspend takes service offline and preserves configuration; Resume restores without a new deployment; restart reuses running values; specific-commit deploy; rollback reuses old env values | Render official docs and connected Render tool docs listed in section 13, read 2026-12-16 | Verified (official) |
-| Staging Render metadata: `strikenova-api-staging` = `web_service`, plan `free`, 1 instance, Singapore, branch `feat/strikenova-day35-portfolio-intelligence`, auto-deploy `no` (`autoDeployTrigger: off`), `suspended: not_suspended`, no suspenders | Render read-only service metadata, 2026-12-15 ~14:10 UTC | Verified |
-| Staging live deploy `dep-dccdh6nf3r2c73f6fru0` at `bf6cbf5b6b97125370ddb5a717e51a398b6d6073`; recent events show restarts and no suspend/resume event | Render read-only deploys/events, 2026-12-15 | Verified |
+| Render Save only / Save and deploy / rebuild; saved values apply to deployments started after save; restart reuses running values; specific-commit deploy; rollback reuses old env values | Render official docs listed in section 13, read 2026-12-16 | Verified (official) |
+| Render Suspend/Resume actions exist (API and Dashboard); service events include `service_suspended` / `service_resumed`; official docs do not state Resume is deployment-neutral; connected Render tool describes Resume as restarting a previously suspended service | Render API docs, Dashboard changelog, webhooks docs, and connected Render tool docs listed in section 13, read 2026-12-16 | Verified (limited; Resume deployment effect not documented) |
+| Staging Render metadata: `strikenova-api-staging` = `web_service`, plan `free`, 1 instance, Singapore, branch `feat/strikenova-day35-portfolio-intelligence`, auto-deploy `no` (`autoDeployTrigger: off`), `suspended: not_suspended`, no suspenders, no running instance | Render read-only service metadata, 2026-12-16 ~07:12 UTC (also 2026-12-15) | Verified |
+| Staging live deploy `dep-dccdh6nf3r2c73f6fru0` at `bf6cbf5b6b97125370ddb5a717e51a398b6d6073`, status `live`, trigger `api`; recent events show restarts and no suspend/resume event | Render read-only deploys/events, 2026-12-16 and 2026-12-15 | Verified |
 | Render Free web service: idle spin-down/spin-up, "might restart ... at any time", suspension on usage limits | Render official docs in section 13, read 2026-12-15/16 | Verified (official) |
-| Manual Suspend durability, Save-only-while-suspended behaviour, first-deploy control, and no unintended build trigger on actual staging service | No suspend/resume or Save-only test performed on staging; documented platform semantics and read-only metadata do not prove actual-service durability | Unknown — Phase 1 blocker |
+| Manual Suspend durability, Resume effect, Save-only-while-suspended behaviour, first-deploy control, and no unintended build trigger on actual staging service | No suspend/resume or Save-only test performed on staging; official docs and read-only metadata do not establish actual-service durability or Resume behaviour | Unknown — Phase 1 blocker |
 | Neon reset timing, session survival, compute restart, branch scope, parallel role | Neon official docs in section 13 | Verified (official) |
 | Brevo coexist, deactivate/reactivate, delete permanent, compromised lock read-only | Brevo official help in section 13 | Verified (official) |
 | Upstox OAuth flow; IP change invalidates token; Analytics Token one-per-account, new revokes old | Upstox official docs in section 13 | Verified (official) |
