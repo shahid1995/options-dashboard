@@ -1243,6 +1243,7 @@ FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_roles r ON r.oid = c.relowner
 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$'
   AND c.relkind IN ('r', 'v', 'm', 'S', 'f', 'p', 'i', 'I', 'c')
 ORDER BY n.nspname, c.relname;
 ```
@@ -1254,7 +1255,8 @@ SELECT n.nspname AS schema_name,
        r.rolname AS owner
 FROM pg_namespace n
 JOIN pg_roles r ON r.oid = n.nspowner
-WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast');
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$';
 ```
 
 Pass: application tables, sequences, views, indexes, and composite types
@@ -1433,6 +1435,7 @@ SELECT r.rolname AS role_name,
 FROM pg_namespace n
 CROSS JOIN pg_roles r
 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$'
   AND r.rolname IN ('strikenova_staging_owner',
                     'strikenova_staging_migrator',
                     'strikenova_staging_app');
@@ -1499,6 +1502,7 @@ FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 CROSS JOIN pg_roles r
 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$'
   AND c.relkind IN ('r', 'v', 'm', 'f', 'p', 'S')
   AND r.rolname IN ('strikenova_staging_owner',
                     'strikenova_staging_migrator',
