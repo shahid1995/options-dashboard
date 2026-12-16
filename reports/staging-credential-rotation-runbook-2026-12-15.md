@@ -916,6 +916,17 @@ authorizes another row. This document authorizes nothing.
 
 ## 13. Official provider sources
 
+- PostgreSQL 16 privileges and default ACL semantics:
+  https://www.postgresql.org/docs/16/ddl-priv.html
+- PostgreSQL 16 privilege inquiry functions (`has_database_privilege`,
+  `has_schema_privilege`, `has_table_privilege`, `has_function_privilege`,
+  `pg_has_role`, `acldefault`, `aclexplode`):
+  https://www.postgresql.org/docs/16/functions-info.html
+- PostgreSQL 16 `pg_proc` routine owner/security/configuration fields
+  (`proowner`, `prosecdef`, `proconfig`, `proacl`):
+  https://www.postgresql.org/docs/16/catalog-pg-proc.html
+- PostgreSQL 16 `pg_default_acl` catalog and per-schema/global semantics:
+  https://www.postgresql.org/docs/16/catalog-pg-default-acl.html
 - Neon reset and rotation: https://neon.com/docs/security/security-overview#rotate-credentials
 - Neon roles and password reset: https://neon.com/docs/manage/roles#reset-a-password
 - Neon reset API: https://neon.com/docs/reference/api/branches/reset-project-branch-role-password
@@ -1687,7 +1698,11 @@ SELECT n.nspname AS schema_name,
        has_schema_privilege('strikenova_staging_app', n.oid, 'USAGE')
            AS app_can_use,
        has_schema_privilege('strikenova_staging_app', n.oid, 'CREATE')
-           AS app_can_create
+           AS app_can_create,
+       has_schema_privilege('public', n.oid, 'USAGE')
+           AS public_can_use,
+       has_schema_privilege('public', n.oid, 'CREATE')
+           AS public_can_create
 FROM pg_namespace n
 CROSS JOIN LATERAL aclexplode(
     COALESCE(n.nspacl, acldefault('n', n.nspowner))
@@ -1711,6 +1726,28 @@ SELECT n.nspname AS schema_name,
        ) AS ddl_owner_can_create
 FROM pg_namespace n
 WHERE n.nspname = 'migration_internal';
+```
+
+Topology B only — replace the placeholder with the exact non-secret
+`STRIKENOVA_OWNER_ROLE` value. It must be able to create application objects
+in `public` (or own the schema), while the runtime app and PUBLIC must not
+have CREATE:
+
+```sql
+SELECT n.nspname AS schema_name,
+       pg_get_userbyid(n.nspowner) AS schema_owner,
+       has_schema_privilege(
+           '<exact STRIKENOVA_OWNER_ROLE value>', n.oid, 'USAGE'
+       ) AS ddl_owner_can_use,
+       has_schema_privilege(
+           '<exact STRIKENOVA_OWNER_ROLE value>', n.oid, 'CREATE'
+       ) AS ddl_owner_can_create,
+       has_schema_privilege('strikenova_staging_app', n.oid, 'CREATE')
+           AS app_can_create,
+       has_schema_privilege('public', n.oid, 'CREATE')
+           AS public_can_create
+FROM pg_namespace n
+WHERE n.nspname = 'public';
 ```
 
 Raw ACL and effective execution checks for every routine in
@@ -1833,9 +1870,17 @@ Effective privileges inherited through role membership are covered by the
 Pass: the runtime app has only the ADR-018 runtime matrix in B.6 (SELECT,
 INSERT, UPDATE, DELETE on application tables; USAGE only on sequences), has
 USAGE but not CREATE on schema `public`, and has no migration_internal
-access. The migrator satisfies the active ADR-017 topology and lease-function
-requirements above; the configured owner role is absent in Topology A or
-NOLOGIN/object-owner only in Topology B. No unexpected PUBLIC grant exists.
+access. PUBLIC has no CREATE on schema `public`. In Topology A, the migrator
+has the required CREATE/USAGE on `public` for Alembic DDL. In Topology B,
+the configured NOLOGIN DDL-owner has the required CREATE/USAGE on `public`
+(or owns the schema); the migrator may use it only in the guarded SET ROLE
+DDL window. The configured DDL-owner is absent in Topology A and distinct,
+NOLOGIN, non-elevated in Topology B. The three ADR-017 backfill tables
+(`positions`, `paper_orders`, `strategy_leg_exposures`) must match the
+Topology A/B migrator matrix in ADR-017 §8.1/§8.2, including no migrator
+UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER and sequence USAGE only; preserve
+the full B.6 output for every other application table and sequence for the
+separate ADR-018 runtime comparison. No unexpected PUBLIC grant exists.
 Fail: the app has privileges beyond its contract, the migrator lacks a
 required migration privilege, or ownership/ACLs do not match the active
 topology.
@@ -1984,9 +2029,10 @@ Phase 1 or belongs to the production incident.
   and ADR-018 depend on this evidence.
 - Where to inspect: run Appendix B queries against the approved staging branch.
 - Evidence to record: query results for B.1 to B.6, including the database ACL,
-  `migration_internal` schema ACL and lease-routine ACL outputs under B.4,
-  the optional DDL-owner checks when Topology B is configured, and the table
-  name used in B.6.
+  `migration_internal` schema ACL, `public` schema DDL-identity output,
+  lease-table effective privileges and lease-routine ACL/execution outputs
+  under B.4, the optional DDL-owner checks when Topology B is configured, and
+  the table name used in B.6.
 - Pass: results match the pass criteria in Appendix B.
 - Fail: any result matches a fail criterion.
 - If unknown: mark UNKNOWN and keep Phase 1 NO-GO.
