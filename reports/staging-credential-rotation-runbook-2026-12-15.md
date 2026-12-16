@@ -624,11 +624,16 @@ with old credentials still valid and no new values saved:
   required first. If Resume is required before the deploy and would bring up the
   old live build, that path is unsafe and fails the gate. If Resume is only
   needed after the deploy, record its exact effect and verify that only the
-  approved SHA is brought back into service. Do not equate "no new deploy" with
+  probe SHA `bf6cbf5b6b97125370ddb5a717e51a398b6d6073` is brought back into
+  service and that the approved SHA
+  `e5e151e01b398d750c7b66f577a90d127d82f5ed` is not started by this
+  pre-change test. This probe is separate from the actual Phase 1 deployment:
+  after the two database credential values are saved with Save only, the first
+  deploy must be the approved SHA in step 6. Do not equate "no new deploy" with
   "no old-build start." If Resume is used or required, record its exact effect
-  and verify it does not start the old build with saved values; record every
-  event and confirm no other build started. Do not use new credentials in this
-  test.
+  and verify it does not start an unintended build or apply new credential
+  values; record every event and confirm no other build started. Do not use
+  replacement credentials in this test.
 
 The evidence must prove all five points, or Phase 1 stays **BLOCKED**:
 1. Manual Suspend works on this actual service: it takes effect, the service
@@ -637,21 +642,29 @@ The evidence must prove all five points, or Phase 1 stays **BLOCKED**:
 2. Suspension remains effective against Free-plan idle spin-up and unexpected
    platform restarts throughout the required window.
 3. Save only while suspended triggers no deploy, restart, or Resume.
-4. The safe bring-up path is proven: after Save only, the first deploy/build is
-   Manual Deploy → Deploy a specific commit of the full approved SHA below.
-   Evidence must establish whether that deploy can be initiated while the service
-   remains suspended, and whether Resume is needed before or after it. If Resume
-   before the exact-SHA deploy would bring up the old live build, that path is
-   unsafe and fails the gate. If Resume is needed after the deploy, evidence must
-   establish that only the approved SHA is brought back into service. Do not
-   equate "no new deploy" with "no old-build start." Documented Free-plan
-   behaviour (connected Render tool) says Resume does not trigger a new deploy;
-   whether it starts or restarts an instance, and which build and values it uses,
-   is unproven and must still be proven on this actual service. Record whether
-   that deploy starts directly while suspended or requires Resume. If Resume is
-   required or used, prove it cannot start, restart, or deploy the old live build
-   and cannot apply saved values to it; confirm no deploy/build/restart/Resume
-   event other than the exact-SHA deploy occurs.
+4. The safe bring-up path is proven separately for the pre-change control test
+   and the actual Phase 1 credential window:
+   - **Option B pre-change test:** while the old database credentials remain
+     valid and no rotated values have been saved, the harmless probe deploy uses
+     only the current live SHA
+     `bf6cbf5b6b97125370ddb5a717e51a398b6d6073` shown above. If the gate-approved
+     test requires Resume after that probe, prove that only this probe SHA is
+     brought back and that the approved SHA is not started by the test.
+   - **Actual Phase 1 window:** after both replacement database values have been
+     saved with Save only, the first and only deploy is Manual Deploy → Deploy a
+     specific commit of the full approved SHA below. Establish whether this
+     deploy can be initiated while suspended and whether Resume is needed after
+     it. Resume before this exact-SHA deploy fails the gate if it can bring up
+     the old live build. If Resume is needed after the exact-SHA deploy, prove
+     that only the approved SHA is brought back. Do not equate "no new deploy"
+     with "no old-build start."
+   Documented Free-plan behaviour (connected Render tool) says Resume does not
+   trigger a new deploy; whether it starts or restarts an instance, and which
+   build and values it uses, is unproven and must still be proven on this actual
+   service. If the probe or actual deploy is already running the SHA permitted
+   for that stage, do not invoke Resume. If Resume is required or used, prove it
+   cannot start, restart, or deploy a different/old build or apply saved values
+   to it; record every event and confirm no unintended build started.
 5. Auto-deploy remains off, and no queued deploy, deploy hook, CI trigger, or
    other mechanism can start an unintended build.
 
@@ -676,9 +689,12 @@ Run order inside the window:
 2. **Suspend Render staging** (founder operation, authorized, using the
    confirmed method from the gate). The app cannot retry with the old password
    during the reset. Confirm `suspended: suspended` in read-only metadata, a
-   `service_suspended` event, and no running instance. Keep it suspended until
-   step 7 verification passes. Do not resume, start, restart, Save-and-deploy,
-   or manually deploy anything yet.
+   `service_suspended` event, and no running instance. Keep it suspended
+   through steps 3–5 and until the exact approved-SHA deploy in step 6 has
+   completed. Step 6 then permits only the post-deploy bring-up path proven by
+   the gate; that bring-up is required before step 7 can run its live-SHA,
+   health, and identity checks. Do not Resume, start, restart, or deploy anything
+   before the exact-SHA deploy in step 6.
 3. **Reset the runtime password** (`strikenova_staging_app`) in the Neon
    Console: project `strikenova-staging` only, branch `main` only. Founder
    installs the fresh value directly in Render as `DATABASE_URL`, using
@@ -714,13 +730,15 @@ Run order inside the window:
    40-character SHA recorded in steps 1 and 5. This deploy, and only this
    deploy, applies the Save-only database values. There is no intermediate
    deploy: no Save and deploy of the old build with the new values, no Deploy
-   latest commit, and no restart. Documented Free-plan behaviour (connected
-   Render tool) says Resume does not trigger a new deploy; whether it starts or
-   restarts an instance, and which build and values it uses, is unproven. It is
-   not documented to apply saved values, and on this actual service it is not
-   proven safe; use it only as the
-   gate permits and confirm that no other deploy, build, restart, Resume, or
-   old-build start occurs.
+   latest commit, and no restart. Keep the service suspended until this
+   exact-SHA deploy has completed. Then use only the post-deploy bring-up path
+   proved by the Render gate: if the exact-SHA deployment has already brought
+   the service up, do not Resume; if the gate proved that Resume is required
+   after this deploy, perform only that authorized post-deploy Resume. Before
+   step 7, confirm that the running service is the approved SHA and that no old
+   or unintended build started. Never Resume before this exact-SHA deploy. If
+   the service cannot be brought up by the proven sequence, stop and keep Phase
+   1 NO-GO; do not improvise.
 7. **Verify, in this order:** live SHA on the Deploys page (and/or
    `RENDER_GIT_COMMIT`) equals the full approved SHA
    `e5e151e01b398d750c7b66f577a90d127d82f5ed`; `/health` passes; startup
@@ -728,19 +746,20 @@ Run order inside the window:
    `strikenova_staging_app` and migrator `strikenova_staging_migrator`,
    distinct; migration head as expected. Founder tests each **old** database
    password from a local tool and reports only yes/no (rejected = yes).
-8. **If the deploy or verification fails:** keep the service suspended under
-   the gate. Read the build/start logs (they contain no secrets by policy). Fix
-   the cause; prepare another fresh credential if needed and Save only;
-   redeploy the **same** exact full SHA. Never Restart or Rollback to the
+8. **If the deploy or verification fails:** do not Restart or Rollback to the
    pre-Phase-1 deploy from the first reset onward: Restart/Rollback restores
-   the old build **and** the compromised (now dead) database values. Keep the
-   service suspended under the gate; documented Free-plan behaviour (connected
-   Render tool) says Resume does not trigger a new deploy; whether it starts or
-   restarts an instance, and which build and values it uses, is unproven. On
-   this actual service it is not proven safe, so use it only as the gate permits and confirm that no other
-   deploy, build, restart, Resume, or old-build start occurs. Never point either
-   variable
-   at the lease project to make a failed deploy connect.
+   the old build **and** the compromised (now dead) database values. Read the
+   build/start logs (they contain no secrets by policy) and record the failure.
+   If a retry is separately authorized, prepare another fresh credential if
+   needed and Save only; redeploy the **same** exact full SHA. Do not Resume
+   before that retry deploy. After it completes, use only the same
+   post-deploy bring-up path proved by the Render gate and described in step 6;
+   if the exact-SHA retry is already running, do not Resume. If verification
+   fails after bring-up, use only the manual Suspend procedure already proven
+   by the gate, then stop for founder direction. If the gate does not prove a
+   safe bring-up or any old/unintended build starts, keep Phase 1 NO-GO and
+   stop. Never point either variable at the lease project to make a failed
+   deploy connect.
 9. **Stop if:** the Render stop/resume gate is not PASS; suspension is not
    confirmed; any deploy, restart, resume, idle spin-up, or instance start
    appears after Save only and before the exact-SHA deploy; any entry-gate
@@ -1466,10 +1485,19 @@ WHERE n.nspname IS NULL
        AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$');
 ```
 
-Pass: default privileges do not silently grant the app role more than ADR-018
-allows on objects created later. A NULL `defaclacl` means no extra grants,
-which is the desired state. Fail: a default ACL grants the app role DDL or
-write privileges on future objects.
+Pass: the expected defaults are present for the configured object-creator
+role (`STRIKENOVA_OWNER_ROLE` when configured; otherwise
+`strikenova_staging_migrator`) in schema `public`: the runtime role
+`strikenova_staging_app` receives `SELECT`, `INSERT`, `UPDATE`, and
+`DELETE` on future tables (`defaclobjtype = 'r'`) and `USAGE` only on
+future sequences (`defaclobjtype = 'S'`). No grant option is present. No
+global default (`schema_name IS NULL`), non-`public` schema default, PUBLIC
+grant, unexpected grantee, or other object-type default is present. A NULL
+`defaclacl` produces no explicit ACL rows and is acceptable.
+Fail: any expected table/sequence default is missing; any default is global or
+outside schema `public`; any default grants PUBLIC or an unexpected role;
+any privilege exceeds the table DML/sequence USAGE set above; any grant option
+is enabled; or any default is attached to an unexpected creator role.
 
 ### B.6 Effective privileges for table-like objects, sequences, and composite types
 
@@ -1639,17 +1667,23 @@ Phase 1 or belongs to the production incident.
 ### C.7 Render stop/resume control test
 
 - Question: Does manual Suspend stay effective, does Save-only update env vars
-  without a deploy or restart, and does Resume bring back only the approved SHA?
+  without a deploy or restart, and does each gate-approved bring-up return only
+  the SHA permitted for that stage (probe SHA during Option B; approved SHA
+  during the actual Phase 1 credential window)?
 - Why it is safety-critical: this is the hard gate before any password reset.
 - Where to inspect: the staging service `strikenova-api-staging`
   (`srv-daj4vetg1s2s739ecvfg`) during a founder-observed test.
 - Evidence to record: timestamps, deploy IDs, service state, and instance state
   for each step in section 10 Option A or Option B.
-- Pass: Suspend holds; Save-only creates no deploy and no instance start; an
-  exact-SHA deploy can be initiated while suspended; Resume after that deploy
-  brings back only the approved SHA.
-- Fail: any Resume or Save starts the old build, or any unintended instance
-  starts.
+- Pass: Suspend holds; Save-only creates no deploy and no unintended instance
+  start; the Option B pre-change probe uses only the current live SHA and, if
+  Resume is needed after that probe, brings back only the probe SHA without
+  starting the approved SHA; the actual Phase 1 path deploys the full approved
+  SHA first after both database Save-only changes and uses only the
+  gate-approved post-deploy bring-up, if any, to verify that approved SHA live.
+- Fail: any Resume or Save starts an old/unintended build, the approved SHA
+  starts during the Option B probe, or any actual Phase 1 bring-up starts a
+  build other than the approved SHA.
 - If unknown: keep the Render gate BLOCKED.
 - Blocks: Phase 1.
 
