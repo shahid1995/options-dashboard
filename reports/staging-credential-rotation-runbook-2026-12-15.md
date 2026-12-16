@@ -38,7 +38,7 @@ authorization.**
 
 The four corrections in section 2 remove the unsafe points in earlier plans.
 Execution still waits on the Phase 0 founder checks and the Render stop/resume
-gate in section 11. Production is a separate confirmed incident (section 4).
+gate in section 10. Production is a separate confirmed incident (section 4).
 Staging rotation does not fix production.
 
 ## 2. The four corrections
