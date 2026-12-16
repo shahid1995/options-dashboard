@@ -445,6 +445,27 @@
     ],
     [
      "strikenova_staging_owner",
+     "postgres",
+     false,
+     false,
+     false
+    ],
+    [
+     "strikenova_staging_migrator",
+     "postgres",
+     false,
+     false,
+     false
+    ],
+    [
+     "strikenova_staging_app",
+     "postgres",
+     false,
+     false,
+     false
+    ],
+    [
+     "strikenova_staging_owner",
      "cloud_admin",
      false,
      false,
@@ -565,27 +586,6 @@
     [
      "strikenova_staging_app",
      "strikenova_staging_ddl_owner",
-     false,
-     false,
-     false
-    ],
-    [
-     "strikenova_staging_owner",
-     "postgres",
-     false,
-     false,
-     false
-    ],
-    [
-     "strikenova_staging_migrator",
-     "postgres",
-     false,
-     false,
-     false
-    ],
-    [
-     "strikenova_staging_app",
-     "postgres",
      false,
      false,
      false
@@ -1477,112 +1477,12 @@
    "rows": [
     [
      "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "migration_internal",
-     "lease_protocol",
-     "bootstrap_state",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "migration_internal",
-     "migration_lease",
-     "owner_token",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "migration_internal",
-     "lease_protocol",
-     "bootstrap_state",
-     "UPDATE",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "paper_orders",
-     "user_id",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_app",
-     "staging_topo_a",
-     "public",
-     "paper_orders",
-     "id",
-     "UPDATE",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "migration_internal",
-     "lease_protocol",
-     "installed_version",
-     "INSERT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_app",
-     "staging_topo_a",
-     "public",
-     "paper_orders",
-     "id",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "migration_internal",
-     "migration_lease",
-     "expires_at",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "migration_internal",
-     "migration_lease",
-     "lease_id",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_app",
-     "staging_topo_a",
-     "public",
-     "positions",
-     "qty",
-     "UPDATE",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
      "strikenova_staging_app",
      "staging_topo_a",
      "public",
      "strategy_leg_exposures",
-     "id",
-     "INSERT",
+     "leg",
+     "UPDATE",
      "NO"
     ],
     [
@@ -1599,10 +1499,10 @@
      "strikenova_staging_migrator",
      "strikenova_staging_migrator",
      "staging_topo_a",
-     "migration_internal",
-     "migration_lease",
-     "owner_token",
-     "SELECT",
+     "public",
+     "paper_orders",
+     "user_id",
+     "REFERENCES",
      "YES"
     ],
     [
@@ -1611,8 +1511,8 @@
      "staging_topo_a",
      "migration_internal",
      "lease_protocol",
-     "barrier_state",
-     "UPDATE",
+     "bootstrap_state",
+     "INSERT",
      "YES"
     ],
     [
@@ -1627,53 +1527,13 @@
     ],
     [
      "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "strategy_leg_exposures",
-     "leg",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "migration_internal",
-     "migration_lease",
-     "expires_at",
-     "INSERT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
      "strikenova_staging_app",
      "staging_topo_a",
      "public",
-     "positions",
+     "paper_orders",
      "id",
-     "SELECT",
+     "UPDATE",
      "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "strategy_leg_exposures",
-     "leg",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "migration_internal",
-     "lease_protocol",
-     "bootstrap_state",
-     "INSERT",
-     "YES"
     ],
     [
      "strikenova_staging_migrator",
@@ -1687,22 +1547,12 @@
     ],
     [
      "strikenova_staging_migrator",
-     "strikenova_staging_app",
-     "staging_topo_a",
-     "public",
-     "positions",
-     "user_id",
-     "UPDATE",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
      "strikenova_staging_migrator",
      "staging_topo_a",
      "public",
      "strategy_leg_exposures",
-     "id",
-     "REFERENCES",
+     "leg",
+     "SELECT",
      "YES"
     ],
     [
@@ -1710,30 +1560,10 @@
      "strikenova_staging_app",
      "staging_topo_a",
      "public",
-     "positions",
-     "qty",
+     "paper_orders",
+     "user_id",
      "SELECT",
      "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "paper_orders",
-     "id",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "positions",
-     "id",
-     "REFERENCES",
-     "YES"
     ],
     [
      "strikenova_staging_migrator",
@@ -1747,11 +1577,31 @@
     ],
     [
      "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "migration_internal",
+     "migration_lease",
+     "expires_at",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "migration_internal",
+     "lease_protocol",
+     "bootstrap_state",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
      "strikenova_staging_app",
      "staging_topo_a",
      "public",
-     "positions",
-     "qty",
+     "strategy_leg_exposures",
+     "id",
      "INSERT",
      "NO"
     ],
@@ -1761,8 +1611,18 @@
      "staging_topo_a",
      "migration_internal",
      "migration_lease",
-     "lease_id",
+     "expires_at",
      "UPDATE",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "public",
+     "strategy_leg_exposures",
+     "id",
+     "REFERENCES",
      "YES"
     ],
     [
@@ -1771,8 +1631,18 @@
      "staging_topo_a",
      "public",
      "strategy_leg_exposures",
-     "leg",
+     "id",
      "UPDATE",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_app",
+     "staging_topo_a",
+     "public",
+     "positions",
+     "id",
+     "SELECT",
      "NO"
     ],
     [
@@ -1791,47 +1661,7 @@
      "staging_topo_a",
      "migration_internal",
      "lease_protocol",
-     "barrier_state",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "migration_internal",
-     "migration_lease",
-     "expires_at",
-     "UPDATE",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_app",
-     "staging_topo_a",
-     "public",
-     "strategy_leg_exposures",
-     "leg",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "migration_internal",
-     "lease_protocol",
-     "bootstrap_state",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "migration_internal",
-     "lease_protocol",
-     "barrier_state",
+     "installed_version",
      "INSERT",
      "YES"
     ],
@@ -1852,166 +1682,6 @@
      "migration_internal",
      "migration_lease",
      "lease_id",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "paper_orders",
-     "id",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "positions",
-     "user_id",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "migration_internal",
-     "migration_lease",
-     "lease_id",
-     "INSERT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_app",
-     "staging_topo_a",
-     "public",
-     "positions",
-     "user_id",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "paper_orders",
-     "amount",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "strategy_leg_exposures",
-     "id",
-     "INSERT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_app",
-     "staging_topo_a",
-     "public",
-     "paper_orders",
-     "id",
-     "INSERT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_app",
-     "staging_topo_a",
-     "public",
-     "strategy_leg_exposures",
-     "id",
-     "UPDATE",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_app",
-     "staging_topo_a",
-     "public",
-     "paper_orders",
-     "user_id",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_app",
-     "staging_topo_a",
-     "public",
-     "positions",
-     "id",
-     "INSERT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_app",
-     "staging_topo_a",
-     "public",
-     "strategy_leg_exposures",
-     "id",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_app",
-     "staging_topo_a",
-     "public",
-     "positions",
-     "user_id",
-     "INSERT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "positions",
-     "id",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_app",
-     "staging_topo_a",
-     "public",
-     "paper_orders",
-     "amount",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_app",
-     "staging_topo_a",
-     "public",
-     "paper_orders",
-     "user_id",
-     "UPDATE",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "paper_orders",
-     "user_id",
      "REFERENCES",
      "YES"
     ],
@@ -2022,7 +1692,47 @@
      "migration_internal",
      "lease_protocol",
      "installed_version",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "migration_internal",
+     "lease_protocol",
+     "bootstrap_state",
      "UPDATE",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "public",
+     "strategy_leg_exposures",
+     "id",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "public",
+     "positions",
+     "user_id",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "public",
+     "paper_orders",
+     "id",
+     "REFERENCES",
      "YES"
     ],
     [
@@ -2040,8 +1750,38 @@
      "strikenova_staging_migrator",
      "staging_topo_a",
      "public",
-     "strategy_leg_exposures",
+     "positions",
      "id",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "migration_internal",
+     "lease_protocol",
+     "barrier_state",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "public",
+     "positions",
+     "qty",
+     "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "public",
+     "paper_orders",
+     "user_id",
      "SELECT",
      "YES"
     ],
@@ -2052,7 +1792,17 @@
      "migration_internal",
      "migration_lease",
      "expires_at",
-     "SELECT",
+     "INSERT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "public",
+     "strategy_leg_exposures",
+     "leg",
+     "REFERENCES",
      "YES"
     ],
     [
@@ -2061,9 +1811,19 @@
      "staging_topo_a",
      "migration_internal",
      "lease_protocol",
-     "installed_version",
-     "SELECT",
+     "barrier_state",
+     "UPDATE",
      "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_app",
+     "staging_topo_a",
+     "public",
+     "positions",
+     "user_id",
+     "INSERT",
+     "NO"
     ],
     [
      "strikenova_staging_migrator",
@@ -2079,10 +1839,50 @@
      "strikenova_staging_migrator",
      "strikenova_staging_migrator",
      "staging_topo_a",
+     "migration_internal",
+     "lease_protocol",
+     "bootstrap_state",
+     "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_app",
+     "staging_topo_a",
      "public",
      "positions",
      "qty",
+     "UPDATE",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "migration_internal",
+     "lease_protocol",
+     "installed_version",
+     "UPDATE",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "public",
+     "positions",
+     "user_id",
      "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "public",
+     "paper_orders",
+     "id",
+     "SELECT",
      "YES"
     ],
     [
@@ -2097,21 +1897,31 @@
     ],
     [
      "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
+     "strikenova_staging_app",
      "staging_topo_a",
      "public",
-     "strategy_leg_exposures",
-     "leg",
+     "paper_orders",
+     "id",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_app",
+     "staging_topo_a",
+     "public",
+     "positions",
+     "qty",
      "INSERT",
-     "YES"
+     "NO"
     ],
     [
      "strikenova_staging_migrator",
      "strikenova_staging_migrator",
      "staging_topo_a",
      "public",
-     "positions",
-     "user_id",
+     "paper_orders",
+     "amount",
      "SELECT",
      "YES"
     ],
@@ -2129,11 +1939,201 @@
      "strikenova_staging_migrator",
      "strikenova_staging_migrator",
      "staging_topo_a",
+     "migration_internal",
+     "migration_lease",
+     "lease_id",
+     "INSERT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "migration_internal",
+     "migration_lease",
+     "expires_at",
+     "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_app",
+     "staging_topo_a",
+     "public",
+     "strategy_leg_exposures",
+     "id",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "migration_internal",
+     "lease_protocol",
+     "barrier_state",
+     "INSERT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "public",
+     "strategy_leg_exposures",
+     "id",
+     "INSERT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_app",
+     "staging_topo_a",
+     "public",
+     "positions",
+     "id",
+     "INSERT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "public",
+     "paper_orders",
+     "amount",
+     "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "migration_internal",
+     "migration_lease",
+     "lease_id",
+     "UPDATE",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_app",
+     "staging_topo_a",
      "public",
      "paper_orders",
      "amount",
      "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_app",
+     "staging_topo_a",
+     "public",
+     "positions",
+     "qty",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_app",
+     "staging_topo_a",
+     "public",
+     "strategy_leg_exposures",
+     "leg",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_app",
+     "staging_topo_a",
+     "public",
+     "paper_orders",
+     "user_id",
+     "UPDATE",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_app",
+     "staging_topo_a",
+     "public",
+     "positions",
+     "user_id",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "migration_internal",
+     "migration_lease",
+     "lease_id",
+     "SELECT",
      "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "public",
+     "strategy_leg_exposures",
+     "leg",
+     "INSERT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "migration_internal",
+     "migration_lease",
+     "owner_token",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "public",
+     "positions",
+     "id",
+     "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_app",
+     "staging_topo_a",
+     "public",
+     "paper_orders",
+     "id",
+     "INSERT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_a",
+     "migration_internal",
+     "migration_lease",
+     "owner_token",
+     "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_app",
+     "staging_topo_a",
+     "public",
+     "positions",
+     "user_id",
+     "UPDATE",
+     "NO"
     ]
    ]
   },
@@ -3991,6 +3991,27 @@
     ],
     [
      "strikenova_staging_owner",
+     "postgres",
+     false,
+     false,
+     false
+    ],
+    [
+     "strikenova_staging_migrator",
+     "postgres",
+     false,
+     false,
+     false
+    ],
+    [
+     "strikenova_staging_app",
+     "postgres",
+     false,
+     false,
+     false
+    ],
+    [
+     "strikenova_staging_owner",
      "cloud_admin",
      false,
      false,
@@ -4111,27 +4132,6 @@
     [
      "strikenova_staging_app",
      "strikenova_staging_ddl_owner",
-     false,
-     false,
-     false
-    ],
-    [
-     "strikenova_staging_owner",
-     "postgres",
-     false,
-     false,
-     false
-    ],
-    [
-     "strikenova_staging_migrator",
-     "postgres",
-     false,
-     false,
-     false
-    ],
-    [
-     "strikenova_staging_app",
-     "postgres",
      false,
      false,
      false
@@ -5376,48 +5376,18 @@
      "migration_internal",
      "migration_lease",
      "owner_token",
-     "UPDATE",
+     "INSERT",
      "YES"
     ],
     [
      "strikenova_staging_ddl_owner",
-     "strikenova_staging_migrator",
+     "strikenova_staging_ddl_owner",
      "staging_topo_b",
      "public",
      "positions",
-     "qty",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "id",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "migration_internal",
-     "lease_protocol",
-     "barrier_state",
+     "user_id",
      "INSERT",
      "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "public",
-     "strategy_leg_exposures",
-     "leg",
-     "INSERT",
-     "NO"
     ],
     [
      "strikenova_staging_migrator",
@@ -5425,59 +5395,9 @@
      "staging_topo_b",
      "migration_internal",
      "migration_lease",
-     "owner_token",
-     "INSERT",
+     "expires_at",
+     "REFERENCES",
      "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "user_id",
-     "UPDATE",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "user_id",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "migration_internal",
-     "lease_protocol",
-     "barrier_state",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "id",
-     "UPDATE",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "id",
-     "INSERT",
-     "NO"
     ],
     [
      "strikenova_staging_migrator",
@@ -5491,32 +5411,12 @@
     ],
     [
      "strikenova_staging_ddl_owner",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "id",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
      "strikenova_staging_ddl_owner",
      "staging_topo_b",
      "public",
      "paper_orders",
      "amount",
-     "INSERT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "user_id",
-     "INSERT",
+     "UPDATE",
      "YES"
     ],
     [
@@ -5524,60 +5424,10 @@
      "strikenova_staging_app",
      "staging_topo_b",
      "public",
-     "strategy_leg_exposures",
-     "leg",
-     "INSERT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "strategy_leg_exposures",
+     "paper_orders",
      "id",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "strategy_leg_exposures",
-     "id",
-     "INSERT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "migration_internal",
-     "lease_protocol",
-     "installed_version",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "public",
-     "strategy_leg_exposures",
-     "id",
-     "INSERT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "migration_internal",
-     "migration_lease",
-     "lease_id",
      "UPDATE",
-     "YES"
+     "NO"
     ],
     [
      "strikenova_staging_migrator",
@@ -5586,6 +5436,86 @@
      "migration_internal",
      "lease_protocol",
      "bootstrap_state",
+     "UPDATE",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "migration_internal",
+     "migration_lease",
+     "owner_token",
+     "UPDATE",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "user_id",
+     "UPDATE",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "amount",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "strategy_leg_exposures",
+     "id",
+     "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "strategy_leg_exposures",
+     "leg",
+     "INSERT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "user_id",
+     "INSERT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "migration_internal",
+     "lease_protocol",
+     "installed_version",
+     "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "id",
      "INSERT",
      "YES"
     ],
@@ -5596,86 +5526,6 @@
      "migration_internal",
      "lease_protocol",
      "barrier_state",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "strategy_leg_exposures",
-     "leg",
-     "UPDATE",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "user_id",
-     "INSERT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "amount",
-     "UPDATE",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "strategy_leg_exposures",
-     "leg",
-     "UPDATE",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "strategy_leg_exposures",
-     "leg",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "strategy_leg_exposures",
-     "id",
-     "UPDATE",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "migration_internal",
-     "lease_protocol",
-     "installed_version",
-     "UPDATE",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "migration_internal",
-     "migration_lease",
-     "expires_at",
      "SELECT",
      "YES"
     ],
@@ -5686,337 +5536,7 @@
      "public",
      "positions",
      "qty",
-     "UPDATE",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "migration_internal",
-     "migration_lease",
-     "lease_id",
-     "INSERT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "qty",
-     "UPDATE",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "user_id",
      "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "id",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "amount",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "id",
-     "UPDATE",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "migration_internal",
-     "lease_protocol",
-     "installed_version",
-     "INSERT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "amount",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "user_id",
-     "INSERT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "qty",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "id",
-     "INSERT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "user_id",
-     "INSERT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "public",
-     "strategy_leg_exposures",
-     "id",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "public",
-     "strategy_leg_exposures",
-     "leg",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "migration_internal",
-     "lease_protocol",
-     "installed_version",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "migration_internal",
-     "migration_lease",
-     "expires_at",
-     "UPDATE",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "user_id",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "migration_internal",
-     "migration_lease",
-     "lease_id",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "id",
-     "INSERT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "id",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "user_id",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "user_id",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "id",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "strategy_leg_exposures",
-     "id",
-     "INSERT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "id",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "migration_internal",
-     "migration_lease",
-     "expires_at",
-     "INSERT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "user_id",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "amount",
-     "UPDATE",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "id",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "amount",
-     "INSERT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "qty",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "migration_internal",
-     "migration_lease",
-     "lease_id",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "user_id",
-     "REFERENCES",
      "YES"
     ],
     [
@@ -6031,11 +5551,81 @@
     ],
     [
      "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "id",
+     "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "public",
+     "strategy_leg_exposures",
+     "leg",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "migration_internal",
+     "lease_protocol",
+     "bootstrap_state",
+     "INSERT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
      "staging_topo_b",
      "public",
      "strategy_leg_exposures",
      "id",
+     "UPDATE",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "id",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "migration_internal",
+     "migration_lease",
+     "expires_at",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "public",
+     "strategy_leg_exposures",
+     "leg",
+     "INSERT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "amount",
      "SELECT",
      "NO"
     ],
@@ -6044,10 +5634,110 @@
      "strikenova_staging_ddl_owner",
      "staging_topo_b",
      "public",
-     "paper_orders",
+     "positions",
      "id",
      "UPDATE",
      "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "id",
+     "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "user_id",
+     "UPDATE",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "user_id",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "public",
+     "strategy_leg_exposures",
+     "id",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "migration_internal",
+     "lease_protocol",
+     "barrier_state",
+     "INSERT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "user_id",
+     "INSERT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "id",
+     "UPDATE",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "qty",
+     "UPDATE",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "user_id",
+     "UPDATE",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "id",
+     "INSERT",
+     "NO"
     ],
     [
      "strikenova_staging_migrator",
@@ -6060,84 +5750,24 @@
      "YES"
     ],
     [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
      "staging_topo_b",
-     "public",
-     "paper_orders",
-     "id",
+     "migration_internal",
+     "lease_protocol",
+     "bootstrap_state",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "migration_internal",
+     "migration_lease",
+     "expires_at",
      "UPDATE",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "strategy_leg_exposures",
-     "id",
-     "REFERENCES",
      "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "migration_internal",
-     "lease_protocol",
-     "bootstrap_state",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "qty",
-     "INSERT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "id",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "migration_internal",
-     "lease_protocol",
-     "bootstrap_state",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "qty",
-     "INSERT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "user_id",
-     "SELECT",
-     "NO"
     ],
     [
      "strikenova_staging_ddl_owner",
@@ -6151,12 +5781,442 @@
     ],
     [
      "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "user_id",
+     "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "qty",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "strategy_leg_exposures",
+     "id",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "amount",
+     "INSERT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "migration_internal",
+     "lease_protocol",
+     "bootstrap_state",
+     "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "strategy_leg_exposures",
+     "leg",
+     "UPDATE",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "migration_internal",
+     "migration_lease",
+     "lease_id",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "qty",
+     "UPDATE",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "strategy_leg_exposures",
+     "id",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "id",
+     "UPDATE",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "public",
+     "strategy_leg_exposures",
+     "id",
+     "INSERT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "amount",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "id",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "migration_internal",
+     "migration_lease",
+     "lease_id",
+     "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "migration_internal",
+     "lease_protocol",
+     "installed_version",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "strategy_leg_exposures",
+     "leg",
+     "INSERT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "id",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "qty",
+     "INSERT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "amount",
+     "INSERT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "id",
+     "INSERT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "strategy_leg_exposures",
+     "leg",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "migration_internal",
+     "migration_lease",
+     "lease_id",
+     "INSERT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "user_id",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "id",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "qty",
+     "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "strategy_leg_exposures",
+     "id",
+     "INSERT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "user_id",
+     "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "amount",
+     "UPDATE",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "qty",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "migration_internal",
+     "lease_protocol",
+     "installed_version",
+     "INSERT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "user_id",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
      "strikenova_staging_app",
      "staging_topo_b",
      "public",
      "positions",
      "user_id",
      "UPDATE",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "amount",
+     "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "user_id",
+     "INSERT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "strategy_leg_exposures",
+     "leg",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "user_id",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "id",
+     "SELECT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "user_id",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "strategy_leg_exposures",
+     "id",
+     "UPDATE",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "paper_orders",
+     "id",
+     "SELECT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "migration_internal",
+     "migration_lease",
+     "lease_id",
+     "UPDATE",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "strategy_leg_exposures",
+     "leg",
+     "UPDATE",
+     "NO"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_ddl_owner",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "id",
+     "INSERT",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "user_id",
+     "SELECT",
      "NO"
     ],
     [
@@ -6166,97 +6226,7 @@
      "migration_internal",
      "migration_lease",
      "expires_at",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_migrator",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "amount",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "strategy_leg_exposures",
-     "leg",
      "INSERT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "id",
-     "INSERT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "amount",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "strategy_leg_exposures",
-     "id",
-     "UPDATE",
-     "YES"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "strategy_leg_exposures",
-     "leg",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "user_id",
-     "UPDATE",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_app",
-     "staging_topo_b",
-     "public",
-     "positions",
-     "qty",
-     "SELECT",
-     "NO"
-    ],
-    [
-     "strikenova_staging_ddl_owner",
-     "strikenova_staging_ddl_owner",
-     "staging_topo_b",
-     "public",
-     "paper_orders",
-     "user_id",
-     "UPDATE",
      "YES"
     ],
     [
@@ -6265,9 +6235,39 @@
      "staging_topo_b",
      "migration_internal",
      "lease_protocol",
-     "bootstrap_state",
+     "barrier_state",
+     "REFERENCES",
+     "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "strategy_leg_exposures",
+     "id",
+     "INSERT",
+     "NO"
+    ],
+    [
+     "strikenova_staging_migrator",
+     "strikenova_staging_migrator",
+     "staging_topo_b",
+     "migration_internal",
+     "lease_protocol",
+     "installed_version",
      "UPDATE",
      "YES"
+    ],
+    [
+     "strikenova_staging_ddl_owner",
+     "strikenova_staging_app",
+     "staging_topo_b",
+     "public",
+     "positions",
+     "qty",
+     "INSERT",
+     "NO"
     ]
    ]
   },
