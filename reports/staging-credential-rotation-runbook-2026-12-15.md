@@ -170,7 +170,7 @@ Authoritative staging database:
 | Endpoint host | `ep-shy-sea-az899irl.c-3.ap-southeast-1.aws.neon.tech` |
 | Runtime role | `strikenova_staging_app` |
 | Migration role | `strikenova_staging_migrator` |
-| Neon provisioning/admin login (password-reset target; not the optional DDL-owner setting) | `strikenova_staging_owner` |
+| Neon provisioning/admin login (not an application credential; not in this reset scope) | `strikenova_staging_owner` |
 | Optional DDL object-owner role (`STRIKENOVA_OWNER_ROLE`; Topology B only; NOLOGIN) | Exact non-secret setting value; must be distinct from the provisioning login |
 
 The privileged Neon provisioning/admin login `strikenova_staging_owner` is
@@ -703,7 +703,8 @@ Run order inside the window:
 
 1. **Pre-checks (service still running; no value changed):** Phase 0 complete
    (host/database/username mapping proven from the current values, production
-   sharing classified, owner excluded, maintenance window, founder
+   sharing classified, provisioning login excluded and DDL-owner topology
+   verified, maintenance window, founder
    authorizations for suspend, resets, saves, deploy). Confirm the Render
    stop/resume gate above is PASS with evidence recorded. Record the exact
    approved full 40-character SHA
@@ -858,7 +859,7 @@ No gate is PASS without evidence. Unknown is not PASS.
 | Variable → role mapping established | BLOCKED | Phase 0 founder check |
 | Runtime identity safe | UNKNOWN | Prior audit evidence; no live SQL proof in plan missions |
 | Migrator identity safe | UNKNOWN | Same |
-| Owner excluded from app traffic | BLOCKED | Phase 0 check |
+| Provisioning login excluded from app traffic | BLOCKED | Phase 0 check; DDL-owner topology recorded separately |
 | Render save/deploy semantics verified | PASS | Official Render docs, 2026-12-16 (section 6) |
 | Render Suspend/Resume actions exist; Free-plan Resume documented without a new deploy | PASS (documented platform behaviour) | Official Render API docs and Dashboard changelog, 2026-12-16: Suspend/Resume endpoints/actions exist; docs do not state Resume is deployment-neutral on a paid service. Connected Render tool (render-mcp-server) documents a plan distinction: most services resume through a new deploy, whereas a Free-plan service resumes without a new deploy. For this Free-plan staging service, the only documented fact is that Free-plan Resume does not trigger a new deployment (connected Render tool documentation); whether it starts or restarts an instance, and which build and values it uses, is unproven. It is not documented to apply saved values (Save-only values apply only to deployments started after the save). Actual-service behaviour remains unproven and BLOCKED (row below). Treat unexpected start/restart/Resume on this service as a safety concern (section 6) |
 | Manual Suspend durability, Resume behaviour, and no-unintended-build behaviour verified on actual staging Free web service | BLOCKED | Read-only metadata 2026-12-16 ~07:12 UTC: `web_service`, plan `free`, `suspended: not_suspended`, no suspenders, no running instance. Documented platform behaviour (render-mcp-server) says a Free-plan service resumes without a new deploy, but official docs and metadata do not prove on this actual service that manual Suspend remains effective against idle spin-up/platform restarts, that Save only while suspended starts nothing, that Resume does not start/restart/deploy the old build or apply saved values, that the first deploy can be the exact SHA, or that no queued deploy/hook/CI trigger exists. Phase 1 stop/resume gate required before any reset (section 10) |
@@ -2038,7 +2039,7 @@ Phase 1 or belongs to the production incident.
 - If unknown: mark UNKNOWN and keep Phase 1 NO-GO.
 - Blocks: Phase 1.
 
-### C.3 Owner-role exclusion
+### C.3 Provisioning-identity and DDL-owner separation
 
 - Question: Does any application, external job, or operator process
   authenticate as the privileged Neon provisioning/admin login
