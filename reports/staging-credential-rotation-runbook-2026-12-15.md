@@ -278,8 +278,8 @@ Read-only events for 2026-12-01 to 2026-12-15 show `server_failed` /
   an instance, and which deployed build and environment values it uses, is not
   established by the sources and remains subject to actual-service verification.
   Because Save-only values apply only to deployments started after the save, a
-  non-deploy Resume is not documented to apply saved environment values. The connected tool also describes Resume as
-  That documented fact is not behaviour proven on this actual service.
+  non-deploy Resume is not documented to apply saved environment values. That
+  documented fact is not behaviour proven on this actual service.
   Treat an unexpected start, restart, or Resume during the credential window as
   a safety concern.
 - Free-plan caveat: a Free web service spins down after 15 minutes idle and
@@ -924,6 +924,394 @@ ADR-017, ADR-018), `NEON_STAGING_EXECUTION_PLAN.md`,
 `reports/issue177-consolidated-no-go.md`,
 `reports/issue177-security-remediation-2026-12-10.md`,
 `reports/issue189-final-security-correction-2026-12-10.md`, PR #190 evidence.
+
+## Appendix A — Source-level credential architecture audit (agent-verified 2026-12-16)
+
+This appendix records what the repository source proves. It does not assert runtime
+behaviour. Provider and infrastructure claims are recorded separately in sections
+3, 6, and 10.
+
+### A.1 Database credentials and roles
+
+- `app/config.py` exposes `DATABASE_URL`, `STRIKENOVA_MIGRATION_DATABASE_URL`,
+  `STRIKENOVA_OWNER_ROLE` (default empty string), `STRIKENOVA_MIGRATOR_ROLE`,
+  and `STRIKENOVA_RUNTIME_ROLE`.
+- `app/db.py` builds the application engine from `DATABASE_URL` when it is set,
+  otherwise from a local SQLite file. On PostgreSQL the runtime identity guard
+  (`_create_runtime_engine`) is attached to every pooled connection, so every
+  connection authenticates and then proves its principal against `pg_roles`.
+- `_engine()` selects the SQLite path only for local development. The production
+  safety check in `validate_production_config()` fails closed when the production
+  signal is active and `DATABASE_URL` is missing; staging uses the same engine
+  path.
+- `STRIKENOVA_RUNTIME_ROLE` and `STRIKENOVA_MIGRATOR_ROLE` must both be set on
+  PostgreSQL. `_create_runtime_engine` raises when either is missing, so the
+  application cannot start with a single-role configuration.
+- `STRIKENOVA_OWNER_ROLE` is optional and defaults to empty. The code never
+  connects as the owner. A non-empty value is used only for identity comparison
+  and documentation; setting it does not create a connection.
+- `_engine()` never falls back to the migrator or owner role. There is no silent
+  upgrade path from runtime to migrator.
+- Operations requiring migrator privileges: Alembic migrations (`init_db()` at
+  startup and the manual `alembic` CLI), and the backfill scripts under
+  `app/tools/` that write schema or data. These use
+  `STRIKENOVA_MIGRATION_DATABASE_URL` when it is set, otherwise `DATABASE_URL`.
+- Startup connections: the lifespan in `app/main.py` calls `init_db()` (which
+  uses the migration URL) and then a token health check. No other startup task
+  opens a database connection unless `GEX_CAPTURE_ENABLED` is explicitly true.
+- Background jobs: `run_jobs.py` and `run_daily.py` are manual CLI commands. The
+  server process does not schedule them. They use the same settings as the
+  server, including both database URLs.
+- Hidden or legacy paths: `app/_migration_lease.py` exists for the retired
+  lease project. ADR-019 retires CockroachDB. The application keeps a historical
+  engine branch for `cockroachdb+psycopg` URLs, but that branch is not the
+  staging path and must not be used for the staging rotation.
+- Source files that read database settings: `app/config.py`, `app/db.py`,
+  `app/main.py`, `app/_migration_lease.py`, `run_jobs.py`, `run_daily.py`,
+  `app/tools/backfill_*.py`, `app/tools/rotate_token_encryption_key.py`.
+
+### A.2 Token encryption and broker credentials
+
+- Encrypted columns: the Upstox token store persists the Analytics Token and the
+  OAuth access token in encrypted form. The encryption key is
+  `TOKEN_ENCRYPTION_KEY`. `TOKEN_ENCRYPTION_PREVIOUS_KEY` enables decryption of
+  values written under the old key during a rotation window.
+- Read/write paths: `app/services/token_store.py` (read, write, rotate),
+  `app/services/upstox.py` (consume both tokens), `app/crypto.py` (encrypt and
+  decrypt primitives), `app/tools/rotate_token_encryption_key.py` (re-encryption
+  job).
+- Current-key and previous-key behaviour: decryption tries the current key first,
+  then the previous key when it is set. Encryption always uses the current key.
+  When the previous key is unset, values written under the old key cannot be
+  read.
+- Re-encryption job requirements: `rotate_token_encryption_key.py` re-encrypts
+  every stored token under the current key. It must run after the new key is
+  saved and before the previous key is cleared. It is a manual CLI command, not
+  an automatic startup task.
+- Concurrency and conditional-update protections: the token store uses
+  conditional updates so two writers cannot silently overwrite each other. The
+  re-encryption job must not run concurrently with normal token writes.
+- Exact point where old-code rollback becomes unsafe: once the new
+  `TOKEN_ENCRYPTION_KEY` is saved and the application has restarted, any build
+  running the old key can no longer decrypt values written by the new key. Old
+  code must not be started after the key changes.
+- Required restart and verification conditions: restart the application after
+  saving the new key; verify token health at startup; verify each consumer can
+  read its token; then clear the previous key only after verification passes.
+- Upstox Analytics Token precedence: the Analytics Token is used for market data
+  (option chain REST and WebSocket, paper market data, valuation, GEX). The
+  OAuth access token is used for account and order operations. They are distinct
+  credentials with distinct consumers.
+- Source-proven consumers of the Analytics Token:
+  - `app/services/upstox.py` — option chain REST and WebSocket, market data,
+    valuation inputs, GEX capture loop.
+  - `app/main.py` — GEX capture loop (only when `GEX_CAPTURE_ENABLED` is true).
+  - `app/tools/run_jobs.py` and `app/tools/run_daily.py` — manual CLI jobs that
+    call the same service layer.
+  - Operator scripts under `app/tools/` that read market data.
+  - UI settings routes that expose token status (read-only status, not the
+    token value).
+- Components that can silently lose access after regeneration: any process that
+  holds a cached Analytics Token or that starts with a stale key. Because tokens
+  are read from the store at request time, a regeneration takes effect on the
+  next read, but in-flight WebSocket sessions may need to reconnect.
+- External consumer inventory outside the repository is not established by a
+  source search. The founder must complete the inventory in Appendix C.
+
+### A.3 Brevo
+
+- Configuration: `EMAIL_PROVIDER` selects the sender. `brevo` selects
+  `BrevoEmailSender`, which requires `BREVO_API_KEY`, `BREVO_API_URL`, and
+  `EMAIL_FROM_ADDRESS`. A missing key raises a clear error; there is no silent
+  fallback to the in-memory test sink.
+- Source-proven consumers: authentication and account-security flows that send
+  email (verification, password reset, notification). These are the only
+  consumers in the repository.
+- What must be tested after replacement: send a test message through the
+  configured sender, confirm delivery, and confirm no message content or key
+  appears in logs.
+- Provider-console evidence required from the founder: API key scope, allowed
+  sender address, and whether the key is restricted to transactional email.
+
+### A.4 Jobs and deployment triggers
+
+- GitHub Actions workflows in `.github/workflows/`: `ci.yml`,
+  `postgres-compatibility.yml`, `security-scan.yml`. These run tests and scans.
+  None of them deploys to Render or changes Render environment variables.
+- Render deployment configuration: the staging service has auto-deploy off. No
+  deploy is triggered by a push. Deploys are manual or API-triggered.
+- Scheduled workflows: none in the repository. No cron job is defined in the
+  application or in GitHub Actions.
+- Manual CLI commands: `run_jobs.py`, `run_daily.py`, `alembic`, and the tools
+  under `app/tools/`. These are operator-run and use the same settings.
+- Application startup and lifespan tasks: `init_db()` (migrations) and the token
+  health check. The GEX capture loop runs only when explicitly enabled.
+- Background processes: none beyond the GEX loop. No separate worker process is
+  defined in the repository.
+- External deployment triggers visible through connected tools: the Render deploy
+  history shows manual and API triggers only. No deploy hook metadata is visible
+  in the read-only service record. Whether a deploy hook or external CI trigger
+  exists outside the repository is not proven and is a founder check.
+
+## Appendix B — Validated read-only Neon SQL audit queries
+
+Run these only during the maintenance window, against the approved staging
+branch, by the founder. They are read-only. They do not modify data or schema.
+They do not wake an idle compute on their own; running them requires a live
+connection, which the founder controls.
+
+Replace `:owner`, `:migrator`, `:app` with the exact role names:
+`strikenova_staging_owner`, `strikenova_staging_migrator`,
+`strikenova_staging_app`. Run each query as a superuser or as a role that can
+read the catalog.
+
+### B.1 Role attributes
+
+```sql
+SELECT rolname,
+       rolsuper,
+       rolcreaterole,
+       rolcreatedb,
+       rolcanlogin,
+       rolbypassrls,
+       rolreplication,
+       rolconnlimit,
+       rolvaliduntil
+FROM pg_roles
+WHERE rolname IN ('strikenova_staging_owner',
+                  'strikenova_staging_migrator',
+                  'strikenova_staging_app');
+```
+
+Pass: app and migrator have `rolcanlogin = true`; neither has `rolsuper`,
+`rolcreaterole`, `rolcreatedb`, or `rolbypassrls`; owner has only the privileges
+ADR-017 assigns to break-glass. Fail: any role has superuser or bypass-RLS, or
+app and migrator are the same login.
+
+### B.2 Membership and role inheritance
+
+```sql
+SELECT r.rolname AS member,
+       g.rolname AS granted_role,
+       m.admin_option,
+       m.grantor
+FROM pg_auth_members m
+JOIN pg_roles r ON r.oid = m.member
+JOIN pg_roles g ON g.oid = m.roleid
+WHERE r.rolname IN ('strikenova_staging_owner',
+                    'strikenova_staging_migrator',
+                    'strikenova_staging_app')
+   OR g.rolname IN ('strikenova_staging_owner',
+                    'strikenova_staging_migrator',
+                    'strikenova_staging_app');
+```
+
+Pass: app is not a member of migrator or owner; migrator is not a member of
+owner unless ADR-017 explicitly requires it and the runbook records it. Fail:
+any unintended membership that would let the app act as the migrator or owner.
+
+### B.3 Object ownership in the application schema
+
+```sql
+SELECT n.nspname AS schema_name,
+       c.relname AS object_name,
+       c.relkind AS object_type,
+       r.rolname AS owner
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_roles r ON r.oid = c.relowner
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND r.rolname IN ('strikenova_staging_owner',
+                    'strikenova_staging_migrator',
+                    'strikenova_staging_app');
+```
+
+Pass: tables and sequences are owned by the migrator (or owner only where
+ADR-017 requires), not by the app role. Fail: the app role owns application
+objects.
+
+### B.4 Table and sequence privileges
+
+```sql
+SELECT grantee,
+       table_schema,
+       table_name,
+       privilege_type
+FROM information_schema.role_table_grants
+WHERE grantee IN ('strikenova_staging_owner',
+                  'strikenova_staging_migrator',
+                  'strikenova_staging_app')
+  AND table_schema NOT IN ('pg_catalog', 'information_schema')
+ORDER BY grantee, table_schema, table_name, privilege_type;
+```
+
+Pass: app has only the privileges ADR-018 assigns to the runtime role; migrator
+has DDL and migration privileges; owner has break-glass privileges only. Fail:
+app has INSERT/UPDATE/DELETE/DDL beyond its contract, or migrator lacks a
+required privilege.
+
+### B.5 Default privileges
+
+```sql
+SELECT d.defaclrole::regrole AS owner_role,
+       n.nspname AS schema_name,
+       d.defaclobjtype AS object_type,
+       pg_get_userbyid(a.grantee) AS grantee,
+       a.privilege_type
+FROM pg_default_acl d
+LEFT JOIN LATERAL (SELECT (aclexplode(d.defaclacl)).*) AS a) ON true
+LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace
+WHERE n.nspname IS NULL OR n.nspname NOT IN ('pg_catalog', 'information_schema');
+```
+
+Pass: default privileges do not silently grant the app role more than ADR-018
+allows on objects created later. Fail: a default ACL grants the app role DDL or
+write privileges on future objects.
+
+### B.6 Effective privilege summary for the app role
+
+```sql
+SELECT has_table_privilege('strikenova_staging_app', 'public.some_table', 'SELECT') AS can_select,
+       has_table_privilege('strikenova_staging_app', 'public.some_table', 'INSERT') AS can_insert,
+       has_table_privilege('strikenova_staging_app', 'public.some_table', 'UPDATE') AS can_update,
+       has_table_privilege('strikenova_staging_app', 'public.some_table', 'DELETE') AS can_delete,
+       has_table_privilege('strikenova_staging_app', 'public.some_table', 'TRUNCATE') AS can_truncate;
+```
+
+Replace `public.some_table` with a representative application table. Repeat for
+the migrator and owner roles as needed. Record the table name used.
+
+## Appendix C — Founder action and evidence pack
+
+For every outstanding founder-only requirement, the exact question, why it is
+safety-critical, where to inspect it, the evidence to record, the passing result,
+the failing result, the action if the answer is unknown, and whether it blocks
+Phase 1 or belongs to the production incident.
+
+### C.1 Database identity and credential separation
+
+- Question: For `DATABASE_URL` and `STRIKENOVA_MIGRATION_DATABASE_URL`, what are
+  the host, database, and username (never the password)?
+- Why it is safety-critical: a wrong host or role would deploy against an
+  unproven or retired database.
+- Where to inspect: Render staging service environment variables (read host,
+  database, username portions only).
+- Evidence to record: host = `ep-shy-sea-az899irl.c-3.ap-southeast-1.aws.neon.tech`,
+  database = `strikenova_staging`, usernames = `strikenova_staging_app` and
+  `strikenova_staging_migrator`, distinct.
+- Pass: both URLs point at the approved endpoint and database; app and migrator
+  roles are distinct; neither uses the owner role or the retired lease project.
+- Fail: any URL points elsewhere, or either role is the owner or a lease-project
+  role.
+- If unknown: stop; do not save any replacement value.
+- Blocks: Phase 1.
+
+### C.2 Neon privileges
+
+- Question: Do the three roles have the attributes, memberships, ownership, and
+  grants recorded in Appendix B?
+- Why it is safety-critical: role names alone do not prove privileges; ADR-017
+  and ADR-018 depend on this evidence.
+- Where to inspect: run Appendix B queries against the approved staging branch.
+- Evidence to record: query results for B.1 to B.6, with the table name used in
+  B.6.
+- Pass: results match the pass criteria in Appendix B.
+- Fail: any result matches a fail criterion.
+- If unknown: mark UNKNOWN and keep Phase 1 NO-GO.
+- Blocks: Phase 1.
+
+### C.3 Owner-role exclusion
+
+- Question: Is the owner role used by any application traffic, external job, or
+  operational script?
+- Why it is safety-critical: the owner role is break-glass only; its password
+  reset is part of Phase 1.
+- Where to inspect: application logs, Render logs, scheduled job records,
+  operator scripts, and Neon connection logs.
+- Evidence to record: a written statement listing every process that connects to
+  the staging database and the role each uses.
+- Pass: only the app and migrator roles appear in connection records; the owner
+  role appears only in break-glass or migration records.
+- Fail: any application or scheduled process connects as the owner.
+- If unknown: treat as FAIL; do not reset the owner password until resolved.
+- Blocks: Phase 1.
+
+### C.4 Upstox
+
+- Question: What happens when the Analytics Token is regenerated, and are app
+  secrets, OAuth tokens, and Analytics Tokens independent?
+- Why it is safety-critical: regeneration revokes the old token and can silently
+  break market-data consumers.
+- Where to inspect: Upstox developer console and written provider confirmation.
+- Evidence to record: console screenshots or written confirmation of app limits,
+  token independence, and regeneration behaviour.
+- Pass: written confirmation that regenerating the Analytics Token does not
+  invalidate the OAuth access token or app secret, plus the list of consumers
+  that must reconnect.
+- Fail: any confirmation that regeneration invalidates other credentials, or no
+  confirmation at all.
+- If unknown: keep the Upstox gate BLOCKED.
+- Blocks: Phase 1.
+
+### C.5 Analytics Token consumer inventory
+
+- Question: Which components consume the Analytics Token, and who owns each?
+- Why it is safety-critical: regeneration breaks every consumer that is not
+  reconnected.
+- Where to inspect: repository source (Appendix A.2), plus any external or
+  operator process.
+- Evidence to record: a table of consumer, owner, purpose, and reconnection
+  step, including source-proven and external consumers.
+- Pass: every consumer is listed with an owner and a reconnection step.
+- Fail: any consumer is unlisted or has no owner.
+- If unknown: treat unlisted consumers as at risk; complete before regeneration.
+- Blocks: Phase 1.
+
+### C.6 Brevo
+
+- Question: What is the API key scope, allowed sender, and permission set?
+- Why it is safety-critical: replacement must not widen or narrow email
+  delivery.
+- Where to inspect: Brevo provider console.
+- Evidence to record: key scope, allowed sender address, and permission list.
+- Pass: a restricted key scoped to transactional email from the configured
+  sender address exists and is ready.
+- Fail: only a broad or unscoped key is available.
+- If unknown: keep Brevo replacement BLOCKED.
+- Blocks: Phase 3 only.
+
+### C.7 Render stop/resume control test
+
+- Question: Does manual Suspend stay effective, does Save-only update env vars
+  without a deploy or restart, and does Resume bring back only the approved SHA?
+- Why it is safety-critical: this is the hard gate before any password reset.
+- Where to inspect: the staging service `strikenova-api-staging`
+  (`srv-daj4vetg1s2s739ecvfg`) during a founder-observed test.
+- Evidence to record: timestamps, deploy IDs, service state, and instance state
+  for each step in section 10 Option A or Option B.
+- Pass: Suspend holds; Save-only creates no deploy and no instance start; an
+  exact-SHA deploy can be initiated while suspended; Resume after that deploy
+  brings back only the approved SHA.
+- Fail: any Resume or Save starts the old build, or any unintended instance
+  starts.
+- If unknown: keep the Render gate BLOCKED.
+- Blocks: Phase 1.
+
+### C.8 Production incident separation
+
+- Question: What is the scope and remediation plan for the production credential
+  exposure?
+- Why it is safety-critical: production values for `DATABASE_URL`,
+  `STRIKENOVA_MIGRATION_DATABASE_URL`, and `TOKEN_ENCRYPTION_KEY` are confirmed
+  exposed and are a separate incident.
+- Where to inspect: production service and provider consoles, in a separate
+  mission.
+- Evidence to record: a separate incident record and remediation plan.
+- Pass: a separate production mission is authorized and scoped.
+- Fail: none; this does not block staging but must not be implied to be fixed by
+  staging work.
+- If unknown: keep production NO-GO.
+- Blocks: production only.
 
 Repository note: `reports/` is public-repo documentation. This file holds no
 secret and no exploit detail. The founder should keep the operational incident
