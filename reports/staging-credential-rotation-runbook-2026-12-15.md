@@ -407,10 +407,16 @@ Source facts at the approved tip (`app/crypto.py`,
   envelope when enabled or forced by the job.
 - `decrypt()` tries current, then each `TOKEN_ENCRYPTION_KEY_PREVIOUS` key;
   it reads legacy and `v2:` formats.
-- The job rewrites 7 columns in 3 tables (including
-  `broker_analytics_token_encrypted`), keyset-paged by 500, one conditional
-  update per value pinned to the exact ciphertext read. Reports are counts
-  only. Exit 0 only when stale = 0, undecryptable = 0, conflicts = 0.
+- The job rewrites 7 columns in 3 tables (keyset-paged by 500, one conditional
+  update per value pinned to the exact ciphertext read; reports are counts
+  only; exit 0 only when stale = 0, undecryptable = 0, conflicts = 0):
+  `broker_connections.broker_api_key_encrypted`,
+  `broker_connections.broker_api_secret_encrypted`,
+  `broker_connections.broker_analytics_token_encrypted`,
+  `broker_tokens.broker_token_encrypted`,
+  `broker_tokens.broker_refresh_token_encrypted`,
+  `broker_authorizations.access_token_encrypted`,
+  `broker_authorizations.refresh_token_encrypted`.
 - The job uses the runtime identity for row reads/updates and the migrator
   identity for the target proof. It runs no DDL.
 
@@ -954,8 +960,15 @@ behaviour. Provider and infrastructure claims are recorded separately in section
   upgrade path from runtime to migrator.
 - Operations requiring migrator privileges: Alembic migrations (`init_db()` at
   startup and the manual `alembic` CLI), and the backfill scripts under
-  `app/tools/` that write schema or data. These use
-  `STRIKENOVA_MIGRATION_DATABASE_URL` when it is set, otherwise `DATABASE_URL`.
+  `app/tools/` that write schema or data. On PostgreSQL the guard in
+  `app/db.py::assert_guarded_migration_configuration` requires
+  `STRIKENOVA_MIGRATION_DATABASE_URL` to be set, distinct from
+  `DATABASE_URL`, and to name the same database and endpoint. If it is
+  missing or identical, startup fails closed (SQLSTATE 45004). The
+  resolver `resolve_migration_database_url` may *propose* `DATABASE_URL`
+  as a candidate, but that candidate never executes a PostgreSQL
+  migration. SQLite keeps its historical single-identity behaviour and
+  ignores the migration URL.
 - Startup connections: the lifespan in `app/main.py` calls `init_db()` (which
   uses the migration URL) and then a token health check. No other startup task
   opens a database connection unless `GEX_CAPTURE_ENABLED` is explicitly true.
@@ -972,10 +985,18 @@ behaviour. Provider and infrastructure claims are recorded separately in section
 
 ### A.2 Token encryption and broker credentials
 
-- Encrypted columns: the Upstox token store persists the Analytics Token and the
-  OAuth access token in encrypted form. The encryption key is
-  `TOKEN_ENCRYPTION_KEY`. `TOKEN_ENCRYPTION_PREVIOUS_KEY` enables decryption of
-  values written under the old key during a rotation window.
+- Encrypted columns (seven, across three tables, per
+  `app/tools/rotate_token_encryption_key.py::_ROTATION_SURFACE`, verified
+  against `app/identity.py` and every encrypt() call site):
+  - `broker_connections`: `broker_api_key_encrypted`,
+    `broker_api_secret_encrypted`, `broker_analytics_token_encrypted`.
+  - `broker_tokens`: `broker_token_encrypted`,
+    `broker_refresh_token_encrypted`.
+  - `broker_authorizations`: `access_token_encrypted`,
+    `refresh_token_encrypted`.
+  The encryption key is `TOKEN_ENCRYPTION_KEY`. `TOKEN_ENCRYPTION_KEY_PREVIOUS`
+  (comma-separated legacy form or JSON array of strings) enables decryption of
+  values written under older keys during a rotation window.
 - Read/write paths: `app/services/token_store.py` (read, write, rotate),
   `app/services/upstox.py` (consume both tokens), `app/crypto.py` (encrypt and
   decrypt primitives), `app/tools/rotate_token_encryption_key.py` (re-encryption
@@ -988,13 +1009,23 @@ behaviour. Provider and infrastructure claims are recorded separately in section
   every stored token under the current key. It must run after the new key is
   saved and before the previous key is cleared. It is a manual CLI command, not
   an automatic startup task.
-- Concurrency and conditional-update protections: the token store uses
-  conditional updates so two writers cannot silently overwrite each other. The
-  re-encryption job must not run concurrently with normal token writes.
-- Exact point where old-code rollback becomes unsafe: once the new
-  `TOKEN_ENCRYPTION_KEY` is saved and the application has restarted, any build
-  running the old key can no longer decrypt values written by the new key. Old
-  code must not be started after the key changes.
+- Concurrency and conditional-update protections: the job rewrites each value
+  with one conditional UPDATE pinned to the exact ciphertext read, so a
+  competing credential write wins and the job counts the value as a conflict
+  instead of overwriting it. The job is therefore safe to run concurrently
+  with normal writes at the implementation level. Operationally, writers must
+  still be quiesced before final acceptance: the second apply after old
+  writers stop is mandatory so the independent recount can report zero stale
+  values.
+- Exact points where old-code rollback becomes unsafe:
+  - B1 (promotion): once the replacement key becomes `TOKEN_ENCRYPTION_KEY`
+    and the app restarts, any build running the old key cannot decrypt values
+    written by the new key, even in legacy format. Old single-key code must not
+    start after B1.
+  - B2 (first rewrite): once the job rewrites the first value as a v2 envelope,
+    a pre-v2 build cannot decrypt that value even with the same key. Recovery
+    is forward-only with multi-key/v2-aware code.
+  - B3 (compromised key): the compromised key must never become current again.
 - Required restart and verification conditions: restart the application after
   saving the new key; verify token health at startup; verify each consumer can
   read its token; then clear the previous key only after verification passes.
@@ -1053,9 +1084,15 @@ behaviour. Provider and infrastructure claims are recorded separately in section
   in the read-only service record. Whether a deploy hook or external CI trigger
   exists outside the repository is not proven and is a founder check.
 
-## Appendix B — Validated read-only Neon SQL audit queries
+## Appendix B — Prepared read-only Neon SQL audit queries (statically reviewed)
 
-Run these only during the maintenance window, against the approved staging
+These queries were statically reviewed against the ADR requirements and
+PostgreSQL 16 information-schema semantics. They have NOT been executed against
+a disposable PostgreSQL 16 environment or against Neon in this mission, so they
+are prepared, not runtime-validated. Live Neon catalog evidence remains
+outstanding and founder-only.
+
+Run them only during the maintenance window, against the approved staging
 branch, by the founder. They are read-only. They do not modify data or schema.
 They do not wake an idle compute on their own; running them requires a live
 connection, which the founder controls.
@@ -1180,6 +1217,22 @@ SELECT has_table_privilege('strikenova_staging_app', 'public.some_table', 'SELEC
 
 Replace `public.some_table` with a representative application table. Repeat for
 the migrator and owner roles as needed. Record the table name used.
+
+### Limitations of these queries
+
+- `information_schema.role_table_grants` shows only grants visible to the
+  querying role. A superuser or the role owner sees the full set; a
+  non-superuser may see a partial set. Run as a superuser or as a role that
+  can read the full catalog.
+- `pg_default_acl` filters on schema and may omit objects whose default ACL
+  is NULL. A NULL default ACL means no extra grants, which is the desired
+  state.
+- B.3 filters out `pg_catalog` and `information_schema`. Unexpected owners
+  in those schemas are not reported, but they are not application objects.
+- B.6 requires a representative table name. The founder must record which
+  table was used and repeat for each role.
+- None of these queries proves runtime behaviour. They prove catalog state
+  only.
 
 ## Appendix C — Founder action and evidence pack
 
