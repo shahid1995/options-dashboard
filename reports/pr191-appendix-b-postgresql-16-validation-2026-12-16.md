@@ -120,3 +120,112 @@ Those files were not committed. The original result JSON reportedly contains the
 - [PR #191](https://github.com/shahid1995/options-dashboard/pull/191)
 - [PostgreSQL 16 privilege documentation](https://www.postgresql.org/docs/16/ddl-priv.html)
 - [PostgreSQL 16 privilege inquiry functions](https://www.postgresql.org/docs/16/functions-info.html)
+
+---
+
+## 10. Newly executed validation (this mission)
+
+**Evidence date:** 2026-12-16  
+**Tested PR head:** `cfdc1bda5b6f3283fad9f95304f1559de2d362be`  
+**Base:** `e5e151e01b398d750c7b66f577a90d127d82f5ed`  
+**Server:** PostgreSQL 16.16 (Ubuntu 16.16-1.pgdg24.04+1), `server_version_num = 160016`  
+**Socket:** `/tmp/pgsock`, port `54321` (disposable local server; data dir `.local-pg/data`)  
+**Databases:** `staging_topo_a`, `staging_topo_b` (disposable, recreated for this run)  
+**Harness:** `pgval/` in the working tree (untracked; outside committed application code)
+
+This section records a **new, independent execution** performed during this mission. It is distinct from the previously reported evidence in sections 1–9 (which transcribed PR comment #7769562187 for head `988c12d...`). The prior evidence is preserved above and is not overwritten.
+
+### 10.1 Server proof
+
+- `SELECT version()` → `PostgreSQL 16.16 (Ubuntu 16.16-1.pgdg24.04+1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit`.
+- `SHOW server_version_num` → `160016`.
+- The server is the bundled disposable PostgreSQL 16.16 on a Unix socket under `/tmp/pgsock`. It is not Neon, not staging, and not production. No remote database was contacted.
+
+### 10.2 Block execution matrix (new run)
+
+All 28 Appendix B blocks were executed against the disposable fixtures created by `pgval/setup_topo.py` + `pgval/setup_db.py` (roles, databases, schemas, objects, memberships, default privileges). Zero SQL execution errors.
+
+| Block | Section | Topology A | Topology B |
+|---:|---|---|---|
+| B.1 | Role attributes | Executed | Executed |
+| B.2 | Role attributes (Topology B only) | Skipped (N/A) | Executed |
+| B.3 | Membership/inheritance | Executed | Executed |
+| B.4 | Membership/inheritance | Executed | Executed |
+| B.5 | Membership/inheritance | Executed | Executed |
+| B.6 | Membership/inheritance | Executed | Executed |
+| B.7 | Membership/inheritance | Executed | Executed |
+| B.8 | Membership/inheritance (Topology B only) | Skipped (N/A) | Executed |
+| B.9 | Object ownership | Executed | Executed |
+| B.10 | Object ownership | Executed | Executed |
+| B.11–B.20 | Table/view/column/sequence privileges | Executed | Executed |
+| B.21 | Table/view/column/sequence privileges (Topology B only) | Skipped (N/A) | Executed |
+| B.22 | Table/view/column/sequence privileges (Topology B only) | Skipped (N/A) | Executed |
+| B.23 | Table/view/column/sequence privileges | Executed | Executed |
+| B.24 | Table/view/column/sequence privileges (Topology B only) | Skipped (N/A) | Executed |
+| B.25 | Table/view/column/sequence privileges (Topology B only) | Skipped (N/A) | Executed |
+| B.26 | Default privileges (B.5) | Executed | Executed |
+| B.27 | Effective privileges | Executed | Executed |
+| B.28 | Effective privileges | Executed | Executed |
+
+**Totals (new run):** Topology A — 22 executed, 6 Topology-B-only blocks skipped as not applicable; Topology B — 28 executed; 0 errors. Topology-B-only skips on A: B.2, B.8, B.21, B.22, B.24, B.25 (require the exact `STRIKENOVA_OWNER_ROLE` value).
+
+### 10.3 B.5 positive results (new run)
+
+Both fixtures contain exactly the five required explicit grants, attached to the correct creator role in schema `public`, with no grant option, no global default, no PUBLIC grant, no unexpected grantee, and no excess privilege.
+
+Topology A (creator `strikenova_staging_migrator`):
+
+| owner_role | schema | object_type | grantee | privilege | grantable |
+|---|---|---|---|---|---|
+| strikenova_staging_migrator | public | r | strikenova_staging_app | SELECT | false |
+| strikenova_staging_migrator | public | r | strikenova_staging_app | INSERT | false |
+| strikenova_staging_migrator | public | r | strikenova_staging_app | UPDATE | false |
+| strikenova_staging_migrator | public | r | strikenova_staging_app | DELETE | false |
+| strikenova_staging_migrator | public | S | strikenova_staging_app | USAGE | false |
+
+Topology B (creator `strikenova_staging_ddl_owner`):
+
+| owner_role | schema | object_type | grantee | privilege | grantable |
+|---|---|---|---|---|---|
+| strikenova_staging_ddl_owner | public | r | strikenova_staging_app | SELECT | false |
+| strikenova_staging_ddl_owner | public | r | strikenova_staging_app | INSERT | false |
+| strikenova_staging_ddl_owner | public | r | strikenova_staging_app | UPDATE | false |
+| strikenova_staging_ddl_owner | public | r | strikenova_staging_app | DELETE | false |
+| strikenova_staging_ddl_owner | public | S | strikenova_staging_app | USAGE | false |
+
+Result: **PASS** for both topologies.
+
+### 10.4 B.5 negative-control results (new run)
+
+Starting from a compliant fixture, each violation was introduced separately, the unchanged B.5 query was run, and the fixture was restored before the next case. In every case the missing required grant is identifiable from the output and the documented Fail criterion is triggered.
+
+Topology A (creator `strikenova_staging_migrator`):
+
+| Case | B.5 rows | Missing required grant(s) | Fail triggered |
+|---|---:|---|---|
+| Remove table SELECT default | 4 | SELECT | Yes |
+| Remove table INSERT default | 4 | INSERT | Yes |
+| Remove table UPDATE default | 4 | UPDATE | Yes |
+| Remove table DELETE default | 4 | DELETE | Yes |
+| Remove sequence USAGE default | 4 | USAGE | Yes |
+| Remove all expected defaults | 0 | SELECT, INSERT, UPDATE, DELETE, USAGE | Yes |
+| No matching `pg_default_acl` entries | 0 | all five | Yes |
+| NULL `defaclacl` (supported DDL) | see note | see note | see note |
+
+Topology B (creator `strikenova_staging_ddl_owner`): identical results — each single removal leaves 4 rows with the corresponding grant missing; full removal and no-entry fixtures produce 0 rows.
+
+NULL `defaclacl` note: supported DDL (`ALTER DEFAULT PRIVILEGES ... GRANT/REVOKE`) did not produce a NULL `defaclacl` row in either topology. Revoking all privileges for an object type removes the `pg_default_acl` row entirely (0 rows), which the B.5 query reports as zero rows → Fail. No system-catalog mutation was performed to manufacture a NULL. The B.5 query uses `LEFT JOIN LATERAL aclexplode(d.defaclacl)`, so a hypothetical NULL row would be retained with NULL grantee/privilege columns and could not satisfy any of the five required grants → Fail. `aclexplode(NULL::aclitem[])` was verified to return 0 rows; `aclexplode('{}'::aclitem[])` raises `ACL arrays must be one-dimensional`.
+
+### 10.5 Regression controls (new run)
+
+- Unauthorized CREATE on `public` granted to the runtime app: `has_schema_privilege(app, public, CREATE)` → `true` (detected); restored to `false`.
+- Lease routine created without `SECURITY DEFINER`: `prosecdef` → `false` (detected); routine dropped.
+- `aclexplode(NULL::aclitem[])` → 0 rows; `aclexplode('{}'::aclitem[])` → error `ACL arrays must be one-dimensional`.
+- Topology A/B membership and ownership requirements: verified via B.1–B.3 blocks (0 errors); incoming members of the protected roles are limited to the documented bootstrap paths (`cloud_admin`, `postgres`, `sn176_mig`, `strikenova_staging_owner` → app/migrator/owner; owner → ddl_owner in Topology B). No unexpected effective admin paths were observed in the fixture.
+
+### 10.6 Limitations (new run)
+
+- This is disposable PostgreSQL 16.16 fixture execution, not live Neon validation. It does not prove Neon-managed role/grantor/membership semantics or the live staging catalog.
+- The fixture roles (`cloud_admin`, `neon_superuser`) approximate but do not replicate Neon's managed contracts.
+- No NULL `defaclacl` row was producible via supported DDL; that specific branch of the Fail criterion is reasoned from query structure plus the verified `aclexplode(NULL)` behavior, not from a live NULL row.
+- The original `/tmp/pgtest` harness is not committed; the new harness lives in `pgval/` (untracked) and is reproducible via `setup_topo.py` + `setup_db.py` + `run_blocks.py` + `negtest.py`.
