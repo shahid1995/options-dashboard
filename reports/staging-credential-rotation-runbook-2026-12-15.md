@@ -541,8 +541,11 @@ revocations into one unverified batch.
 - Confirm production exposure is a separate incident (section 4). Classify
   sharing per credential: staging-only / shared / unknown. Any "shared" stops
   that credential here.
-- Inventory Upstox apps; confirm overlap behaviour or record UNKNOWN.
-- Inventory Analytics Token consumers (section 9). Name the holder.
+- Inventory Upstox apps and record the known holder. Overlap behaviour may be
+  recorded as UNKNOWN; it blocks Phase 4, not Phase 1, provided no Upstox
+  credential or Analytics Token rotation occurs during Phase 1.
+- Inventory Analytics Token consumers (section 9). Name the holder. Completion
+  is required before regeneration (Phase 4), not before Phase 1.
 - Confirm the evidence path for the Render stop/resume gate (section 10)
   before scheduling the maintenance window.
 - Confirm the secret-safe handoff: founder pastes values directly in provider
@@ -550,7 +553,8 @@ revocations into one unverified batch.
   or agent-readable output.
 - Select the maintenance window. Record approvals needed (section 12).
 - **Stop if:** mapping unclear; any credential shared with production; endpoint
-  is not the original `c-3` host; Upstox overlap unknown and no cutover window.
+  is not the original `c-3` host; an Upstox or Analytics Token rotation is
+  planned for Phase 1 without a safe overlap or cutover plan.
 
 ### Phase 1 — Database credentials, then the single code deploy (one stopped window)
 
@@ -1109,6 +1113,7 @@ SELECT rolname,
        rolcreaterole,
        rolcreatedb,
        rolcanlogin,
+       rolinherit,
        rolbypassrls,
        rolreplication,
        rolconnlimit,
@@ -1120,9 +1125,11 @@ WHERE rolname IN ('strikenova_staging_owner',
 ```
 
 Pass: app and migrator have `rolcanlogin = true`; neither has `rolsuper`,
-`rolcreaterole`, `rolcreatedb`, or `rolbypassrls`; owner has only the privileges
-ADR-017 assigns to break-glass. Fail: any role has superuser or bypass-RLS, or
-app and migrator are the same login.
+`rolcreaterole`, `rolcreatedb`, or `rolbypassrls`; `rolinherit` is interpreted
+alongside the per-membership `inherit_option` values in B.2 and is not treated as
+a substitute for them; owner has only the privileges ADR-017 assigns to
+break-glass. Fail: any role has superuser or bypass-RLS, or app and migrator
+are the same login.
 
 ### B.2 Membership and role inheritance
 
@@ -1189,11 +1196,35 @@ WHERE r.rolname IN ('strikenova_staging_owner',
   AND g.rolname NOT IN ('pg_database_owner');
 ```
 
+Effective ADMIN OPTION (whether a role can administer membership in another
+role, directly or through an effective membership path):
+
+```sql
+SELECT r.rolname AS role_name,
+       g.rolname AS potential_admin_of,
+       pg_has_role(r.rolname, g.rolname, 'MEMBER WITH ADMIN OPTION') AS can_administer
+FROM pg_roles r
+CROSS JOIN pg_roles g
+WHERE r.rolname IN ('strikenova_staging_owner',
+                    'strikenova_staging_migrator',
+                    'strikenova_staging_app')
+  AND g.rolname IN ('strikenova_staging_owner',
+                    'strikenova_staging_migrator',
+                    'strikenova_staging_app');
+```
+
 Pass: app is not a member (direct or transitive) of migrator or owner; migrator
 is not a member of owner unless ADR-017 requires it and the runbook records it;
-`inherit_option` and `set_option` match the intended privilege inheritance.
-Fail: any unintended membership, or any grant option that lets a role be
-granted onward.
+`inherit_option` and `set_option` match the intended privilege inheritance;
+no staging role holds effective ADMIN OPTION over migrator or owner unless
+ADR-017 requires it.
+Fail: any unintended membership, any grant option that lets a role be granted
+onward, or any effective ADMIN OPTION that lets a role administer migrator or
+owner membership.
+
+Note: the recursive display above is depth-limited to 10. It is not proof of
+absence of membership. The `pg_has_role` checks (MEMBER, USAGE, SET, and
+MEMBER WITH ADMIN OPTION) provide that proof.
 
 Note: a direct-edge listing alone does not prove absence of indirect privilege
 inheritance. The recursive and `pg_has_role` checks are required.
@@ -1212,7 +1243,7 @@ FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_roles r ON r.oid = c.relowner
 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
-  AND c.relkind IN ('r', 'v', 'm', 'S', 'f', 'p')
+  AND c.relkind IN ('r', 'v', 'm', 'S', 'f', 'p', 'i', 'I', 'c')
 ORDER BY n.nspname, c.relname;
 ```
 
@@ -1226,18 +1257,28 @@ JOIN pg_roles r ON r.oid = n.nspowner
 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast');
 ```
 
-Pass: application tables and sequences are owned by the migrator (or owner only
-where ADR-017 requires), not by the app role, and no unexpected owner appears.
-Fail: the app role owns application objects, or any object is owned by a role
-outside the expected three.
+Pass: application tables, sequences, views, and indexes covered by this query
+are owned by the migrator (or owner only where ADR-017 requires), not by the
+app role, and no unexpected owner appears among the covered classes.
+Fail: the app role owns a covered object, or any covered object is owned by a
+role outside the expected three. Objects outside the covered classes
+(functions, procedures, large objects, TOAST) are audited by other means.
 
 ### B.4 Table, view, column and sequence privileges
 
-Table and view grants (including PUBLIC):
+Table and view grants (including PUBLIC and intermediary roles), via
+`information_schema.table_privileges` (PostgreSQL 16 documents that
+`role_table_grants` omits tables made accessible through PUBLIC grants):
 
 ```sql
-SELECT grantee, table_schema, table_name, privilege_type
-FROM information_schema.role_table_grants
+SELECT grantor,
+       grantee,
+       table_catalog,
+       table_schema,
+       table_name,
+       privilege_type,
+       is_grantable
+FROM information_schema.table_privileges
 WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
   AND grantee IN ('strikenova_staging_owner',
                   'strikenova_staging_migrator',
@@ -1245,6 +1286,11 @@ WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
                   'PUBLIC')
 ORDER BY grantee, table_schema, table_name, privilege_type;
 ```
+
+Note: `table_privileges` lists one row per (grantee, table, privilege). Grants
+made to intermediary group roles are visible only when that group role is named
+in `grantee`; inherited effective access is checked separately in B.6 via
+`has_table_privilege`.
 
 Column-level grants:
 
@@ -1256,6 +1302,31 @@ WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
                   'strikenova_staging_migrator',
                   'strikenova_staging_app',
                   'PUBLIC');
+
+Effective column privileges (inherited and PUBLIC accounted for via
+`has_column_privilege`):
+
+```sql
+SELECT r.rolname AS role_name,
+       n.nspname AS schema_name,
+       c.relname AS table_name,
+       a.attname AS column_name,
+       has_column_privilege(r.rolname, c.oid, a.attname, 'SELECT') AS can_select,
+       has_column_privilege(r.rolname, c.oid, a.attname, 'INSERT') AS can_insert,
+       has_column_privilege(r.rolname, c.oid, a.attname, 'UPDATE') AS can_update,
+       has_column_privilege(r.rolname, c.oid, a.attname, 'REFERENCES') AS can_reference
+FROM pg_attribute a
+JOIN pg_class c ON c.oid = a.attrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+CROSS JOIN pg_roles r
+WHERE a.attnum > 0
+  AND NOT a.attisdropped
+  AND c.relkind IN ('r', 'v', 'm', 'f', 'p')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND r.rolname IN ('strikenova_staging_owner',
+                    'strikenova_staging_migrator',
+                    'strikenova_staging_app');
+```
 ```
 
 Sequence USAGE, SELECT, and UPDATE privileges:
@@ -1338,6 +1409,10 @@ SELECT r.rolname AS role_name,
             THEN has_table_privilege(r.rolname, c.oid, 'DELETE') END AS can_delete,
        CASE WHEN c.relkind IN ('r', 'v', 'm', 'f', 'p')
             THEN has_table_privilege(r.rolname, c.oid, 'TRUNCATE') END AS can_truncate,
+       CASE WHEN c.relkind IN ('r', 'v', 'm', 'f', 'p')
+            THEN has_table_privilege(r.rolname, c.oid, 'REFERENCES') END AS can_reference,
+       CASE WHEN c.relkind IN ('r', 'v', 'm', 'f', 'p')
+            THEN has_table_privilege(r.rolname, c.oid, 'TRIGGER') END AS can_trigger,
        CASE WHEN c.relkind = 'S'
             THEN has_sequence_privilege(r.rolname, c.oid, 'USAGE') END AS seq_usage,
        CASE WHEN c.relkind = 'S'
@@ -1356,8 +1431,9 @@ ORDER BY n.nspname, c.relname, r.rolname;
 ```
 
 This covers every table, view, materialized view, foreign table, partitioned
-table, and sequence in non-system schemas. It does not cover functions,
-procedures, or large objects.
+table, sequence, index, partitioned index, and composite type in non-system
+schemas. It does not cover functions, procedures, large objects, or TOAST
+relations.
 ## Appendix C — Founder action and evidence pack
 
 For every outstanding founder-only requirement, the exact question, why it is
