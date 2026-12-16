@@ -1474,7 +1474,10 @@ its contract, or migrator lacks a required privilege.
 SELECT d.defaclrole::regrole AS owner_role,
        n.nspname AS schema_name,
        d.defaclobjtype AS object_type,
-       a.grantee::regrole AS grantee,
+       CASE WHEN a.grantee = 0::oid
+            THEN 'PUBLIC'
+            ELSE a.grantee::regrole::text END AS grantee,
+       a.grantor::regrole AS grantor,
        a.privilege_type,
        a.is_grantable
 FROM pg_default_acl d
