@@ -1321,8 +1321,9 @@ FROM membership
 ORDER BY member_role, depth, granted_role;
 ```
 
-Effective membership via PostgreSQL's own resolver (accounts for transitive
-inheritance even when the recursive listing above is truncated):
+Outgoing effective membership for the three named roles via PostgreSQL's
+resolver (what those identities can become or inherit from, including
+transitive paths):
 
 ```sql
 SELECT r.rolname AS role_name,
@@ -1337,6 +1338,36 @@ WHERE r.rolname IN ('strikenova_staging_owner',
                     'strikenova_staging_app')
   AND g.rolname NOT IN ('pg_database_owner');
 ```
+
+Incoming effective membership of every role into the protected identities
+(provisioning login, migrator, runtime app). This reverse-direction check is
+required because a scan seeded only by the protected roles cannot prove that
+an otherwise-unlisted role has no direct or transitive path into them:
+
+```sql
+SELECT r.rolname AS potential_member,
+       g.rolname AS protected_role,
+       pg_has_role(r.rolname, g.rolname, 'MEMBER') AS is_member,
+       pg_has_role(r.rolname, g.rolname, 'USAGE') AS has_usage,
+       pg_has_role(r.rolname, g.rolname, 'SET') AS can_set_role,
+       pg_has_role(
+           r.rolname, g.rolname, 'MEMBER WITH ADMIN OPTION'
+       ) AS can_administer
+FROM pg_roles r
+CROSS JOIN pg_roles g
+WHERE g.rolname IN ('strikenova_staging_owner',
+                    'strikenova_staging_migrator',
+                    'strikenova_staging_app')
+  AND r.oid <> g.oid
+  AND pg_has_role(r.rolname, g.rolname, 'MEMBER')
+ORDER BY g.rolname, r.rolname;
+```
+
+This output lists every direct or transitive incoming member, including
+intermediate roles and the exact membership options visible through PostgreSQL's
+effective resolver. Compare every row with the explicitly permitted Neon
+bootstrap and application-topology rows below. Any unrecognized member is a
+failure.
 
 Effective ADMIN OPTION (whether a role can administer membership in another
 role, directly or through an effective membership path):
@@ -1356,26 +1387,26 @@ WHERE r.rolname IN ('strikenova_staging_owner',
 ```
 
 Pass: the runtime app has no direct or transitive membership in the migrator,
-provisioning/admin login, or optional DDL-owner role. The provisioning/admin
-login's bootstrap memberships into the runtime and migrator roles (and into
-the DDL-owner role in Topology B) match ADR-017 §8.2 exactly: grantor
-`cloud_admin`, `ADMIN TRUE`, `SET FALSE`, `INHERIT FALSE`. Its sole
-managed-system-role membership is `neon_superuser`, grantor
+provisioning/admin login, or optional DDL-owner role. The reverse-direction
+incoming-membership query must show only the exact ADR-017-allowed memberships
+for the protected roles: the provisioning login's bootstrap membership rows
+granted by `cloud_admin` with `ADMIN TRUE`, `SET FALSE`,
+`INHERIT FALSE`; plus the Topology B migrator-to-DDL-owner row with
+`INHERIT FALSE`, `SET TRUE`, `ADMIN FALSE`. The provisioning login's
+sole managed-system-role membership is `neon_superuser`, grantor
 `cloud_admin`, `ADMIN FALSE`, `SET TRUE`, `INHERIT TRUE`; no further
 outgoing membership is permitted. In Topology A, `STRIKENOVA_OWNER_ROLE` is
-empty and there is no DDL-owner membership. In Topology B, the migrator is a
-member of the configured NOLOGIN DDL-owner role with grantor
-`strikenova_staging_owner`, `INHERIT FALSE`, `SET TRUE`,
-`ADMIN FALSE`; that DDL-owner has no outgoing membership and no other role
-may become it. Effective checks must show the migrator can SET but cannot
-inherit/administer the DDL-owner, and the app cannot become it. Fail: any
-missing, extra or option-mismatched provisioning/managed membership, any
-unexpected membership edge, or any app path to migrator/provisioner/DDL-owner
-privileges.
+empty and there is no DDL-owner membership. In Topology B, the DDL-owner has
+no outgoing membership and no other role may become it. Compare the complete
+incoming-role output to these exact exceptions; any other row, effective
+inheritance/SET path, admin path, or option mismatch fails. Fail: any missing,
+extra or option-mismatched provisioning/managed membership, any unexpected
+membership edge, or any app path to migrator/provisioner/DDL-owner privileges.
 
 Note: the recursive display above is depth-limited to 10. It is not proof of
-absence of membership. The `pg_has_role` checks (MEMBER, USAGE, SET, and
-MEMBER WITH ADMIN OPTION) provide that proof.
+absence of membership. The `pg_has_role` outgoing and reverse-direction
+incoming checks (MEMBER, USAGE, SET, and MEMBER WITH ADMIN OPTION) are the
+effective proof; the incoming query must be checked for every role returned.
 
 Note: a direct-edge listing alone does not prove absence of indirect privilege
 inheritance. The recursive and `pg_has_role` checks are required.
@@ -1399,6 +1430,27 @@ WHERE r.rolname IN ('strikenova_staging_owner',
                     '<exact STRIKENOVA_OWNER_ROLE value>')
    OR g.rolname = '<exact STRIKENOVA_OWNER_ROLE value>'
 ORDER BY member, granted_role;
+
+SELECT r.rolname AS potential_member,
+       pg_has_role(
+           r.rolname, '<exact STRIKENOVA_OWNER_ROLE value>', 'MEMBER'
+       ) AS is_member,
+       pg_has_role(
+           r.rolname, '<exact STRIKENOVA_OWNER_ROLE value>', 'USAGE'
+       ) AS has_usage,
+       pg_has_role(
+           r.rolname, '<exact STRIKENOVA_OWNER_ROLE value>', 'SET'
+       ) AS can_set_role,
+       pg_has_role(
+           r.rolname, '<exact STRIKENOVA_OWNER_ROLE value>',
+           'MEMBER WITH ADMIN OPTION'
+       ) AS can_administer
+FROM pg_roles r
+WHERE r.rolname <> '<exact STRIKENOVA_OWNER_ROLE value>'
+  AND pg_has_role(
+      r.rolname, '<exact STRIKENOVA_OWNER_ROLE value>', 'MEMBER'
+  )
+ORDER BY r.rolname;
 
 SELECT
     pg_has_role(
@@ -2052,6 +2104,7 @@ Phase 1 or belongs to the production incident.
   and ADR-018 depend on this evidence.
 - Where to inspect: run Appendix B queries against the approved staging branch.
 - Evidence to record: query results for B.1 to B.6, including the database ACL,
+  both outgoing and reverse-direction incoming role-membership outputs in B.2,
   `migration_internal` schema ACL, `public` schema DDL-identity output,
   lease-table effective privileges and lease-routine ACL/execution outputs
   under B.4, the optional DDL-owner checks when Topology B is configured, and
