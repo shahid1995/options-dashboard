@@ -1,15 +1,16 @@
 # PR #191 — Appendix B PostgreSQL 16.16 validation record
 
 **Evidence date:** 2026-12-16  
-**Tested PR head:** `988c12d27f25e8764e48458a6f90905101e0438f`  
+**Final PR head carrying this record:** `48d2a313c3c3ba62310e690925c7ed95153797dd`  
 **Base:** `e5e151e01b398d750c7b66f577a90d127d82f5ed`  
-**Source execution record:** [PR #191 evidence comment #7769562187](https://github.com/shahid1995/options-dashboard/pull/191#issuecomment-7769562187)
+**Original execution record:** [PR #191 evidence comment #7769562187](https://github.com/shahid1995/options-dashboard/pull/191#issuecomment-7769562187)  
+**New B.5 run:** Appendix B SQL from runbook head `cfdc1bda5b6f3283fad9f95304f1559de2d362be`; its SQL content was verified byte-identical at final evidence head `48d2a313c3c3ba62310e690925c7ed95153797dd`.
 
 ## 1. Evidence provenance and status
 
-This file durably records the sanitized PostgreSQL execution report published in the PR comment above. It is a transcription/normalization of that report, **not a new execution by this documentation edit**. The original harness and per-block JSON files were reported under `/tmp/pgtest`; those temporary files are not committed and are not available in this working session.
+This file preserves two separate evidence sets. Sections 1–9 normalize the earlier disposable PostgreSQL report published in PR comment #7769562187, which tested the then-current runbook head `988c12d27f25e8764e48458a6f90905101e0438f`. Section 10 records a new disposable PostgreSQL 16.16 execution of the corrected Appendix B SQL. That B.5 validation was run from the runbook content at head `cfdc1bda5b6f3283fad9f95304f1559de2d362be`; the final evidence-record commit `48d2a313c3c3ba62310e690925c7ed95153797dd` did not change the runbook, and the Appendix B SQL was confirmed byte-identical.
 
-The PR comment is the primary preserved execution record. This file makes the test scope, matrix, negative controls and limitations discoverable in the repository. Do not represent this summary as raw PostgreSQL logs or as a live Neon audit.
+The new harness and per-block JSON files were kept in the agent's working tree under `pgval/` and are **not committed**. The earlier `/tmp/pgtest` artifacts are also not committed. This file is a sanitized evidence summary, not raw PostgreSQL logs and not a live Neon audit. It does not make the run independently reproducible from the repository alone.
 
 ## 2. Server and environment proof
 
