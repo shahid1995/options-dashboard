@@ -1331,19 +1331,23 @@ WHERE r.rolname IN ('strikenova_staging_owner',
                     'strikenova_staging_app');
 ```
 
-Pass: the runtime app is not a member (direct or transitive) of the migrator,
-the provisioning/admin identity, or the optional DDL object-owner role. The
-provisioning/admin identity's memberships into the runtime and migrator roles
-match the exact Neon bootstrap exception in ADR-017 §8.2: grantor
-`cloud_admin`, `ADMIN TRUE`, `SET FALSE`, `INHERIT FALSE`. The managed
-`neon_superuser` membership matches its separate ADR-017 §8.2 exception:
-grantor `cloud_admin`, `ADMIN FALSE`, `SET TRUE`, `INHERIT TRUE`. In
-Topology A, no DDL object-owner role exists. In Topology B, the migrator is a
-member of the configured NOLOGIN DDL owner with `INHERIT FALSE`,
-`SET TRUE`, `ADMIN FALSE`; no other role may become the owner. No role has
-unapproved effective ADMIN OPTION over the app, migrator, or DDL owner.
-Fail: any extra/missing bootstrap or managed-system membership, any unexpected
-membership edge, or any app path to migrator/provisioner/DDL-owner privileges.
+Pass: the runtime app has no direct or transitive membership in the migrator,
+provisioning/admin login, or optional DDL-owner role. The provisioning/admin
+login's bootstrap memberships into the runtime and migrator roles (and into
+the DDL-owner role in Topology B) match ADR-017 §8.2 exactly: grantor
+`cloud_admin`, `ADMIN TRUE`, `SET FALSE`, `INHERIT FALSE`. Its sole
+managed-system-role membership is `neon_superuser`, grantor
+`cloud_admin`, `ADMIN FALSE`, `SET TRUE`, `INHERIT TRUE`; no further
+outgoing membership is permitted. In Topology A, `STRIKENOVA_OWNER_ROLE` is
+empty and there is no DDL-owner membership. In Topology B, the migrator is a
+member of the configured NOLOGIN DDL-owner role with grantor
+`strikenova_staging_owner`, `INHERIT FALSE`, `SET TRUE`,
+`ADMIN FALSE`; that DDL-owner has no outgoing membership and no other role
+may become it. Effective checks must show the migrator can SET but cannot
+inherit/administer the DDL-owner, and the app cannot become it. Fail: any
+missing, extra or option-mismatched provisioning/managed membership, any
+unexpected membership edge, or any app path to migrator/provisioner/DDL-owner
+privileges.
 
 Note: the recursive display above is depth-limited to 10. It is not proof of
 absence of membership. The `pg_has_role` checks (MEMBER, USAGE, SET, and
@@ -1437,9 +1441,11 @@ WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
 
 Pass: application tables, sequences, views, indexes, and composite types
 covered by this query are owned by the migrator in Topology A or by the
-configured NOLOGIN DDL object-owner role in Topology B, not by the runtime app
-or Neon provisioning/admin login. No unexpected owner appears among the
-covered classes.
+configured NOLOGIN DDL-owner role in Topology B, not by the runtime app or
+Neon provisioning/admin login. No unexpected owner appears among the covered
+classes. The migration_internal schema and its lease control tables/functions
+are checked separately in B.4 and must be owned by the migrator in both
+topologies.
 Fail: a covered application object is owned by the runtime app, provisioning/
 admin login, or any role outside the active ADR-017 topology.
 Scope: functions, procedures, large objects, and TOAST relations are not
@@ -1721,24 +1727,36 @@ CONNECT and TEMPORARY, while built-in function/procedure defaults include
 PUBLIC EXECUTE. The raw results must therefore be reviewed, not assumed safe
 merely because an ACL column is NULL.
 
-Pass: the runtime app can CONNECT to the current database but cannot CREATE
-there; the migrator can CONNECT and CREATE there (or is the database owner).
-In Topology A, the migrator is the database owner. In Topology B, the
-migrator has database CREATE (or is database owner), and the configured
-NOLOGIN DDL object-owner role is separate from the Neon provisioning/admin
-login. TEMPORARY is recorded and
-compared with the approved role contract; it is not failed solely because
-PostgreSQL's built-in PUBLIC default grants it. In `migration_internal`,
-PUBLIC and the runtime app have neither effective USAGE nor CREATE; the raw
-schema ACL shows no PUBLIC or app grant. Each lease routine is SECURITY
-DEFINER with `search_path=pg_catalog`, the migrator can EXECUTE it, the app
-cannot, and no PUBLIC EXECUTE grant exists. The routine owner and any other
-grantee must match the active ADR-017 topology; retain the full output for
-review. Fail: app has database CREATE, migrator cannot perform the
-topology-required database/schema operations, PUBLIC or app has prohibited
-`migration_internal` access or routine EXECUTE, a routine is not SECURITY
-DEFINER / lacks the fixed search path, or an unexpected grantee/grant option
-appears.
+Pass: `strikenova_staging_owner` is the database owner and the Neon
+provisioning/admin identity; it is not used by application or migration
+connections. The runtime app and migrator can CONNECT; app cannot CREATE on
+the database; migrator can CREATE on the database so it can create/own
+`migration_internal`. TEMPORARY is recorded and compared with the approved
+role contract; it is not failed solely because PostgreSQL's built-in PUBLIC
+default grants it.
+
+The `migration_internal` schema owner is exactly
+`strikenova_staging_migrator` in both topologies. Migrator has effective
+USAGE and CREATE there; PUBLIC, the provisioning/admin login and runtime app
+have neither. In Topology B, the separately configured NOLOGIN DDL-owner also
+has neither USAGE nor CREATE there.
+
+The `migration_internal.migration_lease` and
+`migration_internal.lease_protocol` tables are owned by the migrator in both
+topologies. Their explicit ACLs and effective table privileges are owner-only:
+the provisioning/admin login, runtime app and (in Topology B) the DDL-owner
+have no effective table privileges.
+
+Every lease routine is owned by the migrator, is SECURITY DEFINER with exactly
+`search_path=pg_catalog`, and grants EXECUTE only to the migrator. Effective
+EXECUTE is true for the migrator and false for PUBLIC, the provisioning/admin
+login, runtime app and (in Topology B) the DDL-owner. No extra routine or
+unexpected grantee/grant option is accepted. Fail: database owner or required
+CONNECT/CREATE privileges differ from this topology; schema/table/routine
+owner differs from the migrator; PUBLIC or any non-migrator identity has
+`migration_internal` access or lease-function EXECUTE; migrator cannot
+use/execute its lease objects; a routine is not SECURITY DEFINER / lacks the
+exact fixed search path; or an unexpected ACL/grant option appears.
 
 Effective privileges inherited through role membership are covered by the
 `has_*_privilege` functions above, which account for inheritance.
