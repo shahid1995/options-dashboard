@@ -788,11 +788,12 @@ Run order inside the window:
 
 - Confirm (Phase 0 map + session evidence) no app service uses
   `strikenova_staging_owner`.
-- Founder resets the owner password on branch `main` of project
-  `strikenova-staging` only. Founder stores it in own vault. Break-glass only.
-  This is a value change with no app consumer: install it wherever the founder
-  keeps it; do not add it to a running service, and do not deploy anything
-  for it.
+- Founder resets the privileged provisioning/admin login password on branch
+  `main` of project `strikenova-staging` only. Founder stores it in their own
+  vault. This identity is not an application or migration login. The password
+  is not installed in Render or any running service; no deploy is performed
+  for this reset. It remains a Neon provisioning/admin credential, distinct
+  from the optional NOLOGIN `STRIKENOVA_OWNER_ROLE` DDL object-owner.
 - Do not alter ownership, grants, or memberships.
 - **Stop if:** any app traffic uses the owner → return to Phase 0/Phase 1
   mapping fix (Phase 1 is already closed; its mapping evidence is the input).
@@ -884,7 +885,7 @@ authorizes another row. This document authorizes nothing.
 | Change staging compute plan (only if required by stop/resume gate) | Yes — separate authorization; not authorized here |
 | Create Brevo key; deactivate compromised key; delete old key | Yes, each |
 | Send one authorized test email | Yes |
-| Reset runtime / migrator / owner Neon password | Yes, each |
+| Reset runtime / migrator / provisioning-admin Neon password (`strikenova_staging_owner`) | Yes, each |
 | Restart Neon compute | Yes, with each reset |
 | Change `DATABASE_URL` / `STRIKENOVA_MIGRATION_DATABASE_URL` in Render | Yes, each (founder types values) |
 | Render deploy operations (Save and deploy; Deploy specific commit) | Yes, each phase step |
@@ -1175,10 +1176,12 @@ branch, by the founder. They are read-only. They do not modify data or schema.
 They do not wake an idle compute on their own; running them requires a live
 connection, which the founder controls.
 
-Replace `:owner`, `:migrator`, `:app` with the exact role names:
-`strikenova_staging_owner`, `strikenova_staging_migrator`,
-`strikenova_staging_app`. Run each query as a superuser or as a role that can
-read the catalog.
+The three fixed role names below are the Neon provisioning/admin login
+(`strikenova_staging_owner`), migration login, and runtime login. The optional
+`STRIKENOVA_OWNER_ROLE` is a separate DDL object-owner role; it is **not**
+`strikenova_staging_owner`. Record its exact value in C.1. If it is non-empty
+(Topology B), also run the optional-object-owner checks in B.1 and B.2.
+Run each query as a superuser or as a role that can read the catalog.
 
 ### B.1 Role attributes
 
@@ -1200,13 +1203,39 @@ WHERE rolname IN ('strikenova_staging_owner',
 ```
 
 Pass: app and migrator have `rolcanlogin = true`; neither has `rolsuper`,
-`rolcreaterole`, `rolcreatedb`, or `rolbypassrls`; `rolinherit` is interpreted
-alongside the per-membership `inherit_option` values in B.2 and is not treated as
-a substitute for them. In Topology A (`STRIKENOVA_OWNER_ROLE` empty), the
-configured owner role is absent. In Topology B, it exists as a NOLOGIN,
-non-elevated object-owner role. Fail: any app/migrator role has superuser or
-bypass-RLS, the app and migrator are the same login, or the owner-role state
-does not match the configured topology.
+`rolcreaterole`, `rolcreatedb`, `rolreplication`, or `rolbypassrls`;
+`rolinherit` is interpreted alongside the per-membership `inherit_option`
+values in B.2. The provisioning/admin login
+`strikenova_staging_owner` matches the Neon provisioning-identity contract in
+ADR-017 §8.2 (LOGIN with the expected provisioning attributes; not SUPERUSER),
+and is never used as an application or migration login. In Topology A,
+`STRIKENOVA_OWNER_ROLE` is empty. In Topology B, the separately configured
+DDL object-owner role is distinct from `strikenova_staging_owner`, NOLOGIN,
+and has no elevated attributes (see optional query below). Fail: app or
+migrator has any provisioning/elevated attribute; the provisioning identity
+does not match its ADR-017 contract; app and migrator are the same login; or
+the optional DDL-owner state does not match the configured topology.
+
+Topology B only — replace the string below with the exact value read from
+`STRIKENOVA_OWNER_ROLE`; do not substitute `strikenova_staging_owner`:
+
+```sql
+SELECT rolname,
+       rolsuper,
+       rolcreaterole,
+       rolcreatedb,
+       rolcanlogin,
+       rolinherit,
+       rolbypassrls,
+       rolreplication
+FROM pg_roles
+WHERE rolname = '<exact STRIKENOVA_OWNER_ROLE value>';
+```
+
+Pass: one row is returned; it is NOLOGIN, non-superuser, and has no
+CREATEROLE, CREATEDB, REPLICATION, or BYPASSRLS attribute. Fail: no row,
+LOGIN, any elevated attribute, or the configured value equals the provisioning,
+migrator, or runtime role.
 
 ### B.2 Membership and role inheritance
 
@@ -1290,14 +1319,19 @@ WHERE r.rolname IN ('strikenova_staging_owner',
                     'strikenova_staging_app');
 ```
 
-Pass: app is not a member (direct or transitive) of migrator or owner; migrator
-is not a member of owner unless ADR-017 requires it and the runbook records it;
-`inherit_option` and `set_option` match the intended privilege inheritance;
-no staging role holds effective ADMIN OPTION over migrator or owner unless
-ADR-017 requires it.
-Fail: any unintended membership, any grant option that lets a role be granted
-onward, or any effective ADMIN OPTION that lets a role administer migrator or
-owner membership.
+Pass: the runtime app is not a member (direct or transitive) of the migrator,
+the provisioning/admin identity, or the optional DDL object-owner role. The
+provisioning/admin identity's memberships into the runtime and migrator roles
+match the exact Neon bootstrap exception in ADR-017 §8.2: grantor
+`cloud_admin`, `ADMIN TRUE`, `SET FALSE`, `INHERIT FALSE`. The managed
+`neon_superuser` membership matches its separate ADR-017 §8.2 exception:
+grantor `cloud_admin`, `ADMIN FALSE`, `SET TRUE`, `INHERIT TRUE`. In
+Topology A, no DDL object-owner role exists. In Topology B, the migrator is a
+member of the configured NOLOGIN DDL owner with `INHERIT FALSE`,
+`SET TRUE`, `ADMIN FALSE`; no other role may become the owner. No role has
+unapproved effective ADMIN OPTION over the app, migrator, or DDL owner.
+Fail: any extra/missing bootstrap or managed-system membership, any unexpected
+membership edge, or any app path to migrator/provisioner/DDL-owner privileges.
 
 Note: the recursive display above is depth-limited to 10. It is not proof of
 absence of membership. The `pg_has_role` checks (MEMBER, USAGE, SET, and
@@ -1305,6 +1339,59 @@ MEMBER WITH ADMIN OPTION) provide that proof.
 
 Note: a direct-edge listing alone does not prove absence of indirect privilege
 inheritance. The recursive and `pg_has_role` checks are required.
+
+Topology B only — run this additional direct-membership check after replacing
+the literal with the exact `STRIKENOVA_OWNER_ROLE` value:
+
+```sql
+SELECT r.rolname AS member,
+       g.rolname AS granted_role,
+       m.admin_option,
+       m.inherit_option,
+       m.set_option,
+       m.grantor::regrole AS grantor
+FROM pg_auth_members m
+JOIN pg_roles r ON r.oid = m.member
+JOIN pg_roles g ON g.oid = m.roleid
+WHERE r.rolname IN ('strikenova_staging_owner',
+                    'strikenova_staging_migrator',
+                    'strikenova_staging_app',
+                    '<exact STRIKENOVA_OWNER_ROLE value>')
+   OR g.rolname = '<exact STRIKENOVA_OWNER_ROLE value>'
+ORDER BY member, granted_role;
+
+SELECT
+    pg_has_role(
+        'strikenova_staging_migrator',
+        '<exact STRIKENOVA_OWNER_ROLE value>',
+        'MEMBER'
+    ) AS migrator_is_member,
+    pg_has_role(
+        'strikenova_staging_migrator',
+        '<exact STRIKENOVA_OWNER_ROLE value>',
+        'SET'
+    ) AS migrator_can_set,
+    pg_has_role(
+        'strikenova_staging_migrator',
+        '<exact STRIKENOVA_OWNER_ROLE value>',
+        'MEMBER WITH ADMIN OPTION'
+    ) AS migrator_can_administer,
+    pg_has_role(
+        'strikenova_staging_app',
+        '<exact STRIKENOVA_OWNER_ROLE value>',
+        'MEMBER'
+    ) AS app_is_member;
+```
+
+Expected Topology B rows for the configured object-owner: the Neon provisioning
+identity's bootstrap row has grantor `cloud_admin`, `ADMIN TRUE`,
+`SET FALSE`, `INHERIT FALSE`; the migrator membership has
+`INHERIT FALSE`, `SET TRUE`, `ADMIN FALSE`. Effective checks: migrator
+is a member and can SET but cannot administer; app is not a member. The
+object-owner is NOLOGIN and has no outgoing membership. The grantor on the
+migrator edge must match the authorized provisioning path described in
+ADR-017; do not accept an unexplained grantor. Topology A has no configured
+object-owner role and these queries are not run.
 
 ### B.3 Object ownership
 
@@ -1337,11 +1424,12 @@ WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
 ```
 
 Pass: application tables, sequences, views, indexes, and composite types
-covered by this query are owned by the migrator (or owner only where ADR-017
-requires), not by the app role, and no unexpected owner appears among the
+covered by this query are owned by the migrator in Topology A or by the
+configured NOLOGIN DDL object-owner role in Topology B, not by the runtime app
+or Neon provisioning/admin login. No unexpected owner appears among the
 covered classes.
-Fail: the app role owns a covered object, or any covered object is owned by a
-role outside the expected three.
+Fail: a covered application object is owned by the runtime app, provisioning/
+admin login, or any role outside the active ADR-017 topology.
 Scope: functions, procedures, large objects, and TOAST relations are not
 enumerated by this query. This appendix does not establish their ownership or
 ACL status; obtain separate evidence for those object classes if they are in
@@ -1625,7 +1713,8 @@ Pass: the runtime app can CONNECT to the current database but cannot CREATE
 there; the migrator can CONNECT and CREATE there (or is the database owner).
 In Topology A, the migrator is the database owner. In Topology B, the
 migrator has database CREATE (or is database owner), and the configured
-NOLOGIN owner is the separate DDL object owner. TEMPORARY is recorded and
+NOLOGIN DDL object-owner role is separate from the Neon provisioning/admin
+login. TEMPORARY is recorded and
 compared with the approved role contract; it is not failed solely because
 PostgreSQL's built-in PUBLIC default grants it. In `migration_internal`,
 PUBLIC and the runtime app have neither effective USAGE nor CREATE; the raw
@@ -1653,6 +1742,11 @@ required migration privilege, or ownership/ACLs do not match the active
 topology.
 
 ### B.5 Default privileges
+
+The creator role checked here is the configured `STRIKENOVA_OWNER_ROLE` only
+in Topology B; it is the migrator in Topology A. This optional DDL object-owner
+role is distinct from the Neon provisioning/admin login
+`strikenova_staging_owner`. The actual setting must be recorded in C.1.
 
 ```sql
 SELECT d.defaclrole::regrole AS owner_role,
@@ -1760,14 +1854,19 @@ Phase 1 or belongs to the production incident.
 ### C.1 Database identity and credential separation
 
 - Question: For `DATABASE_URL` and `STRIKENOVA_MIGRATION_DATABASE_URL`, what are
-  the host, database, and username (never the password)?
+  the host, database, and username (never the password), and what exact
+  non-secret value is configured for `STRIKENOVA_OWNER_ROLE` (empty or role
+  name)?
 - Why it is safety-critical: a wrong host or role would deploy against an
   unproven or retired database.
 - Where to inspect: Render staging service environment variables (read host,
   database, username portions only).
 - Evidence to record: host = `ep-shy-sea-az899irl.c-3.ap-southeast-1.aws.neon.tech`,
   database = `strikenova_staging`, usernames = `strikenova_staging_app` and
-  `strikenova_staging_migrator`, distinct.
+  `strikenova_staging_migrator`, distinct; the non-secret
+  `STRIKENOVA_OWNER_ROLE` setting is either empty (Topology A) or the exact
+  distinct NOLOGIN DDL object-owner role (Topology B). It must not be
+  `strikenova_staging_owner`.
 - Pass: both URLs point at the approved endpoint and database; app and migrator
   roles are distinct; neither uses the owner role or the retired lease project.
 - Fail: any URL points elsewhere, or either role is the owner or a lease-project
@@ -1777,14 +1876,16 @@ Phase 1 or belongs to the production incident.
 
 ### C.2 Neon privileges
 
-- Question: Do the three roles have the attributes, memberships, ownership, and
-  grants recorded in Appendix B?
+- Question: Do the Neon provisioning/admin login, runtime and migrator
+  roles—and, if configured, the separate Topology B DDL object-owner role—have
+  the attributes, memberships, ownership, and grants recorded in Appendix B?
 - Why it is safety-critical: role names alone do not prove privileges; ADR-017
   and ADR-018 depend on this evidence.
 - Where to inspect: run Appendix B queries against the approved staging branch.
 - Evidence to record: query results for B.1 to B.6, including the database ACL,
   `migration_internal` schema ACL and lease-routine ACL outputs under B.4,
-  plus the table name used in B.6.
+  the optional DDL-owner checks when Topology B is configured, and the table
+  name used in B.6.
 - Pass: results match the pass criteria in Appendix B.
 - Fail: any result matches a fail criterion.
 - If unknown: mark UNKNOWN and keep Phase 1 NO-GO.
@@ -1793,29 +1894,32 @@ Phase 1 or belongs to the production incident.
 ### C.3 Owner-role exclusion
 
 - Question: Does any application, external job, or operator process
-  authenticate as the configured owner role?
-- Why it is safety-critical: Topology A requires the owner role to be absent.
-  Topology B requires it to be a NOLOGIN DDL object-owner role reached only
-  through the migrator's explicit `SET ROLE` window. Neither topology permits
-  an application or external process to authenticate as the owner. Phase 1
-  requires this exclusion proof; the separate owner-role password action (if
-  applicable to the current topology) is handled only in its authorized phase.
+  authenticate as the privileged Neon provisioning/admin login
+  `strikenova_staging_owner`?
+- Why it is safety-critical: ADR-017 treats the provisioning identity as a
+  privileged Neon-management identity, never an app or migration credential.
+  It is distinct from the optional `STRIKENOVA_OWNER_ROLE` used only as the
+  NOLOGIN DDL object-owner role in Topology B. Phase 1 requires proof that no
+  application or operator authenticates as the provisioning identity; the
+  separate provisioning-password reset remains an authorized Phase 2 action.
 - Where to inspect: application logs, Render logs, scheduled job records,
   operator scripts, and Neon connection logs.
 - Evidence to record: a written statement listing every process that
   authenticates to the staging database, its `session_user`, and, where
   applicable, its `current_user` after a guarded migration `SET ROLE`.
 - Pass: application/runtime and operator processes authenticate only as the
-  intended app or migrator login. In Topology B, the owner role is NOLOGIN and
-  appears only as `current_user` during the authorized migrator DDL window;
-  in Topology A, the owner role is absent.
-- Fail: any application or scheduled process connects as the owner.
-- If unknown: treat as FAIL and do not perform an owner-role credential
-  operation. If Topology B is active, verify the NOLOGIN owner object role and
-  its guarded SET ROLE path; if Topology A is active, verify that the owner role
-  is absent.
-- Blocks: Phase 1 (topology and exclusion proof); any applicable owner action
-  remains separately authorized.
+  intended app or migrator login; none authenticates as
+  `strikenova_staging_owner`. The optional Topology B DDL object-owner role is
+  distinct, NOLOGIN, and can appear only as `current_user` during the guarded
+  migrator `SET ROLE` DDL window. It is absent in Topology A.
+- Fail: any application or scheduled process authenticates as the provisioning
+  identity, or the optional DDL-owner role is LOGIN / used outside its guarded
+  migration window.
+- If unknown: treat as FAIL; do not reset the provisioning/admin login. Also
+  resolve the exact `STRIKENOVA_OWNER_ROLE` value and verify its Topology A/B
+  contract before Phase 1.
+- Blocks: Phase 1 (identity/topology and exclusion proof); the provisioning
+  password reset remains separately authorized in Phase 2.
 
 ### C.4 Upstox
 
