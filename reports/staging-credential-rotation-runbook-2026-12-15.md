@@ -1676,6 +1676,14 @@ SELECT n.nspname AS schema_name,
        pg_get_userbyid(acl.grantor) AS grantor,
        acl.privilege_type,
        acl.is_grantable,
+       has_schema_privilege('strikenova_staging_migrator', n.oid, 'USAGE')
+           AS migrator_can_use,
+       has_schema_privilege('strikenova_staging_migrator', n.oid, 'CREATE')
+           AS migrator_can_create,
+       has_schema_privilege('strikenova_staging_owner', n.oid, 'USAGE')
+           AS provisioner_can_use,
+       has_schema_privilege('strikenova_staging_owner', n.oid, 'CREATE')
+           AS provisioner_can_create,
        has_schema_privilege('strikenova_staging_app', n.oid, 'USAGE')
            AS app_can_use,
        has_schema_privilege('strikenova_staging_app', n.oid, 'CREATE')
@@ -1686,6 +1694,23 @@ CROSS JOIN LATERAL aclexplode(
 ) AS acl
 WHERE n.nspname = 'migration_internal'
 ORDER BY grantee, acl.privilege_type;
+```
+
+Topology B only — replace the placeholder with the exact non-secret
+`STRIKENOVA_OWNER_ROLE` value. The DDL object-owner must not access the
+migration-control schema:
+
+```sql
+SELECT n.nspname AS schema_name,
+       pg_get_userbyid(n.nspowner) AS schema_owner,
+       has_schema_privilege(
+           '<exact STRIKENOVA_OWNER_ROLE value>', n.oid, 'USAGE'
+       ) AS ddl_owner_can_use,
+       has_schema_privilege(
+           '<exact STRIKENOVA_OWNER_ROLE value>', n.oid, 'CREATE'
+       ) AS ddl_owner_can_create
+FROM pg_namespace n
+WHERE n.nspname = 'migration_internal';
 ```
 
 Raw ACL and effective execution checks for every routine in
@@ -1709,7 +1734,10 @@ SELECT n.nspname AS schema_name,
        ) AS migrator_can_execute,
        has_function_privilege(
            'strikenova_staging_app', p.oid, 'EXECUTE'
-       ) AS app_can_execute
+       ) AS app_can_execute,
+       has_function_privilege(
+           'strikenova_staging_owner', p.oid, 'EXECUTE'
+       ) AS provisioner_can_execute
 FROM pg_proc p
 JOIN pg_namespace n ON n.oid = p.pronamespace
 CROSS JOIN LATERAL aclexplode(
@@ -1717,6 +1745,22 @@ CROSS JOIN LATERAL aclexplode(
 ) AS acl
 WHERE n.nspname = 'migration_internal'
 ORDER BY p.proname, identity_arguments, grantee;
+```
+
+Topology B only — replace the placeholder with the exact non-secret
+`STRIKENOVA_OWNER_ROLE` value. The DDL object-owner must not execute lease
+functions:
+
+```sql
+SELECT n.nspname AS schema_name,
+       p.proname AS routine_name,
+       pg_get_userbyid(p.proowner) AS routine_owner,
+       has_function_privilege(
+           '<exact STRIKENOVA_OWNER_ROLE value>', p.oid, 'EXECUTE'
+       ) AS ddl_owner_can_execute
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = 'migration_internal';
 ```
 
 The `acldefault` calls above expand PostgreSQL's documented object defaults
@@ -1743,9 +1787,34 @@ has neither USAGE nor CREATE there.
 
 The `migration_internal.migration_lease` and
 `migration_internal.lease_protocol` tables are owned by the migrator in both
-topologies. Their explicit ACLs and effective table privileges are owner-only:
-the provisioning/admin login, runtime app and (in Topology B) the DDL-owner
-have no effective table privileges.
+topologies. B.3 records their owners, B.4 records every explicit ACL, and B.6
+reports the effective table privilege matrix for the provisioning/admin,
+migrator and runtime logins across all non-system schemas. The Topology B
+query below separately proves that the DDL-owner has no effective privileges
+on either lease table. The expected effective result is owner-only: provisioner
+and runtime have no table privileges; migrator is the owner.
+
+Topology B only — replace the placeholder with the exact non-secret
+`STRIKENOVA_OWNER_ROLE` value. The DDL object-owner must not have any table
+privilege on the lease-control tables:
+
+```sql
+SELECT c.relname AS table_name,
+       priv.privilege_type,
+       has_table_privilege(
+           '<exact STRIKENOVA_OWNER_ROLE value>', c.oid, priv.privilege_type
+       ) AS ddl_owner_has_privilege
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+CROSS JOIN (VALUES
+    ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'),
+    ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')
+) AS priv(privilege_type)
+WHERE n.nspname = 'migration_internal'
+  AND c.relkind IN ('r', 'p')
+  AND c.relname IN ('migration_lease', 'lease_protocol')
+ORDER BY c.relname, priv.privilege_type;
+```
 
 Every lease routine is owned by the migrator, is SECURITY DEFINER with exactly
 `search_path=pg_catalog`, and grants EXECUTE only to the migrator. Effective
