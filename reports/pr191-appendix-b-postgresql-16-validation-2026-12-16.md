@@ -1,7 +1,7 @@
 # PR #191 — Appendix B PostgreSQL 16.16 validation record
 
 **Evidence date:** 2026-12-16  
-**Final PR head carrying this record:** `48d2a313c3c3ba62310e690925c7ed95153797dd`  
+**Evidence record first committed at:** `48d2a313c3c3ba62310e690925c7ed95153797dd`  
 **Base:** `e5e151e01b398d750c7b66f577a90d127d82f5ed`  
 **Original execution record:** [PR #191 evidence comment #7769562187](https://github.com/shahid1995/options-dashboard/pull/191#issuecomment-7769562187)  
 **New B.5 run:** Appendix B SQL from runbook head `cfdc1bda5b6f3283fad9f95304f1559de2d362be`; its SQL content was verified byte-identical at final evidence head `48d2a313c3c3ba62310e690925c7ed95153797dd`.
