@@ -227,10 +227,13 @@ grants stay.
   sequences, and indexes (per prior audit evidence), and default privileges
   follow the creating role. A replacement migrator would need ownership or
   membership that weakens the security model.
-- **Neon provisioning/admin login (`strikenova_staging_owner`): in-place
-  password reset.** After Phase 0 proves no application or operator process
-  authenticates as it. It is a privileged Neon provisioning identity, not the
-  optional `STRIKENOVA_OWNER_ROLE` DDL object-owner setting and never an
+- **Neon provisioning/admin login (`strikenova_staging_owner`): no reset in
+  this runbook.** Its credential is not listed among the exposed Render
+  variables. Do not rotate a privileged Neon provisioning credential solely
+  because it exists or because it owns the database. Phase 0 still proves that
+  no application or operator process authenticates as it. A separate,
+  independently evidenced exposure or password-reuse finding requires its own
+  incident assessment and explicit founder authorization; it is never an
   application or migration credential. Preserve its Neon-managed memberships,
   grants, and ownership; do not repurpose it as the Topology B NOLOGIN owner.
 
@@ -784,19 +787,21 @@ Run order inside the window:
    service stays suspended, record the failed check, return to owner. Do not
    proceed to Phases 2–5.
 
-### Phase 2 — Owner
+### Phase 2 — Provisioning-identity custody (no credential rotation)
 
-- Confirm (Phase 0 map + session evidence) no app service uses
-  `strikenova_staging_owner`.
-- Founder resets the privileged provisioning/admin login password on branch
-  `main` of project `strikenova-staging` only. Founder stores it in their own
-  vault. This identity is not an application or migration login. The password
-  is not installed in Render or any running service; no deploy is performed
-  for this reset. It remains a Neon provisioning/admin credential, distinct
-  from the optional NOLOGIN `STRIKENOVA_OWNER_ROLE` DDL object-owner.
-- Do not alter ownership, grants, or memberships.
-- **Stop if:** any app traffic uses the owner → return to Phase 0/Phase 1
-  mapping fix (Phase 1 is already closed; its mapping evidence is the input).
+- Retain the Neon provisioning/admin login `strikenova_staging_owner` only in
+  founder-controlled provider custody. It must not appear in
+  `DATABASE_URL`, `STRIKENOVA_MIGRATION_DATABASE_URL`, Render app variables,
+  or operator application scripts.
+- This role's password is not part of the confirmed exposed-variable inventory
+  in section 3. No password reset or other provider change is prescribed or
+  authorized by this runbook.
+- If the founder discovers independent evidence that its password was exposed
+  or reused as one of the confirmed compromised credentials, stop and create a
+  separately authorized Neon provisioning-credential incident. Do not infer
+  compromise from the role's existence or database ownership.
+- Preserve its Neon-managed memberships, grants and database ownership.
+  Never repurpose it as the Topology B NOLOGIN DDL object-owner.
 
 ### Phase 3 — Brevo
 
@@ -879,13 +884,14 @@ authorizes another row. This document authorizes nothing.
 | Phase 0 console checks (read-only) | Founder performs; no agent action |
 | Render Support written confirmation (Option A, founder-selected path) | Founder obtains and records written response, ticket/date; no live service operation |
 | Render stop/resume pre-change control test (Option B, not selected) | Only after a separate founder decision changes the selected path; before any reset; old credentials stay valid; no value change |
-| Deploy exact SHA to staging (Phase 1, after stop/resume gate, suspension, both resets, Save only) | Yes — deploy approval with the full SHA; must not be separated from the credential window |
+| Deploy exact SHA to staging (Phase 1, after stop/resume gate, suspension, runtime + migrator resets, Save only) | Yes — deploy approval with the full SHA; must not be separated from the credential window |
 | Suspend Render staging | Yes — only after stop/resume gate passes |
 | Resume Render staging | Yes — only as permitted by the section 10 gate. Documented Free-plan behaviour (render-mcp-server, commit 63c776087a9104a1d37b9be3c0d8e9c0dbfba665) says Resume does not trigger a new deploy; whether it starts or restarts an instance, and which build and values it uses, is unproven. It is not documented to apply saved values, and on this actual service it is not proven safe; treat as potentially restarting, deploying, or applying saved values until proven; verify no old-build start and no unintended deploy/build/restart/Resume event |
 | Change staging compute plan (only if required by stop/resume gate) | Yes — separate authorization; not authorized here |
 | Create Brevo key; deactivate compromised key; delete old key | Yes, each |
 | Send one authorized test email | Yes |
-| Reset runtime / migrator / provisioning-admin Neon password (`strikenova_staging_owner`) | Yes, each |
+| Reset runtime / migrator Neon passwords | Yes, each — separate founder authorization |
+| Reset Neon provisioning/admin password (`strikenova_staging_owner`) | Not authorized by this runbook; separate incident only after independent exposure evidence |
 | Restart Neon compute | Yes, with each reset |
 | Change `DATABASE_URL` / `STRIKENOVA_MIGRATION_DATABASE_URL` in Render | Yes, each (founder types values) |
 | Render deploy operations (Save and deploy; Deploy specific commit) | Yes, each phase step |
