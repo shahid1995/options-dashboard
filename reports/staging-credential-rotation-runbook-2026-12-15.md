@@ -1045,7 +1045,7 @@ authorizes another row. This document authorizes nothing.
 | Neon reset timing, session survival, compute restart, branch scope, parallel role | Neon official docs in section 13 | Verified (official) |
 | Brevo coexist, deactivate/reactivate, delete permanent, compromised lock read-only | Brevo official help in section 13 | Verified (official) |
 | Upstox OAuth flow; IP change invalidates token; Analytics Token one-per-account, new revokes old | Upstox official docs in section 13 | Verified (official) |
-| Exposed names, staging and production | `reports/issue177-consolidated-no-go.md` §E; `reports/issue177-security-remediation-2026-12-10.md` | Sanitized historical |
+| Exposed names, staging and production | Prior sanitized incident evidence supplied during this mission; original historical file paths are not present on this branch and the traceable private incident record is requested in C.11 | Reported historical; source path not independently retrievable here |
 | Roles, privileges, migration head `d49aa0000001` | Prior post-recovery audit; `artifacts/neon-gates-2-3-evidence.md` (2026-11-05) | Reported, not re-proven by SQL in this mission |
 | Analytics Token CONNECTED / OAuth NOT CONNECTED in staging paper UI (prior state) | Prior staging evidence reported in mission brief and earlier audits | Reported |
 | Upstox app limit and cross-app token invalidation | No official statement found | Unknown — Phase 0 check |
@@ -1056,9 +1056,11 @@ Governance read for this finalization: `AGENTS.md`, `PROJECT-CONTROL.md`,
 `INVARIANTS.md`, `SECURITY.md`, `TESTING.md`, `DECISIONS.md` (ADR-013, ADR-016,
 ADR-017, ADR-018), `NEON_STAGING_EXECUTION_PLAN.md`,
 `NEON_STAGING_MIGRATION_PREFLIGHT.md`, `NEON_STAGING_PRIVILEGE_PROPOSAL.md`,
-`reports/issue177-consolidated-no-go.md`,
-`reports/issue177-security-remediation-2026-12-10.md`,
-`reports/issue189-final-security-correction-2026-12-10.md`, PR #190 evidence.
+source files enumerated in Appendix A, available PR #190 evidence, and the
+sanitized historical incident statements supplied for this runbook. The two
+Issue #177 report paths previously referenced are not present on this branch;
+C.11 therefore requests a traceable private incident record rather than treating
+those public paths as verified sources.
 
 ## Appendix A — Source-level credential architecture audit (source-reviewed against the Day-35 branch tip 2026-12-16)
 
