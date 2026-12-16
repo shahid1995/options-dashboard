@@ -654,6 +654,12 @@ with old credentials still valid and no new values saved:
   values; record every event and confirm no other build started. Do not use
   replacement credentials in this test.
 
+**Founder-selected path:** Option A — written Render Support confirmation. Do
+not perform Option B's live control test unless the founder explicitly changes
+this selection. If Support cannot confirm the required behaviour for this
+service, the gate remains BLOCKED; public documentation is not a substitute
+for actual-service assurance.
+
 The evidence must prove all five points, or Phase 1 stays **BLOCKED**:
 1. Manual Suspend works on this actual service: it takes effect, the service
    is offline (`suspended: suspended`, `service_suspended` event, no running
@@ -1874,9 +1880,11 @@ Phase 1 or belongs to the production incident.
   distinct NOLOGIN DDL object-owner role (Topology B). It must not be
   `strikenova_staging_owner`.
 - Pass: both URLs point at the approved endpoint and database; app and migrator
-  roles are distinct; neither uses the owner role or the retired lease project.
-- Fail: any URL points elsewhere, or either role is the owner or a lease-project
-  role.
+  roles are distinct; neither uses the privileged provisioning login or the
+  retired lease project. In Topology B, only the guarded migration DDL window
+  may set the optional NOLOGIN DDL-owner role.
+- Fail: any URL points elsewhere, either URL authenticates as the provisioning
+  login or optional DDL-owner, or either URL targets the retired lease project.
 - If unknown: stop; do not save any replacement value.
 - Blocks: Phase 1.
 
@@ -1906,8 +1914,9 @@ Phase 1 or belongs to the production incident.
   privileged Neon-management identity, never an app or migration credential.
   It is distinct from the optional `STRIKENOVA_OWNER_ROLE` used only as the
   NOLOGIN DDL object-owner role in Topology B. Phase 1 requires proof that no
-  application or operator authenticates as the provisioning identity; the
-  separate provisioning-password reset remains an authorized Phase 2 action.
+  application or operator authenticates as the provisioning identity. This
+  evidence does not authorize resetting that credential; no such reset is
+  included in this runbook.
 - Where to inspect: application logs, Render logs, scheduled job records,
   operator scripts, and Neon connection logs.
 - Evidence to record: a written statement listing every process that
@@ -1921,11 +1930,11 @@ Phase 1 or belongs to the production incident.
 - Fail: any application or scheduled process authenticates as the provisioning
   identity, or the optional DDL-owner role is LOGIN / used outside its guarded
   migration window.
-- If unknown: treat as FAIL; do not reset the provisioning/admin login. Also
-  resolve the exact `STRIKENOVA_OWNER_ROLE` value and verify its Topology A/B
+- If unknown: treat as FAIL; do not save database credentials or begin Phase 1.
+  Resolve the exact `STRIKENOVA_OWNER_ROLE` value and verify its Topology A/B
   contract before Phase 1.
-- Blocks: Phase 1 (identity/topology and exclusion proof); the provisioning
-  password reset remains separately authorized in Phase 2.
+- Blocks: Phase 1 (identity/topology and exclusion proof). Any independent
+  provisioning-credential incident is separate.
 
 ### C.4 Upstox
 
