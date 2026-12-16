@@ -22,12 +22,13 @@ only to deployments started after the save. The connected Render tool
 (render-mcp-server) documents a plan distinction: most services resume through
 a new deploy (which for a Git-backed service builds the latest commit on its
 branch), whereas a **Free-plan** service resumes **without a new deploy**. So,
-documented platform behaviour for a Free-plan service is that Resume is a
-lifecycle restart, not a deployment or build, and (because Save-only values
-apply only to deployments started after the save) Resume is not documented to
-apply saved environment values. That is documented platform behaviour, not
-behaviour proven on this actual service. The connected tool also describes
-Resume as restarting a previously suspended service, and official Free-plan
+the only documented fact is that Free-plan Resume does not trigger a new
+deployment (connected Render tool documentation); whether it starts or restarts
+an instance, and which deployed build and environment values it uses, is not
+established by the sources and remains subject to actual-service verification.
+Because Save-only values apply only to deployments started after the save, a
+non-deploy Resume is not documented to apply saved environment values. That documented fact is not behaviour proven on
+this actual service. Official Free-plan
 docs say Render may restart a Free web service at any time and spins it up on
 request after idle spin-down. Manual Suspend durability and Resume behaviour on
 this actual service are unproven: a restart, unexpected start, or unproven
@@ -85,7 +86,12 @@ window of Phase 1 the new database values are **Save only** and wait for the
 single combined deploy of the exact approved SHA. They are never applied by
 an intermediate deploy. See sections 6 and 10.
 
-**Suspend and Resume actions exist; their deployment effect is documented for some plans but not proven on this service.** Official Render API docs and the Dashboard changelog confirm Suspend/Resume actions. They do not state that Resume is deployment-neutral on a paid service, or that it avoids a restart. The connected Render tool (render-mcp-server) documents a plan distinction: most services resume through a new deploy (which for a Git-backed service builds the latest commit on its branch), whereas a Free-plan service resumes without a new deploy. For this Free-plan staging service, documented behaviour is therefore that Resume is a lifecycle restart, not a deployment or build, and (because Save-only values apply only to deployments started after the save) Resume is not documented to apply saved environment values. That is documented platform behaviour, not behaviour proven on this actual service. The connected tool also describes Resume as restarting a previously suspended service. Official docs do state Save only behaviour and Free-plan idle spin-down/spin-up and that Render "might restart a Free web service at any time". Treat an unexpected start, restart, or Resume during the credential window as a safety concern until the section 10 gate proves otherwise. Phase 1 requires the Render stop/resume gate in section 10 before any reset. See section 6. Do not generalize the Free-plan Resume semantics to paid services.
+**Suspend and Resume actions exist; their deployment effect is documented for some plans but not proven on this service.** Official Render API docs and the Dashboard changelog confirm Suspend/Resume actions. They do not state that Resume is deployment-neutral on a paid service, or that it avoids a restart. The connected Render tool (render-mcp-server) documents a plan distinction: most services resume through a new deploy (which for a Git-backed service builds the latest commit on its branch), whereas a Free-plan service resumes without a new deploy. For this Free-plan staging service, the only documented fact is that Free-plan Resume does not trigger a new
+deployment (connected Render tool documentation); whether it starts or restarts
+an instance, and which deployed build and environment values it uses, is not
+established by the sources and remains subject to actual-service verification.
+Because Save-only values apply only to deployments started after the save, a
+non-deploy Resume is not documented to apply saved environment values. That documented fact is not behaviour proven on this actual service. Official docs do state Save only behaviour and Free-plan idle spin-down/spin-up and that Render "might restart a Free web service at any time". Treat an unexpected start, restart, or Resume during the credential window as a safety concern until the section 10 gate proves otherwise. Phase 1 requires the Render stop/resume gate in section 10 before any reset. See section 6. Do not generalize the Free-plan Resume semantics to paid services.
 
 ### Correction 3 — the encryption rollback boundary is at promotion, not at the job
 
@@ -255,7 +261,11 @@ Read-only events for 2026-12-01 to 2026-12-15 show `server_failed` /
   service does not use the values until its next deploy; saved values apply to
   deployments started after the save.
 - The API and Dashboard provide Suspend/Resume actions; service events include
-  `service_suspended` and `service_resumed`.
+  `service_suspended` and `service_resumed`. The connected Render tool lists
+  `service_resumed` among lifecycle/maintenance events and `server_restarted`
+  among runtime-health events as separate event types, so the presence of a
+  `service_resumed` event is not by itself evidence that an instance restarted
+  or that a build changed.
 - Official API docs define Suspend as "Suspend the service with the provided
   ID" and Resume as "Resume the service with the provided ID (if it's currently
   suspended)." They do not state whether Resume starts, restarts, deploys, or
@@ -263,12 +273,13 @@ Read-only events for 2026-12-01 to 2026-12-15 show `server_failed` /
   (render-mcp-server) documents a plan distinction: most services resume
   through a new deploy (which for a Git-backed service builds the latest commit
   on its branch), whereas a Free-plan service resumes without a new deploy. For
-  this Free-plan staging service, documented behaviour is that Resume is a
-  lifecycle restart, not a deployment or build, and (because Save-only values
-  apply only to deployments started after the save) Resume is not documented to
-  apply saved environment values. The connected tool also describes Resume as
-  restarting a previously suspended service. That is documented platform
-  behaviour for the Free plan, not behaviour proven on this actual service.
+  this Free-plan staging service, the only documented fact is that Free-plan Resume does not trigger a new
+  deployment (connected Render tool documentation); whether it starts or restarts
+  an instance, and which deployed build and environment values it uses, is not
+  established by the sources and remains subject to actual-service verification.
+  Because Save-only values apply only to deployments started after the save, a
+  non-deploy Resume is not documented to apply saved environment values. The connected tool also describes Resume as
+  That documented fact is not behaviour proven on this actual service.
   Treat an unexpected start, restart, or Resume during the credential window as
   a safety concern.
 - Free-plan caveat: a Free web service spins down after 15 minutes idle and
@@ -301,7 +312,7 @@ actual-service effect is gated in section 10.
 | 3 | Manual Deploy → Deploy a specific commit (exact SHA) | Builds and deploys that SHA with current saved values. Dashboard method disables auto-deploys (already off) |
 | 4 | Manual Deploy → Restart service | Same commit, same values as running deploy. Does **not** apply saved-but-undeployed values |
 | 5 | Rollback to a previous deploy | Old build **and old environment values** go live. Prohibited after Phase 5 promotion, and prohibited to any pre-Phase-1 deploy after the database reset (its saved values hold dead passwords; see section 8) |
-| 6 | Suspend / Resume service | Suspend/Resume actions exist in the API and Dashboard. Documented platform behaviour (render-mcp-server) says a Free-plan service resumes without a new deploy, whereas most (paid) services resume through a new deploy; Save-only values apply only to deployments started after the save, so documented Free-plan Resume is a lifecycle restart that is not documented to apply saved values. On this actual Free web service, Suspend durability and whether Resume starts, restarts, deploys, or applies saved values are not proven and are gated in section 10. Never use Resume to start the old build before the exact-SHA deploy |
+| 6 | Suspend / Resume service | Suspend/Resume actions exist in the API and Dashboard. Documented platform behaviour (render-mcp-server) says a Free-plan service resumes without a new deploy, whereas most (paid) services resume through a new deploy; Save-only values apply only to deployments started after the save, so documented Free-plan Resume does not trigger a new deployment; whether it starts or restarts an instance and which build and values it uses is unproven, and it is not documented to apply saved values. On this actual Free web service, Suspend durability and whether Resume starts, restarts, deploys, or applies saved values are not proven and are gated in section 10. Never use Resume to start the old build before the exact-SHA deploy |
 
 Rules for every phase:
 
@@ -320,9 +331,10 @@ Rules for every phase:
   the new database values are Save only inside the stopped window, and neither
   Save and deploy nor Deploy latest commit is used there. The only deploy in
   that window is the exact-SHA deploy below, which uses the saved values.
-  Documented Free-plan behaviour says Resume is a lifecycle restart without a
-  new deploy and is not documented to apply saved values; it is still described
-  as restarting a previously suspended service. Do not use it to start the old
+  Documented Free-plan behaviour (connected Render tool) says Resume does not
+  trigger a new deploy; whether it starts or restarts an instance, and which
+  build and values it uses, is unproven. It is not documented to apply saved
+  values. Do not use it to start the old
   build before the exact-SHA deploy; inside the stopped window it is used only
   if the section 10 gate proves on this actual service that it cannot start,
   restart, or deploy the old build and cannot apply saved values, and only at
@@ -346,9 +358,10 @@ Manual Deploy → Deploy a specific commit → full SHA
 `e5e151e01b398d750c7b66f577a90d127d82f5ed`. That deploy uses the saved values
 and must be the first deploy/build after Save only. There is no earlier deploy
 in the window: no Save and deploy of the old build, no Deploy latest commit, and
-no restart. Documented Free-plan behaviour says Resume is a lifecycle restart
-without a new deploy and is not documented to apply saved values, but on this
-actual service Resume is not proven safe. Use it only as the section 10 gate
+no restart. Documented Free-plan behaviour (connected Render tool) says Resume
+  does not trigger a new deploy; whether it starts or restarts an instance, and
+  which build and values it uses, is unproven. It is not documented to apply
+  saved values, and on this actual service Resume is not proven safe. Use it only as the section 10 gate
 permits, and only if the gate proves on this actual service that it cannot
 start, restart, or deploy the old build and cannot apply saved values; verify
 that no deploy, build, restart, or Resume event other than the exact-SHA deploy
@@ -562,20 +575,20 @@ Verified facts:
   The connected Render tool (render-mcp-server) documents a plan distinction:
   most services resume through a new deploy (which for a Git-backed service
   builds the latest commit on its branch), whereas a Free-plan service resumes
-  without a new deploy. For this Free-plan staging service, documented
-  behaviour is that Resume is a lifecycle restart, not a deployment or build,
-  and (because Save-only values apply only to deployments started after the
-  save) Resume is not documented to apply saved environment values. The
-  connected tool also describes Resume as restarting a previously suspended
-  service. Treat an unexpected start, restart, or Resume on this actual service
+  without a new deploy. For this Free-plan staging service, the only documented fact is that Free-plan Resume does not trigger a new
+  deployment (connected Render tool documentation); whether it starts or restarts
+  an instance, and which deployed build and environment values it uses, is not
+  established by the sources and remains subject to actual-service verification.
+  Because Save-only values apply only to deployments started after the save, a
+  non-deploy Resume is not documented to apply saved environment values. Treat an unexpected start, restart, or Resume on this actual service
   during the credential window as a safety concern until the gate proves
   otherwise.
 - Not yet proven on this service: manual Suspend works and remains effective
   throughout the credential window; Save only while suspended causes no deploy,
   restart, or unintended start; that Resume on this actual service does not
-  start, restart, or deploy the old build and does not apply saved values (even
-  though documented Free-plan behaviour says Resume is a lifecycle restart
-  without a new deploy); the first deploy after Save only can be explicitly
+  start, restart, or deploy the old build and does not apply saved values (even though documented Free-plan behaviour (connected Render tool) says Resume
+  does not trigger a new deploy; instance start/restart and build/values used
+  remain unproven); the first deploy after Save only can be explicitly
   initiated as the full approved SHA; no queued deploy, deploy hook, CI
   trigger, or other mechanism can start an unintended build.
 
@@ -594,12 +607,19 @@ with old credentials still valid and no new values saved:
   SHA; Suspend; verify `suspended: suspended` in read-only metadata and a
   `service_suspended` event; wait long enough to show no idle spin-up or
   platform restart; perform a harmless Save only check (no new credential) and
-  confirm no deploy, restart, or Resume starts; then observe whether a Manual
-  Deploy → Deploy a specific commit of the current live SHA
-  `bf6cbf5b6b97125370ddb5a717e51a398b6d6073` starts directly as that commit or
-  requires Resume; if Resume is used or required, record its exact effect and
-  verify it does not start the old build with saved values; record every event
-  and confirm no other build started. Do not use new credentials in this test.
+  confirm no deploy, restart, or Resume starts; then test whether a Manual
+  Deploy → Deploy a specific commit can be initiated while the service remains
+  suspended, using the current live SHA
+  `bf6cbf5b6b97125370ddb5a717e51a398b6d6073` as a harmless probe. Record
+  whether that deploy starts directly while suspended or whether Resume is
+  required first. If Resume is required before the deploy and would bring up the
+  old live build, that path is unsafe and fails the gate. If Resume is only
+  needed after the deploy, record its exact effect and verify that only the
+  approved SHA is brought back into service. Do not equate "no new deploy" with
+  "no old-build start." If Resume is used or required, record its exact effect
+  and verify it does not start the old build with saved values; record every
+  event and confirm no other build started. Do not use new credentials in this
+  test.
 
 The evidence must prove all five points, or Phase 1 stays **BLOCKED**:
 1. Manual Suspend works on this actual service: it takes effect, the service
@@ -610,12 +630,19 @@ The evidence must prove all five points, or Phase 1 stays **BLOCKED**:
 3. Save only while suspended triggers no deploy, restart, or Resume.
 4. The safe bring-up path is proven: after Save only, the first deploy/build is
    Manual Deploy → Deploy a specific commit of the full approved SHA below.
-   Documented Free-plan behaviour says Resume is a lifecycle restart without a
-   new deploy, but on this actual service it must still be proven. Record
-   whether that deploy starts directly while suspended or requires Resume. If
-   Resume is required or used, prove it cannot start, restart, or deploy the old
-   live build and cannot apply saved values to it; confirm no
-   deploy/build/restart/Resume event other than the exact-SHA deploy occurs.
+   Evidence must establish whether that deploy can be initiated while the service
+   remains suspended, and whether Resume is needed before or after it. If Resume
+   before the exact-SHA deploy would bring up the old live build, that path is
+   unsafe and fails the gate. If Resume is needed after the deploy, evidence must
+   establish that only the approved SHA is brought back into service. Do not
+   equate "no new deploy" with "no old-build start." Documented Free-plan
+   behaviour (connected Render tool) says Resume does not trigger a new deploy;
+   whether it starts or restarts an instance, and which build and values it uses,
+   is unproven and must still be proven on this actual service. Record whether
+   that deploy starts directly while suspended or requires Resume. If Resume is
+   required or used, prove it cannot start, restart, or deploy the old live build
+   and cannot apply saved values to it; confirm no deploy/build/restart/Resume
+   event other than the exact-SHA deploy occurs.
 5. Auto-deploy remains off, and no queued deploy, deploy hook, CI trigger, or
    other mechanism can start an unintended build.
 
@@ -678,9 +705,11 @@ Run order inside the window:
    40-character SHA recorded in steps 1 and 5. This deploy, and only this
    deploy, applies the Save-only database values. There is no intermediate
    deploy: no Save and deploy of the old build with the new values, no Deploy
-   latest commit, and no restart. Documented Free-plan behaviour says Resume is
-   a lifecycle restart without a new deploy and is not documented to apply saved
-   values, but on this actual service it is not proven safe; use it only as the
+   latest commit, and no restart. Documented Free-plan behaviour (connected
+   Render tool) says Resume does not trigger a new deploy; whether it starts or
+   restarts an instance, and which build and values it uses, is unproven. It is
+   not documented to apply saved values, and on this actual service it is not
+   proven safe; use it only as the
    gate permits and confirm that no other deploy, build, restart, Resume, or
    old-build start occurs.
 7. **Verify, in this order:** live SHA on the Deploys page (and/or
@@ -696,9 +725,10 @@ Run order inside the window:
    redeploy the **same** exact full SHA. Never Restart or Rollback to the
    pre-Phase-1 deploy from the first reset onward: Restart/Rollback restores
    the old build **and** the compromised (now dead) database values. Keep the
-   service suspended under the gate; documented Free-plan behaviour says Resume
-   is a lifecycle restart without a new deploy, but on this actual service it is
-   not proven safe, so use it only as the gate permits and confirm that no other
+   service suspended under the gate; documented Free-plan behaviour (connected
+   Render tool) says Resume does not trigger a new deploy; whether it starts or
+   restarts an instance, and which build and values it uses, is unproven. On
+   this actual service it is not proven safe, so use it only as the gate permits and confirm that no other
    deploy, build, restart, Resume, or old-build start occurs. Never point either
    variable
    at the lease project to make a failed deploy connect.
@@ -774,7 +804,7 @@ No gate is PASS without evidence. Unknown is not PASS.
 | Migrator identity safe | UNKNOWN | Same |
 | Owner excluded from app traffic | BLOCKED | Phase 0 check |
 | Render save/deploy semantics verified | PASS | Official Render docs, 2026-12-16 (section 6) |
-| Render Suspend/Resume actions exist; Free-plan Resume documented without a new deploy | PASS (documented platform behaviour) | Official Render API docs and Dashboard changelog, 2026-12-16: Suspend/Resume endpoints/actions exist; docs do not state Resume is deployment-neutral on a paid service. Connected Render tool (render-mcp-server) documents a plan distinction: most services resume through a new deploy, whereas a Free-plan service resumes without a new deploy. For this Free-plan staging service, documented behaviour is a lifecycle restart that is not documented to apply saved values (Save-only values apply only to deployments started after the save). Connected tool also describes Resume as restarting a previously suspended service. Actual-service behaviour remains unproven and BLOCKED (row below). Treat unexpected start/restart/Resume on this service as a safety concern (section 6) |
+| Render Suspend/Resume actions exist; Free-plan Resume documented without a new deploy | PASS (documented platform behaviour) | Official Render API docs and Dashboard changelog, 2026-12-16: Suspend/Resume endpoints/actions exist; docs do not state Resume is deployment-neutral on a paid service. Connected Render tool (render-mcp-server) documents a plan distinction: most services resume through a new deploy, whereas a Free-plan service resumes without a new deploy. For this Free-plan staging service, the only documented fact is that Free-plan Resume does not trigger a new deployment (connected Render tool documentation); whether it starts or restarts an instance, and which build and values it uses, is unproven. It is not documented to apply saved values (Save-only values apply only to deployments started after the save). Actual-service behaviour remains unproven and BLOCKED (row below). Treat unexpected start/restart/Resume on this service as a safety concern (section 6) |
 | Manual Suspend durability, Resume behaviour, and no-unintended-build behaviour verified on actual staging Free web service | BLOCKED | Read-only metadata 2026-12-16 ~07:12 UTC: `web_service`, plan `free`, `suspended: not_suspended`, no suspenders, no running instance. Documented platform behaviour (render-mcp-server) says a Free-plan service resumes without a new deploy, but official docs and metadata do not prove on this actual service that manual Suspend remains effective against idle spin-up/platform restarts, that Save only while suspended starts nothing, that Resume does not start/restart/deploy the old build or apply saved values, that the first deploy can be the exact SHA, or that no queued deploy/hook/CI trigger exists. Phase 1 stop/resume gate required before any reset (section 10) |
 | Exact approved full SHA used at pre-check and deploy | PASS (design) | `e5e151e01b398d750c7b66f577a90d127d82f5ed` at Phase 1 steps 1, 5, 6, 7; step 5 requires a character-for-character 40-character match with step 6; section 6 uses the same full SHA |
 | Multi-key code deploy authorization | NOT STARTED | Founder decision; one deploy inside Phase 1, after stop/resume gate, suspension, both resets, and Save only |
@@ -805,7 +835,7 @@ authorizes another row. This document authorizes nothing.
 | Render stop/resume pre-change control test (if Option B) | Yes — before any reset; old credentials stay valid; no value change |
 | Deploy exact SHA to staging (Phase 1, after stop/resume gate, suspension, both resets, Save only) | Yes — deploy approval with the full SHA; must not be separated from the credential window |
 | Suspend Render staging | Yes — only after stop/resume gate passes |
-| Resume Render staging | Yes — only as permitted by the section 10 gate. Documented Free-plan behaviour (render-mcp-server) says Resume is a lifecycle restart without a new deploy and is not documented to apply saved values, but on this actual service it is not proven safe; treat as potentially restarting, deploying, or applying saved values until proven; verify no old-build start and no unintended deploy/build/restart/Resume event |
+| Resume Render staging | Yes — only as permitted by the section 10 gate. Documented Free-plan behaviour (render-mcp-server, commit 63c776087a9104a1d37b9be3c0d8e9c0dbfba665) says Resume does not trigger a new deploy; whether it starts or restarts an instance, and which build and values it uses, is unproven. It is not documented to apply saved values, and on this actual service it is not proven safe; treat as potentially restarting, deploying, or applying saved values until proven; verify no old-build start and no unintended deploy/build/restart/Resume event |
 | Change staging compute plan (only if required by stop/resume gate) | Yes — separate authorization; not authorized here |
 | Create Brevo key; deactivate compromised key; delete old key | Yes, each |
 | Send one authorized test email | Yes |
@@ -823,7 +853,7 @@ authorizes another row. This document authorizes nothing.
 | Clear compromised key from previous list | Yes, after acceptance evidence |
 | Render rollback to a previous deploy | Prohibited after B1 and after the Phase 1 database reset (restores dead passwords). Before both: yes, explicit |
 | Render Restart service | Prohibited in Phase 1 (restarts the old build with its old values) |
-| Render Resume service | Only as permitted by the section 10 gate. Documented Free-plan behaviour (render-mcp-server) says Resume is a lifecycle restart without a new deploy and is not documented to apply saved values, but on this actual service it is not proven safe; treat as potentially restarting, deploying, or applying saved values until proven; verify no old-build start and no unintended deploy/build/restart/Resume event |
+| Render Resume service | Only as permitted by the section 10 gate. Documented Free-plan behaviour (render-mcp-server, commit 63c776087a9104a1d37b9be3c0d8e9c0dbfba665) says Resume does not trigger a new deploy; whether it starts or restarts an instance, and which build and values it uses, is unproven. It is not documented to apply saved values, and on this actual service it is not proven safe; treat as potentially restarting, deploying, or applying saved values until proven; verify no old-build start and no unintended deploy/build/restart/Resume event |
 | Any production action | Separate mission. Not authorized here |
 
 ## 13. Official provider sources
@@ -849,9 +879,12 @@ authorizes another row. This document authorizes nothing.
   https://render.com/changelog/suspend-and-resume-services-in-bulk-from-the-render-dashboard
 - Render MCP server and connected Render tool documentation (service metadata,
   events, resume): https://render.com/docs/mcp-server
-- Render MCP server README, `resume_service` description (plan distinction:
-  most services resume through a new deploy; a Free-plan service resumes
-  without a new deploy): https://github.com/render-oss/render-mcp-server/blob/main/README.md
+- Render MCP server README at commit 63c776087a9104a1d37b9be3c0d8e9c0dbfba665,
+  `resume_service` description (line 204): "Resume a service that a user
+  suspended. Most services come back through a new deploy, which for a service
+  built from a Git repo builds the latest commit on its branch; follow it with
+  `list_deploys`. A service on the free plan resumes without a new deploy."
+  Pinned URL: https://github.com/render-oss/render-mcp-server/blob/63c776087a9104a1d37b9be3c0d8e9c0dbfba665/README.md
 - Brevo API keys (coexist, deactivate/reactivate, delete permanent, compromised lock):
   https://help.brevo.com/hc/en-us/articles/209467485-Create-and-manage-your-API-keys
 - Upstox authentication (OAuth flow, single-use code): https://upstox.com/developer/api-documentation/authentication
@@ -869,7 +902,7 @@ authorizes another row. This document authorizes nothing.
 | B1/B2 boundaries; forward-only rollback; compromised key never current | Same source files, module docstrings | Verified (source) |
 | Analytics token stored encrypted per connection; platform pair is fallback | `app/identity.py`, `app/services/upstox.py` | Verified (source) |
 | Render Save only / Save and deploy / rebuild; saved values apply to deployments started after save; restart reuses running values; specific-commit deploy; rollback reuses old env values | Render official docs listed in section 13, read 2026-12-16 | Verified (official) |
-| Render Suspend/Resume actions exist (API and Dashboard); service events include `service_suspended` / `service_resumed`; connected Render tool (render-mcp-server) documents a plan distinction: most services resume through a new deploy, whereas a Free-plan service resumes without a new deploy; official docs do not state Resume is deployment-neutral on a paid service; connected tool also describes Resume as restarting a previously suspended service | Render API docs, Dashboard changelog, webhooks docs, and render-mcp-server README listed in section 13, read 2026-12-16 | Verified (documented platform behaviour for Free plan; Resume deployment effect on this actual service not proven) |
+| Render Suspend/Resume actions exist (API and Dashboard); service events include `service_suspended` / `service_resumed`; connected Render tool (render-mcp-server) documents a plan distinction: most services resume through a new deploy, whereas a Free-plan service resumes without a new deploy; official docs do not state Resume is deployment-neutral on a paid service | Render API docs, Dashboard changelog, webhooks docs, and render-mcp-server README at commit 63c776087a9104a1d37b9be3c0d8e9c0dbfba665 listed in section 13, read 2026-12-16 | Verified (documented platform behaviour for Free plan; Resume deployment effect on this actual service not proven) |
 | Staging Render metadata: `strikenova-api-staging` = `web_service`, plan `free`, 1 instance, Singapore, branch `feat/strikenova-day35-portfolio-intelligence`, auto-deploy `no` (`autoDeployTrigger: off`), `suspended: not_suspended`, no suspenders, no running instance | Render read-only service metadata, 2026-12-16 ~07:12 UTC (also 2026-12-15) | Verified |
 | Staging live deploy `dep-dccdh6nf3r2c73f6fru0` at `bf6cbf5b6b97125370ddb5a717e51a398b6d6073`, status `live`, trigger `api`; recent events show restarts and no suspend/resume event | Render read-only deploys/events, 2026-12-16 and 2026-12-15 | Verified |
 | Render Free web service: idle spin-down/spin-up, "might restart ... at any time", suspension on usage limits | Render official docs in section 13, read 2026-12-15/16 | Verified (official) |
