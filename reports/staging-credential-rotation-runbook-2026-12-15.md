@@ -170,7 +170,7 @@ Authoritative staging database:
 | Endpoint host | `ep-shy-sea-az899irl.c-3.ap-southeast-1.aws.neon.tech` |
 | Runtime role | `strikenova_staging_app` |
 | Migration role | `strikenova_staging_migrator` |
-| Neon provisioning/admin login (not an application credential; not in this reset scope) | `strikenova_staging_owner` |
+| Neon provisioning/admin login (conditional reset only if an exposed URL uses it as the login) | `strikenova_staging_owner` |
 | Optional DDL object-owner role (`STRIKENOVA_OWNER_ROLE`; Topology B only; NOLOGIN) | Exact non-secret setting value; must be distinct from the provisioning login |
 
 The privileged Neon provisioning/admin login `strikenova_staging_owner` is
@@ -189,6 +189,19 @@ Required variable targets:
   user `strikenova_staging_app`.
 - `STRIKENOVA_MIGRATION_DATABASE_URL` → same host and database,
   user `strikenova_staging_migrator`.
+
+**Fail-closed username exception:** the current username in each exposed URL
+has not yet been proven from the live Render values. If either exposed URL
+authenticates as `strikenova_staging_owner`, that role's password was directly
+exposed through the URL and must be treated as compromised. Phase 0 FAILS:
+do not execute the two-role reset sequence or Phase 1 under this runbook.
+Obtain a separate founder-approved remediation plan that resets the exposed
+provisioning credential and retargets the affected application URL to the
+least-privilege role above. Never reinstall the provisioning password in
+Render or use the provisioning identity for application or migration traffic.
+Only when the exposed URL usernames are proven to be exactly
+`strikenova_staging_app` and `strikenova_staging_migrator` is the
+provisioning-login password outside this direct-exposure path.
 
 A password reset changes only the password. It does not change host, project, or
 role. The founder verifies, for each variable, by reading only the host, database,
@@ -227,15 +240,15 @@ grants stay.
   sequences, and indexes (per prior audit evidence), and default privileges
   follow the creating role. A replacement migrator would need ownership or
   membership that weakens the security model.
-- **Neon provisioning/admin login (`strikenova_staging_owner`): no reset in
-  this runbook.** Its credential is not listed among the exposed Render
-  variables. Do not rotate a privileged Neon provisioning credential solely
-  because it exists or because it owns the database. Phase 0 still proves that
-  no application or operator process authenticates as it. A separate,
-  independently evidenced exposure or password-reuse finding requires its own
-  incident assessment and explicit founder authorization; it is never an
-  application or migration credential. Preserve its Neon-managed memberships,
-  grants, and ownership; do not repurpose it as the Topology B NOLOGIN owner.
+- **Neon provisioning/admin login (`strikenova_staging_owner`): conditional
+  exposure, no routine reset.** If Phase 0 proves neither exposed URL used this
+  username, this role's password was not directly exposed through those URLs
+  and no reset is prescribed. If either URL used it, the fail-closed exception
+  above applies: stop this runbook and use a separately authorized plan to
+  reset the directly exposed privileged credential and retarget the URL to the
+  least-privilege role. Never install the provisioning password in Render.
+  Preserve Neon-managed memberships, grants and ownership; do not repurpose
+  this role as the Topology B NOLOGIN DDL-owner.
 
 Parallel-role rotation for runtime only is possible (new role by SQL, same grants,
 migrate consumers, reset old last) but is not the default: one consumer does not
@@ -800,13 +813,12 @@ Run order inside the window:
   founder-controlled provider custody. It must not appear in
   `DATABASE_URL`, `STRIKENOVA_MIGRATION_DATABASE_URL`, Render app variables,
   or operator application scripts.
-- This role's password is not part of the confirmed exposed-variable inventory
-  in section 3. No password reset or other provider change is prescribed or
-  authorized by this runbook.
-- If the founder discovers independent evidence that its password was exposed
-  or reused as one of the confirmed compromised credentials, stop and create a
-  separately authorized Neon provisioning-credential incident. Do not infer
-  compromise from the role's existence or database ownership.
+- Its password is not a separately named exposed environment variable. The
+  live username mapping for both exposed URLs is an explicit Phase 0 check:
+  if either uses this role, its password is directly exposed and this runbook
+  stops before Phase 1 for separate authorization and remediation. If both
+  URLs use their required least-privilege roles, no reset is prescribed here.
+  Do not infer compromise from the role's existence or database ownership.
 - Preserve its Neon-managed memberships, grants and database ownership.
   Never repurpose it as the Topology B NOLOGIN DDL object-owner.
 
@@ -2018,6 +2030,8 @@ Phase 1 or belongs to the production incident.
   may set the optional NOLOGIN DDL-owner role.
 - Fail: any URL points elsewhere, either URL authenticates as the provisioning
   login or optional DDL-owner, or either URL targets the retired lease project.
+  If an exposed URL authenticates as the provisioning login, treat its password
+  as directly exposed and stop for a separately authorized remediation plan.
 - If unknown: stop; do not save any replacement value.
 - Blocks: Phase 1.
 
