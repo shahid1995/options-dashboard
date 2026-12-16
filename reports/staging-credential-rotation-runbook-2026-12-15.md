@@ -1257,18 +1257,21 @@ JOIN pg_roles r ON r.oid = n.nspowner
 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast');
 ```
 
-Pass: application tables, sequences, views, and indexes covered by this query
-are owned by the migrator (or owner only where ADR-017 requires), not by the
-app role, and no unexpected owner appears among the covered classes.
+Pass: application tables, sequences, views, indexes, and composite types
+covered by this query are owned by the migrator (or owner only where ADR-017
+requires), not by the app role, and no unexpected owner appears among the
+covered classes.
 Fail: the app role owns a covered object, or any covered object is owned by a
-role outside the expected three. Objects outside the covered classes
-(functions, procedures, large objects, TOAST) are audited by other means.
+role outside the expected three.
+Scope: functions, procedures, large objects, and TOAST relations are not
+enumerated by this query. This appendix does not establish their ownership or
+ACL status; obtain separate evidence for those object classes if they are in
+scope. Indexes are included here for ownership only, not for independently
+grantable privileges.
 
 ### B.4 Table, view, column and sequence privileges
 
-Table and view grants (including PUBLIC and intermediary roles), via
-`information_schema.table_privileges` (PostgreSQL 16 documents that
-`role_table_grants` omits tables made accessible through PUBLIC grants):
+Table and view grants (including PUBLIC), via `information_schema.table_privileges`:
 
 ```sql
 SELECT grantor,
@@ -1279,30 +1282,100 @@ SELECT grantor,
        privilege_type,
        is_grantable
 FROM information_schema.table_privileges
-WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND table_schema::text !~ '^pg_(toast_)?temp_[0-9]+$'
 ORDER BY grantee, table_schema, table_name, privilege_type;
 ```
 
-Note: `table_privileges` lists one row per (grantee, table, privilege). Grants
-made to intermediary group roles are now visible because no grantee filter is
-applied. `information_schema` views show only grants visible to the querying
-role; run this query as a superuser or as a role that can read the full catalog,
-or use a catalog ACL expansion (`pg_class.relacl` via `aclexplode`) for a
-complete inventory. Inherited effective access is checked separately in B.6 via
-`has_table_privilege`.
+Note: PostgreSQL 16 defines `table_privileges` as grants to a currently
+enabled role or by a currently enabled role. Removing the grantee filter avoids
+the previous artificial omission, but does not guarantee visibility of grants
+to every arbitrary intermediary role. PUBLIC grants are represented in this
+view, but a missing row is not proof that no ACL entry exists. Use the catalog
+ACL expansion below for the complete explicit relation-ACL inventory. Object
+ownership and owner-inherent rights are recorded separately in B.3; effective
+inherited access for the three staging roles is checked in B.6.
 
-A raw grant listing does not prove effective privilege boundaries.
+Complete explicit table/view/sequence ACL inventory (including arbitrary
+intermediary roles and PUBLIC):
+
+```sql
+SELECT n.nspname AS object_schema,
+       c.relname AS object_name,
+       c.relkind AS object_kind,
+       CASE WHEN acl.grantee = 0::oid
+            THEN 'PUBLIC'
+            ELSE pg_get_userbyid(acl.grantee) END AS grantee,
+       pg_get_userbyid(acl.grantor) AS grantor,
+       acl.privilege_type,
+       acl.is_grantable
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+CROSS JOIN LATERAL aclexplode(COALESCE(c.relacl, '{}'::aclitem[])) AS acl
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$'
+  AND c.relkind IN ('r', 'v', 'm', 'f', 'p', 'S')
+ORDER BY n.nspname, c.relname, grantee, acl.privilege_type;
+```
+
+This catalog query reports explicit ACL entries, including grantee, grantor,
+privilege type, and grantability. A NULL `relacl` produces no explicit ACL
+rows; the object's owner rights remain covered by B.3. Run with sufficient
+catalog visibility. Do not infer effective inherited access from this raw
+listing; B.6 supplies the effective checks.
 
 Column-level grants:
 
 ```sql
-SELECT grantee, table_schema, table_name, column_name, privilege_type
+SELECT grantor,
+       grantee,
+       table_catalog,
+       table_schema,
+       table_name,
+       column_name,
+       privilege_type,
+       is_grantable
 FROM information_schema.column_privileges
-WHERE table_schema NOT IN ('pg_catalog', 'information_schema');
+WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND table_schema::text !~ '^pg_(toast_)?temp_[0-9]+$';
 ```
 
-Note: run as a superuser or a role that can read the full catalog. A raw
-column-grant listing does not prove effective privilege boundaries.
+Note: `column_privileges` also reports grants to or by currently enabled
+roles, so its visibility has the same limitation as `table_privileges`.
+The catalog query below enumerates explicit column ACL entries for every
+grantee. Table-level grants are stored in `pg_class.relacl`, not
+`pg_attribute.attacl`; those are listed by the relation-ACL query above.
+The information-schema view can display table-level privileges at column
+granularity, while the catalog query below is specifically for column ACLs.
+
+Complete explicit column ACL inventory (including intermediary roles and
+PUBLIC):
+
+```sql
+SELECT n.nspname AS table_schema,
+       c.relname AS table_name,
+       a.attname AS column_name,
+       CASE WHEN acl.grantee = 0::oid
+            THEN 'PUBLIC'
+            ELSE pg_get_userbyid(acl.grantee) END AS grantee,
+       pg_get_userbyid(acl.grantor) AS grantor,
+       acl.privilege_type,
+       acl.is_grantable
+FROM pg_attribute a
+JOIN pg_class c ON c.oid = a.attrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+CROSS JOIN LATERAL aclexplode(COALESCE(a.attacl, '{}'::aclitem[])) AS acl
+WHERE a.attnum > 0
+  AND NOT a.attisdropped
+  AND c.relkind IN ('r', 'v', 'm', 'f', 'p')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$'
+ORDER BY n.nspname, c.relname, a.attnum, grantee, acl.privilege_type;
+```
+
+This lists only explicit column-level ACL entries; it does not repeat
+table-level grants. The B.4 effective column checks include both table-level
+and column-level access.
 
 Effective column privileges (inherited and PUBLIC accounted for via
 `has_column_privilege`):
@@ -1324,6 +1397,7 @@ WHERE a.attnum > 0
   AND NOT a.attisdropped
   AND c.relkind IN ('r', 'v', 'm', 'f', 'p')
   AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$'
   AND r.rolname IN ('strikenova_staging_owner',
                     'strikenova_staging_migrator',
                     'strikenova_staging_app');
@@ -1343,6 +1417,7 @@ JOIN pg_namespace n ON n.oid = c.relnamespace
 CROSS JOIN pg_roles r
 WHERE c.relkind = 'S'
   AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$'
   AND r.rolname IN ('strikenova_staging_owner',
                     'strikenova_staging_migrator',
                     'strikenova_staging_app');
@@ -1384,7 +1459,8 @@ FROM pg_default_acl d
 LEFT JOIN LATERAL aclexplode(d.defaclacl) AS a ON true
 LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace
 WHERE n.nspname IS NULL
-   OR n.nspname NOT IN ('pg_catalog', 'information_schema');
+   OR (n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+       AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$');
 ```
 
 Pass: default privileges do not silently grant the app role more than ADR-018
@@ -1449,6 +1525,7 @@ JOIN pg_namespace n ON n.oid = t.typnamespace
 CROSS JOIN pg_roles r
 WHERE t.typtype = 'c'
   AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$'
   AND r.rolname IN ('strikenova_staging_owner',
                     'strikenova_staging_migrator',
                     'strikenova_staging_app');
