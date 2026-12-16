@@ -545,7 +545,6 @@ revocations into one unverified batch.
 - Inventory Analytics Token consumers (section 9). Name the holder.
 - Confirm the evidence path for the Render stop/resume gate (section 10)
   before scheduling the maintenance window.
-- Confirm Brevo replacement readiness (console access, permissions).
 - Confirm the secret-safe handoff: founder pastes values directly in provider
   consoles and Render fields. No value passes through chat, logs, files, reports,
   or agent-readable output.
@@ -1087,10 +1086,10 @@ behaviour. Provider and infrastructure claims are recorded separately in section
 ## Appendix B — Prepared read-only Neon SQL audit queries (statically reviewed)
 
 These queries were statically reviewed against the ADR requirements and
-PostgreSQL 16 information-schema semantics. They have NOT been executed against
-a disposable PostgreSQL 16 environment or against Neon in this mission, so they
-are prepared, not runtime-validated. Live Neon catalog evidence remains
-outstanding and founder-only.
+PostgreSQL 16 information-schema semantics. They have NOT been executed
+against a disposable PostgreSQL 16 environment or against Neon in this mission,
+so they are prepared, not runtime-validated. Live Neon catalog evidence
+remains outstanding and founder-only.
 
 Run them only during the maintenance window, against the approved staging
 branch, by the founder. They are read-only. They do not modify data or schema.
@@ -1127,11 +1126,15 @@ app and migrator are the same login.
 
 ### B.2 Membership and role inheritance
 
+Direct edges (with grant options):
+
 ```sql
 SELECT r.rolname AS member,
        g.rolname AS granted_role,
        m.admin_option,
-       m.grantor
+       m.inherit_option,
+       m.set_option,
+       m.grantor::regrole AS grantor
 FROM pg_auth_members m
 JOIN pg_roles r ON r.oid = m.member
 JOIN pg_roles g ON g.oid = m.roleid
@@ -1143,11 +1146,62 @@ WHERE r.rolname IN ('strikenova_staging_owner',
                     'strikenova_staging_app');
 ```
 
-Pass: app is not a member of migrator or owner; migrator is not a member of
-owner unless ADR-017 explicitly requires it and the runbook records it. Fail:
-any unintended membership that would let the app act as the migrator or owner.
+Transitive membership (recursive closure over `pg_auth_members`):
 
-### B.3 Object ownership in the application schema
+```sql
+WITH RECURSIVE membership(member_role, granted_role, depth, path) AS (
+    SELECT r.rolname, g.rolname, 1,
+           r.rolname || ' -> ' || g.rolname
+    FROM pg_auth_members m
+    JOIN pg_roles r ON r.oid = m.member
+    JOIN pg_roles g ON g.oid = m.roleid
+    WHERE r.rolname IN ('strikenova_staging_owner',
+                        'strikenova_staging_migrator',
+                        'strikenova_staging_app')
+    UNION ALL
+    SELECT mm.member_role, g.rolname, mm.depth + 1,
+           mm.path || ' -> ' || g.rolname
+    FROM membership mm
+    JOIN pg_roles mid ON mid.rolname = mm.granted_role
+    JOIN pg_auth_members m ON m.member = mid.oid
+    JOIN pg_roles g ON g.oid = m.roleid
+    WHERE mm.depth < 10
+)
+SELECT member_role, granted_role, depth, path
+FROM membership
+ORDER BY member_role, depth, granted_role;
+```
+
+Effective membership via PostgreSQL's own resolver (accounts for transitive
+inheritance even when the recursive listing above is truncated):
+
+```sql
+SELECT r.rolname AS role_name,
+       g.rolname AS potential_member_of,
+       pg_has_role(r.rolname, g.rolname, 'MEMBER') AS is_member,
+       pg_has_role(r.rolname, g.rolname, 'USAGE') AS has_usage,
+       pg_has_role(r.rolname, g.rolname, 'SET') AS can_set_role
+FROM pg_roles r
+CROSS JOIN pg_roles g
+WHERE r.rolname IN ('strikenova_staging_owner',
+                    'strikenova_staging_migrator',
+                    'strikenova_staging_app')
+  AND g.rolname NOT IN ('pg_database_owner');
+```
+
+Pass: app is not a member (direct or transitive) of migrator or owner; migrator
+is not a member of owner unless ADR-017 requires it and the runbook records it;
+`inherit_option` and `set_option` match the intended privilege inheritance.
+Fail: any unintended membership, or any grant option that lets a role be
+granted onward.
+
+Note: a direct-edge listing alone does not prove absence of indirect privilege
+inheritance. The recursive and `pg_has_role` checks are required.
+
+### B.3 Object ownership
+
+Report ALL non-system application objects and their owners, including objects
+owned by roles outside the expected three:
 
 ```sql
 SELECT n.nspname AS schema_name,
@@ -1157,35 +1211,94 @@ SELECT n.nspname AS schema_name,
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_roles r ON r.oid = c.relowner
-WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND c.relkind IN ('r', 'v', 'm', 'S', 'f', 'p')
+ORDER BY n.nspname, c.relname;
+```
+
+Schema ownership:
+
+```sql
+SELECT n.nspname AS schema_name,
+       r.rolname AS owner
+FROM pg_namespace n
+JOIN pg_roles r ON r.oid = n.nspowner
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast');
+```
+
+Pass: application tables and sequences are owned by the migrator (or owner only
+where ADR-017 requires), not by the app role, and no unexpected owner appears.
+Fail: the app role owns application objects, or any object is owned by a role
+outside the expected three.
+
+### B.4 Table, view, column and sequence privileges
+
+Table and view grants (including PUBLIC):
+
+```sql
+SELECT grantee, table_schema, table_name, privilege_type
+FROM information_schema.role_table_grants
+WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+  AND grantee IN ('strikenova_staging_owner',
+                  'strikenova_staging_migrator',
+                  'strikenova_staging_app',
+                  'PUBLIC')
+ORDER BY grantee, table_schema, table_name, privilege_type;
+```
+
+Column-level grants:
+
+```sql
+SELECT grantee, table_schema, table_name, column_name, privilege_type
+FROM information_schema.column_privileges
+WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+  AND grantee IN ('strikenova_staging_owner',
+                  'strikenova_staging_migrator',
+                  'strikenova_staging_app',
+                  'PUBLIC');
+```
+
+Sequence USAGE, SELECT, and UPDATE privileges:
+
+```sql
+SELECT r.rolname AS role_name,
+       n.nspname AS schema_name,
+       c.relname AS sequence_name,
+       has_sequence_privilege(r.rolname, c.oid, 'USAGE') AS has_usage,
+       has_sequence_privilege(r.rolname, c.oid, 'SELECT') AS has_select,
+       has_sequence_privilege(r.rolname, c.oid, 'UPDATE') AS has_update
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+CROSS JOIN pg_roles r
+WHERE c.relkind = 'S'
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
   AND r.rolname IN ('strikenova_staging_owner',
                     'strikenova_staging_migrator',
                     'strikenova_staging_app');
 ```
 
-Pass: tables and sequences are owned by the migrator (or owner only where
-ADR-017 requires), not by the app role. Fail: the app role owns application
-objects.
-
-### B.4 Table and sequence privileges
+Schema-level CREATE and USAGE:
 
 ```sql
-SELECT grantee,
-       table_schema,
-       table_name,
-       privilege_type
-FROM information_schema.role_table_grants
-WHERE grantee IN ('strikenova_staging_owner',
-                  'strikenova_staging_migrator',
-                  'strikenova_staging_app')
-  AND table_schema NOT IN ('pg_catalog', 'information_schema')
-ORDER BY grantee, table_schema, table_name, privilege_type;
+SELECT r.rolname AS role_name,
+       n.nspname AS schema_name,
+       has_schema_privilege(r.rolname, n.oid, 'CREATE') AS can_create,
+       has_schema_privilege(r.rolname, n.oid, 'USAGE') AS can_use
+FROM pg_namespace n
+CROSS JOIN pg_roles r
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND r.rolname IN ('strikenova_staging_owner',
+                    'strikenova_staging_migrator',
+                    'strikenova_staging_app');
 ```
 
+Effective privileges inherited through role membership are covered by the
+`has_*_privilege` functions above, which account for inheritance.
+
 Pass: app has only the privileges ADR-018 assigns to the runtime role; migrator
-has DDL and migration privileges; owner has break-glass privileges only. Fail:
-app has INSERT/UPDATE/DELETE/DDL beyond its contract, or migrator lacks a
-required privilege.
+has DDL and migration privileges; owner has break-glass privileges only; no
+unexpected PUBLIC grant exists. Fail: app has INSERT/UPDATE/DELETE/DDL beyond
+its contract, or migrator lacks a required privilege.
 
 ### B.5 Default privileges
 
@@ -1193,47 +1306,58 @@ required privilege.
 SELECT d.defaclrole::regrole AS owner_role,
        n.nspname AS schema_name,
        d.defaclobjtype AS object_type,
-       pg_get_userbyid(a.grantee) AS grantee,
-       a.privilege_type
+       a.grantee::regrole AS grantee,
+       a.privilege_type,
+       a.is_grantable
 FROM pg_default_acl d
-LEFT JOIN LATERAL (SELECT (aclexplode(d.defaclacl)).*) AS a) ON true
+LEFT JOIN LATERAL aclexplode(d.defaclacl) AS a ON true
 LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace
-WHERE n.nspname IS NULL OR n.nspname NOT IN ('pg_catalog', 'information_schema');
+WHERE n.nspname IS NULL
+   OR n.nspname NOT IN ('pg_catalog', 'information_schema');
 ```
 
 Pass: default privileges do not silently grant the app role more than ADR-018
-allows on objects created later. Fail: a default ACL grants the app role DDL or
+allows on objects created later. A NULL `defaclacl` means no extra grants,
+which is the desired state. Fail: a default ACL grants the app role DDL or
 write privileges on future objects.
 
-### B.6 Effective privilege summary for the app role
+### B.6 Effective privileges across all application objects
 
 ```sql
-SELECT has_table_privilege('strikenova_staging_app', 'public.some_table', 'SELECT') AS can_select,
-       has_table_privilege('strikenova_staging_app', 'public.some_table', 'INSERT') AS can_insert,
-       has_table_privilege('strikenova_staging_app', 'public.some_table', 'UPDATE') AS can_update,
-       has_table_privilege('strikenova_staging_app', 'public.some_table', 'DELETE') AS can_delete,
-       has_table_privilege('strikenova_staging_app', 'public.some_table', 'TRUNCATE') AS can_truncate;
+SELECT r.rolname AS role_name,
+       n.nspname AS schema_name,
+       c.relname AS object_name,
+       c.relkind AS object_type,
+       CASE WHEN c.relkind IN ('r', 'v', 'm', 'f', 'p')
+            THEN has_table_privilege(r.rolname, c.oid, 'SELECT') END AS can_select,
+       CASE WHEN c.relkind IN ('r', 'v', 'm', 'f', 'p')
+            THEN has_table_privilege(r.rolname, c.oid, 'INSERT') END AS can_insert,
+       CASE WHEN c.relkind IN ('r', 'v', 'm', 'f', 'p')
+            THEN has_table_privilege(r.rolname, c.oid, 'UPDATE') END AS can_update,
+       CASE WHEN c.relkind IN ('r', 'v', 'm', 'f', 'p')
+            THEN has_table_privilege(r.rolname, c.oid, 'DELETE') END AS can_delete,
+       CASE WHEN c.relkind IN ('r', 'v', 'm', 'f', 'p')
+            THEN has_table_privilege(r.rolname, c.oid, 'TRUNCATE') END AS can_truncate,
+       CASE WHEN c.relkind = 'S'
+            THEN has_sequence_privilege(r.rolname, c.oid, 'USAGE') END AS seq_usage,
+       CASE WHEN c.relkind = 'S'
+            THEN has_sequence_privilege(r.rolname, c.oid, 'SELECT') END AS seq_select,
+       CASE WHEN c.relkind = 'S'
+            THEN has_sequence_privilege(r.rolname, c.oid, 'UPDATE') END AS seq_update
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+CROSS JOIN pg_roles r
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND c.relkind IN ('r', 'v', 'm', 'f', 'p', 'S')
+  AND r.rolname IN ('strikenova_staging_owner',
+                    'strikenova_staging_migrator',
+                    'strikenova_staging_app')
+ORDER BY n.nspname, c.relname, r.rolname;
 ```
 
-Replace `public.some_table` with a representative application table. Repeat for
-the migrator and owner roles as needed. Record the table name used.
-
-### Limitations of these queries
-
-- `information_schema.role_table_grants` shows only grants visible to the
-  querying role. A superuser or the role owner sees the full set; a
-  non-superuser may see a partial set. Run as a superuser or as a role that
-  can read the full catalog.
-- `pg_default_acl` filters on schema and may omit objects whose default ACL
-  is NULL. A NULL default ACL means no extra grants, which is the desired
-  state.
-- B.3 filters out `pg_catalog` and `information_schema`. Unexpected owners
-  in those schemas are not reported, but they are not application objects.
-- B.6 requires a representative table name. The founder must record which
-  table was used and repeat for each role.
-- None of these queries proves runtime behaviour. They prove catalog state
-  only.
-
+This covers every table, view, materialized view, foreign table, partitioned
+table, and sequence in non-system schemas. It does not cover functions,
+procedures, or large objects.
 ## Appendix C — Founder action and evidence pack
 
 For every outstanding founder-only requirement, the exact question, why it is
@@ -1277,8 +1401,9 @@ Phase 1 or belongs to the production incident.
 
 - Question: Is the owner role used by any application traffic, external job, or
   operational script?
-- Why it is safety-critical: the owner role is break-glass only; its password
-  reset is part of Phase 1.
+- Why it is safety-critical: the owner role is break-glass only. Its exclusion
+  from app traffic must be proven before Phase 1. Its password reset occurs in
+  Phase 2, after Phase 1 closes.
 - Where to inspect: application logs, Render logs, scheduled job records,
   operator scripts, and Neon connection logs.
 - Evidence to record: a written statement listing every process that connects to
@@ -1287,7 +1412,7 @@ Phase 1 or belongs to the production incident.
   role appears only in break-glass or migration records.
 - Fail: any application or scheduled process connects as the owner.
 - If unknown: treat as FAIL; do not reset the owner password until resolved.
-- Blocks: Phase 1.
+- Blocks: Phase 1 (exclusion proof) and Phase 2 (password reset).
 
 ### C.4 Upstox
 
@@ -1304,7 +1429,8 @@ Phase 1 or belongs to the production incident.
 - Fail: any confirmation that regeneration invalidates other credentials, or no
   confirmation at all.
 - If unknown: keep the Upstox gate BLOCKED.
-- Blocks: Phase 1.
+- Blocks: Phase 4 (regeneration). Phase 1 may proceed with overlap recorded as
+  UNKNOWN if no console confirmation exists.
 
 ### C.5 Analytics Token consumer inventory
 
@@ -1318,7 +1444,7 @@ Phase 1 or belongs to the production incident.
 - Pass: every consumer is listed with an owner and a reconnection step.
 - Fail: any consumer is unlisted or has no owner.
 - If unknown: treat unlisted consumers as at risk; complete before regeneration.
-- Blocks: Phase 1.
+- Blocks: Phase 4 (regeneration).
 
 ### C.6 Brevo
 
