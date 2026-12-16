@@ -1231,8 +1231,8 @@ inheritance. The recursive and `pg_has_role` checks are required.
 
 ### B.3 Object ownership
 
-Report ALL non-system application objects and their owners, including objects
-owned by roles outside the expected three:
+Report ownership for the non-system relation-like application objects covered
+by this query, including objects owned by roles outside the expected three:
 
 ```sql
 SELECT n.nspname AS schema_name,
@@ -1471,7 +1471,7 @@ allows on objects created later. A NULL `defaclacl` means no extra grants,
 which is the desired state. Fail: a default ACL grants the app role DDL or
 write privileges on future objects.
 
-### B.6 Effective privileges across all application objects
+### B.6 Effective privileges for table-like objects, sequences, and composite types
 
 ```sql
 SELECT r.rolname AS role_name,
