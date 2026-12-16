@@ -820,7 +820,7 @@ No gate is PASS without evidence. Unknown is not PASS.
 | Multi-key code live and tested | NOT STARTED | Live build predates multi-key code; first runs only on the Phase 1 deploy, with fresh credentials already saved |
 | Brevo replacement path verified (design) | PASS (design) | Official Brevo docs (section 7) |
 | Upstox app-limit behaviour verified | BLOCKED | Official pages silent; console/support check needed |
-| Analytics Token consumers inventoried | NOT STARTED | Phase 0 holder inventory |
+| Analytics Token consumers inventoried | NOT STARTED | Phase 4 holder inventory; recorded in Phase 0 if known |
 | Analytics Token classified potentially compromised | PASS (design) | Correction 4 |
 | Neon reset sequence verified (design) | PASS (design) | Official Neon docs (section 5) |
 | Secret-safe handoff designed | PASS (design) | Founder-only pastes (Phases 0, 3) |
@@ -1280,28 +1280,29 @@ SELECT grantor,
        is_grantable
 FROM information_schema.table_privileges
 WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
-  AND grantee IN ('strikenova_staging_owner',
-                  'strikenova_staging_migrator',
-                  'strikenova_staging_app',
-                  'PUBLIC')
 ORDER BY grantee, table_schema, table_name, privilege_type;
 ```
 
 Note: `table_privileges` lists one row per (grantee, table, privilege). Grants
-made to intermediary group roles are visible only when that group role is named
-in `grantee`; inherited effective access is checked separately in B.6 via
+made to intermediary group roles are now visible because no grantee filter is
+applied. `information_schema` views show only grants visible to the querying
+role; run this query as a superuser or as a role that can read the full catalog,
+or use a catalog ACL expansion (`pg_class.relacl` via `aclexplode`) for a
+complete inventory. Inherited effective access is checked separately in B.6 via
 `has_table_privilege`.
+
+A raw grant listing does not prove effective privilege boundaries.
 
 Column-level grants:
 
 ```sql
 SELECT grantee, table_schema, table_name, column_name, privilege_type
 FROM information_schema.column_privileges
-WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
-  AND grantee IN ('strikenova_staging_owner',
-                  'strikenova_staging_migrator',
-                  'strikenova_staging_app',
-                  'PUBLIC');
+WHERE table_schema NOT IN ('pg_catalog', 'information_schema');
+```
+
+Note: run as a superuser or a role that can read the full catalog. A raw
+column-grant listing does not prove effective privilege boundaries.
 
 Effective column privileges (inherited and PUBLIC accounted for via
 `has_column_privilege`):
@@ -1326,7 +1327,6 @@ WHERE a.attnum > 0
   AND r.rolname IN ('strikenova_staging_owner',
                     'strikenova_staging_migrator',
                     'strikenova_staging_app');
-```
 ```
 
 Sequence USAGE, SELECT, and UPDATE privileges:
@@ -1431,9 +1431,29 @@ ORDER BY n.nspname, c.relname, r.rolname;
 ```
 
 This covers every table, view, materialized view, foreign table, partitioned
-table, sequence, index, partitioned index, and composite type in non-system
-schemas. It does not cover functions, procedures, large objects, or TOAST
-relations.
+table, and sequence in non-system schemas. It does not cover indexes or
+partitioned indexes (they have no separately auditable grantable privileges;
+their ownership is covered by B.3), functions, procedures, large objects, or
+TOAST relations.
+
+Effective type privileges for composite types (if composite-type access must be
+audited):
+
+```sql
+SELECT r.rolname AS role_name,
+       n.nspname AS schema_name,
+       t.typname AS type_name,
+       has_type_privilege(r.rolname, t.oid, 'USAGE') AS can_use
+FROM pg_type t
+JOIN pg_namespace n ON n.oid = t.typnamespace
+CROSS JOIN pg_roles r
+WHERE t.typtype = 'c'
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND r.rolname IN ('strikenova_staging_owner',
+                    'strikenova_staging_migrator',
+                    'strikenova_staging_app');
+```
+
 ## Appendix C — Founder action and evidence pack
 
 For every outstanding founder-only requirement, the exact question, why it is
