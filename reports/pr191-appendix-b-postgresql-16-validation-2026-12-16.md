@@ -132,6 +132,7 @@ Those files were not committed. The original result JSON reportedly contains the
 **Socket:** `/tmp/pgsock`, port `54321` (disposable local server; data dir `.local-pg/data`)  
 **Databases:** `staging_topo_a`, `staging_topo_b` (disposable, recreated for this run)  
 **Harness:** `pgval/` in the working tree (untracked; outside committed application code)
+**Runbook SQL stability:** Appendix B SQL is byte-identical between the tested head `cfdc1bda5b6f3283fad9f95304f1559de2d362be` and the commit that adds this section; the fixtures were recreated from the current runbook.
 
 This section records a **new, independent execution** performed during this mission. It is distinct from the previously reported evidence in sections 1–9 (which transcribed PR comment #7769562187 for head `988c12d...`). The prior evidence is preserved above and is not overwritten.
 
@@ -193,11 +194,11 @@ Topology B (creator `strikenova_staging_ddl_owner`):
 | strikenova_staging_ddl_owner | public | r | strikenova_staging_app | DELETE | false |
 | strikenova_staging_ddl_owner | public | S | strikenova_staging_app | USAGE | false |
 
-Result: **PASS** for both topologies.
+Result: **fixture PASS** for both topologies (disposable PostgreSQL 16.16 only; not live Neon).
 
 ### 10.4 B.5 negative-control results (new run)
 
-Starting from a compliant fixture, each violation was introduced separately, the unchanged B.5 query was run, and the fixture was restored before the next case. In every case the missing required grant is identifiable from the output and the documented Fail criterion is triggered.
+Starting from a compliant fixture, each of the seven executed violations below was introduced separately, the unchanged B.5 query was run, and the fixture was restored before the next case. In every executed case the missing required grant is identifiable from the output and the documented Fail criterion is triggered. The NULL `defaclacl` branch is a reasoned (not executed) case: supported DDL did not produce a NULL row; see the note below.
 
 Topology A (creator `strikenova_staging_migrator`):
 
@@ -210,7 +211,6 @@ Topology A (creator `strikenova_staging_migrator`):
 | Remove sequence USAGE default | 4 | USAGE | Yes |
 | Remove all expected defaults | 0 | SELECT, INSERT, UPDATE, DELETE, USAGE | Yes |
 | No matching `pg_default_acl` entries | 0 | all five | Yes |
-| NULL `defaclacl` (supported DDL) | see note | see note | see note |
 
 Topology B (creator `strikenova_staging_ddl_owner`): identical results — each single removal leaves 4 rows with the corresponding grant missing; full removal and no-entry fixtures produce 0 rows.
 
@@ -221,7 +221,7 @@ NULL `defaclacl` note: supported DDL (`ALTER DEFAULT PRIVILEGES ... GRANT/REVOKE
 - Unauthorized CREATE on `public` granted to the runtime app: `has_schema_privilege(app, public, CREATE)` → `true` (detected); restored to `false`.
 - Lease routine created without `SECURITY DEFINER`: `prosecdef` → `false` (detected); routine dropped.
 - `aclexplode(NULL::aclitem[])` → 0 rows; `aclexplode('{}'::aclitem[])` → error `ACL arrays must be one-dimensional`.
-- Topology A/B membership and ownership requirements: verified via B.1–B.3 blocks (0 errors); incoming members of the protected roles are limited to the documented bootstrap paths (`cloud_admin`, `postgres`, `sn176_mig`, `strikenova_staging_owner` → app/migrator/owner; owner → ddl_owner in Topology B). No unexpected effective admin paths were observed in the fixture.
+- Topology A/B membership and ownership requirements: verified via B.1–B.3 blocks (0 errors); incoming members of the protected roles are limited to `cloud_admin`, `postgres`, and `strikenova_staging_owner` (owner → ddl_owner in Topology B). Stray roles from prior test runs were dropped before this run, so no unexpected effective admin path remains in the fixture.
 
 ### 10.6 Limitations (new run)
 
