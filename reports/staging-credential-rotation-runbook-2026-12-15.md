@@ -1313,7 +1313,7 @@ SELECT n.nspname AS object_schema,
        acl.is_grantable
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
-CROSS JOIN LATERAL aclexplode(COALESCE(c.relacl, '{}'::aclitem[])) AS acl
+CROSS JOIN LATERAL aclexplode(c.relacl) AS acl
 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
   AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$'
   AND c.relkind IN ('r', 'v', 'm', 'f', 'p', 'S')
@@ -1366,7 +1366,7 @@ SELECT n.nspname AS table_schema,
 FROM pg_attribute a
 JOIN pg_class c ON c.oid = a.attrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
-CROSS JOIN LATERAL aclexplode(COALESCE(a.attacl, '{}'::aclitem[])) AS acl
+CROSS JOIN LATERAL aclexplode(a.attacl) AS acl
 WHERE a.attnum > 0
   AND NOT a.attisdropped
   AND c.relkind IN ('r', 'v', 'm', 'f', 'p')
