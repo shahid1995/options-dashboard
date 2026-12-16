@@ -1,7 +1,7 @@
 # StrikeNova — Staging Credential Rotation Runbook (Final)
 
-**Status:** READY FOR SEPARATE FOUNDER AUTHORIZATIONS — PHASE 1 BLOCKED ON RENDER STOP/RESUME GATE
-**Date:** 2026-12-15
+**Status:** NOT READY FOR FOUNDER ACCEPTANCE — FOUNDER DECISIONS AND PHASE 1 GATES REMAIN OPEN
+**Date:** 2026-12-16
 **Scope:** Staging only. Repository documentation only in this mission. No credential
 operation is authorized by this document.
 **Supersedes:** the rotation sections of the 2026-12-10 issue-177 reports and the
@@ -121,9 +121,12 @@ regeneration, because a new Analytics Token revokes the old one. See section 9.
 ## 3. Exposure inventory (names only)
 
 Classification: **Confirmed direct** = the value was returned in the Render
-listing. **Potential indirect** = stored encrypted in the database whose access
-credentials and encryption key were exposed together. **Not in scope** = user-owned
-credentials stay separate (section 9).
+listing. **Potential indirect** = a value is stored encrypted in the database
+whose access credentials and encryption key were exposed together; this includes
+user-owned BYOB broker pairs. This classification means exposure is plausible,
+not that plaintext access or decryption has been proven. **Not in scope** may be
+used only where evidence shows the value is not stored under the affected
+database/key pair or is protected by an independent control.
 
 | Variable / credential | Target | Exposure |
 |---|---|---|
@@ -134,16 +137,25 @@ credentials stay separate (section 9).
 | `UPSTOX_API_SECRET` | Upstox platform app (client secret), fallback pair | Confirmed direct |
 | `BREVO_API_KEY` | Brevo email, staging | Confirmed direct |
 | Upstox Analytics Token (stored value) | Account-level read-only token, stored encrypted per connection | **Potential indirect** |
-| User-owned BYOB broker pairs (stored, encrypted) | Per-user apps | Not directly exposed; covered by re-encryption (Phase 5) |
+| User-owned BYOB broker pairs (stored, encrypted) | Per-user apps | **Potential indirect** — database credentials and encryption key were exposed together; actual plaintext access is not proven |
 
 The exposed-names list may not be complete. Treat every value returned by that
-listing as compromised.
+listing as compromised. For indirectly exposed encrypted values, do not claim
+that ciphertext alone proves plaintext compromise; equally, do not classify the
+records as unaffected merely because the stored values were encrypted. Phase 5
+re-encryption changes the protection of stored ciphertext going forward; it does
+not prove that no earlier copy or decryption occurred. Appendix C.12 requires a
+founder decision for the affected user-owned BYOB pairs.
 
 ## 4. Production incident boundary (separate)
 
-Per `reports/issue177-consolidated-no-go.md` §E, the same listing also returned
-production values for `DATABASE_URL`, `STRIKENOVA_MIGRATION_DATABASE_URL`, and
-`TOKEN_ENCRYPTION_KEY`. Treat those production values as **confirmed exposed**.
+The prior production-incident evidence supplied for this runbook states that
+the same listing also returned production values for `DATABASE_URL`,
+`STRIKENOVA_MIGRATION_DATABASE_URL`, and `TOKEN_ENCRYPTION_KEY`. Treat those
+production values as **confirmed exposed**. The private incident-tracker
+reference has not been verified in this PR; see Appendix C.11. Do not infer that
+GitHub Issue #177 tracks this security incident: Issue #177 is a separate
+repository-documentation task.
 
 - This is a separate, high-priority incident. It needs its own mission and its
   own founder authorization.
@@ -513,14 +525,24 @@ Keep four components separate. Do not mix them.
 | Component | Facts (source class) | Treatment |
 |---|---|---|
 | Platform API key/secret | App `client_id`/`client_secret`. In code, fallback only: used when a user connection has no own pair | Rotate in Phase 4 |
-| User-owned BYOB pairs | Per-user apps, stored encrypted in the database | Do not revoke user apps. Covered by Phase 5 re-encryption only |
+| User-owned BYOB pairs | Per-user apps, stored encrypted in the database | **Potential indirect exposure** under section 3. Do not automatically revoke or regenerate user-owned apps; Phase 5 re-encryption is necessary but does not resolve the exposure/notification decision. See Appendix C.12 |
 | OAuth access tokens | Issued per app flow; authorization code is single-use; tokens are short-lived (daily) | Users log in again after cutover. No refresh-token behaviour is documented in the sources read |
 | Analytics Token | Account-level, read-only, 1-year validity. One per account: a new token revokes the previous (official). Static IPs are user-level; an IP change kills the current access token (official) | **Potentially compromised** (Correction 4). Inventory consumers, then regenerate only under separate authorization |
 
 Upstox app-limit behaviour (whether multiple apps coexist; whether a new app or a
 new token invalidates another) is **not stated in the official pages read**.
 Community posts are context only. Phase 0 must confirm by founder console check or
-written Upstox support confirmation. Until proven, plan a short cutover window.
+written Upstox support confirmation.
+
+**Cross-environment/shared-account branch (required):** the founder must record
+whether staging and production use the same Upstox developer account, platform
+app/key-secret pair, Analytics Token account, static-IP allowlist, or any
+user-owned BYOB app. Record each relationship separately; do not infer
+independence from different Render environment-variable names. If any
+credential or provider account is shared, treat the replacement/revocation as
+cross-environment and route the production impact to its separate incident
+plan. If sharing is unknown, record **UNKNOWN** and do not assume a staging-only
+change is isolated. See Appendix C.4 and C.13.
 
 ### Analytics Token consumer inventory (required before regeneration)
 
@@ -633,16 +655,41 @@ Verified facts:
 the selected gate path. Option B is not the current plan and must not be
 performed unless the founder explicitly changes that choice.
 
+**Important Option A viability condition:** Render's public Free-plan
+documentation states that a Free web service spins down after 15 minutes
+without inbound traffic, spins back up on a later request, and may restart at
+any time:
+https://render.com/docs/free. Render's Save-only documentation says saved
+variables are not used until the next deploy:
+https://render.com/docs/configure-environment-variables. These documented
+behaviours do not by themselves prove whether a manually suspended Free service
+is protected from every idle spin-up or platform restart. Option A passes only
+if Render Support gives an explicit, service-applicable written answer to that
+specific interaction and the remaining controls below. A generic statement
+that Suspend/Resume is supported is insufficient. If Support cannot affirm
+the required behavior, Option A remains BLOCKED and the founder must choose a
+different controlled path; the agent must not switch to Option B, choose a
+paid plan, or accept the risk.
+
 Before any password reset, record reliable evidence for this exact service,
 with old credentials still valid and no new values saved:
-- **Option A — written Render support confirmation** (date/ticket recorded, no
-  secrets): manual Suspend stops the instance and remains effective against
-  idle spin-up, platform restarts, auto-deploys, queued deploys, deploy hooks,
-  CI triggers, and any Resume until explicitly invoked; Save only while
-  suspended triggers no deploy, restart, or Resume; Resume behaviour is stated
-  exactly (whether it starts, restarts, deploys, or applies saved values);
-  whether Resume is required before or after an exact-SHA deploy; and how the
-  old live build is prevented from starting with saved new values.
+- **Option A — written Render Support confirmation** (date/ticket recorded, no
+  secrets): the response must explicitly answer each item for this exact Free
+  service, not merely state that Suspend/Resume is a supported feature:
+  (a) whether a manually suspended Free service is exempt from idle-triggered
+  spin-up and platform restart while it remains suspended;
+  (b) whether manual Suspend remains effective until an explicit founder
+  Resume, including across platform maintenance/restarts and usage events;
+  (c) whether Save only while suspended causes no deploy, restart, Resume or
+  environment application;
+  (d) exactly what Resume does (start, restart, deploy, build/commit selected,
+  and which environment values are applied);
+  (e) whether the approved full-SHA deploy can be initiated while suspended,
+  whether Resume is required before/after it, and how the old live build is
+  prevented from starting with saved new values; and
+  (f) whether queued deploys, deploy hooks, CI triggers or other triggers can
+  bypass the hold. Any unsupported, conditional, ambiguous or unknown answer
+  is a FAIL for the corresponding gate point.
 - **Option B — founder-observed pre-change control test on this exact service**
   (separate authorization, old credentials still valid): record live deploy and
   SHA; Suspend; verify `suspended: suspended` in read-only metadata and a
@@ -710,7 +757,13 @@ If the Free plan cannot satisfy point 2, stop. If Resume cannot be proven safe
 under point 4, stop. A founder-approved change to a paid compute plan is a
 separate authorization and does not by itself satisfy this gate for this
 service: the same evidence is still required. Do not reset any password and do
-not save any new value until the gate passes.
+not save any new value until the gate passes. If Render Support cannot affirm
+the Free-plan suspend/restart behavior required by point 2, or cannot prove the
+Save-only/Resume/build behavior required by points 3–5, the runbook has no
+passing Option A result. Stop and return to the founder for a decision among
+keeping Phase 1 blocked, explicitly authorizing a different control path, or
+separately authorizing a different compute/hosting arrangement. No agent may
+make that decision or document silence as risk acceptance.
 
 Run order inside the window:
 
@@ -1169,7 +1222,11 @@ behaviour. Provider and infrastructure claims are recorded separately in section
   configured sender, confirm delivery, and confirm no message content or key
   appears in logs.
 - Provider-console evidence required from the founder: API key scope, allowed
-  sender address, and whether the key is restricted to transactional email.
+  sender address, whether the key is restricted to transactional email, and
+  whether staging and production share the same Brevo account, API key, sender,
+  or domain. If a key/account is shared, replacement or deactivation is
+  cross-environment; do not treat a staging variable name as proof of
+  isolation. See Appendix C.6 and C.13.
 
 ### A.4 Jobs and deployment triggers
 
@@ -1187,7 +1244,9 @@ behaviour. Provider and infrastructure claims are recorded separately in section
   not use the guarded runtime-engine factory for that connection.
   `run_daily.py` additionally calls `Base.metadata.create_all()`; do not run
   it against PostgreSQL staging until that invariant conflict is resolved by a
-  separately authorized code change. The token-key rotation job is different:
+  separately authorized code change. The focused follow-up is tracked in
+  [Issue #192](https://github.com/shahid1995/options-dashboard/issues/192);
+  this runbook does not authorize the code change. The token-key rotation job is different:
   it uses the runtime identity for row reads/conditional updates and the
   migration identity for target proof, as described in A.2.
 - Application startup and lifespan tasks: `init_db()` (migrations) and the token
@@ -1199,13 +1258,27 @@ behaviour. Provider and infrastructure claims are recorded separately in section
   in the read-only service record. Whether a deploy hook or external CI trigger
   exists outside the repository is not proven and is a founder check.
 
-## Appendix B — Prepared read-only Neon SQL audit queries (statically reviewed)
+## Appendix B — Read-only Neon SQL audit queries (PostgreSQL 16.16 fixture-executed; live Neon unverified)
 
 These queries were statically reviewed against the ADR requirements and
-PostgreSQL 16 information-schema semantics. They have NOT been executed
-against a disposable PostgreSQL 16 environment or against Neon in this mission,
-so they are prepared, not runtime-validated. Live Neon catalog evidence
-remains outstanding and founder-only.
+PostgreSQL 16 semantics. The previous version of the 28-block Appendix B
+inventory was reported executed against disposable PostgreSQL 16.16 fixtures:
+Topology A ran 22 applicable blocks and skipped six Topology-B-only blocks;
+Topology B ran all 28 blocks. The sanitized block matrix, positive-result
+summary, named negative controls, ACL observations and limitations are
+preserved in
+[`reports/pr191-appendix-b-postgresql-16-validation-2026-12-16.md`](pr191-appendix-b-postgresql-16-validation-2026-12-16.md)
+and [PR comment #7769562187](https://github.com/shahid1995/options-dashboard/pull/191#issuecomment-7769562187).
+
+This is disposable PostgreSQL fixture execution, not live Neon validation.
+The fixtures do not prove Neon-managed role, grantor, membership or service
+contracts, and they do not prove the live staging catalog matches either
+topology. The original harness was temporary and is not committed. In
+addition, the B.5 missing/NULL expected-default failure condition below was not
+one of the two recorded negative controls; it must be exercised in a fresh
+disposable PostgreSQL 16.16 run before final acceptance. Live Neon catalog
+evidence remains outstanding and founder-only. Do not claim that a green CI
+job or the fixture results constitute a Neon security audit.
 
 Run them only during the maintenance window, against the approved staging
 branch, by the founder. They are read-only. They do not modify data or schema.
@@ -1983,19 +2056,30 @@ WHERE n.nspname IS NULL
        AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$');
 ```
 
-Pass: the expected defaults are present for the configured object-creator
-role (`STRIKENOVA_OWNER_ROLE` when configured; otherwise
-`strikenova_staging_migrator`) in schema `public`: the runtime role
-`strikenova_staging_app` receives `SELECT`, `INSERT`, `UPDATE`, and
-`DELETE` on future tables (`defaclobjtype = 'r'`) and `USAGE` only on
-future sequences (`defaclobjtype = 'S'`). No grant option is present. No
+Before declaring PASS, verify that the result contains each of these five
+explicit grants for the configured creator role and schema `public`:
+
+- `defaclobjtype = 'r'`, grantee `strikenova_staging_app`: `SELECT`.
+- `defaclobjtype = 'r'`, grantee `strikenova_staging_app`: `INSERT`.
+- `defaclobjtype = 'r'`, grantee `strikenova_staging_app`: `UPDATE`.
+- `defaclobjtype = 'r'`, grantee `strikenova_staging_app`: `DELETE`.
+- `defaclobjtype = 'S'`, grantee `strikenova_staging_app`: `USAGE`.
+
+Pass: all five expected grants are explicitly present for the configured
+object-creator role (`STRIKENOVA_OWNER_ROLE` when configured; otherwise
+`strikenova_staging_migrator`) in schema `public`; none is grantable; and no
 global default (`schema_name IS NULL`), non-`public` schema default, PUBLIC
-grant, unexpected grantee, or other object-type default is present. A NULL
-`defaclacl` produces no explicit ACL rows and is acceptable.
-Fail: any expected table/sequence default is missing; any default is global or
-outside schema `public`; any default grants PUBLIC or an unexpected role;
-any privilege exceeds the table DML/sequence USAGE set above; any grant option
-is enabled; or any default is attached to an unexpected creator role.
+grant, unexpected grantee, or other object-type default is present. Preserve
+the complete output and compare it with this exact five-grant contract.
+
+Fail: **zero rows**, a missing catalog row, a missing expected grant, or a NULL
+`defaclacl` for the expected creator/schema/table-or-sequence default; any
+default is global or outside schema `public`; any default grants PUBLIC or an
+unexpected role; any privilege exceeds the four table DML privileges or
+sequence USAGE; any grant option is enabled; or any default is attached to an
+unexpected creator role. A NULL `defaclacl` expands to no explicit ACL rows
+and therefore cannot satisfy any of the five required grants. Do not treat
+zero rows or NULL as PASS.
 
 ### B.6 Effective privileges for table-like objects, sequences, and composite types
 
@@ -2153,10 +2237,14 @@ Phase 1 or belongs to the production incident.
   break market-data consumers.
 - Where to inspect: Upstox developer console and written provider confirmation.
 - Evidence to record: console screenshots or written confirmation of app limits,
-  token independence, and regeneration behaviour.
-- Pass: written confirmation that regenerating the Analytics Token does not
-  invalidate the OAuth access token or app secret, plus the list of consumers
-  that must reconnect.
+  token independence, regeneration behaviour, and whether staging and production
+  share the same developer account, app/key-secret pair, static-IP policy or
+  Analytics Token account. Record each relationship separately without
+  displaying credential values.
+- Pass: written confirmation of token/app invalidation behavior; every
+  staging/production sharing relationship is known; the consumer/reconnect list
+  is complete; and any shared credential/account is routed through the separate
+  production impact plan. Unknown sharing is not isolation and does not PASS.
 - Fail: any confirmation that regeneration invalidates other credentials, or no
   confirmation at all.
 - If unknown: keep the Upstox gate BLOCKED.
@@ -2183,9 +2271,15 @@ Phase 1 or belongs to the production incident.
 - Why it is safety-critical: replacement must not widen or narrow email
   delivery.
 - Where to inspect: Brevo provider console.
-- Evidence to record: key scope, allowed sender address, and permission list.
+- Evidence to record: key scope, allowed sender address, permission list,
+  whether the same Brevo account/API key/sender/domain is used by production,
+  and every service or external sender using the key. Never record the key
+  value.
 - Pass: a restricted key scoped to transactional email from the configured
-  sender address exists and is ready.
+  sender address exists and is ready; staging/production account, key, sender
+  and domain sharing is known; every consumer is inventoried; and any shared
+  scope is routed through the separate production impact plan. Unknown sharing
+  is not isolation and does not PASS.
 - Fail: only a broad or unscoped key is available.
 - If unknown: keep Brevo replacement BLOCKED.
 - Blocks: Phase 3 only.
@@ -2201,16 +2295,26 @@ Phase 1 or belongs to the production incident.
   (`srv-daj4vetg1s2s739ecvfg`) during a founder-observed test.
 - Evidence to record: timestamps, deploy IDs, service state, and instance state
   for each step in section 10 Option A or Option B.
-- Pass: Suspend holds; Save-only creates no deploy and no unintended instance
-  start; the Option B pre-change probe uses only the current live SHA and, if
-  Resume is needed after that probe, brings back only the probe SHA without
-  starting the approved SHA; the actual Phase 1 path deploys the full approved
-  SHA first after both database Save-only changes and uses only the
-  gate-approved post-deploy bring-up, if any, to verify that approved SHA live.
-- Fail: any Resume or Save starts an old/unintended build, the approved SHA
-  starts during the Option B probe, or any actual Phase 1 bring-up starts a
-  build other than the approved SHA.
-- If unknown: keep the Render gate BLOCKED.
+- **Option A Pass:** the dated Support response explicitly confirms, for this
+  exact Free service, that manual Suspend prevents idle-triggered spin-up and
+  platform restarts until founder Resume; Save-only while suspended creates no
+  deploy/restart/Resume and does not apply new values; Resume's exact start,
+  restart, deploy, build/SHA and environment behavior; the approved full-SHA
+  deploy can be performed in the required order without starting the old build;
+  and no queued/deploy-hook/CI trigger can bypass the hold. Every answer must be
+  affirmative and unambiguous. A generic feature confirmation is not PASS.
+- Option B criteria apply only after the founder explicitly selects Option B:
+  the pre-change probe uses only the current live SHA and, if Resume is needed
+  after that probe, brings back only the probe SHA without starting the approved
+  SHA. The actual Phase 1 path deploys the full approved SHA first after both
+  database Save-only changes and uses only the gate-approved post-deploy
+  bring-up, if any, to verify that approved SHA live.
+- Fail: any required Option A behavior is unsupported, ambiguous or unknown;
+  any Resume or Save starts an old/unintended build; the approved SHA starts
+  during an authorized Option B probe; or any actual Phase 1 bring-up starts
+  a build other than the approved SHA.
+- If unknown or Support cannot provide the evidence: keep the Render gate
+  BLOCKED and return the path decision to the founder.
 - Blocks: Phase 1.
 
 ### C.8 Production incident separation
@@ -2229,7 +2333,120 @@ Phase 1 or belongs to the production incident.
 - If unknown: keep production NO-GO.
 - Blocks: production only.
 
+### C.9 Confirmed-exposure dwell time and interim containment
+
+- Question: For each confirmed-direct exposed provider credential
+  (`UPSTOX_API_KEY`, `UPSTOX_API_SECRET`, and `BREVO_API_KEY`), what is the
+  approved maximum continued-exposure window, and what interim containment is
+  actually in force until replacement?
+- Why it is safety-critical: the current phase order could otherwise leave
+  confirmed-exposed provider credentials usable for an unbounded period while
+  later phases await readiness.
+- Where to inspect: the private incident record and the relevant provider
+  console. Agents must not access or operate either.
+- Evidence to record, without values: exposure/detection timestamp (UTC),
+  last-known-use timestamp if available, accountable owner, provider/account
+  scope, staging/production sharing status, provider-confirmed interim
+  restriction or containment state, founder-approved maximum dwell deadline
+  (UTC), replacement window, and evidence that the old credential is retired.
+- Interim containment must be a control the provider actually supports and the
+  founder has explicitly applied. Examples to investigate—not assumed
+  capabilities—include restricting allowed scope/sender/IP, disabling the
+  exposed credential where safe, or temporarily stopping the dependent
+  integration. Encryption at rest does not contain a provider API key that can
+  be used directly.
+- Pass: each confirmed-exposed credential has a recorded owner, bounded
+  founder-approved deadline, documented provider-supported containment or an
+  explicit founder decision to keep it active until that deadline, and a
+  replacement/retirement step. No credential may be left with an indefinite
+  “later phase” target.
+- Fail: any deadline is missing/expired, sharing scope is unknown, or the
+  stated containment is assumed rather than evidenced. If safe containment
+  would interrupt service, the founder—not the agent—decides the acceptable
+  outage/risk trade-off.
+- If unknown: keep the relevant provider phase BLOCKED and raise an immediate
+  founder decision. This gate does not itself authorize rotation, revocation,
+  a provider change or a deployment.
+
+### C.10 Public-repository disclosure decision
+
+- Question: Does the founder approve keeping exact non-secret staging target
+  metadata in this public repository, or require the current runbook to use
+  non-resolving aliases?
+- Why it is safety-critical: the public runbook contains operational target
+  metadata (service/project/branch/endpoint identifiers, database and role
+  names, deploy SHAs, and provider topology). These are not credentials, but
+  they disclose infrastructure relationships and reduce reconnaissance cost.
+- Evidence to record: the founder's explicit decision and brief rationale,
+  recorded without adding any secret or private incident detail.
+- Option A — retain: founder explicitly accepts public disclosure of the listed
+  non-secret metadata after reviewing the risk.
+- Option B — redact: replace exact infrastructure identifiers in the current
+  public document with stable non-resolving aliases; keep the crosswalk in an
+  approved private record. A current-file edit does not erase earlier public
+  commits, comments or caches. Any history rewrite, comment redaction or other
+  repository-wide removal requires separate authorization and must not be
+  improvised.
+- Pass: one option is explicitly selected by the founder and the current
+  document matches that decision.
+- If unknown: this PR is not ready for public acceptance. No agent may decide
+  that the identifiers are harmless or silently redact operational references.
+
+### C.11 Private production-incident tracking
+
+- Question: What is the restricted/private tracking reference for the separate
+  production credential-exposure incident, and who owns it?
+- Why it is safety-critical: staging work must not become the only record of a
+  confirmed production exposure. Public Issue #177 is a separate Neon
+  documentation-reconciliation task, not the production security incident.
+- Evidence to record: private tracker reference, owner, detection date, scope
+  held in the private system, current status and separately authorized
+  remediation plan. Do not place secret values, credential fingerprints or
+  sensitive production identifiers in this public runbook or a public issue.
+- Pass: a private incident record exists, has an accountable owner, and remains
+  explicitly separate from PR #191.
+- If unknown: production remains NO-GO and the founder must establish the
+  private tracking record. This does not authorize any production action.
+
+### C.12 User-owned BYOB credential exposure decision
+
+- Question: Which encrypted user-owned BYOB broker pairs were stored in the
+  affected database/key scope, and what action does the founder choose for
+  each account owner?
+- Why it is safety-critical: section 3 classifies these encrypted pairs as
+  Potential indirect because both database access credentials and the
+  encryption key were exposed together. This does not prove plaintext access,
+  but re-encryption alone cannot establish that no earlier copy/decryption
+  occurred.
+- Evidence to record: count and ownership scope of affected encrypted records,
+  whether any independent backup/export/log copy exists, and the account-level
+  decision (retain after re-encryption, notify the owner, regenerate/revoke,
+  or another documented action). Do not copy credential values or user secrets.
+- Pass: the affected population is enumerated to the extent safely possible
+  and the founder records the chosen response for each affected account class.
+  No automatic revocation is authorized by this runbook.
+- If unknown: do not classify BYOB pairs as unaffected; retain Potential
+  indirect status and keep the founder decision open.
+
+### C.13 Cross-environment provider account-sharing branch
+
+- Upstox: record whether staging and production share the developer account,
+  platform app, API key/secret pair, Analytics Token account, static-IP
+  configuration, or any BYOB app. Record any consumer outside the staging
+  application.
+- Brevo: record whether staging and production share the Brevo account, API key,
+  sender identity/domain, and any external or scheduled sender.
+- For each provider, identify the account owner, each environment, affected
+  consumers, rotation/revocation blast radius, and recovery/reconnection step.
+- Pass: the sharing map is evidence-backed and each shared credential/account
+  has an approved cross-environment plan. If no sharing exists, record how that
+  was established. Unknown means treat as potentially shared and block the
+  affected provider operation.
+- Do not place credential values in this map. No provider console access,
+  credential change, notification or revocation is authorized here.
+
 Repository note: `reports/` is public-repo documentation. This file holds no
 secret and no exploit detail. The founder should keep the operational incident
-record in a private location; this runbook holds targets, roles, and procedures
-only.
+record and any metadata crosswalk in an approved private location; this runbook
+holds only the non-secret decisions, targets, roles and procedures approved for
+public disclosure.
