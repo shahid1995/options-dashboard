@@ -358,10 +358,13 @@ def execute_strategy(
       entry proceeds only with an explicit acknowledged token bound to the
       canonical warnings and the exact request.
     * Genuine candidate with Day-33 PASS: no acknowledgement is required.
-    * Genuine candidate with Day-33 non-PASS (BLOCKED/PARTIAL/UNAVAILABLE/
-      INVALID): proceeds only with an explicit acknowledged token bound to
-      the canonical warning for that status.  Candidate provenance and the
-      Day-33 result are still preserved in the audit trail.
+    * Genuine candidate with Day-33 BLOCKED/PARTIAL/UNAVAILABLE: proceeds
+      only with an explicit acknowledged token bound to the canonical
+      warning for that status.  Candidate provenance and the Day-33 result
+      are still preserved in the audit trail.
+    * Genuine candidate with Day-33 INVALID: hard domain-integrity rejection
+      (``RISK_INVALID``) before acknowledgement; no token can override an
+      invalid lifecycle, structure, or Day-31 evaluation.
 
     The replay branch above stays FIRST, so a previously successful
     ``client_order_id`` returns its original execution even under a changed
@@ -427,6 +430,22 @@ def execute_strategy(
             risk_candidate, risk_policy,
             reference_timestamp=reference_timestamp)
         risk_status = decision.status.value
+        # INVALID is a domain-invariant failure (non-eligible lifecycle,
+        # structurally invalid legs, or an INVALID Day-31 evaluation).
+        # Acknowledgement records consent to advisory outcomes only;
+        # it can never override a domain-integrity failure.
+        if decision.status is CentralRiskStatus.INVALID:
+            detail = "; ".join(r.message for r in decision.blocking_reasons)
+            if not detail:
+                detail = "; ".join(
+                    f"{i.code.value}: {i.message}" for i in decision.issues
+                )
+            raise PaperExecutionError(
+                "RISK_INVALID",
+                f"Central risk INVALID: {detail}. Acknowledgement cannot "
+                "override a domain-integrity failure. Paper order was not "
+                "executed.",
+            )
         if decision.status is not CentralRiskStatus.PASS:
             detail = "; ".join(r.message for r in decision.blocking_reasons)
             if not detail:

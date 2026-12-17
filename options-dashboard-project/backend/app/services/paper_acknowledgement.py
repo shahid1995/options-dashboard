@@ -116,9 +116,12 @@ def verify_acknowledgement(
 ) -> bool:
     """Return ``True`` only for a valid, matching token.
 
-    Malformed payloads, bad types, missing claims, expired tokens and an
-    unconfigured signing key all return ``False`` (never raise).
+    Malformed payloads, bad types, missing claims and expired tokens return
+    ``False``. Missing or unusable signing configuration raises
+    :class:`SigningUnavailableError` so callers can report a server
+    configuration failure instead of a misleading bad-client-token error.
     """
+    key = _key()
     if not token or not isinstance(token, str):
         return False
     if token.count(".") != 1:
@@ -126,10 +129,7 @@ def verify_acknowledgement(
     msg, sig = token.rsplit(".", 1)
     if not msg or not sig:
         return False
-    try:
-        expected = hmac.new(_key(), msg.encode(), hashlib.sha256).hexdigest()
-    except Exception:
-        return False
+    expected = hmac.new(key, msg.encode(), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig, expected):
         return False
     try:

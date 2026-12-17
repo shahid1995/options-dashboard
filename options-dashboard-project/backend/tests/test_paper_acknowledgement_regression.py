@@ -257,23 +257,54 @@ class TestAcknowledgementContract:
         assert _counts(db_session) == before
 
     def test_missing_signing_config_returns_controlled_error(
-            self, client, logged_in, monkeypatch):
+            self, client, logged_in, db_session, monkeypatch):
+        headers = _headers(logged_in)
+        payload = _manual_payload("manual-nosign-0001")
+        assessment = _assess(client, headers, payload)
+        ack = _acknowledge(client, headers, payload,
+                           assessment["assessment_token"])
+        assert ack.status_code == 200, ack.text
+        ack_token = ack.json()["acknowledgement_token"]
+        before = _counts(db_session)
         monkeypatch.setattr(ackmod.settings, "TOKEN_ENCRYPTION_KEY", "")
-        r = client.post("/paper/executions/assess", headers=_headers(logged_in),
-                        json=_manual_payload("manual-nosign-0001"))
+
+        # Assessment returns the controlled configuration error.
+        r = client.post("/paper/executions/assess", headers=headers, json=payload)
         assert r.status_code == 503
         assert "ACKNOWLEDGEMENT_SIGNING_UNAVAILABLE" in r.json()["detail"]
-        assert verify_acknowledgement(
-            "x.y", user_id="u",
-            request=ExecutionRequestIn(**_manual_payload("manual-nosign-0001")),
-            origin="manual", candidate_id=None, risk_status="MISSING",
-            warnings=canonical_warnings(origin="manual"),
-            require_acknowledged=True,
-        ) is False
+
+        # Acknowledgement verifies the token first; missing config must not be
+        # collapsed into the ordinary 409 invalid-token response.
+        r = _acknowledge(client, headers, payload,
+                         assessment["assessment_token"])
+        assert r.status_code == 503
+        assert "ACKNOWLEDGEMENT_SIGNING_UNAVAILABLE" in r.json()["detail"]
+
+        # Execution requires an acknowledged token; missing config returns the
+        # same controlled 503 before any mutation.
+        body = dict(payload, acknowledgement_token=ack_token)
+        with patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mp, \
+             patch("app.routers.paper.require_market_open", new_callable=AsyncMock), \
+             patch("app.routers.paper.require_market_data_credential_async",
+                   side_effect=_fake_market_data):
+            mp.return_value = {(EXPIRY, 20000.0, "call"): 100.0}
+            r = client.post("/paper/executions", headers=headers, json=body)
+        assert r.status_code == 503
+        assert "ACKNOWLEDGEMENT_SIGNING_UNAVAILABLE" in r.json()["detail"]
+        assert _counts(db_session) == before
+
+        # Verification itself distinguishes unavailable config from a bad token.
+        req = ExecutionRequestIn(**payload)
+        with pytest.raises(SigningUnavailableError):
+            verify_acknowledgement(
+                "x.y", user_id="u", request=req,
+                origin="manual", candidate_id=None, risk_status="MISSING",
+                warnings=canonical_warnings(origin="manual"),
+                require_acknowledged=True,
+            )
         with pytest.raises(SigningUnavailableError):
             issue_acknowledgement(
-                user_id="u",
-                request=ExecutionRequestIn(**_manual_payload("manual-nosign-0001")),
+                user_id="u", request=req,
                 origin="manual", candidate_id=None, risk_status="MISSING",
                 warnings=[], acknowledged=True,
             )
@@ -459,6 +490,21 @@ class TestTemplateAcknowledgementFlow:
         resp_b = _execute_template(client, logged_in, tid_b, cid, token=token,
                                    name="Other Template")
         assert resp_b.status_code == 409
+        assert _counts(db_session) == before
+
+    def test_template_execution_missing_signing_config_returns_503(
+            self, client, logged_in, db_session, monkeypatch):
+        headers = _headers(logged_in)
+        tid = _create_template(client, logged_in)
+        preview = _preview(client, logged_in, tid)
+        cid = "tpl-nosign-0001"
+        order = _assess_order_from_preview(preview, cid)
+        token, _ = _register(client, headers, order, None)
+        before = _counts(db_session)
+        monkeypatch.setattr(ackmod.settings, "TOKEN_ENCRYPTION_KEY", "")
+        resp = _execute_template(client, logged_in, tid, cid, token=token)
+        assert resp.status_code == 503
+        assert "ACKNOWLEDGEMENT_SIGNING_UNAVAILABLE" in resp.json()["detail"]
         assert _counts(db_session) == before
 
     def test_unacknowledged_template_execution_fails_pre_write(
@@ -851,3 +897,179 @@ class TestVerificationHardening:
         req = self._req()
         with_token = req.model_copy(update={"acknowledgement_token": "abc.def"})
         assert request_fingerprint(req) == request_fingerprint(with_token)
+
+
+# ---------------------------------------------------------------------------
+# Central Risk INVALID is a hard domain-integrity rejection
+# ---------------------------------------------------------------------------
+
+
+def _valid_checked_ack_token(user_id, req, candidate, decision):
+    """Build a real acknowledged token and prove verification accepts it."""
+    detail = "; ".join(r.message for r in decision.blocking_reasons) or \
+        "; ".join(i.message for i in decision.issues)
+    warnings = canonical_warnings(
+        origin="candidate", candidate_risk_status=decision.status.value,
+        candidate_risk_detail=detail)
+    token = issue_acknowledgement(
+        user_id=user_id, request=req, origin="candidate",
+        candidate_id=candidate.candidate_id,
+        risk_status=decision.status.value, warnings=warnings,
+        acknowledged=True)
+    assert verify_acknowledgement(
+        token, user_id=user_id, request=req, origin="candidate",
+        candidate_id=candidate.candidate_id,
+        risk_status=decision.status.value, warnings=warnings,
+        require_acknowledged=True) is True
+    return token
+
+
+class TestRiskInvalidHardRejection:
+    def _assert_rejected_pre_write(self, db_session, req, candidate, policy,
+                                   user_id, expected_code):
+        from app.central_risk.contracts import CentralRiskStatus
+        decision = assess_candidate_risk(
+            candidate, policy, reference_timestamp=REF)
+        assert decision.status is CentralRiskStatus.INVALID
+        token = _valid_checked_ack_token(user_id, req, candidate, decision)
+        prices = {(leg.expiration_date, leg.strike_price, leg.option_type): 100.0
+                  for leg in req.legs}
+        before = _counts(db_session)
+        with pytest.raises(PaperExecutionError) as exc:
+            execute_strategy(
+                user_id, req, db_session, prices,
+                risk_candidate=candidate, risk_policy=policy,
+                reference_timestamp=REF,
+                acknowledgement_token=token)
+        assert exc.value.code == "RISK_INVALID"
+        assert expected_code in exc.value.message
+        assert _counts(db_session) == before
+        assert db_session.query(StrategyExecution).count() == 0
+
+    def test_invalid_lifecycle_cannot_be_overridden(self, db_session):
+        from app.central_risk.contracts import CentralRiskIssueCode
+        from app.strategy_lifecycle.contracts import StrategyLifecycleState
+        opp = _opportunity("opp-inv-lifecycle")
+        ev = _evaluation(opportunity=opp)
+        candidate = _candidate_from_evaluation(
+            ev, lifecycle=StrategyLifecycleState.BLOCKED)
+        req = _candidate_request("cand-inv-life-0001", ev, candidate)
+        policy = _policy(version="test-inv-lifecycle")
+        self._assert_rejected_pre_write(
+            db_session, req, candidate, policy, "user-inv-life",
+            CentralRiskIssueCode.NOT_ELIGIBLE_CANDIDATE.value)
+
+    def test_structurally_invalid_legs_cannot_be_overridden(self, db_session):
+        from app.central_risk.contracts import CentralRiskIssueCode
+        from tests.test_day33_central_risk import _leg
+        ev = _evaluation(opportunity=_opportunity("opp-inv-struct"))
+        bad_legs = (_leg(quantity=0.0),)
+        candidate = _candidate_from_evaluation(ev, legs=bad_legs)
+        # Service-level exact matching request with the same zero-quantity leg
+        # (the HTTP schema rejects zero quantity before this point).
+        bad_req_leg = ExecutionLegIn.model_construct(
+            symbol=NIFTY, expiration_date=EXPIRY, strike_price=20000.0,
+            option_type="call", action="buy", quantity=0, lot_size=LOT)
+        req = ExecutionRequestIn.model_construct(
+            client_order_id="cand-inv-struct-0001", symbol=NIFTY,
+            strategy_tag="Custom", strategy_id=candidate.strategy_id,
+            starting_capital=500000, legs=[bad_req_leg],
+            acknowledgement_token=None)
+        policy = _policy(version="test-inv-structure")
+        self._assert_rejected_pre_write(
+            db_session, req, candidate, policy, "user-inv-struct",
+            CentralRiskIssueCode.STRUCTURAL_INVALID.value)
+
+    def test_invalid_day31_evaluation_cannot_be_overridden(self, db_session):
+        from app.central_risk.contracts import CentralRiskIssueCode
+        ev = _evaluation(status_hint="invalid",
+                         opportunity=_opportunity("opp-inv-day31"))
+        candidate = _candidate_from_evaluation(ev)
+        req = _candidate_request("cand-inv-day31-0001", ev, candidate)
+        policy = _policy(version="test-inv-day31")
+        self._assert_rejected_pre_write(
+            db_session, req, candidate, policy, "user-inv-day31",
+            CentralRiskIssueCode.INVALID_EVALUATION.value)
+
+    def test_gated_invalid_day31_evaluation_cannot_be_overridden(self, db_session):
+        from app.services.paper_risk import execute_gated_paper_entry
+        opp = _opportunity("opp-inv-gated")
+        ev = _evaluation(status_hint="invalid", opportunity=opp)
+        ranked = _ranked(opportunity=opp)
+        legs = _request_legs(ev)
+        req = ExecutionRequestIn(
+            client_order_id="cand-inv-gated-0001", symbol=NIFTY,
+            strategy_id=ev.strategy_id, strategy_tag=ev.strategy_id,
+            starting_capital=500000.0, legs=legs)
+        # A token bound to the IDs the manual fallback would present. The
+        # invalid gate must reject before that fallback is reachable.
+        day32 = {"status": "INELIGIBLE", "eligible": False,
+                 "findings": ["Day-31 Strategy Evaluation is INVALID"]}
+        warnings = canonical_warnings(origin="manual", day32_result=day32)
+        token = issue_acknowledgement(
+            user_id="user-inv-gated", request=req, origin="manual",
+            candidate_id=None, risk_status="MISSING", warnings=warnings,
+            acknowledged=True)
+        prices = {(leg.expiration_date, leg.strike_price, leg.option_type): 100.0
+                  for leg in legs}
+        before = _counts(db_session)
+        with pytest.raises(PaperExecutionError) as exc:
+            execute_gated_paper_entry(
+                "user-inv-gated", db_session, client_order_id="cand-inv-gated-0001",
+                symbol=NIFTY, legs=legs, starting_capital=500000.0,
+                opportunity=opp, ranked_strikes=ranked, evaluation=ev,
+                prices=prices, acknowledgement_token=token)
+        assert exc.value.code == "RISK_INVALID"
+        assert "INVALID_EVALUATION" in exc.value.message
+        assert _counts(db_session) == before
+        assert db_session.query(StrategyExecution).count() == 0
+
+    def test_advisory_partial_with_valid_ack_proceeds(self, db_session):
+        ev = _evaluation(status_hint="partial",
+                         opportunity=_opportunity("opp-ack-partial"))
+        candidate = _candidate_from_evaluation(ev)
+        req = _candidate_request("cand-ack-partial-0001", ev, candidate)
+        policy = _policy(version="test-ack-partial",
+                         maximum_standalone_loss=None,
+                         maximum_scenario_loss=None)
+        decision = assess_candidate_risk(
+            candidate, policy, reference_timestamp=REF)
+        assert decision.status.value == "PARTIAL"
+        token = _valid_checked_ack_token(
+            "user-ack-partial", req, candidate, decision)
+        prices = {(leg.expiration_date, leg.strike_price, leg.option_type): 100.0
+                  for leg in req.legs}
+        out = execute_strategy(
+            "user-ack-partial", req, db_session, prices,
+            risk_candidate=candidate, risk_policy=policy,
+            reference_timestamp=REF, acknowledgement_token=token)
+        assert out.status == "FILLED"
+        meta = json.loads(
+            db_session.query(StrategyExecution).one().execution_metadata)
+        assert meta["risk_status"] == "PARTIAL"
+        assert meta["acknowledged"] is True
+        assert meta["acknowledgement_verified"] is True
+
+    def test_advisory_unavailable_with_valid_ack_proceeds(self, db_session):
+        ev = _evaluation(status_hint="unavailable",
+                         opportunity=_opportunity("opp-ack-unav"))
+        candidate = _candidate_from_evaluation(ev)
+        req = _candidate_request("cand-ack-unav-0001", ev, candidate)
+        policy = _policy(version="test-ack-unav")
+        decision = assess_candidate_risk(
+            candidate, policy, reference_timestamp=REF)
+        assert decision.status.value == "UNAVAILABLE"
+        token = _valid_checked_ack_token(
+            "user-ack-unav", req, candidate, decision)
+        prices = {(leg.expiration_date, leg.strike_price, leg.option_type): 100.0
+                  for leg in req.legs}
+        out = execute_strategy(
+            "user-ack-unav", req, db_session, prices,
+            risk_candidate=candidate, risk_policy=policy,
+            reference_timestamp=REF, acknowledgement_token=token)
+        assert out.status == "FILLED"
+        meta = json.loads(
+            db_session.query(StrategyExecution).one().execution_metadata)
+        assert meta["risk_status"] == "UNAVAILABLE"
+        assert meta["acknowledged"] is True
+        assert meta["acknowledgement_verified"] is True

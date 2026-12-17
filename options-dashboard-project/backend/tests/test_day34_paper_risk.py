@@ -393,7 +393,7 @@ class TestNonPassTerminal:
             execute_strategy("user-1", request, db_session,
                              _prices_for(request.legs),
                              risk_candidate=candidate)
-        assert exc_info.value.code == "RISK_ACKNOWLEDGEMENT_REQUIRED"
+        assert exc_info.value.code == "RISK_INVALID"
         assert _counts(db_session) == before
 
 

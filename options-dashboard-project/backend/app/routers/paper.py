@@ -627,8 +627,18 @@ def _paper_error(
         "RISK_ACKNOWLEDGEMENT_REQUIRED": 409,
         "CANDIDATE_NOT_ELIGIBLE": 409,
         "CANDIDATE_LEG_MISMATCH": 409,
+        "RISK_INVALID": 409,
     }.get(exc.code, 409)
     return HTTPException(status_code=status, detail=f"{exc.code}: {exc.message}")
+
+
+def _acknowledgement_signing_unavailable() -> HTTPException:
+    """Controlled 503 for missing acknowledgement signing configuration."""
+    return HTTPException(
+        status_code=503,
+        detail="ACKNOWLEDGEMENT_SIGNING_UNAVAILABLE: acknowledgement "
+               "signing is not configured on this server.",
+    )
 
 
 @router.post("/executions", response_model=ExecutionOut)
@@ -652,6 +662,8 @@ async def submit_execution(
     scoped to the authenticated user, so no other user can read the result
     this way, and nothing is re-executed or re-priced.
     """
+    from app.services.paper_acknowledgement import SigningUnavailableError
+
     user_id, _session_token = require_session(user)
     try:
         replay = find_execution_replay(user_id, request.client_order_id, db)
@@ -669,6 +681,8 @@ async def submit_execution(
             user_id, request, db, prices,
             acknowledgement_token=request.acknowledgement_token,
         )
+    except SigningUnavailableError:
+        raise _acknowledgement_signing_unavailable()
     except PaperExecutionError as exc:
         raise _paper_error(exc, db=db, user_id=user_id) from exc
 
@@ -703,11 +717,7 @@ def assess_execution(
             acknowledged=False,
         )
     except SigningUnavailableError:
-        raise HTTPException(
-            status_code=503,
-            detail="ACKNOWLEDGEMENT_SIGNING_UNAVAILABLE: acknowledgement "
-                   "signing is not configured on this server.",
-        )
+        raise _acknowledgement_signing_unavailable()
     return {
         "origin": "manual",
         "candidate_backed": False,
@@ -751,16 +761,19 @@ def acknowledge_execution(
     user_id = user.user_id
     warnings = canonical_warnings(origin="manual")
     # Verify the assessment token (it is not execution consent by itself).
-    ok = verify_acknowledgement(
-        assessment_token,
-        user_id=user_id,
-        request=request,
-        origin="manual",
-        candidate_id=None,
-        risk_status="MISSING",
-        warnings=warnings,
-        require_acknowledged=False,
-    )
+    try:
+        ok = verify_acknowledgement(
+            assessment_token,
+            user_id=user_id,
+            request=request,
+            origin="manual",
+            candidate_id=None,
+            risk_status="MISSING",
+            warnings=warnings,
+            require_acknowledged=False,
+        )
+    except SigningUnavailableError:
+        raise _acknowledgement_signing_unavailable()
     if not ok:
         raise HTTPException(status_code=409, detail="INVALID_ACKNOWLEDGEMENT")
     try:
@@ -774,11 +787,7 @@ def acknowledge_execution(
             acknowledged=True,
         )
     except SigningUnavailableError:
-        raise HTTPException(
-            status_code=503,
-            detail="ACKNOWLEDGEMENT_SIGNING_UNAVAILABLE: acknowledgement "
-                   "signing is not configured on this server.",
-        )
+        raise _acknowledgement_signing_unavailable()
     return {"acknowledgement_token": token}
 
 

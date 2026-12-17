@@ -731,7 +731,12 @@ async def execute_template(
     # Resolve authoritative fill prices from the resolved expiry chains.
     # Wrapped in PaperExecutionError handling matching the V1 /paper/executions
     # pattern — produces structured 409/502 errors instead of raw 500.
-    from app.routers.paper import _paper_error, resolve_market_prices
+    from app.routers.paper import (
+        _acknowledgement_signing_unavailable,
+        _paper_error,
+        resolve_market_prices,
+    )
+    from app.services.paper_acknowledgement import SigningUnavailableError
     from app.services.paper_execution import PaperExecutionError
 
     try:
@@ -783,5 +788,7 @@ async def execute_template(
                 pass
 
         return result
+    except SigningUnavailableError:
+        raise _acknowledgement_signing_unavailable()
     except PaperExecutionError as exc:
         raise _paper_error(exc) from exc

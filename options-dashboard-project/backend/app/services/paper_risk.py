@@ -20,8 +20,11 @@ Rules enforced here (user-decides paper policy)
   - Day-32 ineligible gate: proceeds as manual/custom only with an explicit
     acknowledged token bound to the canonical Day-32 warnings; the genuine
     Day-32 findings are preserved in the audit metadata.
-  - Genuine candidate Day-33 non-PASS: proceeds only with an explicit
-    acknowledged token bound to the canonical central-risk warning.
+  - Genuine candidate Day-33 BLOCKED/PARTIAL/UNAVAILABLE: proceeds only
+    with an explicit acknowledged token bound to the canonical central-risk
+    warning.
+  - Day-33 INVALID: hard domain-integrity rejection (``RISK_INVALID``);
+    acknowledgement cannot override it.
   - Day-33 PASS: proceeds without acknowledgement.
 * Replay detection stays BEFORE risk evaluation: a previously successful
   ``client_order_id`` returns its ORIGINAL execution untouched, even if the
@@ -47,6 +50,7 @@ from app.quant.scenarios import OptionLeg, PositionDirection
 from app.schemas import ExecutionOut, ExecutionRequestIn
 from app.strike_ranking.contracts import StrikeRankingResult
 from app.strategy_evaluation.contracts import StrategyEvaluationResult
+from app.strategy_lifecycle.contracts import GateStatus, StrategyLifecycleState
 from app.strategy_lifecycle.lifecycle import evaluate_strategy_gate
 
 # Control Center approved paper-entry policy (explicit, versioned):
@@ -172,6 +176,21 @@ def execute_gated_paper_entry(
         legs=evaluation.legs,
         reference_timestamp=reference_timestamp,
     )
+    # A domain-invalid gate result (invalid Day-31 evaluation, invalid
+    # opportunity/strike identity, invalid reference timestamp) is a hard
+    # integrity failure, never an acknowledgeable Day-32 miss.
+    if gate.status is GateStatus.INVALID \
+            or gate.lifecycle_state is StrategyLifecycleState.INVALID:
+        reasons = "; ".join(
+            f"{r.code.value}: {r.message}" for r in gate.blocking_reasons)
+        reasons = reasons or "gate inputs are invalid"
+        raise PaperExecutionError(
+            "RISK_INVALID",
+            f"Central risk INVALID: {reasons}. Acknowledgement cannot "
+            "override a domain-integrity failure. Paper order was not "
+            "executed.",
+        )
+
     # Softened Day-32 gate: an ineligible gate (no genuine candidate) does
     # NOT independently veto a technically valid paper trade. The user may
     # acknowledge the Day-32 findings and proceed as a manual/custom paper
