@@ -170,14 +170,18 @@ export const submitPaperExecution = (payload) =>
 export const assessPaperExecution = (payload) =>
   api.post("/paper/executions/assess", payload).then((r) => r.data);
 
-export const acknowledgePaperExecution = (assessmentToken, payload) =>
-  api
+export const acknowledgePaperExecution = (assessmentToken, payload) => {
+  // Send only the material business request fields plus the token and the
+  // explicit affirmative decision; never forward stray token fields.
+  const { assessment_token, acknowledgement_token, ...business } = payload || {};
+  return api
     .post("/paper/executions/acknowledge", {
+      ...business,
       assessment_token: assessmentToken,
       acknowledged: true,
-      ...payload,
     })
     .then((r) => r.data);
+};
 
 export const exitPaperPosition = (positionId, payload) =>
   api.post(`/paper/positions/${positionId}/exit`, payload).then((r) => r.data);

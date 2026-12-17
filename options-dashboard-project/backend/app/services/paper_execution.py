@@ -402,7 +402,9 @@ def execute_strategy(
 
     if risk_candidate is not None:
         origin = "candidate"
-        candidate_id = getattr(risk_candidate, "candidate_id", None)
+        # StrategyCandidate always carries candidate_id; direct access keeps
+        # the contract consistent with the audit fields below.
+        candidate_id = risk_candidate.candidate_id
         from app.services.paper_risk import legs_match_request
 
         if not legs_match_request(risk_candidate.legs, list(request.legs)):
