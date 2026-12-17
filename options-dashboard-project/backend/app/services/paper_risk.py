@@ -178,13 +178,17 @@ def execute_gated_paper_entry(
     if gate.candidate is None or not gate.eligible:
         reasons = "; ".join(r.message for r in gate.blocking_reasons) \
             or "candidate is not eligible"
-        # Record the Day-32 findings as warnings on the manual path.
-        manual_warnings = [f"Day-32 gate not eligible: {reasons}"]
+        day32_result = {
+            "status": "INELIGIBLE",
+            "eligible": False,
+            "findings": [reasons],
+        }
         return execute_strategy(
             user_id, request, db, prices,
             risk_candidate=None,
             acknowledgement_token=acknowledgement_token,
             automated=automated,
+            day32_result=day32_result,
         )
 
     # 3. Day-33 Central Risk runs INSIDE execute_strategy, AFTER the replay

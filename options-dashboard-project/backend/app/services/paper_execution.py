@@ -336,6 +336,7 @@ def execute_strategy(
     reference_timestamp=None,
     acknowledgement_token=None,
     automated=False,
+    day32_result=None,
 ) -> ExecutionOut:
     """Create one strategy execution atomically.
 
@@ -476,6 +477,9 @@ def execute_strategy(
     if origin == "candidate":
         risk_metadata = json.dumps({
             "origin": "candidate",
+            "day32_status": "ELIGIBLE",
+            "day32_eligible": True,
+            "day33_status": candidate_risk_status,
             "risk_status": candidate_risk_status,
             "risk_policy_version": candidate_policy_version,
             "risk_assessment_id": candidate_assessment_id,
@@ -490,8 +494,13 @@ def execute_strategy(
             "automated": automated,
         })
     else:
+        _d32 = day32_result or {}
         risk_metadata = json.dumps({
             "origin": "manual",
+            "day32_status": _d32.get("status", "UNAVAILABLE"),
+            "day32_eligible": _d32.get("eligible", False),
+            "day32_findings": _d32.get("findings", []),
+            "day33_status": "MISSING",
             "risk_status": "MISSING",
             "warnings": warnings_presented,
             "acknowledged": ack_verified,
