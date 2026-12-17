@@ -12,6 +12,9 @@ from psycopg.conninfo import make_conninfo
 DEFAULT_PGHOST = os.path.join(
     os.path.expanduser("~"), ".cache", "pgval", "run"
 )
+FIXTURE_DATA_DIR = os.path.realpath(
+    os.path.join(os.path.expanduser("~"), ".cache", "pgval", "data")
+)
 PGHOST = os.environ.get("PGHOST") or DEFAULT_PGHOST
 PGPORT = int(os.environ.get("PGPORT", "54321"))
 PGUSER = os.environ.get("PGUSER", "postgres")
@@ -31,6 +34,19 @@ def dsn(db=None, user=None):
 def conn(db=None, autocommit=True, user=None):
     """Open one connection. Callers own it and should use a with block."""
     return psycopg.connect(dsn(db, user=user), autocommit=autocommit)
+
+
+def assert_disposable_fixture(c):
+    """Refuse destructive work unless connected to the dedicated local fixture."""
+    version_num = c.execute("SHOW server_version_num").fetchone()[0]
+    if int(version_num) != 160016:
+        raise RuntimeError(f"expected server_version_num 160016, got {version_num}")
+    data_dir = c.execute("SHOW data_directory").fetchone()[0]
+    if os.path.realpath(data_dir) != FIXTURE_DATA_DIR:
+        raise RuntimeError(
+            "refusing destructive pgval operation: connected server data_directory "
+            f"{data_dir!r} is not the disposable fixture {FIXTURE_DATA_DIR!r}"
+        )
 
 
 def run_sql(db, sql, user=None):

@@ -67,7 +67,9 @@ SELECT n.nspname AS schema_name,
        has_schema_privilege('strikenova_staging_owner', n.oid, 'USAGE') AS provisioner_can_use,
        has_schema_privilege('strikenova_staging_owner', n.oid, 'CREATE') AS provisioner_can_create,
        has_schema_privilege('strikenova_staging_app', n.oid, 'USAGE') AS app_can_use,
-       has_schema_privilege('strikenova_staging_app', n.oid, 'CREATE') AS app_can_create
+       has_schema_privilege('strikenova_staging_app', n.oid, 'CREATE') AS app_can_create,
+       has_schema_privilege('public', n.oid, 'USAGE') AS public_can_use,
+       has_schema_privilege('public', n.oid, 'CREATE') AS public_can_create
 FROM pg_namespace n
 LEFT JOIN LATERAL aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) AS acl ON true
 WHERE n.nspname = 'migration_internal'
@@ -151,7 +153,9 @@ schema_case = {
     if rows
     else False,
     "effective_columns_present": bool(rows)
-    and all(isinstance(r[6], bool) and isinstance(r[7], bool) for r in rows),
+    and all(
+        all(isinstance(r[i], bool) for i in range(6, 14)) for r in rows
+    ),
 }
 if rows:
     r0 = rows[0]
@@ -163,6 +167,8 @@ if rows:
             "provisioner_can_create": r0[9],
             "app_can_use": r0[10],
             "app_can_create": r0[11],
+            "public_can_use": r0[12],
+            "public_can_create": r0[13],
         }
     )
 schema_case["fail_detected"] = bool(

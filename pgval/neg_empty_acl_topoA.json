@@ -70,6 +70,8 @@
   "owner_visible": true,
   "provisioner_can_create": false,
   "provisioner_can_use": false,
+  "public_can_create": false,
+  "public_can_use": false,
   "query_error": null,
   "row_count": 1,
   "rows": [
@@ -80,6 +82,8 @@
     null,
     null,
     null,
+    false,
+    false,
     false,
     false,
     false,

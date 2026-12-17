@@ -9,7 +9,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from common import conn
+from common import assert_disposable_fixture, conn
 
 if len(sys.argv) != 2 or sys.argv[1] not in ("A", "B"):
     raise SystemExit("usage: setup_topo.py A|B")
@@ -42,6 +42,7 @@ if TOPO == "B":
     )
 
 with conn("postgres") as c:
+    assert_disposable_fixture(c)
     for db in ALL_DBS:
         c.execute(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
     for role in ALL_ROLES:

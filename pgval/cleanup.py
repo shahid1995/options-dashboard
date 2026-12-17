@@ -3,7 +3,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import conn
+from common import assert_disposable_fixture, conn
 
 DBS = ["staging_topo_a", "staging_topo_b"]
 ROLES = [
@@ -21,6 +21,7 @@ ROLES = [
 def main():
     errors = []
     with conn("postgres") as c:
+        assert_disposable_fixture(c)
         for db in DBS:
             try:
                 c.execute(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")

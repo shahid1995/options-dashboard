@@ -775,7 +775,7 @@
     "is_grantable"
    ],
    "ok": true,
-   "rowcount": 36,
+   "rowcount": 30,
    "rows": [
     [
      "strikenova_staging_migrator",
@@ -1017,42 +1017,6 @@
      "staging_topo_a",
      "public",
      "paper_orders",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "paper_orders",
-     "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "paper_orders",
-     "TRIGGER",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "positions",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "positions",
      "SELECT",
      "YES"
     ],
@@ -1062,7 +1026,7 @@
      "staging_topo_a",
      "public",
      "positions",
-     "TRIGGER",
+     "SELECT",
      "YES"
     ],
     [
@@ -1080,25 +1044,7 @@
      "staging_topo_a",
      "public",
      "strategy_leg_exposures",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "strategy_leg_exposures",
      "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "strategy_leg_exposures",
-     "TRIGGER",
      "YES"
     ]
    ]
@@ -1114,7 +1060,7 @@
     "is_grantable"
    ],
    "ok": true,
-   "rowcount": 32,
+   "rowcount": 26,
    "rows": [
     [
      "public",
@@ -1158,25 +1104,7 @@
      "r",
      "strikenova_staging_migrator",
      "strikenova_staging_migrator",
-     "REFERENCES",
-     false
-    ],
-    [
-     "public",
-     "paper_orders",
-     "r",
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
      "SELECT",
-     false
-    ],
-    [
-     "public",
-     "paper_orders",
-     "r",
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "TRIGGER",
      false
     ],
     [
@@ -1257,25 +1185,7 @@
      "r",
      "strikenova_staging_migrator",
      "strikenova_staging_migrator",
-     "REFERENCES",
-     false
-    ],
-    [
-     "public",
-     "positions",
-     "r",
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
      "SELECT",
-     false
-    ],
-    [
-     "public",
-     "positions",
-     "r",
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "TRIGGER",
      false
     ],
     [
@@ -1365,25 +1275,7 @@
      "r",
      "strikenova_staging_migrator",
      "strikenova_staging_migrator",
-     "REFERENCES",
-     false
-    ],
-    [
-     "public",
-     "strategy_leg_exposures",
-     "r",
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
      "SELECT",
-     false
-    ],
-    [
-     "public",
-     "strategy_leg_exposures",
-     "r",
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "TRIGGER",
      false
     ],
     [
@@ -1418,7 +1310,7 @@
     "is_grantable"
    ],
    "ok": true,
-   "rowcount": 66,
+   "rowcount": 58,
    "rows": [
     [
      "strikenova_staging_migrator",
@@ -1907,27 +1799,7 @@
      "public",
      "paper_orders",
      "amount",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "paper_orders",
-     "amount",
      "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "paper_orders",
-     "id",
-     "REFERENCES",
      "YES"
     ],
     [
@@ -1947,27 +1819,7 @@
      "public",
      "paper_orders",
      "user_id",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "paper_orders",
-     "user_id",
      "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "positions",
-     "id",
-     "REFERENCES",
      "YES"
     ],
     [
@@ -1987,27 +1839,7 @@
      "public",
      "positions",
      "qty",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "positions",
-     "qty",
      "SELECT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "positions",
-     "user_id",
-     "REFERENCES",
      "YES"
     ],
     [
@@ -2037,16 +1869,6 @@
      "public",
      "strategy_leg_exposures",
      "id",
-     "REFERENCES",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "strategy_leg_exposures",
-     "id",
      "SELECT",
      "YES"
     ],
@@ -2058,16 +1880,6 @@
      "strategy_leg_exposures",
      "leg",
      "INSERT",
-     "YES"
-    ],
-    [
-     "strikenova_staging_migrator",
-     "strikenova_staging_migrator",
-     "staging_topo_a",
-     "public",
-     "strategy_leg_exposures",
-     "leg",
-     "REFERENCES",
      "YES"
     ],
     [
@@ -2318,7 +2130,7 @@
      true,
      false,
      false,
-     true
+     false
     ],
     [
      "strikenova_staging_migrator",
@@ -2328,7 +2140,7 @@
      true,
      false,
      false,
-     true
+     false
     ],
     [
      "strikenova_staging_migrator",
@@ -2338,7 +2150,7 @@
      true,
      false,
      false,
-     true
+     false
     ],
     [
      "strikenova_staging_migrator",
@@ -2348,7 +2160,7 @@
      true,
      false,
      false,
-     true
+     false
     ],
     [
      "strikenova_staging_migrator",
@@ -2358,7 +2170,7 @@
      true,
      false,
      false,
-     true
+     false
     ],
     [
      "strikenova_staging_migrator",
@@ -2368,7 +2180,7 @@
      true,
      false,
      false,
-     true
+     false
     ],
     [
      "strikenova_staging_migrator",
@@ -2378,7 +2190,7 @@
      true,
      true,
      false,
-     true
+     false
     ],
     [
      "strikenova_staging_migrator",
@@ -2388,7 +2200,7 @@
      true,
      true,
      false,
-     true
+     false
     ],
     [
      "strikenova_staging_owner",
@@ -3148,8 +2960,8 @@
      false,
      false,
      false,
-     true,
-     true,
+     false,
+     false,
      null,
      null,
      null
@@ -3180,8 +2992,8 @@
      false,
      false,
      false,
-     true,
-     true,
+     false,
+     false,
      null,
      null,
      null
@@ -3212,8 +3024,8 @@
      false,
      false,
      false,
-     true,
-     true,
+     false,
+     false,
      null,
      null,
      null

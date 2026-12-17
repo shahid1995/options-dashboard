@@ -11,11 +11,13 @@ queries in PR #191.
 - The server must listen on a Unix socket in a private per-user directory,
   for example `$HOME/.cache/pgval/run`, port `54321`. Create that
   directory with mode `0700` before starting the server. Override the
-  connection settings with `PGHOST`, `PGPORT`, `PGUSER`, and `PGDATABASE`.
-  The default socket directory is `$HOME/.cache/pgval/run`.
+  connection settings with `PGHOST`, `PGPORT`, and `PGUSER`. The default
+  socket directory is `$HOME/.cache/pgval/run`. Destructive setup and cleanup
+  verify on the same connection that the server's `data_directory` is
+  `$HOME/.cache/pgval/data` (and server version 16.16) and refuse otherwise.
 - Python 3 with `psycopg` (3.x) installed.
 - The runbook at `../reports/staging-credential-rotation-runbook-2026-12-15.md`
-  (PR #191 head `1c8b8a0259a578abbbc8e04779f001aadc521c21`).
+  (PR #191 head `314c87a6f7e004df433a24e58044bd96e00c3e63`).
 
 Example local server setup (synthetic role names only; the bootstrap superuser
 is `postgres` and the server listens only on the local socket):
@@ -43,15 +45,17 @@ cd <repository root>
 # Version proof (must report server_version_num 160016)
 python3 -c "import sys; sys.path.insert(0,'pgval'); from common import server_version; print(server_version())"
 
+status=0
 for TOPO in A B; do
-  python3 pgval/setup_topo.py "$TOPO"
-  python3 pgval/setup_db.py "$TOPO"
-  python3 pgval/run_blocks.py "$TOPO"
-  python3 pgval/neg_membership.py "$TOPO"
-  python3 pgval/neg_empty_acl.py "$TOPO"
-  python3 pgval/neg_b5.py "$TOPO"
-  python3 pgval/cleanup.py
+  python3 pgval/setup_topo.py "$TOPO" || status=1
+  python3 pgval/setup_db.py "$TOPO" || status=1
+  python3 pgval/run_blocks.py "$TOPO" || status=1
+  python3 pgval/neg_membership.py "$TOPO" || status=1
+  python3 pgval/neg_empty_acl.py "$TOPO" || status=1
+  python3 pgval/neg_b5.py "$TOPO" || status=1
+  python3 pgval/cleanup.py || status=1
 done
+[ "$status" -eq 0 ]
 ```
 
 Expected results:
@@ -65,11 +69,11 @@ Expected results:
   `defaclacl` row remains reasoned and is not claimed as executed.
 - `cleanup.py`: exits 0 only when no fixture databases or roles remain.
 
-The driver connects with `autocommit=True`, so one deliberately failing SQL
-block does not abort the transaction for later blocks. A connection error,
-server-version mismatch, or any failing SQL block is written to the result
-JSON, and the process exits nonzero after writing the JSON. Block result rows
-are sorted lexicographically for stable output.
+The driver connects with `autocommit=True`, so a SQL-block error on an open
+connection does not abort later blocks. A connection error or server-version
+mismatch stops before the block loop. Any fatal, connection, or SQL-block
+error is written to the result JSON and the process exits nonzero. Block
+result rows are sorted lexicographically for stable output.
 
 ## Outputs
 
@@ -94,6 +98,7 @@ are sorted lexicographically for stable output.
   is not proven for Neon and remains a live-provider check.
 - No system catalogs are mutated. Empty ACLs are produced via supported DDL
   (`REVOKE ... FROM ...`), which yields an empty array `[]`, not NULL.
-- `setup_db.py --no-defaults` creates a fresh fixture with defaults never
-  granted. This is the distinct precondition for the `no_matching_entries`
-  B.5 control, separate from `remove_all_defaults`.
+- `setup_topo.py <T>` must run first; `setup_db.py --no-defaults` does not
+  recreate the database. It creates the fixture with defaults never granted,
+  the distinct precondition for the `no_matching_entries` B.5 control,
+  separate from `remove_all_defaults`.

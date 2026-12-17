@@ -1,8 +1,10 @@
 """Provision objects for one disposable Topology A or B database.
 
 Usage: setup_db.py A|B [--no-defaults]
---no-defaults creates the fixture without ALTER DEFAULT PRIVILEGES so the
-no-matching-pg_default_acl-entry negative control has a distinct precondition.
+Run setup_topo.py A|B first; this script does not recreate the topology
+database. --no-defaults creates the fixture without ALTER DEFAULT PRIVILEGES
+so the no-matching-pg_default_acl-entry negative control has a distinct
+precondition.
 """
 import os
 import sys
@@ -109,13 +111,16 @@ def run():
         if TOPO == "A":
             # Topology A restrictions on migrator-owned tables and sequences
             c.execute(
-                f"REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.positions FROM {MIGRATOR}"
+                f"REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER "
+                f"ON public.positions FROM {MIGRATOR}"
             )
             c.execute(
-                f"REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.paper_orders FROM {MIGRATOR}"
+                f"REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER "
+                f"ON public.paper_orders FROM {MIGRATOR}"
             )
             c.execute(
-                f"REVOKE UPDATE, DELETE, TRUNCATE ON public.strategy_leg_exposures FROM {MIGRATOR}"
+                f"REVOKE UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER "
+                f"ON public.strategy_leg_exposures FROM {MIGRATOR}"
             )
             seq = "public.strategy_leg_exposures_id_seq"
             c.execute(f"REVOKE ALL ON SEQUENCE {seq} FROM {MIGRATOR}")

@@ -3,7 +3,7 @@
 **Evidence date:** 2026-12-17
 **Issue:** https://github.com/shahid1995/options-dashboard/issues/193
 **Related PR:** https://github.com/shahid1995/options-dashboard/pull/191
-**Validated PR #191 head:** `d40adb93990151bd99e6ae3f0fe9eb0550d50f78` (retains the `NOT r.rolsuper` filter in the Topology B DDL-owner check and reconciles the Render Resume gate and NULL-ACL validation wording; Appendix B SQL is unchanged from `70d7211303896a353be7c326a972edd242fc5f8c`). Earlier runs validated heads `1c8b8a0259a578abbbc8e04779f001aadc521c21` and `70d7211303896a353be7c326a972edd242fc5f8c`.
+**Validated PR #191 head:** `314c87a6f7e004df433a24e58044bd96e00c3e63` (retains the `NOT r.rolsuper` filter in the Topology B DDL-owner check and reconciles the Render gate, Resume check, and NULL-ACL validation wording; Appendix B SQL is unchanged from `70d7211303896a353be7c326a972edd242fc5f8c`). Earlier runs validated heads `1c8b8a0259a578abbbc8e04779f001aadc521c21`, `70d7211303896a353be7c326a972edd242fc5f8c`, and `d40adb93990151bd99e6ae3f0fe9eb0550d50f78`.
 **Harness:** `pgval/` (committed in PR #194)
 
 ## 1. Server proof
@@ -14,7 +14,7 @@
 
 ## 2. Scope and method
 
-- The 29 fenced Appendix B SQL blocks are extracted from the runbook at PR #191 head `d40adb93990151bd99e6ae3f0fe9eb0550d50f78`.
+- The 29 fenced Appendix B SQL blocks are extracted from the runbook at PR #191 head `314c87a6f7e004df433a24e58044bd96e00c3e63`.
 - PostgreSQL roles are cluster-global, so each topology is provisioned and validated separately. `setup_topo.py A` creates only the Topology A role graph; `setup_topo.py B` drops it and creates only the Topology B graph. Earlier results that built both topologies at once let Topology B memberships leak into Topology A; those results were discarded and the harness now isolates the fixtures.
 - Workstream A — B.2 membership validation (both topologies): direct `pg_auth_members` edges with grantor and ADMIN/SET/INHERIT options, recursive path, outgoing effective membership, reverse incoming membership with `NOT r.rolsuper`, separate superuser inventory, superuser implicit-membership reproduction, and negative controls.
 - Workstream B — B.4 empty-ACL validation (both topologies): empty explicit schema and routine ACLs produced through supported DDL, `LEFT JOIN LATERAL` row preservation with effective privilege columns, missing migrator EXECUTE detection, and NULL versus empty ACL behavior.
@@ -74,7 +74,7 @@ The compliant fixture has two explicit schema ACL rows for `strikenova_staging_m
 
 ### 4.2 Empty schema ACL
 
-Using supported DDL (`REVOKE ALL ON SCHEMA migration_internal FROM ...`), `nspacl` becomes an empty array `[]`, not NULL. The corrected `LEFT JOIN LATERAL aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner)))` query keeps one schema row visible with owner `strikenova_staging_migrator`; the raw ACL fields `grantee`, `grantor`, `privilege_type`, and `is_grantable` are NULL, and the effective privilege columns remain present. Because the fixture removed the migrator grants, the effective values are `migrator_can_use=false`, `migrator_can_create=false`, and all provisioner/app values are false. The row-preservation requirement passes and the missing required privilege is detected (`fail_detected=true`). (The earlier report wrongly said migrator true/true for this empty-ACL case; the JSON was correct and the report is corrected here.)
+Using supported DDL (`REVOKE ALL ON SCHEMA migration_internal FROM ...`), `nspacl` becomes an empty array `[]`, not NULL. The corrected `LEFT JOIN LATERAL aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner)))` query keeps one schema row visible with owner `strikenova_staging_migrator`; the raw ACL fields `grantee`, `grantor`, `privilege_type`, and `is_grantable` are NULL, and the effective privilege columns remain present. Because the fixture removed the migrator grants, the effective values are `migrator_can_use=false`, `migrator_can_create=false`, and all provisioner/app/PUBLIC values are false. The control executes the full committed B.4 schema block, including its two PUBLIC columns (`public_can_use=false`, `public_can_create=false`). The row-preservation requirement passes and the missing required privilege is detected (`fail_detected=true`). (The earlier report wrongly said migrator true/true for this empty-ACL case; the JSON was correct and the report is corrected here.)
 
 ### 4.3 Empty routine ACL
 
@@ -100,7 +100,7 @@ All 29 fenced SQL blocks in Appendix B were executed against the isolated dispos
 
 Results are in `pgval/results_topoA.json` and `pgval/results_topoB.json`. Result rows are sorted deterministically. Extracted blocks and source line references are in `pgval/blocks_current.json`.
 
-The runner uses an autocommit connection. A proof run executed a deliberately failing block (`SELECT * FROM pgval_deliberate_missing_table`, SQLSTATE `42P01`) followed by `SELECT 1 AS after_error, current_setting('server_version_num') AS version`; the first was recorded as `ok=false` with its error and the second returned `[[1, "160016"]]`. A connection or SQL error is recorded in JSON, the runner exits nonzero, and later blocks are still attempted.
+The runner uses an autocommit connection. A proof run executed a deliberately failing block (`SELECT * FROM pgval_deliberate_missing_table`, SQLSTATE `42P01`) followed by `SELECT 1 AS after_error, current_setting('server_version_num') AS version`; the first was recorded as `ok=false` with its error and the second returned `[[1, "160016"]]`. On an open connection, a SQL-block error is recorded in JSON, the runner exits nonzero, and later blocks are still attempted. A connection error or server-version mismatch before the block loop is recorded as fatal/connection error and exits nonzero without attempting later blocks.
 
 ## 6. B.5 evidence (preserved)
 
@@ -114,7 +114,7 @@ Seven executed negative controls per topology, all detected:
 - Remove all expected defaults after a fixture that had them (6).
 - Fresh fixture created with `setup_db.py --no-defaults`, where defaults were never granted and no matching `pg_default_acl` entries exist (7).
 
-The `remove_all_defaults` and `no_matching_entries` cases now have distinct preconditions. The NULL `defaclacl` row was not produced by supported DDL: grant-then-revoke removes the catalog row, and direct catalog updates are prohibited. The `null_acl_experiment` is recorded with `executed_negative_control=false` and remains reasoned, not claimed as an executed control. Results are in `pgval/neg_results_topoA.json` and `pgval/neg_results_topoB.json`; the summary records all seven controls detected and `null_defaclacl_executed=false`.
+The `remove_all_defaults` and `no_matching_entries` cases now have distinct preconditions. The NULL `defaclacl` row was not produced by supported DDL: the `null_acl_experiment` measured zero rows with NULL `defaclacl` values (grant-then-revoke did not yield a NULL row), which does not by itself prove a specific catalog row was removed; the separate `remove_all_defaults` control revokes all five expected grants and checks for an empty B.5 result. Direct catalog updates are prohibited. The `null_acl_experiment` is recorded with `executed_negative_control=false` and remains reasoned, not claimed as an executed control. Results are in `pgval/neg_results_topoA.json` and `pgval/neg_results_topoB.json`; the summary records all seven controls detected and `null_defaclacl_executed=false`.
 
 ## 7. Review corrections made in this harness
 
@@ -124,6 +124,9 @@ The `remove_all_defaults` and `no_matching_entries` cases now have distinct prec
 - Removed fragile string replacement in DSN construction, unused connections/dead code, duplicate `rolname` metadata, inconsistent negative-control keys, the tautological effective-column field, and swallowed exceptions.
 - Added direct and transitive negative controls for each protected role, a distinct no-defaults B.5 fixture, and assertion that all controls are detected.
 - Changed the SonarCloud-flagged public `/tmp` default path to a private per-user directory and removed command-line path traversal sinks.
+- Added a same-connection fixture guard to destructive setup/cleanup: server `data_directory` must equal `$HOME/.cache/pgval/data` and version must be 16.16, otherwise the script refuses to drop anything even if `PGHOST`/`PGPORT` point elsewhere.
+- Revoked `REFERENCES` and `TRIGGER` as well as DML/TRUNCATE on all three Topology A tables to match the required restriction matrix.
+- Made the B.4 schema control execute the full committed block including PUBLIC columns, and made the published reproduction loop return nonzero if any step fails.
 
 ## 8. Reproducibility
 
@@ -131,22 +134,24 @@ Harness entry point and exact commands: `pgval/README.md`. The loop runs each to
 
 ```bash
 cd <repository root>
+status=0
 for TOPO in A B; do
-  python3 pgval/setup_topo.py "$TOPO"
-  python3 pgval/setup_db.py "$TOPO"
-  python3 pgval/run_blocks.py "$TOPO"
-  python3 pgval/neg_membership.py "$TOPO"
-  python3 pgval/neg_empty_acl.py "$TOPO"
-  python3 pgval/neg_b5.py "$TOPO"
-  python3 pgval/cleanup.py
+  python3 pgval/setup_topo.py "$TOPO" || status=1
+  python3 pgval/setup_db.py "$TOPO" || status=1
+  python3 pgval/run_blocks.py "$TOPO" || status=1
+  python3 pgval/neg_membership.py "$TOPO" || status=1
+  python3 pgval/neg_empty_acl.py "$TOPO" || status=1
+  python3 pgval/neg_b5.py "$TOPO" || status=1
+  python3 pgval/cleanup.py || status=1
 done
+[ "$status" -eq 0 ]
 ```
 
-All scripts resolve their own directory, so they work from any current working directory. The default socket directory is `$HOME/.cache/pgval/run` (mode 0700), overridable with `PGHOST`, `PGPORT`, `PGUSER`, and `PGDATABASE`.
+All scripts resolve their own directory, so they work from any current working directory. The default socket directory is `$HOME/.cache/pgval/run` (mode 0700), overridable with `PGHOST`, `PGPORT`, and `PGUSER`. Destructive setup/cleanup verify on the same connection that the connected server's `data_directory` is `$HOME/.cache/pgval/data` and version is 16.16, and refuse otherwise.
 
 ## 9. Cleanup proof
 
-`cleanup.py` drops both fixture databases and all fixture roles, then queries `pg_database` and `pg_roles` to confirm none remain. Final output after both topology runs:
+`cleanup.py` first verifies on its own connection that the target is the disposable fixture cluster, then drops both fixture databases and all fixture roles, and queries `pg_database` and `pg_roles` to confirm none remain. Final output after both topology runs:
 
 - `remaining databases: []`
 - `remaining roles: []`
