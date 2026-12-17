@@ -30,10 +30,21 @@ from app.models import (
     Position,
     StrategyExecution,
     StrategyLegExposure,
-    StrategyTemplate,
     Trade,
 )
 from app.schemas import ExecutionLegIn, ExecutionRequestIn
+from tests.test_day34_paper_risk import (
+    _blocking_evaluation,
+    _counts,
+    _headers,
+    _prices_for,
+    _request_legs,
+    _short_call_opp,
+    client,
+    db_session,
+    logged_in,
+)
+from tests.test_template_execution_integration import _MockLeg, _MockResult
 from app.services import paper_acknowledgement as ackmod
 from app.services.paper_acknowledgement import (
     SigningUnavailableError,
@@ -50,70 +61,14 @@ from tests.test_day33_central_risk import (
     REF,
     _candidate_from_evaluation,
     _evaluation,
-    _leg,
     _opportunity,
-    _payoff,
     _policy,
     _ranked,
 )
 from app.central_risk.engine import assess_candidate_risk
-from app.market_data.contracts import QualityState, Side
 from app.quant.scenarios import PositionDirection
-from app.strategy_evaluation.contracts import TailClass
 
 LOT = 50
-
-
-@pytest.fixture
-def db_session(monkeypatch):
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    Base.metadata.create_all(engine)
-    TestSession = sessionmaker(bind=engine, autocommit=False, autoflush=False)
-    import app.db as _db_mod
-    monkeypatch.setattr(_db_mod, "SessionLocal", TestSession)
-    session = TestSession()
-    try:
-        yield session
-    finally:
-        session.close()
-        Base.metadata.drop_all(engine)
-
-
-@pytest.fixture
-def client(db_session):
-    def override_get_db():
-        yield db_session
-    app.dependency_overrides[get_db] = override_get_db
-    try:
-        yield TestClient(app)
-    finally:
-        app.dependency_overrides.clear()
-
-
-@pytest.fixture
-def logged_in(client, db_session):
-    from tests.test_helpers import create_test_identity
-    session_id, _ = create_test_identity(db_session, "tok-ack-regression")
-    return session_id
-
-
-def _headers(session_id):
-    return {"X-Session-Id": session_id}
-
-
-def _counts(db):
-    return {
-        "executions": db.query(StrategyExecution).count(),
-        "orders": db.query(PaperOrder).count(),
-        "positions": db.query(Position).count(),
-        "transactions": db.query(PaperTransaction).count(),
-        "trades": db.query(Trade).count(),
-        "journal_legs": db.query(Leg).count(),
-        "exposures": db.query(StrategyLegExposure).count(),
-        "accounts": db.query(PaperAccount).count(),
-    }
 
 
 async def _fake_market_data(db, u):
@@ -329,21 +284,9 @@ class TestAcknowledgementContract:
 # ---------------------------------------------------------------------------
 
 
-def _mock_leg(strike=25000.0, expiry=EXPIRY, *, lot_size=LOT, price_status="available"):
-    return SimpleNamespace(
-        position=0, action="buy", option_type="call", quantity=1,
-        lot_size=lot_size, resolved_strike=strike, resolved_expiry=expiry,
-        strike_mode_used="fixed", expiry_mode_used="fixed",
-        current_price=100.0, price_status=price_status,
-        quote_timestamp="2026-08-20T10:00:00+05:30", ltp=100.0,
-        warnings=[], symbol="NIFTY", expiration_date=expiry, strike_price=strike,
-    )
-
-
 def _mock_resolution(tid=None, name=None, strike=25000.0, expiry=EXPIRY):
-    return SimpleNamespace(
-        status="RESOLVED", symbol="NIFTY", legs=[_mock_leg(strike, expiry)],
-        errors=[], warnings=[], chain_strike_step=50.0,
+    return _MockResult(
+        legs=[_MockLeg(resolved_strike=strike, resolved_expiry=expiry)],
         template_id=tid, template_name=name,
     )
 
@@ -688,15 +631,8 @@ def _candidate_request(order_id, evaluation, candidate):
 
 
 def _blocking_candidate():
-    opp = _opportunity("opp-ack-blocked")
-    ev = _evaluation(
-        opportunity=opp,
-        legs=(_leg(side=Side.CALL, strike=20000.0, quantity=1.0,
-                   direction=PositionDirection.SHORT, entry_price=100.0,
-                   implied_volatility=0.2, quality=QualityState.EXCELLENT),),
-        payoff=_payoff(max_profit=100.0, max_loss=None,
-                       tail=TailClass.UNLIMITED_LOSS, breakevens=(20100.0,)),
-    )
+    opp = _short_call_opp()
+    ev = _blocking_evaluation(opp)
     candidate = _candidate_from_evaluation(ev, opp=opp)
     return opp, ev, candidate
 
