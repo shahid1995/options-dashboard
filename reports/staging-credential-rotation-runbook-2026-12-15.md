@@ -1292,10 +1292,17 @@ before founder acceptance.
 A separate review has also identified PostgreSQL 16 superuser semantics in
 the reverse `pg_has_role(..., 'MEMBER')` query and the need to preserve
 routines with empty ACL arrays in the routine inventory. The corrected B.2
-and B.4 queries below require a fresh disposable PostgreSQL 16.16 run before
-their results may be treated as validated. Live Neon catalog evidence remains
-outstanding and founder-only. Do not claim that a green CI job or the fixture
-results constitute a Neon security audit.
+and B.4 queries below were executed against isolated disposable PostgreSQL
+16.16 fixtures in the separate Issue #193 / PR #194 deliverable. That
+validation records sanitized per-block results, direct and transitive
+controls, and empty-ACL observations in PR #194 only; it is not copied into
+this PR. It uses disposable local fixtures, so it does not prove
+Neon-managed role, grantor, membership or service contracts, or the live
+staging catalog. In particular, the local fixture records the bootstrap
+superuser (`postgres`) as membership grantor rather than Neon's documented
+`cloud_admin`; that grantor contract and all live Neon catalog evidence
+remain outstanding and founder-only. Do not claim that a green CI job or the
+fixture results constitute a Neon security audit.
 
 Run them only during the maintenance window, against the approved staging
 branch, by the founder. They are read-only. They do not modify data or schema.
@@ -1574,6 +1581,7 @@ SELECT r.rolname AS potential_member,
        ) AS can_administer
 FROM pg_roles r
 WHERE r.rolname <> '<exact STRIKENOVA_OWNER_ROLE value>'
+  AND NOT r.rolsuper
   AND pg_has_role(
       r.rolname, '<exact STRIKENOVA_OWNER_ROLE value>', 'MEMBER'
   )
@@ -1602,15 +1610,17 @@ SELECT
     ) AS app_is_member;
 ```
 
-Expected Topology B rows for the configured object-owner: the Neon provisioning
-identity's bootstrap row has grantor `cloud_admin`, `ADMIN TRUE`,
-`SET FALSE`, `INHERIT FALSE`; the migrator membership has
-`INHERIT FALSE`, `SET TRUE`, `ADMIN FALSE`. Effective checks: migrator
-is a member and can SET but cannot administer; app is not a member. The
-object-owner is NOLOGIN and has no outgoing membership. The grantor on the
-migrator edge must match the authorized provisioning path described in
-ADR-017; do not accept an unexplained grantor. Topology A has no configured
-object-owner role and these queries are not run.
+Superusers are excluded from the Topology B reverse check for the same
+PostgreSQL 16 reason as the protected-role reverse query; review them in the
+superuser inventory above. Expected non-superuser Topology B rows for the
+configured object-owner: the Neon provisioning identity's bootstrap row has
+grantor `cloud_admin`, `ADMIN TRUE`, `SET FALSE`, `INHERIT FALSE`; the
+migrator membership has `INHERIT FALSE`, `SET TRUE`, `ADMIN FALSE`. Effective
+checks: migrator is a member and can SET but cannot administer; app is not a
+member. The object-owner is NOLOGIN and has no outgoing membership. The
+grantor on the migrator edge must match the authorized provisioning path
+described in ADR-017; do not accept an unexplained grantor. Topology A has no
+configured object-owner role and these queries are not run.
 
 ### B.3 Object ownership
 

@@ -249,13 +249,14 @@ status statement in the runbook. The runbook was corrected at commit
   only the NULL `defaclacl` row remains reasoned rather than directly executed.
 
 These corrections were made **after** the disposable execution recorded in
-sections 10.1–10.6. The revised B.2 and B.4 queries have not yet been executed
-in a fresh disposable PostgreSQL 16.16 fixture. The prior B.1–B.3 execution
-count is not evidence that the corrected membership semantics pass. The B.5
-seven-case execution remains applicable to the B.5 SQL because that SQL was not
-changed by this correction. Do not claim the revised B.2/B.4 checks are
-fixture-validated until their exact revised text is executed and the sanitized
-results are recorded. Neon and live staging remain untouched.
+sections 10.1–10.6. At that time the revised B.2 and B.4 queries had not yet
+been executed; the prior B.1–B.3 execution count was not evidence that the
+corrected membership semantics passed. The B.5 seven-case execution remains
+applicable to the B.5 SQL because that SQL was not changed by this correction.
+The corrected B.2/B.4 validation is now delivered separately in Issue #193 /
+PR #194; its disposable fixture results and limitations do not change the
+historical provenance above and do not prove live Neon state. Neon and live
+staging remain untouched.
 
 - The B.2 reverse incoming-membership interpretation is withdrawn because PostgreSQL 16's `pg_has_role(..., 'MEMBER')` includes superuser semantics; the execution evidence does not preserve the complete direct membership rows/options or `rolsuper` values needed to independently assert that check passed.
-- The corrected B.2 non-superuser incoming query, separate superuser inventory, and B.4 empty-ACL-preserving LEFT JOINs were added to the runbook after this execution. They were **not executed** in the run documented above. A fresh disposable PostgreSQL 16.16 run must validate those corrected queries before B.2/B.4 are described as passing. The seven B.5 negative controls remain evidence for the B.5 SQL tested at the recorded runbook head; no B.5 query change was made in the later review corrections.
+- The corrected B.2 non-superuser incoming query, separate superuser inventory, and B.4 empty-ACL-preserving LEFT JOINs were added to the runbook after this execution. They were **not executed** in the original run documented above. A later independent run from committed artifacts is recorded in the separate Issue #193 / PR #194 deliverable (`reports/pr193-appendix-b-validation-2026-12-16.md`, `pgval/`); it used isolated disposable PostgreSQL 16.16 fixtures, records the local grantor limitation (`postgres`, not Neon's `cloud_admin`), and does not prove live Neon or staging catalog state. The seven B.5 negative controls remain evidence for the B.5 SQL tested at the recorded runbook head; no B.5 query change was made in the later review corrections.
