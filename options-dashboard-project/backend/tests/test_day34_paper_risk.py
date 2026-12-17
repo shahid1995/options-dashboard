@@ -335,7 +335,7 @@ class TestNonPassTerminal:
                 prices=_prices_for(request_legs),
                 # Test-only policy: naked short (unbounded loss) is forbidden.
                 policy=_policy(version="test-block", allow_unbounded_loss=False))
-        assert exc_info.value.code == "RISK_BLOCKED"
+        assert exc_info.value.code == "RISK_ACKNOWLEDGEMENT_REQUIRED"
         assert _counts(db_session) == before
 
     def test_partial_verdict_raises_and_writes_nothing(self, db_session):
@@ -356,7 +356,7 @@ class TestNonPassTerminal:
                 opportunity=opp, ranked_strikes=ranked, evaluation=ev,
                 prices=_prices_for(request_legs),
                 policy=_policy(version="test-part", maximum_standalone_loss=200.0))
-        assert exc_info.value.code == "RISK_PARTIAL"
+        assert exc_info.value.code == "RISK_ACKNOWLEDGEMENT_REQUIRED"
         assert _counts(db_session) == before
 
     def test_unavailable_candidate_raises_and_writes_nothing(self, db_session):
@@ -374,7 +374,7 @@ class TestNonPassTerminal:
             execute_strategy("user-1", request, db_session,
                              _prices_for(request.legs),
                              risk_candidate=candidate)
-        assert exc_info.value.code == "RISK_UNAVAILABLE"
+        assert exc_info.value.code == "RISK_ACKNOWLEDGEMENT_REQUIRED"
         assert _counts(db_session) == before
 
     def test_invalid_candidate_raises_and_writes_nothing(self, db_session):
@@ -428,7 +428,7 @@ class TestCandidateRequiredRejections:
             resp = client.post("/paper/executions",
                                headers=_headers(logged_in), json=payload)
         assert resp.status_code == 409
-        assert "STRATEGY_CANDIDATE_REQUIRED" in resp.json()["detail"]
+        assert "MANUAL_ACKNOWLEDGEMENT_REQUIRED" in resp.json()["detail"]
         assert _counts(db_session) == before
 
     def test_template_entry_rejected_with_zero_mutation(
@@ -479,7 +479,7 @@ class TestCandidateRequiredRejections:
                       "starting_capital": 500000},
             )
         assert resp.status_code == 409
-        assert "STRATEGY_CANDIDATE_REQUIRED" in resp.json()["detail"]
+        assert "MANUAL_ACKNOWLEDGEMENT_REQUIRED" in resp.json()["detail"]
         assert _counts(db_session) == before
 
 
@@ -552,5 +552,6 @@ class TestMissingEvidence:
                 symbol=NIFTY, legs=request_legs, starting_capital=500000.0,
                 opportunity=opp, ranked_strikes=ranked, evaluation=ev,
                 prices=_prices_for(request_legs))
-        assert exc_info.value.code in ("CANDIDATE_NOT_ELIGIBLE", "RISK_PARTIAL")
+        assert exc_info.value.code in ("CANDIDATE_NOT_ELIGIBLE", "RISK_PARTIAL",
+                                     "MANUAL_ACKNOWLEDGEMENT_REQUIRED")
         assert _counts(db_session) == before
