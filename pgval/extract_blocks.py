@@ -1,20 +1,20 @@
-"""Extract Appendix B SQL blocks from the runbook into blocks.json.
+"""Extract Appendix B SQL blocks from the runbook into blocks_current.json.
 
-Usage:
-    python3 extract_blocks.py [runbook_path] [output_path]
-Defaults:
-    runbook_path = ../reports/staging-credential-rotation-runbook-2026-12-15.md
-    output_path   = blocks_current.json
+Paths are fixed relative to this script so the harness works from any current
+working directory. No command-line path arguments are accepted.
 """
-import json, re, sys, os
+import json
+import os
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RUNBOOK = os.path.join(
+    HERE, "..", "reports", "staging-credential-rotation-runbook-2026-12-15.md"
+)
+OUTPUT = os.path.join(HERE, "blocks_current.json")
+
 
 def main():
-    runbook = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
-        os.path.dirname(__file__), "..", "reports",
-        "staging-credential-rotation-runbook-2026-12-15.md")
-    out = sys.argv[2] if len(sys.argv) > 2 else os.path.join(
-        os.path.dirname(__file__), "blocks_current.json")
-    with open(runbook) as f:
+    with open(RUNBOOK, encoding="utf-8") as f:
         lines = f.readlines()
 
     # Find Appendix B section
@@ -50,9 +50,10 @@ def main():
         else:
             i += 1
 
-    with open(out, "w") as f:
+    with open(OUTPUT, "w", encoding="utf-8") as f:
         json.dump(blocks, f, indent=1)
-    print(f"extracted {len(blocks)} blocks -> {out}")
+    print(f"extracted {len(blocks)} blocks -> {OUTPUT}")
+
 
 if __name__ == "__main__":
     main()

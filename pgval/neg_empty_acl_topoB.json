@@ -1,43 +1,41 @@
 {
- "topology": "B",
- "database": "staging_topo_b",
- "server_version_num": "160016",
- "empty_schema_acl": {
-  "nspacl_raw": "[]",
-  "nspacl_is_empty_array": true,
-  "query_error": null,
-  "row_count": 1,
-  "rows": [
-   [
-    "migration_internal",
-    "strikenova_staging_migrator",
-    null,
-    null,
-    null,
-    null,
-    false,
-    false,
-    false,
-    false,
-    false,
-    false
-   ]
+ "all_negative_controls_detected": true,
+ "compliant_baseline": {
+  "routine_app_can_execute_values": [
+   false
   ],
-  "schema_row_present": true,
-  "owner_visible": true,
-  "acl_grantee_null": true,
-  "effective_migrator_can_use_present": true,
-  "migrator_can_use": false,
-  "migrator_can_create": false,
-  "app_can_use": false,
-  "app_can_create": false,
-  "provisioner_can_use": false,
-  "provisioner_can_create": false
+  "routine_migrator_can_execute_values": [
+   true
+  ],
+  "routine_names": [
+   "acquire_lease"
+  ],
+  "routine_query_error": null,
+  "routine_row_count": 1,
+  "schema_migrator_can_create_values": [
+   true
+  ],
+  "schema_migrator_can_use_values": [
+   true
+  ],
+  "schema_query_error": null,
+  "schema_row_count": 2
  },
+ "database": "staging_topo_b",
  "empty_routine_acl": {
-  "proacl_raw": "[]",
+  "acl_fields_null": true,
+  "app_can_execute": false,
+  "effective_columns_present": true,
+  "fail_detected": true,
+  "is_security_definer": true,
+  "migrator_can_execute": false,
   "proacl_is_empty_array": true,
+  "proacl_raw": "[]",
+  "provisioner_can_execute": false,
   "query_error": null,
+  "routine_owner": "strikenova_staging_migrator",
+  "routine_present": true,
+  "routine_settings": "['search_path=pg_catalog']",
   "row_count": 1,
   "rows": [
    [
@@ -57,35 +55,74 @@
     false,
     false
    ]
+  ]
+ },
+ "empty_schema_acl": {
+  "acl_fields_null": true,
+  "app_can_create": false,
+  "app_can_use": false,
+  "effective_columns_present": true,
+  "fail_detected": true,
+  "migrator_can_create": false,
+  "migrator_can_use": false,
+  "nspacl_is_empty_array": true,
+  "nspacl_raw": "[]",
+  "owner_visible": true,
+  "provisioner_can_create": false,
+  "provisioner_can_use": false,
+  "query_error": null,
+  "row_count": 1,
+  "rows": [
+   [
+    "migration_internal",
+    "strikenova_staging_migrator",
+    null,
+    null,
+    null,
+    null,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false
+   ]
   ],
-  "routine_present": true,
-  "routine_owner": "strikenova_staging_migrator",
-  "is_security_definer": true,
-  "routine_settings": "['search_path=pg_catalog']",
-  "migrator_can_execute": false,
-  "app_can_execute": false,
-  "provisioner_can_execute": false,
-  "acl_grantee_null": true
+  "schema_row_present": true
  },
  "negative_missing_migrator_execute": {
-  "query_error": null,
-  "routine_present": true,
-  "row_count_for_routine": 1,
+  "detected": true,
   "migrator_can_execute_values": [
    false
   ],
-  "detected": true,
-  "routine_visible_while_defect": true
+  "query_error": null,
+  "routine_present": true,
+  "routine_visible_while_defect": true,
+  "row_count_for_routine": 1
  },
  "null_vs_empty": {
+  "aclexplode_empty_error": "ACL arrays must be one-dimensional",
+  "aclexplode_empty_row_count": 0,
+  "aclexplode_null_error": null,
+  "aclexplode_null_row_count": 0,
+  "note": "NULL proacl/nspacl triggers acldefault(...) expansion; empty array [] produces zero ACL rows while the routine/schema row remains via LEFT JOIN.",
+  "null_probe_nspacl": "None",
+  "null_probe_nspacl_is_None": true,
   "null_probe_proacl": "None",
   "null_probe_proacl_is_None": true,
-  "probe_routine_present": true,
+  "null_probe_uses_acldefault_public_execute": true,
   "probe_grantees": [
    "PUBLIC",
    "postgres"
   ],
-  "empty_acl_uses_acldefault_public_execute": true,
-  "note": "NULL proacl triggers acldefault('f', owner) which includes PUBLIC EXECUTE; empty array [] produces zero acl rows but routine remains via LEFT JOIN."
- }
+  "probe_routine_present": true,
+  "schema_probe_acl_rows": 2,
+  "schema_probe_grantees": [
+   "postgres",
+   "postgres"
+  ],
+  "schema_probe_present": true
+ },
+ "server_version_num": "160016",
+ "topology": "B"
 }

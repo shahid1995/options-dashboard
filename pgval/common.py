@@ -5,39 +5,49 @@ No Neon, Render, staging or production endpoint is ever used.
 """
 import os
 import psycopg
+from psycopg.conninfo import make_conninfo
 
-PGHOST = os.environ.get("PGHOST", "/tmp/pgsock")
+# Use a private per-user socket directory, not a shared /tmp path. The README
+# explains how to create it with mode 0700 before starting the local server.
+DEFAULT_PGHOST = os.path.join(
+    os.path.expanduser("~"), ".cache", "pgval", "run"
+)
+PGHOST = os.environ.get("PGHOST") or DEFAULT_PGHOST
 PGPORT = int(os.environ.get("PGPORT", "54321"))
 PGUSER = os.environ.get("PGUSER", "postgres")
 PGDB = os.environ.get("PGDATABASE", "postgres")
 
-def dsn(db=None):
-    parts = [f"host={PGHOST}", f"port={PGPORT}", f"user={PGUSER}"]
-    parts.append(f"dbname={db if db else PGDB}")
-    return " ".join(parts)
+
+def dsn(db=None, user=None):
+    """Build a libpq connection string with properly quoted values."""
+    return make_conninfo(
+        host=PGHOST,
+        port=str(PGPORT),
+        user=user or PGUSER,
+        dbname=db or PGDB,
+    )
+
 
 def conn(db=None, autocommit=True, user=None):
-    d = dsn(db)
-    if user:
-        d = d.replace(f"user={PGUSER}", f"user={user}")
-    c = psycopg.connect(d, autocommit=autocommit)
-    return c
+    """Open one connection. Callers own it and should use a with block."""
+    return psycopg.connect(dsn(db, user=user), autocommit=autocommit)
+
 
 def run_sql(db, sql, user=None):
-    c = conn(db, user=user)
-    try:
-        cur = c.execute(sql)
-        rows = cur.fetchall() if cur.description else []
-        cols = [d.name for d in cur.description] if cur.description else []
-        return cols, rows, None
-    except Exception as e:
-        return [], [], str(e)
-    finally:
-        c.close()
+    """Run one SQL statement and return (columns, rows, error)."""
+    with conn(db, user=user) as c:
+        try:
+            cur = c.execute(sql)
+            rows = cur.fetchall() if cur.description else []
+            cols = [d.name for d in cur.description] if cur.description else []
+            return cols, rows, None
+        except Exception as e:
+            return [], [], str(e)
+
 
 def server_version():
-    c = conn("postgres")
-    v = c.execute("SELECT version()").fetchone()[0]
-    n = c.execute("SHOW server_version_num").fetchone()[0]
-    c.close()
+    """Return (version text, server_version_num text)."""
+    with conn("postgres") as c:
+        v = c.execute("SELECT version()").fetchone()[0]
+        n = c.execute("SHOW server_version_num").fetchone()[0]
     return v, n

@@ -1,20 +1,43 @@
-import json, psycopg, sys, subprocess
+import json
+import os
+import subprocess
+import sys
 
-TOPO = sys.argv[1]  # A or B
-DB = "staging_topo_a" if TOPO=="A" else "staging_topo_b"
-CREATOR = "strikenova_staging_migrator" if TOPO=="A" else "strikenova_staging_ddl_owner"
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from common import conn
+
+if len(sys.argv) != 2 or sys.argv[1] not in ("A", "B"):
+    raise SystemExit("usage: neg_b5.py A|B")
+
+TOPO = sys.argv[1]
+DB_BY_TOPO = {"A": "staging_topo_a", "B": "staging_topo_b"}
+OUT_BY_TOPO = {"A": "neg_results_topoA.json", "B": "neg_results_topoB.json"}
+DB = DB_BY_TOPO[TOPO]
+CREATOR = "strikenova_staging_migrator" if TOPO == "A" else "strikenova_staging_ddl_owner"
 APP = "strikenova_staging_app"
+OUT_PATH = os.path.join(HERE, OUT_BY_TOPO[TOPO])
 
-def sh(cmd):
-    subprocess.run(cmd, shell=True, check=True)
 
-def reset():
-    # run setup_topo + setup_db via importing? Re-exec scripts by subprocess to keep clean
-    subprocess.run("python3 setup_topo.py", shell=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run("python3 setup_db.py", shell=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def reset(with_defaults=True):
+    subprocess.run(
+        [sys.executable, os.path.join(HERE, "setup_topo.py"), TOPO],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        cwd=HERE,
+    )
+    cmd = [sys.executable, os.path.join(HERE, "setup_db.py"), TOPO]
+    if not with_defaults:
+        cmd.append("--no-defaults")
+    subprocess.run(
+        cmd,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        cwd=HERE,
+    )
 
-def conn(db=DB):
-    return psycopg.connect(f"host=/tmp/pgsock port=54321 dbname={db} user=postgres", autocommit=True)
 
 B5_SQL = """
 SELECT d.defaclrole::regrole AS owner_role,
@@ -34,100 +57,187 @@ WHERE n.nspname IS NULL
        AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$');
 """
 
+
 def run_b5():
-    c = conn()
-    cur = c.execute(B5_SQL)
-    rows = cur.fetchall()
-    cols = [d.name for d in cur.description]
-    c.close()
+    with conn(DB) as c:
+        cur = c.execute(B5_SQL)
+        rows = cur.fetchall()
+        cols = [d.name for d in cur.description]
+    rows = sorted(
+        (list(r) for r in rows),
+        key=lambda r: json.dumps(r, sort_keys=True, default=str),
+    )
     return cols, rows
 
+
 REQUIRED = {
-    ('r','SELECT'),('r','INSERT'),('r','UPDATE'),('r','DELETE'),('S','USAGE')
+    ("r", "SELECT"),
+    ("r", "INSERT"),
+    ("r", "UPDATE"),
+    ("r", "DELETE"),
+    ("S", "USAGE"),
 }
 
+
 def present_set(rows):
-    return set((r[2], r[5]) for r in rows if r[3]==APP and r[0]==CREATOR and r[1]=='public')
+    return set(
+        (r[2], r[5])
+        for r in rows
+        if r[3] == APP and r[0] == CREATOR and r[1] == "public"
+    )
+
+
+def exec_sql(sql):
+    with conn(DB) as c:
+        c.execute(sql)
+
 
 out = {}
-# Case list
 cases = [
-  ("remove_table_select", lambda: exec_sql(f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public REVOKE SELECT ON TABLES FROM {APP}")),
-  ("remove_table_insert", lambda: exec_sql(f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public REVOKE INSERT ON TABLES FROM {APP}")),
-  ("remove_table_update", lambda: exec_sql(f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public REVOKE UPDATE ON TABLES FROM {APP}")),
-  ("remove_table_delete", lambda: exec_sql(f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public REVOKE DELETE ON TABLES FROM {APP}")),
-  ("remove_seq_usage", lambda: exec_sql(f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public REVOKE USAGE ON SEQUENCES FROM {APP}")),
+    (
+        "remove_table_select",
+        f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public REVOKE SELECT ON TABLES FROM {APP}",
+    ),
+    (
+        "remove_table_insert",
+        f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public REVOKE INSERT ON TABLES FROM {APP}",
+    ),
+    (
+        "remove_table_update",
+        f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public REVOKE UPDATE ON TABLES FROM {APP}",
+    ),
+    (
+        "remove_table_delete",
+        f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public REVOKE DELETE ON TABLES FROM {APP}",
+    ),
+    (
+        "remove_seq_usage",
+        f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public REVOKE USAGE ON SEQUENCES FROM {APP}",
+    ),
 ]
 
-def exec_sql(s):
-    c = conn(); c.execute(s); c.close()
-
-for name, mutate in cases:
+for name, sql in cases:
     reset()
-    mutate()
+    exec_sql(sql)
     cols, rows = run_b5()
     pres = present_set(rows)
     missing = REQUIRED - pres
     out[name] = {
-        "rows": [list(r) for r in rows],
+        "cols": cols,
+        "rows": rows,
         "present": sorted(list(pres)),
         "missing": sorted(list(missing)),
-        "fail_triggered": len(missing)>0,
+        "fail_triggered": len(missing) > 0,
         "rowcount": len(rows),
     }
     print(name, "missing", missing, "rows", len(rows))
 
-# remove all expected defaults
+# Remove all expected defaults from a fixture that had them.
 name = "remove_all_defaults"
-reset()
-for priv in ["SELECT","INSERT","UPDATE","DELETE"]:
-    exec_sql(f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public REVOKE {priv} ON TABLES FROM {APP}")
-exec_sql(f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public REVOKE USAGE ON SEQUENCES FROM {APP}")
+reset(with_defaults=True)
+for priv in ("SELECT", "INSERT", "UPDATE", "DELETE"):
+    exec_sql(
+        f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public "
+        f"REVOKE {priv} ON TABLES FROM {APP}"
+    )
+exec_sql(
+    f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public "
+    f"REVOKE USAGE ON SEQUENCES FROM {APP}"
+)
 cols, rows = run_b5()
 pres = present_set(rows)
 missing = REQUIRED - pres
-out[name] = {"rows":[list(r) for r in rows],"present":sorted(list(pres)),"missing":sorted(list(missing)),"fail_triggered":len(missing)>0 or len(rows)==0,"rowcount":len(rows)}
+out[name] = {
+    "precondition": "fixture created with defaults, then all five grants revoked",
+    "cols": cols,
+    "rows": rows,
+    "present": sorted(list(pres)),
+    "missing": sorted(list(missing)),
+    "fail_triggered": len(missing) > 0 and len(rows) == 0,
+    "rowcount": len(rows),
+}
 print(name, "rows", len(rows), "missing", missing)
 
-# no matching pg_default_acl entries (fresh fixture with defaults never granted)
+# Fresh fixture with defaults never granted (distinct precondition).
 name = "no_matching_entries"
-# reset roles/db but skip default privileges: do topo + db then revoke all (removes rows)
-reset()
-for priv in ["SELECT","INSERT","UPDATE","DELETE"]:
-    exec_sql(f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public REVOKE {priv} ON TABLES FROM {APP}")
-exec_sql(f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public REVOKE USAGE ON SEQUENCES FROM {APP}")
-# verify zero rows for creator/public
+reset(with_defaults=False)
 cols, rows = run_b5()
-creator_rows = [r for r in rows if r[0]==CREATOR]
-out[name] = {"rows":[list(r) for r in rows],"creator_rows":len(creator_rows),"fail_triggered": len(rows)==0 or len(creator_rows)==0,"rowcount":len(rows)}
+creator_rows = [r for r in rows if r[0] == CREATOR]
+out[name] = {
+    "precondition": "fresh fixture created with setup_db.py --no-defaults",
+    "cols": cols,
+    "rows": rows,
+    "creator_rows": len(creator_rows),
+    "fail_triggered": len(rows) == 0 or len(creator_rows) == 0,
+    "rowcount": len(rows),
+}
 print(name, "total rows", len(rows), "creator rows", len(creator_rows))
 
-# NULL ACL experiment: try supported DDL variants, record whether any NULL row appears
+# NULL defaclacl experiment. Supported DDL does not produce a NULL row.
 name = "null_acl_experiment"
 reset()
-null_rows_found = False
 variants = []
-# variant 1: grant then revoke all (already removes row)
-exec_sql(f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public GRANT SELECT ON TABLES TO {APP}")
-exec_sql(f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public REVOKE SELECT ON TABLES FROM {APP}")
-c = conn()
-ra = c.execute("SELECT count(*) FROM pg_default_acl WHERE defaclacl IS NULL").fetchone()[0]
-variants.append({"variant":"grant_then_revoke_all", "null_rows": ra})
-# variant 2: revoke on non-existent entry
+exec_sql(
+    f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public "
+    f"GRANT SELECT ON TABLES TO {APP}"
+)
+exec_sql(
+    f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public "
+    f"REVOKE SELECT ON TABLES FROM {APP}"
+)
+with conn(DB) as c:
+    null_rows = c.execute(
+        "SELECT count(*) FROM pg_default_acl WHERE defaclacl IS NULL"
+    ).fetchone()[0]
+variants.append({"variant": "grant_then_revoke_all", "null_rows": null_rows})
+
 try:
-    exec_sql(f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public REVOKE ALL ON TABLES FROM {APP}")
-    variants.append({"variant":"revoke_all_noop","ok":True})
+    exec_sql(
+        f"ALTER DEFAULT PRIVILEGES FOR ROLE {CREATOR} IN SCHEMA public "
+        f"REVOKE ALL ON TABLES FROM {APP}"
+    )
+    variants.append({"variant": "revoke_all_noop", "ok": True})
 except Exception as e:
-    variants.append({"variant":"revoke_all_noop","error":str(e)})
-c = conn()
-ra = c.execute("SELECT count(*) FROM pg_default_acl WHERE defaclacl IS NULL").fetchone()[0]
-variants.append({"variant":"final_null_count", "null_rows": ra})
-c.close()
+    variants.append({"variant": "revoke_all_noop", "error": str(e)})
+
+with conn(DB) as c:
+    final_null_rows = c.execute(
+        "SELECT count(*) FROM pg_default_acl WHERE defaclacl IS NULL"
+    ).fetchone()[0]
+variants.append({"variant": "final_null_count", "null_rows": final_null_rows})
 cols, rows = run_b5()
-out[name] = {"variants": variants, "b5_rowcount": len(rows), "null_rows_final": variants[-1]["null_rows"], "fail_triggered": True, "note": "Supported DDL (GRANT/REVOKE DEFAULT PRIVILEGES) did not produce a NULL defaclacl row; REVOKE of all privileges removes the catalog row (zero rows). No system-catalog mutation performed."}
+out[name] = {
+    "executed_negative_control": False,
+    "variants": variants,
+    "cols": cols,
+    "rows": rows,
+    "b5_rowcount": len(rows),
+    "null_rows_final": final_null_rows,
+    "reason": (
+        "Supported DDL (GRANT/REVOKE DEFAULT PRIVILEGES) did not produce a NULL "
+        "defaclacl row; revoking all privileges removes the catalog row. "
+        "The NULL-row branch remains reasoned, not directly executed. "
+        "No system-catalog mutation was performed."
+    ),
+}
 print(name, variants)
 
-# leave compliant fixture
-reset()
-json.dump(out, open(f'neg_results_topo{TOPO}.json','w'), indent=1, default=str)
-print("SAVED neg_results_topo"+TOPO+".json")
+# Leave compliant fixture.
+reset(with_defaults=True)
+
+control_names = [name for name, _ in cases] + [
+    "remove_all_defaults",
+    "no_matching_entries",
+]
+all_triggered = all(out[name]["fail_triggered"] for name in control_names)
+out["_summary"] = {
+    "executed_negative_controls": control_names,
+    "all_negative_controls_detected": all_triggered,
+    "null_defaclacl_executed": False,
+}
+
+with open(OUT_PATH, "w", encoding="utf-8") as f:
+    json.dump(out, f, indent=1, sort_keys=True, default=str)
+print("SAVED", OUT_PATH)
+if not all_triggered:
+    raise SystemExit(1)

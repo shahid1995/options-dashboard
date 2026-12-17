@@ -1,85 +1,6 @@
 {
- "topology": "B",
+ "all_negative_controls_detected": true,
  "database": "staging_topo_b",
- "server_version": "PostgreSQL 16.16 (Ubuntu 16.16-1.pgdg24.04+1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
- "server_version_num": "160016",
- "superuser_inventory": {
-  "cols": [
-   "rolname",
-   "rolsuper"
-  ],
-  "rows": [
-   [
-    "cloud_admin",
-    true
-   ],
-   [
-    "neon_superuser",
-    false
-   ],
-   [
-    "postgres",
-    true
-   ],
-   [
-    "strikenova_staging_app",
-    false
-   ],
-   [
-    "strikenova_staging_ddl_owner",
-    false
-   ],
-   [
-    "strikenova_staging_migrator",
-    false
-   ],
-   [
-    "strikenova_staging_owner",
-    false
-   ]
-  ],
-  "error": null
- },
- "superuser_implicit_membership": {
-  "cols": [
-   "rolname",
-   "rolname",
-   "implicit_member"
-  ],
-  "rows": [
-   [
-    "cloud_admin",
-    "strikenova_staging_app",
-    true
-   ],
-   [
-    "cloud_admin",
-    "strikenova_staging_migrator",
-    true
-   ],
-   [
-    "cloud_admin",
-    "strikenova_staging_owner",
-    true
-   ],
-   [
-    "postgres",
-    "strikenova_staging_app",
-    true
-   ],
-   [
-    "postgres",
-    "strikenova_staging_migrator",
-    true
-   ],
-   [
-    "postgres",
-    "strikenova_staging_owner",
-    true
-   ]
-  ],
-  "error": null
- },
  "direct_edges_baseline": {
   "cols": [
    "member",
@@ -89,6 +10,7 @@
    "set_option",
    "grantor"
   ],
+  "error": null,
   "rows": [
    [
     "strikenova_staging_migrator",
@@ -130,10 +52,9 @@
     false,
     "postgres"
    ]
-  ],
-  "error": null
+  ]
  },
- "reverse_incoming_unfiltered": {
+ "final_baseline_reverse": {
   "cols": [
    "potential_member",
    "protected_role",
@@ -142,83 +63,7 @@
    "can_set_role",
    "can_administer"
   ],
-  "rows": [
-   [
-    "cloud_admin",
-    "strikenova_staging_app",
-    true,
-    true,
-    true,
-    true
-   ],
-   [
-    "postgres",
-    "strikenova_staging_app",
-    true,
-    true,
-    true,
-    true
-   ],
-   [
-    "strikenova_staging_owner",
-    "strikenova_staging_app",
-    true,
-    false,
-    false,
-    true
-   ],
-   [
-    "cloud_admin",
-    "strikenova_staging_migrator",
-    true,
-    true,
-    true,
-    true
-   ],
-   [
-    "postgres",
-    "strikenova_staging_migrator",
-    true,
-    true,
-    true,
-    true
-   ],
-   [
-    "strikenova_staging_owner",
-    "strikenova_staging_migrator",
-    true,
-    false,
-    false,
-    true
-   ],
-   [
-    "cloud_admin",
-    "strikenova_staging_owner",
-    true,
-    true,
-    true,
-    true
-   ],
-   [
-    "postgres",
-    "strikenova_staging_owner",
-    true,
-    true,
-    true,
-    true
-   ]
-  ],
-  "error": null
- },
- "reverse_incoming_corrected": {
-  "cols": [
-   "potential_member",
-   "protected_role",
-   "is_member",
-   "has_usage",
-   "can_set_role",
-   "can_administer"
-  ],
+  "error": null,
   "rows": [
    [
     "strikenova_staging_owner",
@@ -236,11 +81,66 @@
     false,
     true
    ]
-  ],
-  "error": null
+  ]
  },
  "negative_controls": {
+  "direct_into_app": {
+   "cols": [
+    "potential_member",
+    "protected_role",
+    "is_member",
+    "has_usage",
+    "can_set_role",
+    "can_administer"
+   ],
+   "detected": true,
+   "error": null,
+   "injected": "GRANT strikenova_staging_app TO intermediary_role",
+   "reverse_rows": [
+    [
+     "intermediary_role",
+     "strikenova_staging_app",
+     true,
+     true,
+     true,
+     false
+    ]
+   ]
+  },
+  "direct_into_migrator": {
+   "cols": [
+    "potential_member",
+    "protected_role",
+    "is_member",
+    "has_usage",
+    "can_set_role",
+    "can_administer"
+   ],
+   "detected": true,
+   "error": null,
+   "injected": "GRANT strikenova_staging_migrator TO intermediary_role",
+   "reverse_rows": [
+    [
+     "intermediary_role",
+     "strikenova_staging_migrator",
+     true,
+     true,
+     true,
+     false
+    ]
+   ]
+  },
   "direct_into_provisioning": {
+   "cols": [
+    "potential_member",
+    "protected_role",
+    "is_member",
+    "has_usage",
+    "can_set_role",
+    "can_administer"
+   ],
+   "detected": true,
+   "error": null,
    "injected": "GRANT strikenova_staging_owner TO intermediary_role",
    "reverse_rows": [
     [
@@ -252,23 +152,7 @@
      true
     ],
     [
-     "strikenova_staging_owner",
-     "strikenova_staging_app",
-     true,
-     false,
-     false,
-     true
-    ],
-    [
      "intermediary_role",
-     "strikenova_staging_migrator",
-     true,
-     false,
-     false,
-     true
-    ],
-    [
-     "strikenova_staging_owner",
      "strikenova_staging_migrator",
      true,
      false,
@@ -283,127 +167,64 @@
      true,
      false
     ]
-   ],
-   "detected": true
+   ]
   },
-  "direct_into_migrator": {
-   "injected": "GRANT strikenova_staging_migrator TO intermediary_role",
-   "reverse_rows": [
-    [
-     "strikenova_staging_owner",
-     "strikenova_staging_app",
-     true,
-     false,
-     false,
-     true
-    ],
-    [
-     "intermediary_role",
-     "strikenova_staging_migrator",
-     true,
-     true,
-     true,
-     false
-    ],
-    [
-     "strikenova_staging_owner",
-     "strikenova_staging_migrator",
-     true,
-     false,
-     false,
-     true
-    ]
+  "into_ddl_owner_direct": {
+   "cols": [
+    "potential_member",
+    "protected_role",
+    "is_member",
+    "has_usage",
+    "can_set_role",
+    "can_administer"
    ],
-   "detected": true
-  },
-  "direct_into_app": {
-   "injected": "GRANT strikenova_staging_app TO intermediary_role",
-   "reverse_rows": [
-    [
-     "intermediary_role",
-     "strikenova_staging_app",
-     true,
-     true,
-     true,
-     false
-    ],
-    [
-     "strikenova_staging_owner",
-     "strikenova_staging_app",
-     true,
-     false,
-     false,
-     true
-    ],
-    [
-     "strikenova_staging_owner",
-     "strikenova_staging_migrator",
-     true,
-     false,
-     false,
-     true
-    ]
-   ],
-   "detected": true
-  },
-  "transitive_into_migrator": {
-   "injected": "intermediary_role -> app -> migrator",
-   "reverse_rows": [
-    [
-     "intermediary_role",
-     "strikenova_staging_app",
-     true,
-     true,
-     true,
-     false
-    ],
-    [
-     "strikenova_staging_owner",
-     "strikenova_staging_app",
-     true,
-     false,
-     false,
-     true
-    ],
-    [
-     "intermediary_role",
-     "strikenova_staging_migrator",
-     true,
-     false,
-     true,
-     false
-    ],
-    [
-     "strikenova_staging_app",
-     "strikenova_staging_migrator",
-     true,
-     false,
-     true,
-     false
-    ],
-    [
-     "strikenova_staging_owner",
-     "strikenova_staging_migrator",
-     true,
-     false,
-     false,
-     true
-    ]
-   ],
-   "detected": true
-  },
-  "into_ddl_owner": {
+   "detected": true,
+   "error": null,
    "injected": "GRANT strikenova_staging_ddl_owner TO intermediary_role",
-   "has_role_member": [
+   "reverse_rows": [
     [
      "intermediary_role",
-     true
+     "strikenova_staging_ddl_owner",
+     true,
+     true,
+     true,
+     false
     ]
-   ],
-   "detected": true
+   ]
   },
-  "option_mismatch_grantor": {
-   "injected": "provisioning->migrator with SET TRUE (should be SET FALSE)",
+  "into_ddl_owner_transitive": {
+   "cols": [
+    "potential_member",
+    "protected_role",
+    "is_member",
+    "has_usage",
+    "can_set_role",
+    "can_administer"
+   ],
+   "detected": true,
+   "error": null,
+   "injected": "intermediary_role -> bridge_role -> strikenova_staging_ddl_owner",
+   "reverse_rows": [
+    [
+     "intermediary_role",
+     "strikenova_staging_ddl_owner",
+     true,
+     true,
+     true,
+     false
+    ]
+   ]
+  },
+  "option_mismatch_set_true": {
+   "cols": [
+    "member",
+    "granted_role",
+    "admin_option",
+    "inherit_option",
+    "set_option",
+    "grantor"
+   ],
+   "detected": true,
    "edge": [
     [
      "strikenova_staging_owner",
@@ -414,10 +235,96 @@
      "postgres"
     ]
    ],
-   "detected": true
+   "error": null,
+   "injected": "provisioning->migrator with SET TRUE (SET FALSE required)"
+  },
+  "transitive_into_app": {
+   "cols": [
+    "potential_member",
+    "protected_role",
+    "is_member",
+    "has_usage",
+    "can_set_role",
+    "can_administer"
+   ],
+   "detected": true,
+   "error": null,
+   "injected": "intermediary_role -> bridge_role -> strikenova_staging_app",
+   "reverse_rows": [
+    [
+     "intermediary_role",
+     "strikenova_staging_app",
+     true,
+     true,
+     true,
+     false
+    ]
+   ]
+  },
+  "transitive_into_migrator": {
+   "cols": [
+    "potential_member",
+    "protected_role",
+    "is_member",
+    "has_usage",
+    "can_set_role",
+    "can_administer"
+   ],
+   "detected": true,
+   "error": null,
+   "injected": "intermediary_role -> bridge_role -> strikenova_staging_migrator",
+   "reverse_rows": [
+    [
+     "intermediary_role",
+     "strikenova_staging_migrator",
+     true,
+     true,
+     true,
+     false
+    ]
+   ]
+  },
+  "transitive_into_provisioning": {
+   "cols": [
+    "potential_member",
+    "protected_role",
+    "is_member",
+    "has_usage",
+    "can_set_role",
+    "can_administer"
+   ],
+   "detected": true,
+   "error": null,
+   "injected": "intermediary_role -> bridge_role -> strikenova_staging_owner",
+   "reverse_rows": [
+    [
+     "intermediary_role",
+     "strikenova_staging_app",
+     true,
+     false,
+     false,
+     true
+    ],
+    [
+     "intermediary_role",
+     "strikenova_staging_migrator",
+     true,
+     false,
+     false,
+     true
+    ],
+    [
+     "intermediary_role",
+     "strikenova_staging_owner",
+     true,
+     true,
+     true,
+     false
+    ]
+   ]
   }
  },
- "final_baseline_reverse": {
+ "reverse_incoming_corrected": {
   "cols": [
    "potential_member",
    "protected_role",
@@ -426,6 +333,7 @@
    "can_set_role",
    "can_administer"
   ],
+  "error": null,
   "rows": [
    [
     "strikenova_staging_owner",
@@ -443,7 +351,163 @@
     false,
     true
    ]
+  ]
+ },
+ "reverse_incoming_unfiltered": {
+  "cols": [
+   "potential_member",
+   "protected_role",
+   "is_member",
+   "has_usage",
+   "can_set_role",
+   "can_administer"
   ],
-  "error": null
- }
+  "error": null,
+  "rows": [
+   [
+    "cloud_admin",
+    "strikenova_staging_app",
+    true,
+    true,
+    true,
+    true
+   ],
+   [
+    "cloud_admin",
+    "strikenova_staging_migrator",
+    true,
+    true,
+    true,
+    true
+   ],
+   [
+    "cloud_admin",
+    "strikenova_staging_owner",
+    true,
+    true,
+    true,
+    true
+   ],
+   [
+    "postgres",
+    "strikenova_staging_app",
+    true,
+    true,
+    true,
+    true
+   ],
+   [
+    "postgres",
+    "strikenova_staging_migrator",
+    true,
+    true,
+    true,
+    true
+   ],
+   [
+    "postgres",
+    "strikenova_staging_owner",
+    true,
+    true,
+    true,
+    true
+   ],
+   [
+    "strikenova_staging_owner",
+    "strikenova_staging_app",
+    true,
+    false,
+    false,
+    true
+   ],
+   [
+    "strikenova_staging_owner",
+    "strikenova_staging_migrator",
+    true,
+    false,
+    false,
+    true
+   ]
+  ]
+ },
+ "server_version": "PostgreSQL 16.16 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 7.5.0-3ubuntu1~18.04) 7.5.0, 64-bit",
+ "server_version_num": "160016",
+ "superuser_implicit_membership": {
+  "cols": [
+   "member_role",
+   "granted_role",
+   "implicit_member"
+  ],
+  "error": null,
+  "rows": [
+   [
+    "cloud_admin",
+    "strikenova_staging_app",
+    true
+   ],
+   [
+    "cloud_admin",
+    "strikenova_staging_migrator",
+    true
+   ],
+   [
+    "cloud_admin",
+    "strikenova_staging_owner",
+    true
+   ],
+   [
+    "postgres",
+    "strikenova_staging_app",
+    true
+   ],
+   [
+    "postgres",
+    "strikenova_staging_migrator",
+    true
+   ],
+   [
+    "postgres",
+    "strikenova_staging_owner",
+    true
+   ]
+  ]
+ },
+ "superuser_inventory": {
+  "cols": [
+   "rolname",
+   "rolsuper"
+  ],
+  "error": null,
+  "rows": [
+   [
+    "cloud_admin",
+    true
+   ],
+   [
+    "neon_superuser",
+    false
+   ],
+   [
+    "postgres",
+    true
+   ],
+   [
+    "strikenova_staging_app",
+    false
+   ],
+   [
+    "strikenova_staging_ddl_owner",
+    false
+   ],
+   [
+    "strikenova_staging_migrator",
+    false
+   ],
+   [
+    "strikenova_staging_owner",
+    false
+   ]
+  ]
+ },
+ "topology": "B"
 }
