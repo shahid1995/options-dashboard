@@ -404,9 +404,9 @@ no restart. Documented Free-plan behaviour (connected Render tool) says Resume
   saved values, and on this actual service Resume is not proven safe. Use it only as the section 10 gate
 permits, and only if the gate proves on this actual service that it cannot
 start, restart, or deploy the old build and cannot apply saved values; verify
-that no deploy, build, or restart occurs and that no Resume event occurs except
-the gate-authorized post-deploy bring-up in section 10 step 6, if the gate
-proved it is required. If the
+that no deploy or build other than the exact-SHA deploy occurs, no restart
+occurs, and no Resume event occurs except the gate-authorized post-deploy
+bring-up in section 10 step 6, if the gate proved it is required. If the
 gate cannot prove a safe bring-up path, stop. Verify live SHA, then `/health`,
 then startup identity proof. Keep
 `TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED=false` (code default; do not set it true
