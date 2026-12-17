@@ -647,6 +647,7 @@ async def execute_template_preview(
         status=status,
         symbol=template.symbol,
         template_id=template.id,
+        template_name=template.name,
         legs=leg_outs,
         changes=changes,
         errors=fresh_result.errors,
@@ -730,7 +731,12 @@ async def execute_template(
     # Resolve authoritative fill prices from the resolved expiry chains.
     # Wrapped in PaperExecutionError handling matching the V1 /paper/executions
     # pattern — produces structured 409/502 errors instead of raw 500.
-    from app.routers.paper import _paper_error, resolve_market_prices
+    from app.routers.paper import (
+        _acknowledgement_signing_unavailable,
+        _paper_error,
+        resolve_market_prices,
+    )
+    from app.services.paper_acknowledgement import SigningUnavailableError
     from app.services.paper_execution import PaperExecutionError
 
     try:
@@ -746,9 +752,11 @@ async def execute_template(
             strategy_id=str(template.id),
             starting_capital=request.starting_capital,
             legs=[ExecutionLegIn(**leg) for leg in exec_legs],
+            acknowledgement_token=request.acknowledgement_token,
         )
 
-        result = execute_strategy(user_id, exec_request, db, prices)
+        result = execute_strategy(user_id, exec_request, db, prices,
+                                 acknowledgement_token=exec_request.acknowledgement_token)
 
         # Phase 6.10: Persist execution audit trail metadata.
         # This runs AFTER execute_strategy() has committed in a separate
@@ -780,5 +788,7 @@ async def execute_template(
                 pass
 
         return result
+    except SigningUnavailableError:
+        raise _acknowledgement_signing_unavailable()
     except PaperExecutionError as exc:
         raise _paper_error(exc) from exc
