@@ -552,5 +552,6 @@ class TestMissingEvidence:
                 symbol=NIFTY, legs=request_legs, starting_capital=500000.0,
                 opportunity=opp, ranked_strikes=ranked, evaluation=ev,
                 prices=_prices_for(request_legs))
-        assert exc_info.value.code in ("CANDIDATE_NOT_ELIGIBLE", "RISK_PARTIAL")
+        assert exc_info.value.code in ("CANDIDATE_NOT_ELIGIBLE", "RISK_PARTIAL",
+                                     "MANUAL_ACKNOWLEDGEMENT_REQUIRED")
         assert _counts(db_session) == before

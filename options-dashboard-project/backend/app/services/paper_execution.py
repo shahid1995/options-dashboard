@@ -381,6 +381,14 @@ def execute_strategy(
     risk_status = "MISSING"
     warnings_presented: list[str] = []
     ack_required = True
+    ack_verified = False
+    # Candidate-backed audit fields (populated only for genuine candidates).
+    candidate_risk_status = None
+    candidate_policy_version = None
+    candidate_assessment_id = None
+    candidate_reference_timestamp = None
+    candidate_calculation_version = None
+    candidate_opportunity_id = None
 
     if risk_candidate is not None:
         origin = "candidate"
@@ -418,23 +426,15 @@ def execute_strategy(
         else:
             ack_required = False
             warnings_presented = []
-        if ack_required:
-            pass
-        risk_metadata_candidate = json.dumps({
-            "origin": "candidate",
-            "risk_status": decision.status.value,
-            "risk_policy_version": risk_policy.policy_version,
-            "risk_assessment_id":
-                f"{risk_candidate.candidate_id}@{risk_policy.policy_version}",
-            "risk_reference_timestamp": decision.reference_timestamp.isoformat(),
-            "risk_calculation_version": CENTRAL_RISK_CALCULATION_VERSION,
-            "candidate_id": risk_candidate.candidate_id,
-            "opportunity_id": risk_candidate.opportunity_id,
-            "acknowledged": (not ack_required) or (acknowledgement_token is not None),
-            "acknowledgement_verified": (acknowledgement_token is not None) and (not automated),
-            "acknowledgement_required": ack_required,
-            "automated": automated,
-        })
+        # Capture genuine audit fields; metadata built after acknowledgement gate.
+        candidate_risk_status = decision.status.value
+        candidate_policy_version = risk_policy.policy_version
+        candidate_assessment_id = (
+            f"{risk_candidate.candidate_id}@{risk_policy.policy_version}"
+        )
+        candidate_reference_timestamp = decision.reference_timestamp.isoformat()
+        candidate_calculation_version = CENTRAL_RISK_CALCULATION_VERSION
+        candidate_opportunity_id = risk_candidate.opportunity_id
     else:
         # Manual/custom entry: no genuine candidate. Assessments unavailable.
         warnings_presented = [
@@ -471,16 +471,31 @@ def execute_strategy(
                 "presented warnings before execution. Paper order was not "
                 "executed.",
             )
+        ack_verified = True
 
     if origin == "candidate":
-        risk_metadata = risk_metadata_candidate
+        risk_metadata = json.dumps({
+            "origin": "candidate",
+            "risk_status": candidate_risk_status,
+            "risk_policy_version": candidate_policy_version,
+            "risk_assessment_id": candidate_assessment_id,
+            "risk_reference_timestamp": candidate_reference_timestamp,
+            "risk_calculation_version": candidate_calculation_version,
+            "warnings": warnings_presented,
+            "candidate_id": candidate_id,
+            "opportunity_id": candidate_opportunity_id,
+            "acknowledged": ack_verified,
+            "acknowledgement_verified": ack_verified,
+            "acknowledgement_required": ack_required,
+            "automated": automated,
+        })
     else:
         risk_metadata = json.dumps({
             "origin": "manual",
             "risk_status": "MISSING",
             "warnings": warnings_presented,
-            "acknowledged": (not ack_required) or (acknowledgement_token is not None),
-            "acknowledgement_verified": (acknowledgement_token is not None) and (not automated),
+            "acknowledged": ack_verified,
+            "acknowledgement_verified": ack_verified,
             "acknowledgement_required": ack_required,
             "automated": automated,
         })

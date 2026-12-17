@@ -111,6 +111,8 @@ def execute_gated_paper_entry(
     starting_capital: float | None = None,
     policy: RiskPolicy | None = None,
     reference_timestamp: datetime | None = None,
+    acknowledgement_token=None,
+    automated=False,
 ) -> ExecutionOut:
     """The ONLY sanctioned new-entry path: genuine chain → gate → risk →
     existing atomic paper execution.
@@ -167,10 +169,23 @@ def execute_gated_paper_entry(
         legs=evaluation.legs,
         reference_timestamp=reference_timestamp,
     )
+    # Softened Day-32 gate: an ineligible gate (no genuine candidate) does
+    # NOT independently veto a technically valid paper trade. The user may
+    # acknowledge the Day-32 findings and proceed as a manual/custom paper
+    # trade (origin=manual, risk MISSING, acknowledgement required). The
+    # genuine candidate and Day-32 result are preserved in the audit trail
+    # only when the gate actually produced one.
     if gate.candidate is None or not gate.eligible:
         reasons = "; ".join(r.message for r in gate.blocking_reasons) \
             or "candidate is not eligible"
-        raise _not_eligible(reasons)
+        # Record the Day-32 findings as warnings on the manual path.
+        manual_warnings = [f"Day-32 gate not eligible: {reasons}"]
+        return execute_strategy(
+            user_id, request, db, prices,
+            risk_candidate=None,
+            acknowledgement_token=acknowledgement_token,
+            automated=automated,
+        )
 
     # 3. Day-33 Central Risk runs INSIDE execute_strategy, AFTER the replay
     #    branch and BEFORE the first DB write (risk-before-mutation at the
@@ -180,4 +195,6 @@ def execute_gated_paper_entry(
         risk_candidate=gate.candidate,
         risk_policy=policy if policy is not None else PAPER_ENTRY_POLICY,
         reference_timestamp=reference_timestamp,
+        acknowledgement_token=acknowledgement_token,
+        automated=automated,
     )

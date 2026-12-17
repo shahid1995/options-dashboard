@@ -897,12 +897,59 @@ export default function PaperTradingPage() {
     // Phase 6.10: reuse the clientOrderId from the current logical execution attempt.
     // This ensures retries use the same idempotency key.
     const clientOrderId = currentClientOrderIdRef.current;
+    // Build an assess request from the freshly resolved preview legs so the
+    // backend can issue an acknowledgement token bound to the exact resolved
+    // execution. Changed resolution later invalidates this token.
+    const assessOrder = {
+      client_order_id: clientOrderId,
+      symbol: preview.symbol,
+      strategy_tag: preview.template_name || "Template",
+      starting_capital: paperStartingCapital,
+      legs: (preview.legs || []).map((leg) => ({
+        symbol: leg.symbol,
+        expiration_date: leg.expiration_date,
+        strike_price: leg.strike_price,
+        option_type: leg.option_type,
+        action: leg.action,
+        quantity: leg.quantity,
+        lot_size: leg.lot_size,
+      })),
+    };
+    // Assess first: backend is sole authority on warnings.
+    let assessment = null;
+    try {
+      assessment = await assessPaperExecution(assessOrder);
+    } catch (e) {
+      if (isAuthError(e)) { setSessionExpired(true); return; }
+      alert(paperErrorMessage(e));
+      return;
+    }
+    const warnings = Array.isArray(assessment?.warnings) ? assessment.warnings : [];
+    const assessmentToken = assessment?.assessment_token || assessment?.acknowledgement_token || null;
+    let executionToken = null;
+    if (warnings.length > 0) {
+      const accepted = window.confirm(
+        "Paper trade warnings:\n\n" + warnings.join("\n") + "\n\nProceed with the paper trade?"
+      );
+      if (!accepted) return;
+      try {
+        const ack = await acknowledgePaperExecution(assessmentToken, assessOrder);
+        executionToken = ack?.acknowledgement_token || null;
+      } catch (e) {
+        if (isAuthError(e)) { setSessionExpired(true); return; }
+        alert(paperErrorMessage(e));
+        return;
+      }
+    } else {
+      executionToken = assessmentToken;
+    }
     try {
       await executeTemplate(dynamicTemplateId, {
         client_order_id: clientOrderId,
         starting_capital: paperStartingCapital,
         confirmed_strikes: confirmed.strikes || null,
         confirmed_expiries: confirmed.expiries || null,
+        acknowledgement_token: executionToken,
       });
     } catch (e) {
       if (isAuthError(e)) { setSessionExpired(true); return; }

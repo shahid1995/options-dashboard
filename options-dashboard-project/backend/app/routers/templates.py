@@ -749,7 +749,8 @@ async def execute_template(
             acknowledgement_token=request.acknowledgement_token,
         )
 
-        result = execute_strategy(user_id, exec_request, db, prices)
+        result = execute_strategy(user_id, exec_request, db, prices,
+                                 acknowledgement_token=exec_request.acknowledgement_token)
 
         # Phase 6.10: Persist execution audit trail metadata.
         # This runs AFTER execute_strategy() has committed in a separate
