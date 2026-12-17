@@ -113,7 +113,7 @@ The original report identified these temporary paths:
 
 Those files were not committed. The original result JSON reportedly contains the positive run; the negative controls above were reproduced separately and recorded in the PR comment.
 
-**Reproduction requirement:** before relying on this record for final acceptance, a verification agent should recreate the disposable PostgreSQL 16.16 fixtures from the current runbook, run all applicable blocks, and specifically test that missing/NULL expected default ACLs fail B.5. Preserve the new harness and sanitized per-block outputs as reviewable artifacts. Do not use Neon or a persistent database for this reproduction.
+**Reproduction requirement:** before relying on this record for final acceptance, a verification agent should recreate the disposable PostgreSQL 16.16 fixtures from the current runbook, run all applicable blocks, and test that missing expected default ACLs fail B.5: remove each expected grant, remove all expected defaults, and test the no-matching-`pg_default_acl`-row case. A catalog row whose `defaclacl` value is NULL cannot be produced by supported DDL and is therefore not an executable acceptance test; it remains an explicitly reasoned-only branch, not an executed pass. Preserve the new harness and sanitized per-block outputs as reviewable artifacts. Do not use Neon or a persistent database for this reproduction.
 
 ## 9. Evidence links
 
