@@ -3,7 +3,7 @@
 **Evidence date:** 2026-12-17
 **Issue:** https://github.com/shahid1995/options-dashboard/issues/193
 **Related PR:** https://github.com/shahid1995/options-dashboard/pull/191
-**Validated PR #191 head:** `70d7211303896a353be7c326a972edd242fc5f8c` (includes the `NOT r.rolsuper` filter in the Topology B DDL-owner check)
+**Validated PR #191 head:** `d40adb93990151bd99e6ae3f0fe9eb0550d50f78` (retains the `NOT r.rolsuper` filter in the Topology B DDL-owner check and reconciles the Render Resume gate and NULL-ACL validation wording; Appendix B SQL is unchanged from `70d7211303896a353be7c326a972edd242fc5f8c`). Earlier runs validated heads `1c8b8a0259a578abbbc8e04779f001aadc521c21` and `70d7211303896a353be7c326a972edd242fc5f8c`.
 **Harness:** `pgval/` (committed in PR #194)
 
 ## 1. Server proof
@@ -14,7 +14,7 @@
 
 ## 2. Scope and method
 
-- The 29 fenced Appendix B SQL blocks are extracted from the runbook at PR #191 head `1c8b8a0259a578abbbc8e04779f001aadc521c21`.
+- The 29 fenced Appendix B SQL blocks are extracted from the runbook at PR #191 head `d40adb93990151bd99e6ae3f0fe9eb0550d50f78`.
 - PostgreSQL roles are cluster-global, so each topology is provisioned and validated separately. `setup_topo.py A` creates only the Topology A role graph; `setup_topo.py B` drops it and creates only the Topology B graph. Earlier results that built both topologies at once let Topology B memberships leak into Topology A; those results were discarded and the harness now isolates the fixtures.
 - Workstream A — B.2 membership validation (both topologies): direct `pg_auth_members` edges with grantor and ADMIN/SET/INHERIT options, recursive path, outgoing effective membership, reverse incoming membership with `NOT r.rolsuper`, separate superuser inventory, superuser implicit-membership reproduction, and negative controls.
 - Workstream B — B.4 empty-ACL validation (both topologies): empty explicit schema and routine ACLs produced through supported DDL, `LEFT JOIN LATERAL` row preservation with effective privilege columns, missing migrator EXECUTE detection, and NULL versus empty ACL behavior.
