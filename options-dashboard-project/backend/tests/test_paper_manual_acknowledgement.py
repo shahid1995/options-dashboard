@@ -65,7 +65,11 @@ def test_manual_ack_flow(client, logged_in, db_session):
         mp.return_value = {(EXPIRY, 20000.0, "call"): 100.0}
         a = client.post("/paper/executions/assess", headers=headers, json=payload)
         assert a.status_code == 200, a.text
-        token = a.json()["acknowledgement_token"]
+        assessment_token = a.json()["assessment_token"]
+        # acknowledge
+        ack = client.post("/paper/executions/acknowledge", headers=headers, json={**payload, "assessment_token": assessment_token})
+        assert ack.status_code == 200, ack.text
+        token = ack.json()["acknowledgement_token"]
         payload2 = dict(payload, acknowledgement_token=token)
         r = client.post("/paper/executions", headers=headers, json=payload2)
         assert r.status_code == 200, r.text

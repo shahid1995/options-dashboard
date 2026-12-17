@@ -33,6 +33,7 @@ def request_fingerprint(request) -> str:
     legs = []
     for leg in getattr(request, "legs", []) or []:
         legs.append({
+            "symbol": getattr(leg, "symbol", None),
             "expiration_date": getattr(leg, "expiration_date", None),
             "strike_price": getattr(leg, "strike_price", None),
             "option_type": getattr(leg, "option_type", None),
@@ -59,6 +60,7 @@ def issue_acknowledgement(
     candidate_id: str | None,
     risk_status: str,
     warnings: list[str],
+    acknowledged: bool = False,
 ) -> str:
     now = int(time.time())
     payload = {
@@ -69,6 +71,7 @@ def issue_acknowledgement(
         "candidate_id": candidate_id,
         "risk_status": risk_status,
         "warnings": sorted(warnings),
+        "acknowledged": bool(acknowledged),
         "iat": now,
         "exp": now + _ACK_TTL_SECONDS,
     }
@@ -86,6 +89,7 @@ def verify_acknowledgement(
     candidate_id: str | None,
     risk_status: str,
     warnings: list[str],
+    require_acknowledged: bool = False,
 ) -> bool:
     if not token or not isinstance(token, str) or "." not in token:
         return False
@@ -116,5 +120,7 @@ def verify_acknowledgement(
     if payload.get("risk_status") != risk_status:
         return False
     if sorted(payload.get("warnings") or []) != sorted(warnings):
+        return False
+    if require_acknowledged and not bool(payload.get("acknowledged")):
         return False
     return True

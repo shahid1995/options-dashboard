@@ -746,6 +746,7 @@ async def execute_template(
             strategy_id=str(template.id),
             starting_capital=request.starting_capital,
             legs=[ExecutionLegIn(**leg) for leg in exec_legs],
+            acknowledgement_token=request.acknowledgement_token,
         )
 
         result = execute_strategy(user_id, exec_request, db, prices)

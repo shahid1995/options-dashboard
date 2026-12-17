@@ -430,6 +430,10 @@ def execute_strategy(
             "risk_calculation_version": CENTRAL_RISK_CALCULATION_VERSION,
             "candidate_id": risk_candidate.candidate_id,
             "opportunity_id": risk_candidate.opportunity_id,
+            "acknowledged": (not ack_required) or (acknowledgement_token is not None),
+            "acknowledgement_verified": (acknowledgement_token is not None) and (not automated),
+            "acknowledgement_required": ack_required,
+            "automated": automated,
         })
     else:
         # Manual/custom entry: no genuine candidate. Assessments unavailable.
@@ -458,6 +462,7 @@ def execute_strategy(
             candidate_id=candidate_id,
             risk_status=risk_status,
             warnings=warnings_presented,
+            require_acknowledged=True,
         )
         if not ok:
             raise PaperExecutionError(
@@ -474,7 +479,9 @@ def execute_strategy(
             "origin": "manual",
             "risk_status": "MISSING",
             "warnings": warnings_presented,
-            "acknowledged": automated or False,
+            "acknowledged": (not ack_required) or (acknowledgement_token is not None),
+            "acknowledgement_verified": (acknowledgement_token is not None) and (not automated),
+            "acknowledgement_required": ack_required,
             "automated": automated,
         })
 

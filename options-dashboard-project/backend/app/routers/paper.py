@@ -705,6 +705,7 @@ def assess_execution(
         candidate_id=None,
         risk_status="MISSING",
         warnings=warnings,
+        acknowledged=False,
     )
     return {
         "origin": "manual",
@@ -713,93 +714,51 @@ def assess_execution(
         "day32_status": "UNAVAILABLE",
         "day33_status": "UNAVAILABLE",
         "warnings": warnings,
-        "acknowledgement_token": token,
+        "assessment_token": token,
+        "acknowledgement_token": None,
     }
 
-
-# ---- Issue #160: paper After Market Orders (AMO) --------------------------
-#
-# AMO is a PAPER-ONLY order timing: queued in StrikeNova and simulated at the
-# next verified session by the durable scheduler. Nothing is sent to Upstox or
-# any exchange, and no position/cash/journal row exists until a simulated fill.
-
-
-@router.get("/amo-orders/next-session", response_model=AmoNextSessionOut)
-def amo_next_session(
-    user: AuthenticatedUser = Depends(CurrentUser()),
-):
-    """The session an AMO placed now would be scheduled into.
-
-    Fails closed (``AMO_CALENDAR_UNAVAILABLE``) when the target date is
-    outside the static NSE calendar's coverage, rather than guessing.
-    """
-    try:
-        return paper_amo.next_session_info()
-    except PaperExecutionError as exc:
-        raise _paper_error(exc) from exc
-
-
-@router.post("/amo-orders", response_model=AmoOrderOut)
-def submit_amo_order(
-    request: AmoOrderIn,
+@router.post("/executions/acknowledge")
+def acknowledge_execution(
+    body: dict,
     user: AuthenticatedUser = Depends(CurrentUser()),
     db: Session = Depends(get_db),
 ):
-    """Durably queue a LIMIT paper AMO for the next verified session.
+    """Acknowledge the presented warnings and issue an execution token."""
+    from app.schemas import ExecutionRequestIn
+    from app.services.paper_acknowledgement import issue_acknowledgement, verify_acknowledgement
 
-    No market-hours gate and no market-data call: nothing is executed here.
-    The response is the QUEUED queue record (idempotent on
-    ``client_order_id``). Fresh data, LIMIT checks and risk/instrument
-    revalidation happen at the scheduled session.
-    """
+    assessment_token = body.get("assessment_token")
+    request = ExecutionRequestIn(**{k: v for k, v in body.items() if k != "assessment_token"})
     user_id = user.user_id
-    try:
-        row, _duplicated = paper_amo.queue_amo_order(db, user_id, request)
-        return paper_amo.serialize_amo(row)
-    except PaperExecutionError as exc:
-        raise _paper_error(exc, db=db, user_id=user_id) from exc
-
-
-@router.get("/amo-orders", response_model=AmoOrdersOut)
-def list_amo_orders(
-    status: str | None = Query(default=None, max_length=16),
-    limit: int = Query(default=100, ge=1, le=500),
-    user: AuthenticatedUser = Depends(CurrentUser()),
-    db: Session = Depends(get_db),
-):
-    """The caller's OWN queued/scheduled AMO records (ownership-scoped).
-
-    An unknown status filter is a caller error (400), not an empty list: a
-    silent empty page makes a typo indistinguishable from "nothing queued".
-    """
-    if status is not None and status.upper() not in paper_amo.AMO_STATUSES:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Unknown AMO status filter {status!r}; expected one of "
-                f"{sorted(paper_amo.AMO_STATUSES)}."
-            ),
-        )
-    rows = paper_amo.list_amo_orders(db, user.user_id, status=status, limit=limit)
-    return {
-        "orders": [paper_amo.serialize_amo(row) for row in rows],
-        "count": len(rows),
-    }
-
-
-@router.post("/amo-orders/{amo_id}/cancel", response_model=AmoOrderOut)
-def cancel_amo_order(
-    amo_id: str,
-    user: AuthenticatedUser = Depends(CurrentUser()),
-    db: Session = Depends(get_db),
-):
-    """Cancel a QUEUED AMO (race-safe: a cancelled AMO can never fill)."""
-    user_id = user.user_id
-    try:
-        row = paper_amo.cancel_amo_order(db, user_id, amo_id)
-        return paper_amo.serialize_amo(row)
-    except PaperExecutionError as exc:
-        raise _paper_error(exc, db=db, user_id=user_id) from exc
+    warnings = [
+        "Manual/custom strategy: no genuine Strategy Candidate from the "
+        "approved intelligence chain (Opportunity -> Day-32 Gate -> "
+        "Day-33 Central Risk). Intelligence assessments are unavailable."
+    ]
+    # Verify the assessment token (does not need to be acknowledged yet).
+    ok = verify_acknowledgement(
+        assessment_token,
+        user_id=user_id,
+        request=request,
+        origin="manual",
+        candidate_id=None,
+        risk_status="MISSING",
+        warnings=warnings,
+        require_acknowledged=False,
+    )
+    if not ok:
+        raise HTTPException(status_code=409, detail="INVALID_ACKNOWLEDGEMENT")
+    token = issue_acknowledgement(
+        user_id=user_id,
+        request=request,
+        origin="manual",
+        candidate_id=None,
+        risk_status="MISSING",
+        warnings=warnings,
+        acknowledged=True,
+    )
+    return {"acknowledgement_token": token}
 
 
 @router.post("/positions/{position_id}/exit", response_model=ExitOut)

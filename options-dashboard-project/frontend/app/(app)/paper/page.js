@@ -14,10 +14,7 @@ import {
   getBrokerProfile,
   submitPaperExecution,
   assessPaperExecution,
-  getAmoNextSession,
-  queueAmoOrder,
-  getAmoOrders,
-  cancelAmoOrder,
+  acknowledgePaperExecution,
   exitPaperPosition,
   exitPaperStrategy,
   exitAllPaperPositions,
@@ -785,15 +782,32 @@ export default function PaperTradingPage() {
         return;
       }
       const warnings = Array.isArray(assessment?.warnings) ? assessment.warnings : [];
+      const assessmentToken = assessment?.assessment_token || assessment?.acknowledgement_token || null;
+      let executionToken = null;
       if (warnings.length > 0) {
         const accepted = window.confirm(
           "Paper trade warnings:\n\n" + warnings.join("\n") + "\n\nProceed with the paper trade?"
         );
         if (!accepted) return;
+        // Separate acknowledgement operation: the assessment alone is not
+        // proof of the user's decision to proceed.
+        try {
+          const ack = await acknowledgePaperExecution(assessmentToken, order);
+          executionToken = ack?.acknowledgement_token || null;
+        } catch (e) {
+          if (isAuthError(e)) {
+            setSessionExpired(true);
+            return;
+          }
+          alert(paperErrorMessage(e));
+          return;
+        }
+      } else {
+        executionToken = assessmentToken;
       }
       const executionOrder = {
         ...order,
-        acknowledgement_token: assessment?.acknowledgement_token || null,
+        acknowledgement_token: executionToken,
       };
       try {
         await submitPaperExecution(executionOrder);

@@ -1223,6 +1223,7 @@ class TemplateExecuteRequestIn(BaseModel):
     # match the current resolution.
     confirmed_strikes: dict[int, float] | None = None   # position → accepted strike
     confirmed_expiries: dict[int, str] | None = None    # position → accepted expiry
+    acknowledgement_token: str | None = None
 
 
 class ResolutionChangeOut(BaseModel):

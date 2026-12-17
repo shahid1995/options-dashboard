@@ -170,6 +170,11 @@ export const submitPaperExecution = (payload) =>
 export const assessPaperExecution = (payload) =>
   api.post("/paper/executions/assess", payload).then((r) => r.data);
 
+export const acknowledgePaperExecution = (assessmentToken, payload) =>
+  api
+    .post("/paper/executions/acknowledge", { assessment_token: assessmentToken, ...payload })
+    .then((r) => r.data);
+
 export const exitPaperPosition = (positionId, payload) =>
   api.post(`/paper/positions/${positionId}/exit`, payload).then((r) => r.data);
 
