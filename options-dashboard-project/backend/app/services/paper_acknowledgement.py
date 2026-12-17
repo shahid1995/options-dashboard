@@ -5,6 +5,12 @@ A short-lived HMAC-signed token is issued by the assess endpoint and echoed
 back on execution.  The token binds the user, the client order id, the
 request fingerprint and the assessment actually presented, so an
 acknowledgement for one order cannot authorize a materially different one.
+
+An assessment token (``acknowledged=False``) is never execution consent.
+Only ``POST /paper/executions/acknowledge`` with an explicit affirmative
+``acknowledged: true`` field issues an acknowledged token.  A backend cannot
+prove that a human read a dialog; it records the caller's affirmative
+consent action.
 """
 
 from __future__ import annotations
@@ -21,15 +27,25 @@ from app.config import settings
 _ACK_TTL_SECONDS = 600
 
 
+class SigningUnavailableError(RuntimeError):
+    """Raised when acknowledgement signing is not configured."""
+
+
 def _key() -> bytes:
     key = getattr(settings, "TOKEN_ENCRYPTION_KEY", "")
     if not key:
-        raise ValueError("TOKEN_ENCRYPTION_KEY must be set for acknowledgement signing.")
+        raise SigningUnavailableError(
+            "TOKEN_ENCRYPTION_KEY must be set for acknowledgement signing."
+        )
     return hashlib.sha256(key.encode("utf-8")).digest()
 
 
 def request_fingerprint(request) -> str:
-    """Stable hash of the material execution request fields."""
+    """Stable hash of the material execution request fields.
+
+    Token fields (``assessment_token``, ``acknowledgement_token``) are never
+    material business fields and are not part of the fingerprint.
+    """
     legs = []
     for leg in getattr(request, "legs", []) or []:
         legs.append({
@@ -62,6 +78,7 @@ def issue_acknowledgement(
     warnings: list[str],
     acknowledged: bool = False,
 ) -> str:
+    """Sign a token. Raises :class:`SigningUnavailableError` if unconfigured."""
     now = int(time.time())
     payload = {
         "u": user_id,
@@ -75,9 +92,15 @@ def issue_acknowledgement(
         "iat": now,
         "exp": now + _ACK_TTL_SECONDS,
     }
-    msg = base64.urlsafe_b64encode(json.dumps(payload, sort_keys=True).encode()).decode().rstrip("=")
+    msg = base64.urlsafe_b64encode(
+        json.dumps(payload, sort_keys=True).encode()
+    ).decode().rstrip("=")
     sig = hmac.new(_key(), msg.encode(), hashlib.sha256).hexdigest()
     return f"{msg}.{sig}"
+
+
+def _valid_str(value) -> bool:
+    return isinstance(value, str) and value != ""
 
 
 def verify_acknowledgement(
@@ -91,9 +114,18 @@ def verify_acknowledgement(
     warnings: list[str],
     require_acknowledged: bool = False,
 ) -> bool:
-    if not token or not isinstance(token, str) or "." not in token:
+    """Return ``True`` only for a valid, matching token.
+
+    Malformed payloads, bad types, missing claims, expired tokens and an
+    unconfigured signing key all return ``False`` (never raise).
+    """
+    if not token or not isinstance(token, str):
+        return False
+    if token.count(".") != 1:
         return False
     msg, sig = token.rsplit(".", 1)
+    if not msg or not sig:
+        return False
     try:
         expected = hmac.new(_key(), msg.encode(), hashlib.sha256).hexdigest()
     except Exception:
@@ -105,23 +137,46 @@ def verify_acknowledgement(
         payload = json.loads(base64.urlsafe_b64decode((msg + pad).encode()))
     except Exception:
         return False
-    if int(payload.get("exp", 0)) < int(time.time()):
+    if not isinstance(payload, dict):
         return False
-    if payload.get("u") != user_id:
+
+    # Validate claim types before comparing any value.
+    required_str = ("u", "c", "rf", "origin", "risk_status")
+    if any(not _valid_str(payload.get(k)) for k in required_str):
         return False
-    if payload.get("c") != getattr(request, "client_order_id", None):
+    if "candidate_id" not in payload:
         return False
-    if payload.get("rf") != request_fingerprint(request):
+    if payload.get("candidate_id") is not None and not _valid_str(
+        payload.get("candidate_id")
+    ):
         return False
-    if payload.get("origin") != origin:
+    if not isinstance(payload.get("warnings"), list) or not all(
+        isinstance(w, str) for w in payload["warnings"]
+    ):
         return False
-    if payload.get("candidate_id") != candidate_id:
+    if not isinstance(payload.get("acknowledged"), bool):
         return False
-    if payload.get("risk_status") != risk_status:
+    exp = payload.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, int):
         return False
-    if sorted(payload.get("warnings") or []) != sorted(warnings):
+    if exp < int(time.time()):
         return False
-    if require_acknowledged and not bool(payload.get("acknowledged")):
+
+    if payload["u"] != user_id:
+        return False
+    if payload["c"] != getattr(request, "client_order_id", None):
+        return False
+    if payload["rf"] != request_fingerprint(request):
+        return False
+    if payload["origin"] != origin:
+        return False
+    if payload["candidate_id"] != candidate_id:
+        return False
+    if payload["risk_status"] != risk_status:
+        return False
+    if sorted(payload["warnings"]) != sorted(warnings):
+        return False
+    if require_acknowledged and payload["acknowledged"] is not True:
         return False
     return True
 
@@ -134,9 +189,12 @@ def canonical_warnings(
     candidate_risk_detail: str | None = None,
 ) -> list[str]:
     """Shared warning contract used by assess, acknowledge and execute."""
-    if origin == "candidate" and candidate_risk_status and candidate_risk_status != "PASS":
-        detail = candidate_risk_detail or ""
-        return [f"Central risk {candidate_risk_status}: {detail}".strip()]
+    if origin == "candidate":
+        if candidate_risk_status == "PASS":
+            return []
+        if candidate_risk_status:
+            detail = candidate_risk_detail or ""
+            return [f"Central risk {candidate_risk_status}: {detail}".strip()]
     d32 = day32_result or {}
     status = d32.get("status", "UNAVAILABLE")
     if status == "INELIGIBLE":

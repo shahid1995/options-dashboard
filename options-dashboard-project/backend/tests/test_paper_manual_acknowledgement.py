@@ -67,7 +67,7 @@ def test_manual_ack_flow(client, logged_in, db_session):
         assert a.status_code == 200, a.text
         assessment_token = a.json()["assessment_token"]
         # acknowledge
-        ack = client.post("/paper/executions/acknowledge", headers=headers, json={**payload, "assessment_token": assessment_token})
+        ack = client.post("/paper/executions/acknowledge", headers=headers, json={**payload, "assessment_token": assessment_token, "acknowledged": True})
         assert ack.status_code == 200, ack.text
         token = ack.json()["acknowledgement_token"]
         payload2 = dict(payload, acknowledgement_token=token)

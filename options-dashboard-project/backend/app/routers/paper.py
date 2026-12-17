@@ -622,17 +622,11 @@ def _paper_error(
         # An explicitly configured Analytics Token was rejected by Upstox for
         # read-only market data (no silent credential switch).
         "MARKET_DATA_UNAUTHORIZED": 502,
-        # Day 34: centralized-risk enforcement rejections.
-        "STRATEGY_CANDIDATE_REQUIRED": 409,
+        # Day 34: candidate provenance / acknowledgement rejections.
         "MANUAL_ACKNOWLEDGEMENT_REQUIRED": 409,
         "RISK_ACKNOWLEDGEMENT_REQUIRED": 409,
-        "INVALID_ACKNOWLEDGEMENT": 409,
         "CANDIDATE_NOT_ELIGIBLE": 409,
         "CANDIDATE_LEG_MISMATCH": 409,
-        "RISK_BLOCKED": 409,
-        "RISK_PARTIAL": 409,
-        "RISK_UNAVAILABLE": 409,
-        "RISK_INVALID": 409,
     }.get(exc.code, 409)
     return HTTPException(status_code=status, detail=f"{exc.code}: {exc.message}")
 
@@ -683,28 +677,37 @@ async def submit_execution(
 def assess_execution(
     request: ExecutionRequestIn,
     user: AuthenticatedUser = Depends(CurrentUser()),
-    db: Session = Depends(get_db),
 ):
-    """Assess a paper execution request and issue an acknowledgement token.
+    """Assess a paper execution request and issue an assessment token.
 
-    The backend is the sole authority on warnings.  Manual/custom strategies
-    (no genuine candidate) are reported as such; assessments are unavailable.
-    The returned token must be echoed on ``POST /paper/executions``.
+    The backend is the sole authority on warnings.  This HTTP route has no
+    genuine candidate/Day-32/Day-33 source, so it reports manual origin and
+    unavailable assessments.  It returns an UNACKNOWLEDGED assessment
+    token plus the server-authoritative ``acknowledgement_required`` flag.
+    The user must call ``/executions/acknowledge`` with explicit consent to
+    obtain an execution token.
     """
     from app.services.paper_acknowledgement import (
-        canonical_warnings, issue_acknowledgement)
+        SigningUnavailableError, canonical_warnings, issue_acknowledgement)
 
     user_id = user.user_id
     warnings = canonical_warnings(origin="manual")
-    token = issue_acknowledgement(
-        user_id=user_id,
-        request=request,
-        origin="manual",
-        candidate_id=None,
-        risk_status="MISSING",
-        warnings=warnings,
-        acknowledged=False,
-    )
+    try:
+        token = issue_acknowledgement(
+            user_id=user_id,
+            request=request,
+            origin="manual",
+            candidate_id=None,
+            risk_status="MISSING",
+            warnings=warnings,
+            acknowledged=False,
+        )
+    except SigningUnavailableError:
+        raise HTTPException(
+            status_code=503,
+            detail="ACKNOWLEDGEMENT_SIGNING_UNAVAILABLE: acknowledgement "
+                   "signing is not configured on this server.",
+        )
     return {
         "origin": "manual",
         "candidate_backed": False,
@@ -712,20 +715,29 @@ def assess_execution(
         "day32_status": "UNAVAILABLE",
         "day33_status": "UNAVAILABLE",
         "warnings": warnings,
+        "acknowledgement_required": True,
         "assessment_token": token,
         "acknowledgement_token": None,
     }
+
 
 @router.post("/executions/acknowledge")
 def acknowledge_execution(
     body: AcknowledgementRequestIn,
     user: AuthenticatedUser = Depends(CurrentUser()),
-    db: Session = Depends(get_db),
 ):
-    """Acknowledge the presented warnings and issue an execution token."""
+    """Record explicit acknowledgement and issue an execution token.
+
+    The typed request requires ``acknowledged: Literal[True]``, so a missing,
+    false or invalid value is rejected with 422 before this handler runs.
+    """
     from app.schemas import ExecutionRequestIn
     from app.services.paper_acknowledgement import (
-        canonical_warnings, issue_acknowledgement, verify_acknowledgement)
+        SigningUnavailableError,
+        canonical_warnings,
+        issue_acknowledgement,
+        verify_acknowledgement,
+    )
 
     assessment_token = body.assessment_token
     request = ExecutionRequestIn(
@@ -738,7 +750,7 @@ def acknowledge_execution(
     )
     user_id = user.user_id
     warnings = canonical_warnings(origin="manual")
-    # Verify the assessment token (does not need to be acknowledged yet).
+    # Verify the assessment token (it is not execution consent by itself).
     ok = verify_acknowledgement(
         assessment_token,
         user_id=user_id,
@@ -751,15 +763,22 @@ def acknowledge_execution(
     )
     if not ok:
         raise HTTPException(status_code=409, detail="INVALID_ACKNOWLEDGEMENT")
-    token = issue_acknowledgement(
-        user_id=user_id,
-        request=request,
-        origin="manual",
-        candidate_id=None,
-        risk_status="MISSING",
-        warnings=warnings,
-        acknowledged=True,
-    )
+    try:
+        token = issue_acknowledgement(
+            user_id=user_id,
+            request=request,
+            origin="manual",
+            candidate_id=None,
+            risk_status="MISSING",
+            warnings=warnings,
+            acknowledged=True,
+        )
+    except SigningUnavailableError:
+        raise HTTPException(
+            status_code=503,
+            detail="ACKNOWLEDGEMENT_SIGNING_UNAVAILABLE: acknowledgement "
+                   "signing is not configured on this server.",
+        )
     return {"acknowledgement_token": token}
 
 

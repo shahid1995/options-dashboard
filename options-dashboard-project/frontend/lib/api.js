@@ -172,7 +172,11 @@ export const assessPaperExecution = (payload) =>
 
 export const acknowledgePaperExecution = (assessmentToken, payload) =>
   api
-    .post("/paper/executions/acknowledge", { assessment_token: assessmentToken, ...payload })
+    .post("/paper/executions/acknowledge", {
+      assessment_token: assessmentToken,
+      acknowledged: true,
+      ...payload,
+    })
     .then((r) => r.data);
 
 export const exitPaperPosition = (positionId, payload) =>

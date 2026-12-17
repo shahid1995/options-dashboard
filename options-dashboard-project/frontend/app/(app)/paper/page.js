@@ -782,11 +782,15 @@ export default function PaperTradingPage() {
         return;
       }
       const warnings = Array.isArray(assessment?.warnings) ? assessment.warnings : [];
-      const assessmentToken = assessment?.assessment_token || assessment?.acknowledgement_token || null;
+      const assessmentToken = assessment?.assessment_token || null;
+      // Server-authoritative: never infer consent from an empty warning list.
+      const needsAcknowledgement = assessment?.acknowledgement_required !== false;
       let executionToken = null;
-      if (warnings.length > 0) {
+      if (needsAcknowledgement || warnings.length > 0) {
         const accepted = window.confirm(
-          "Paper trade warnings:\n\n" + warnings.join("\n") + "\n\nProceed with the paper trade?"
+          "Paper trade warnings:\n\n" +
+            (warnings.length ? warnings.join("\n") : "Confirm this paper trade.") +
+            "\n\nProceed with the paper trade?"
         );
         if (!accepted) return;
         // Separate acknowledgement operation: the assessment alone is not
@@ -802,13 +806,10 @@ export default function PaperTradingPage() {
           alert(paperErrorMessage(e));
           return;
         }
-      } else {
-        executionToken = assessmentToken;
       }
-      const executionOrder = {
-        ...order,
-        acknowledgement_token: executionToken,
-      };
+      const executionOrder = executionToken
+        ? { ...order, acknowledgement_token: executionToken }
+        : order;
       try {
         await submitPaperExecution(executionOrder);
       } catch (e) {
@@ -926,11 +927,15 @@ export default function PaperTradingPage() {
       return;
     }
     const warnings = Array.isArray(assessment?.warnings) ? assessment.warnings : [];
-    const assessmentToken = assessment?.assessment_token || assessment?.acknowledgement_token || null;
+    const assessmentToken = assessment?.assessment_token || null;
+    // Server-authoritative: never infer consent from an empty warning list.
+    const needsAcknowledgement = assessment?.acknowledgement_required !== false;
     let executionToken = null;
-    if (warnings.length > 0) {
+    if (needsAcknowledgement || warnings.length > 0) {
       const accepted = window.confirm(
-        "Paper trade warnings:\n\n" + warnings.join("\n") + "\n\nProceed with the paper trade?"
+        "Paper trade warnings:\n\n" +
+          (warnings.length ? warnings.join("\n") : "Confirm this paper trade.") +
+          "\n\nProceed with the paper trade?"
       );
       if (!accepted) return;
       try {
@@ -941,8 +946,6 @@ export default function PaperTradingPage() {
         alert(paperErrorMessage(e));
         return;
       }
-    } else {
-      executionToken = assessmentToken;
     }
     try {
       await executeTemplate(dynamicTemplateId, {
@@ -950,7 +953,7 @@ export default function PaperTradingPage() {
         starting_capital: paperStartingCapital,
         confirmed_strikes: confirmed.strikes || null,
         confirmed_expiries: confirmed.expiries || null,
-        acknowledgement_token: executionToken,
+        ...(executionToken ? { acknowledgement_token: executionToken } : {}),
       });
     } catch (e) {
       if (isAuthError(e)) { setSessionExpired(true); return; }

@@ -12,14 +12,17 @@ server-authoritative paper execution engine:
         → existing atomic paper execution
         → audit metadata on StrategyExecution.execution_metadata
 
-Rules enforced here
--------------------
-* A paper entry is possible ONLY from a genuine candidate produced by the
-  Day-32 gate.  Manual/custom/template entries that carry no genuine
-  candidate are rejected with ``STRATEGY_CANDIDATE_REQUIRED`` (zero rows).
-* Only ``CentralRiskStatus.PASS`` may reach a DB mutation.  Every other
-  verdict is terminal (RISK_BLOCKED / RISK_PARTIAL / RISK_UNAVAILABLE /
-  RISK_INVALID) and writes nothing.
+Rules enforced here (user-decides paper policy)
+-----------------------------------------------
+* Genuine candidate provenance is never fabricated.  A supplied candidate's
+  legs must exactly match the request legs (``CANDIDATE_LEG_MISMATCH``).
+* Advisory assessment outcomes do not veto a technically valid paper trade:
+  - Day-32 ineligible gate: proceeds as manual/custom only with an explicit
+    acknowledged token bound to the canonical Day-32 warnings; the genuine
+    Day-32 findings are preserved in the audit metadata.
+  - Genuine candidate Day-33 non-PASS: proceeds only with an explicit
+    acknowledged token bound to the canonical central-risk warning.
+  - Day-33 PASS: proceeds without acknowledgement.
 * Replay detection stays BEFORE risk evaluation: a previously successful
   ``client_order_id`` returns its ORIGINAL execution untouched, even if the
   current policy would block a fresh entry.

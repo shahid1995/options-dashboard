@@ -349,16 +349,25 @@ def execute_strategy(
     execution untouched — no second execution, no second orders, no
     double-counted cash, no duplicate journal record.
 
-    Day 34 enforcement (centralized risk integration):
-    ``risk_candidate`` must be a GENUINE eligible Day-32 ``StrategyCandidate``
-    whose legs EXACTLY match the request legs.  A new entry with no genuine
-    candidate is rejected (``STRATEGY_CANDIDATE_REQUIRED``) before any write;
-    the candidate's Day-33 ``CentralRiskResult`` must be PASS or the entry is
-    rejected (``RISK_BLOCKED`` / ``RISK_PARTIAL`` / ``RISK_UNAVAILABLE`` /
-    ``RISK_INVALID``) with ZERO mutation.  The replay branch above stays
-    FIRST, so a previously successful ``client_order_id`` returns its
-    original execution even under a changed policy.  On PASS the audit
-    reference is stored on ``execution_metadata`` in the SAME transaction.
+    Day 34 / user-decides policy (centralized risk integration):
+    A supplied ``risk_candidate`` must be genuine and its legs must EXACTLY
+    match the request legs (integrity failure, never overridable).  Advisory
+    assessment outcomes are warnings the user may acknowledge:
+
+    * No genuine candidate (manual/custom/template/Day-32 ineligible): the
+      entry proceeds only with an explicit acknowledged token bound to the
+      canonical warnings and the exact request.
+    * Genuine candidate with Day-33 PASS: no acknowledgement is required.
+    * Genuine candidate with Day-33 non-PASS (BLOCKED/PARTIAL/UNAVAILABLE/
+      INVALID): proceeds only with an explicit acknowledged token bound to
+      the canonical warning for that status.  Candidate provenance and the
+      Day-33 result are still preserved in the audit trail.
+
+    The replay branch above stays FIRST, so a previously successful
+    ``client_order_id`` returns its original execution even under a changed
+    policy.  Every rejection precedes the first DB write.  On success the
+    audit reference is stored on ``execution_metadata`` in the SAME
+    transaction.
     """
     now = _now()
     symbol = request.symbol.upper()
@@ -447,7 +456,7 @@ def execute_strategy(
 
         warnings_presented = canonical_warnings(
             origin="manual", day32_result=day32_result)
-        risk_metadata_candidate = None
+        ack_required = True
 
     # Acknowledgement gate for warning-bearing or manual entries.
     # Automated internal paths (e.g. AMO fill) are user-authorized at queue

@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_validator, model_validator
 
 # ---------------------------------------------------------------------------
 # UTC-aware datetime serialization (Phase: timestamp standardization)
@@ -93,6 +93,8 @@ class AcknowledgementRequestIn(BaseModel):
     Carries the full execution request plus a required assessment token.
     ``acknowledgement_token`` is intentionally NOT part of this model so
     token fields cannot ambiguously enter the fingerprinted business request.
+    ``acknowledged`` must be the explicit affirmative ``True``: possession of
+    an assessment token alone is not consent.
     """
 
     client_order_id: str = Field(..., min_length=8, max_length=64)
@@ -102,6 +104,16 @@ class AcknowledgementRequestIn(BaseModel):
     starting_capital: float | None = Field(default=None, gt=0)
     legs: list[ExecutionLegIn] = Field(..., min_length=1)
     assessment_token: str = Field(..., min_length=8)
+    acknowledged: Literal[True]
+
+    @field_validator("acknowledged", mode="before")
+    @classmethod
+    def _strict_true(cls, value):
+        # ``1 == True`` in Python; reject non-bool values explicitly so only
+        # the affirmative boolean True records consent.
+        if value is not True:
+            raise ValueError("acknowledged must be true")
+        return value
 
 
 class ExitRequestIn(BaseModel):
