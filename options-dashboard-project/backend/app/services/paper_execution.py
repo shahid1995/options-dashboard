@@ -334,6 +334,8 @@ def execute_strategy(
     risk_candidate=None,
     risk_policy=None,
     reference_timestamp=None,
+    acknowledgement_token=None,
+    automated=False,
 ) -> ExecutionOut:
     """Create one strategy execution atomically.
 
@@ -374,55 +376,107 @@ def execute_strategy(
     # Every validation here precedes the first DB write (including
     # _get_or_create_account), so any rejection leaves zero rows.
     risk_metadata: str | None = None
-    if risk_candidate is None:
-        raise PaperExecutionError(
-            "STRATEGY_CANDIDATE_REQUIRED",
-            "A paper strategy entry requires a genuine Strategy Candidate "
-            "from the approved intelligence chain (Opportunity -> Day-32 "
-            "Gate -> Day-33 Central Risk). Manual/custom entries without a "
-            "candidate are rejected. Paper order was not executed.",
-        )
-    # The risked legs must be the executed legs (multiset equality).
-    from app.services.paper_risk import legs_match_request
+    origin = "manual"
+    candidate_id = None
+    risk_status = "MISSING"
+    warnings_presented: list[str] = []
+    ack_required = True
 
-    if not legs_match_request(risk_candidate.legs, list(request.legs)):
-        raise PaperExecutionError(
-            "CANDIDATE_LEG_MISMATCH",
-            "The requested execution legs do not exactly match the genuine "
-            "strategy candidate legs. Paper order was not executed.",
-        )
-    if risk_policy is None:
-        from app.services.paper_risk import PAPER_ENTRY_POLICY
+    if risk_candidate is not None:
+        origin = "candidate"
+        candidate_id = getattr(risk_candidate, "candidate_id", None)
+        from app.services.paper_risk import legs_match_request
 
-        risk_policy = PAPER_ENTRY_POLICY
-    from app.central_risk.contracts import (
-        CENTRAL_RISK_CALCULATION_VERSION,
-        CentralRiskStatus,
-    )
-    from app.central_risk.engine import assess_candidate_risk
+        if not legs_match_request(risk_candidate.legs, list(request.legs)):
+            raise PaperExecutionError(
+                "CANDIDATE_LEG_MISMATCH",
+                "The requested execution legs do not exactly match the genuine "
+                "strategy candidate legs. Paper order was not executed.",
+            )
+        if risk_policy is None:
+            from app.services.paper_risk import PAPER_ENTRY_POLICY
 
-    decision = assess_candidate_risk(
-        risk_candidate, risk_policy,
-        reference_timestamp=reference_timestamp)
-    if decision.status is not CentralRiskStatus.PASS:
-        detail = "; ".join(r.message for r in decision.blocking_reasons)
-        if not detail:
-            detail = "; ".join(i.message for i in decision.issues)
-        raise PaperExecutionError(
-            f"RISK_{decision.status.value}",
-            f"Central risk {decision.status.value}: {detail} "
-            "Paper order was not executed.",
+            risk_policy = PAPER_ENTRY_POLICY
+        from app.central_risk.contracts import (
+            CENTRAL_RISK_CALCULATION_VERSION,
+            CentralRiskStatus,
         )
-    risk_metadata = json.dumps({
-        "risk_status": decision.status.value,
-        "risk_policy_version": risk_policy.policy_version,
-        "risk_assessment_id":
-            f"{risk_candidate.candidate_id}@{risk_policy.policy_version}",
-        "risk_reference_timestamp": decision.reference_timestamp.isoformat(),
-        "risk_calculation_version": CENTRAL_RISK_CALCULATION_VERSION,
-        "candidate_id": risk_candidate.candidate_id,
-        "opportunity_id": risk_candidate.opportunity_id,
-    })
+        from app.central_risk.engine import assess_candidate_risk
+
+        decision = assess_candidate_risk(
+            risk_candidate, risk_policy,
+            reference_timestamp=reference_timestamp)
+        risk_status = decision.status.value
+        if decision.status is not CentralRiskStatus.PASS:
+            detail = "; ".join(r.message for r in decision.blocking_reasons)
+            if not detail:
+                detail = "; ".join(i.message for i in decision.issues)
+            warnings_presented.append(
+                f"Central risk {decision.status.value}: {detail}".strip()
+            )
+            ack_required = True
+        else:
+            ack_required = False
+            warnings_presented = []
+        if ack_required:
+            pass
+        risk_metadata_candidate = json.dumps({
+            "origin": "candidate",
+            "risk_status": decision.status.value,
+            "risk_policy_version": risk_policy.policy_version,
+            "risk_assessment_id":
+                f"{risk_candidate.candidate_id}@{risk_policy.policy_version}",
+            "risk_reference_timestamp": decision.reference_timestamp.isoformat(),
+            "risk_calculation_version": CENTRAL_RISK_CALCULATION_VERSION,
+            "candidate_id": risk_candidate.candidate_id,
+            "opportunity_id": risk_candidate.opportunity_id,
+        })
+    else:
+        # Manual/custom entry: no genuine candidate. Assessments unavailable.
+        warnings_presented = [
+            "Manual/custom strategy: no genuine Strategy Candidate from the "
+            "approved intelligence chain (Opportunity -> Day-32 Gate -> "
+            "Day-33 Central Risk). Intelligence assessments are unavailable."
+        ]
+        risk_metadata_candidate = None
+
+    # Acknowledgement gate for warning-bearing or manual entries.
+    # Automated internal paths (e.g. AMO fill) are user-authorized at queue
+    # time and cannot collect an interactive acknowledgement.
+    if ack_required and not automated:
+        from app.services.paper_acknowledgement import verify_acknowledgement
+
+        if origin == "manual":
+            ack_code = "MANUAL_ACKNOWLEDGEMENT_REQUIRED"
+        else:
+            ack_code = "RISK_ACKNOWLEDGEMENT_REQUIRED"
+        ok = verify_acknowledgement(
+            acknowledgement_token,
+            user_id=user_id,
+            request=request,
+            origin=origin,
+            candidate_id=candidate_id,
+            risk_status=risk_status,
+            warnings=warnings_presented,
+        )
+        if not ok:
+            raise PaperExecutionError(
+                ack_code,
+                "This paper trade requires an explicit acknowledgement of the "
+                "presented warnings before execution. Paper order was not "
+                "executed.",
+            )
+
+    if origin == "candidate":
+        risk_metadata = risk_metadata_candidate
+    else:
+        risk_metadata = json.dumps({
+            "origin": "manual",
+            "risk_status": "MISSING",
+            "warnings": warnings_presented,
+            "acknowledged": automated or False,
+            "automated": automated,
+        })
 
     # Pre-validate every leg resolves to a market price before writing.
     missing = []

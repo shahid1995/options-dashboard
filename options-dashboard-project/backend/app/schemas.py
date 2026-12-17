@@ -84,6 +84,7 @@ class ExecutionRequestIn(BaseModel):
     strategy_id: str | None = None
     starting_capital: float | None = Field(default=None, gt=0)
     legs: list[ExecutionLegIn] = Field(..., min_length=1)
+    acknowledgement_token: str | None = None
 
 
 class ExitRequestIn(BaseModel):

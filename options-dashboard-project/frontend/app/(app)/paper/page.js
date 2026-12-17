@@ -13,6 +13,11 @@ import {
   getPaperCapital,
   getBrokerProfile,
   submitPaperExecution,
+  assessPaperExecution,
+  getAmoNextSession,
+  queueAmoOrder,
+  getAmoOrders,
+  cancelAmoOrder,
   exitPaperPosition,
   exitPaperStrategy,
   exitAllPaperPositions,
@@ -766,8 +771,32 @@ export default function PaperTradingPage() {
         multiplier,
         startingCapital: paperStartingCapital,
       });
+      // Assess first: the backend is the sole authority on warnings. The user
+      // must explicitly acknowledge them before any paper trade is executed.
+      let assessment = null;
       try {
-        await submitPaperExecution(order);
+        assessment = await assessPaperExecution(order);
+      } catch (e) {
+        if (isAuthError(e)) {
+          setSessionExpired(true);
+          return;
+        }
+        alert(paperErrorMessage(e));
+        return;
+      }
+      const warnings = Array.isArray(assessment?.warnings) ? assessment.warnings : [];
+      if (warnings.length > 0) {
+        const accepted = window.confirm(
+          "Paper trade warnings:\n\n" + warnings.join("\n") + "\n\nProceed with the paper trade?"
+        );
+        if (!accepted) return;
+      }
+      const executionOrder = {
+        ...order,
+        acknowledgement_token: assessment?.acknowledgement_token || null,
+      };
+      try {
+        await submitPaperExecution(executionOrder);
       } catch (e) {
         if (isAuthError(e)) {
           setSessionExpired(true);
