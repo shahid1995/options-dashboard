@@ -420,8 +420,12 @@ def execute_strategy(
             detail = "; ".join(r.message for r in decision.blocking_reasons)
             if not detail:
                 detail = "; ".join(i.message for i in decision.issues)
-            warnings_presented.append(
-                f"Central risk {decision.status.value}: {detail}".strip()
+            from app.services.paper_acknowledgement import canonical_warnings
+
+            warnings_presented = canonical_warnings(
+                origin="candidate",
+                candidate_risk_status=decision.status.value,
+                candidate_risk_detail=detail,
             )
             ack_required = True
         else:
@@ -437,12 +441,12 @@ def execute_strategy(
         candidate_calculation_version = CENTRAL_RISK_CALCULATION_VERSION
         candidate_opportunity_id = risk_candidate.opportunity_id
     else:
-        # Manual/custom entry: no genuine candidate. Assessments unavailable.
-        warnings_presented = [
-            "Manual/custom strategy: no genuine Strategy Candidate from the "
-            "approved intelligence chain (Opportunity -> Day-32 Gate -> "
-            "Day-33 Central Risk). Intelligence assessments are unavailable."
-        ]
+        # Manual/custom entry: no genuine candidate. Assessments unavailable
+        # unless a genuine Day-32 result was supplied by the caller.
+        from app.services.paper_acknowledgement import canonical_warnings
+
+        warnings_presented = canonical_warnings(
+            origin="manual", day32_result=day32_result)
         risk_metadata_candidate = None
 
     # Acknowledgement gate for warning-bearing or manual entries.

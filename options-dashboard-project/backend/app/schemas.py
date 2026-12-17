@@ -87,6 +87,23 @@ class ExecutionRequestIn(BaseModel):
     acknowledgement_token: str | None = None
 
 
+class AcknowledgementRequestIn(BaseModel):
+    """Typed request for POST /paper/executions/acknowledge.
+
+    Carries the full execution request plus a required assessment token.
+    ``acknowledgement_token`` is intentionally NOT part of this model so
+    token fields cannot ambiguously enter the fingerprinted business request.
+    """
+
+    client_order_id: str = Field(..., min_length=8, max_length=64)
+    symbol: str = Field(..., min_length=1)
+    strategy_tag: str = "Custom"
+    strategy_id: str | None = None
+    starting_capital: float | None = Field(default=None, gt=0)
+    legs: list[ExecutionLegIn] = Field(..., min_length=1)
+    assessment_token: str = Field(..., min_length=8)
+
+
 class ExitRequestIn(BaseModel):
     """Position exit request (idempotent via ``client_order_id``).
 
@@ -1245,6 +1262,7 @@ class TemplateExecutePreviewOut(BaseModel):
     status: str  # UNCHANGED | CHANGED_STRIKE | CHANGED_EXPIRY | CHANGED_BOTH | FAILED
     symbol: str
     template_id: int
+    template_name: str | None = None
     legs: list[ResolutionLegOut] = Field(default_factory=list)
     changes: list[ResolutionChangeOut] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)

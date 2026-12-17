@@ -15,6 +15,7 @@ from app.schemas import (
     BulkExitRequestIn,
     CapitalOut,
     ExecutionOut,
+    AcknowledgementRequestIn,
     ExecutionRequestIn,
     ExitIntentOut,
     ExitIntentPreviewOut,
@@ -690,14 +691,11 @@ def assess_execution(
     (no genuine candidate) are reported as such; assessments are unavailable.
     The returned token must be echoed on ``POST /paper/executions``.
     """
-    from app.services.paper_acknowledgement import issue_acknowledgement
+    from app.services.paper_acknowledgement import (
+        canonical_warnings, issue_acknowledgement)
 
     user_id = user.user_id
-    warnings = [
-        "Manual/custom strategy: no genuine Strategy Candidate from the "
-        "approved intelligence chain (Opportunity -> Day-32 Gate -> "
-        "Day-33 Central Risk). Intelligence assessments are unavailable."
-    ]
+    warnings = canonical_warnings(origin="manual")
     token = issue_acknowledgement(
         user_id=user_id,
         request=request,
@@ -720,22 +718,26 @@ def assess_execution(
 
 @router.post("/executions/acknowledge")
 def acknowledge_execution(
-    body: dict,
+    body: AcknowledgementRequestIn,
     user: AuthenticatedUser = Depends(CurrentUser()),
     db: Session = Depends(get_db),
 ):
     """Acknowledge the presented warnings and issue an execution token."""
     from app.schemas import ExecutionRequestIn
-    from app.services.paper_acknowledgement import issue_acknowledgement, verify_acknowledgement
+    from app.services.paper_acknowledgement import (
+        canonical_warnings, issue_acknowledgement, verify_acknowledgement)
 
-    assessment_token = body.get("assessment_token")
-    request = ExecutionRequestIn(**{k: v for k, v in body.items() if k != "assessment_token"})
+    assessment_token = body.assessment_token
+    request = ExecutionRequestIn(
+        client_order_id=body.client_order_id,
+        symbol=body.symbol,
+        strategy_tag=body.strategy_tag,
+        strategy_id=body.strategy_id,
+        starting_capital=body.starting_capital,
+        legs=body.legs,
+    )
     user_id = user.user_id
-    warnings = [
-        "Manual/custom strategy: no genuine Strategy Candidate from the "
-        "approved intelligence chain (Opportunity -> Day-32 Gate -> "
-        "Day-33 Central Risk). Intelligence assessments are unavailable."
-    ]
+    warnings = canonical_warnings(origin="manual")
     # Verify the assessment token (does not need to be acknowledged yet).
     ok = verify_acknowledgement(
         assessment_token,

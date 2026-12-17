@@ -647,6 +647,7 @@ async def execute_template_preview(
         status=status,
         symbol=template.symbol,
         template_id=template.id,
+        template_name=template.name,
         legs=leg_outs,
         changes=changes,
         errors=fresh_result.errors,

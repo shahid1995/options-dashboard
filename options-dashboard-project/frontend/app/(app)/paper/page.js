@@ -904,6 +904,7 @@ export default function PaperTradingPage() {
       client_order_id: clientOrderId,
       symbol: preview.symbol,
       strategy_tag: preview.template_name || "Template",
+      strategy_id: String(preview.template_id),
       starting_capital: paperStartingCapital,
       legs: (preview.legs || []).map((leg) => ({
         symbol: leg.symbol,

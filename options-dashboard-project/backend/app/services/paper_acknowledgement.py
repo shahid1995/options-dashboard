@@ -124,3 +124,34 @@ def verify_acknowledgement(
     if require_acknowledged and not bool(payload.get("acknowledged")):
         return False
     return True
+
+
+def canonical_warnings(
+    *,
+    origin: str = "manual",
+    day32_result=None,
+    candidate_risk_status: str | None = None,
+    candidate_risk_detail: str | None = None,
+) -> list[str]:
+    """Shared warning contract used by assess, acknowledge and execute."""
+    if origin == "candidate" and candidate_risk_status and candidate_risk_status != "PASS":
+        detail = candidate_risk_detail or ""
+        return [f"Central risk {candidate_risk_status}: {detail}".strip()]
+    d32 = day32_result or {}
+    status = d32.get("status", "UNAVAILABLE")
+    if status == "INELIGIBLE":
+        findings = d32.get("findings") or []
+        if findings:
+            return [f"Day-32 gate not eligible: {f}" for f in findings]
+        return ["Day-32 gate not eligible."]
+    if status == "UNAVAILABLE":
+        return [
+            "Manual/custom strategy: no genuine Strategy Candidate from the "
+            "approved intelligence chain (Opportunity -> Day-32 Gate -> "
+            "Day-33 Central Risk). Day-32 assessment unavailable."
+        ]
+    return [
+        "Manual/custom strategy: no genuine Strategy Candidate from the "
+        "approved intelligence chain (Opportunity -> Day-32 Gate -> "
+        "Day-33 Central Risk). Intelligence assessments are unavailable."
+    ]
