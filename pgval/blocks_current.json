@@ -1,118 +1,118 @@
 [
  {
-  "start_line": 1322,
+  "start_line": 1326,
   "sql": "SELECT rolname,\n       rolsuper,\n       rolcreaterole,\n       rolcreatedb,\n       rolcanlogin,\n       rolinherit,\n       rolbypassrls,\n       rolreplication,\n       rolconnlimit,\n       rolvaliduntil\nFROM pg_roles\nWHERE rolname IN ('strikenova_staging_owner',\n                  'strikenova_staging_migrator',\n                  'strikenova_staging_app');"
  },
  {
-  "start_line": 1356,
+  "start_line": 1360,
   "sql": "SELECT rolname,\n       rolsuper,\n       rolcreaterole,\n       rolcreatedb,\n       rolcanlogin,\n       rolinherit,\n       rolbypassrls,\n       rolreplication\nFROM pg_roles\nWHERE rolname = '<exact STRIKENOVA_OWNER_ROLE value>';"
  },
  {
-  "start_line": 1378,
+  "start_line": 1382,
   "sql": "SELECT r.rolname AS member,\n       g.rolname AS granted_role,\n       m.admin_option,\n       m.inherit_option,\n       m.set_option,\n       m.grantor::regrole AS grantor\nFROM pg_auth_members m\nJOIN pg_roles r ON r.oid = m.member\nJOIN pg_roles g ON g.oid = m.roleid\nWHERE r.rolname IN ('strikenova_staging_owner',\n                    'strikenova_staging_migrator',\n                    'strikenova_staging_app')\n   OR g.rolname IN ('strikenova_staging_owner',\n                    'strikenova_staging_migrator',\n                    'strikenova_staging_app');"
  },
  {
-  "start_line": 1398,
+  "start_line": 1402,
   "sql": "WITH RECURSIVE membership(member_role, granted_role, depth, path) AS (\n    SELECT r.rolname, g.rolname, 1,\n           r.rolname || ' -> ' || g.rolname\n    FROM pg_auth_members m\n    JOIN pg_roles r ON r.oid = m.member\n    JOIN pg_roles g ON g.oid = m.roleid\n    WHERE r.rolname IN ('strikenova_staging_owner',\n                        'strikenova_staging_migrator',\n                        'strikenova_staging_app')\n    UNION ALL\n    SELECT mm.member_role, g.rolname, mm.depth + 1,\n           mm.path || ' -> ' || g.rolname\n    FROM membership mm\n    JOIN pg_roles mid ON mid.rolname = mm.granted_role\n    JOIN pg_auth_members m ON m.member = mid.oid\n    JOIN pg_roles g ON g.oid = m.roleid\n    WHERE mm.depth < 10\n)\nSELECT member_role, granted_role, depth, path\nFROM membership\nORDER BY member_role, depth, granted_role;"
  },
  {
-  "start_line": 1426,
+  "start_line": 1430,
   "sql": "SELECT r.rolname AS role_name,\n       g.rolname AS potential_member_of,\n       pg_has_role(r.rolname, g.rolname, 'MEMBER') AS is_member,\n       pg_has_role(r.rolname, g.rolname, 'USAGE') AS has_usage,\n       pg_has_role(r.rolname, g.rolname, 'SET') AS can_set_role\nFROM pg_roles r\nCROSS JOIN pg_roles g\nWHERE r.rolname IN ('strikenova_staging_owner',\n                    'strikenova_staging_migrator',\n                    'strikenova_staging_app')\n  AND g.rolname NOT IN ('pg_database_owner');"
  },
  {
-  "start_line": 1442,
+  "start_line": 1446,
   "sql": "SELECT rolname,\n       rolcanlogin,\n       rolcreaterole,\n       rolcreatedb,\n       rolreplication,\n       rolbypassrls\nFROM pg_roles\nWHERE rolsuper\nORDER BY rolname;"
  },
  {
-  "start_line": 1479,
+  "start_line": 1483,
   "sql": "SELECT r.rolname AS potential_member,\n       g.rolname AS protected_role,\n       pg_has_role(r.rolname, g.rolname, 'MEMBER') AS is_member,\n       pg_has_role(r.rolname, g.rolname, 'USAGE') AS has_usage,\n       pg_has_role(r.rolname, g.rolname, 'SET') AS can_set_role,\n       pg_has_role(\n           r.rolname, g.rolname, 'MEMBER WITH ADMIN OPTION'\n       ) AS can_administer\nFROM pg_roles r\nCROSS JOIN pg_roles g\nWHERE g.rolname IN ('strikenova_staging_owner',\n                    'strikenova_staging_migrator',\n                    'strikenova_staging_app')\n  AND r.oid <> g.oid\n  AND NOT r.rolsuper\n  AND pg_has_role(r.rolname, g.rolname, 'MEMBER')\nORDER BY g.rolname, r.rolname;"
  },
  {
-  "start_line": 1510,
+  "start_line": 1514,
   "sql": "SELECT r.rolname AS role_name,\n       g.rolname AS potential_admin_of,\n       pg_has_role(r.rolname, g.rolname, 'MEMBER WITH ADMIN OPTION') AS can_administer\nFROM pg_roles r\nCROSS JOIN pg_roles g\nWHERE r.rolname IN ('strikenova_staging_owner',\n                    'strikenova_staging_migrator',\n                    'strikenova_staging_app')\n  AND g.rolname IN ('strikenova_staging_owner',\n                    'strikenova_staging_migrator',\n                    'strikenova_staging_app');"
  },
  {
-  "start_line": 1552,
+  "start_line": 1556,
   "sql": "SELECT r.rolname AS member,\n       g.rolname AS granted_role,\n       m.admin_option,\n       m.inherit_option,\n       m.set_option,\n       m.grantor::regrole AS grantor\nFROM pg_auth_members m\nJOIN pg_roles r ON r.oid = m.member\nJOIN pg_roles g ON g.oid = m.roleid\nWHERE r.rolname IN ('strikenova_staging_owner',\n                    'strikenova_staging_migrator',\n                    'strikenova_staging_app',\n                    '<exact STRIKENOVA_OWNER_ROLE value>')\n   OR g.rolname = '<exact STRIKENOVA_OWNER_ROLE value>'\nORDER BY member, granted_role;\n\nSELECT r.rolname AS potential_member,\n       pg_has_role(\n           r.rolname, '<exact STRIKENOVA_OWNER_ROLE value>', 'MEMBER'\n       ) AS is_member,\n       pg_has_role(\n           r.rolname, '<exact STRIKENOVA_OWNER_ROLE value>', 'USAGE'\n       ) AS has_usage,\n       pg_has_role(\n           r.rolname, '<exact STRIKENOVA_OWNER_ROLE value>', 'SET'\n       ) AS can_set_role,\n       pg_has_role(\n           r.rolname, '<exact STRIKENOVA_OWNER_ROLE value>',\n           'MEMBER WITH ADMIN OPTION'\n       ) AS can_administer\nFROM pg_roles r\nWHERE r.rolname <> '<exact STRIKENOVA_OWNER_ROLE value>'\n  AND NOT r.rolsuper\n  AND pg_has_role(\n      r.rolname, '<exact STRIKENOVA_OWNER_ROLE value>', 'MEMBER'\n  )\nORDER BY r.rolname;\n\nSELECT\n    pg_has_role(\n        'strikenova_staging_migrator',\n        '<exact STRIKENOVA_OWNER_ROLE value>',\n        'MEMBER'\n    ) AS migrator_is_member,\n    pg_has_role(\n        'strikenova_staging_migrator',\n        '<exact STRIKENOVA_OWNER_ROLE value>',\n        'SET'\n    ) AS migrator_can_set,\n    pg_has_role(\n        'strikenova_staging_migrator',\n        '<exact STRIKENOVA_OWNER_ROLE value>',\n        'MEMBER WITH ADMIN OPTION'\n    ) AS migrator_can_administer,\n    pg_has_role(\n        'strikenova_staging_app',\n        '<exact STRIKENOVA_OWNER_ROLE value>',\n        'MEMBER'\n    ) AS app_is_member;"
  },
  {
-  "start_line": 1631,
+  "start_line": 1635,
   "sql": "SELECT n.nspname AS schema_name,\n       c.relname AS object_name,\n       c.relkind AS object_type,\n       r.rolname AS owner\nFROM pg_class c\nJOIN pg_namespace n ON n.oid = c.relnamespace\nJOIN pg_roles r ON r.oid = c.relowner\nWHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')\n  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$'\n  AND c.relkind IN ('r', 'v', 'm', 'S', 'f', 'p', 'i', 'I', 'c')\nORDER BY n.nspname, c.relname;"
  },
  {
-  "start_line": 1647,
+  "start_line": 1651,
   "sql": "SELECT n.nspname AS schema_name,\n       r.rolname AS owner\nFROM pg_namespace n\nJOIN pg_roles r ON r.oid = n.nspowner\nWHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')\n  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$';"
  },
  {
-  "start_line": 1675,
+  "start_line": 1679,
   "sql": "SELECT grantor,\n       grantee,\n       table_catalog,\n       table_schema,\n       table_name,\n       privilege_type,\n       is_grantable\nFROM information_schema.table_privileges\nWHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')\n  AND table_schema::text !~ '^pg_(toast_)?temp_[0-9]+$'\nORDER BY grantee, table_schema, table_name, privilege_type;"
  },
  {
-  "start_line": 1701,
+  "start_line": 1705,
   "sql": "SELECT n.nspname AS object_schema,\n       c.relname AS object_name,\n       c.relkind AS object_kind,\n       CASE WHEN acl.grantee = 0::oid\n            THEN 'PUBLIC'\n            ELSE pg_get_userbyid(acl.grantee) END AS grantee,\n       pg_get_userbyid(acl.grantor) AS grantor,\n       acl.privilege_type,\n       acl.is_grantable\nFROM pg_class c\nJOIN pg_namespace n ON n.oid = c.relnamespace\nCROSS JOIN LATERAL aclexplode(c.relacl) AS acl\nWHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')\n  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$'\n  AND c.relkind IN ('r', 'v', 'm', 'f', 'p', 'S')\nORDER BY n.nspname, c.relname, grantee, acl.privilege_type;"
  },
  {
-  "start_line": 1728,
+  "start_line": 1732,
   "sql": "SELECT grantor,\n       grantee,\n       table_catalog,\n       table_schema,\n       table_name,\n       column_name,\n       privilege_type,\n       is_grantable\nFROM information_schema.column_privileges\nWHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')\n  AND table_schema::text !~ '^pg_(toast_)?temp_[0-9]+$';"
  },
  {
-  "start_line": 1753,
+  "start_line": 1757,
   "sql": "SELECT n.nspname AS table_schema,\n       c.relname AS table_name,\n       a.attname AS column_name,\n       CASE WHEN acl.grantee = 0::oid\n            THEN 'PUBLIC'\n            ELSE pg_get_userbyid(acl.grantee) END AS grantee,\n       pg_get_userbyid(acl.grantor) AS grantor,\n       acl.privilege_type,\n       acl.is_grantable\nFROM pg_attribute a\nJOIN pg_class c ON c.oid = a.attrelid\nJOIN pg_namespace n ON n.oid = c.relnamespace\nCROSS JOIN LATERAL aclexplode(a.attacl) AS acl\nWHERE a.attnum > 0\n  AND NOT a.attisdropped\n  AND c.relkind IN ('r', 'v', 'm', 'f', 'p')\n  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')\n  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$'\nORDER BY n.nspname, c.relname, a.attnum, grantee, acl.privilege_type;"
  },
  {
-  "start_line": 1782,
+  "start_line": 1786,
   "sql": "SELECT r.rolname AS role_name,\n       n.nspname AS schema_name,\n       c.relname AS table_name,\n       a.attname AS column_name,\n       has_column_privilege(r.rolname, c.oid, a.attname, 'SELECT') AS can_select,\n       has_column_privilege(r.rolname, c.oid, a.attname, 'INSERT') AS can_insert,\n       has_column_privilege(r.rolname, c.oid, a.attname, 'UPDATE') AS can_update,\n       has_column_privilege(r.rolname, c.oid, a.attname, 'REFERENCES') AS can_reference\nFROM pg_attribute a\nJOIN pg_class c ON c.oid = a.attrelid\nJOIN pg_namespace n ON n.oid = c.relnamespace\nCROSS JOIN pg_roles r\nWHERE a.attnum > 0\n  AND NOT a.attisdropped\n  AND c.relkind IN ('r', 'v', 'm', 'f', 'p')\n  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')\n  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$'\n  AND r.rolname IN ('strikenova_staging_owner',\n                    'strikenova_staging_migrator',\n                    'strikenova_staging_app');"
  },
  {
-  "start_line": 1807,
+  "start_line": 1811,
   "sql": "SELECT r.rolname AS role_name,\n       n.nspname AS schema_name,\n       c.relname AS sequence_name,\n       has_sequence_privilege(r.rolname, c.oid, 'USAGE') AS has_usage,\n       has_sequence_privilege(r.rolname, c.oid, 'SELECT') AS has_select,\n       has_sequence_privilege(r.rolname, c.oid, 'UPDATE') AS has_update\nFROM pg_class c\nJOIN pg_namespace n ON n.oid = c.relnamespace\nCROSS JOIN pg_roles r\nWHERE c.relkind = 'S'\n  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')\n  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$'\n  AND r.rolname IN ('strikenova_staging_owner',\n                    'strikenova_staging_migrator',\n                    'strikenova_staging_app');"
  },
  {
-  "start_line": 1827,
+  "start_line": 1831,
   "sql": "SELECT r.rolname AS role_name,\n       n.nspname AS schema_name,\n       has_schema_privilege(r.rolname, n.oid, 'CREATE') AS can_create,\n       has_schema_privilege(r.rolname, n.oid, 'USAGE') AS can_use\nFROM pg_namespace n\nCROSS JOIN pg_roles r\nWHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')\n  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$'\n  AND r.rolname IN ('strikenova_staging_owner',\n                    'strikenova_staging_migrator',\n                    'strikenova_staging_app');"
  },
  {
-  "start_line": 1847,
+  "start_line": 1851,
   "sql": "SELECT d.datname,\n       pg_get_userbyid(d.datdba) AS database_owner,\n       r.rolname AS role_name,\n       has_database_privilege(r.rolname, d.oid, 'CONNECT') AS can_connect,\n       has_database_privilege(r.rolname, d.oid, 'CREATE') AS can_create,\n       has_database_privilege(r.rolname, d.oid, 'TEMPORARY') AS can_temp,\n       has_database_privilege('public', d.oid, 'CONNECT')\n           AS public_can_connect,\n       has_database_privilege('public', d.oid, 'CREATE')\n           AS public_can_create,\n       has_database_privilege('public', d.oid, 'TEMPORARY')\n           AS public_can_temp\nFROM pg_database d\nCROSS JOIN pg_roles r\nWHERE d.datname = current_database()\n  AND r.rolname IN ('strikenova_staging_owner',\n                    'strikenova_staging_migrator',\n                    'strikenova_staging_app');"
  },
  {
-  "start_line": 1871,
+  "start_line": 1875,
   "sql": "SELECT d.datname,\n       pg_get_userbyid(d.datdba) AS database_owner,\n       CASE WHEN acl.grantee = 0::oid\n            THEN 'PUBLIC'\n            ELSE pg_get_userbyid(acl.grantee) END AS grantee,\n       pg_get_userbyid(acl.grantor) AS grantor,\n       acl.privilege_type,\n       acl.is_grantable\nFROM pg_database d\nCROSS JOIN LATERAL aclexplode(\n    COALESCE(d.datacl, acldefault('d', d.datdba))\n) AS acl\nWHERE d.datname = current_database()\nORDER BY grantee, acl.privilege_type;"
  },
  {
-  "start_line": 1890,
+  "start_line": 1894,
   "sql": "SELECT n.nspname AS schema_name,\n       pg_get_userbyid(n.nspowner) AS schema_owner,\n       CASE WHEN acl.grantee = 0::oid\n            THEN 'PUBLIC'\n            ELSE pg_get_userbyid(acl.grantee) END AS grantee,\n       pg_get_userbyid(acl.grantor) AS grantor,\n       acl.privilege_type,\n       acl.is_grantable,\n       has_schema_privilege('strikenova_staging_migrator', n.oid, 'USAGE')\n           AS migrator_can_use,\n       has_schema_privilege('strikenova_staging_migrator', n.oid, 'CREATE')\n           AS migrator_can_create,\n       has_schema_privilege('strikenova_staging_owner', n.oid, 'USAGE')\n           AS provisioner_can_use,\n       has_schema_privilege('strikenova_staging_owner', n.oid, 'CREATE')\n           AS provisioner_can_create,\n       has_schema_privilege('strikenova_staging_app', n.oid, 'USAGE')\n           AS app_can_use,\n       has_schema_privilege('strikenova_staging_app', n.oid, 'CREATE')\n           AS app_can_create,\n       has_schema_privilege('public', n.oid, 'USAGE')\n           AS public_can_use,\n       has_schema_privilege('public', n.oid, 'CREATE')\n           AS public_can_create\nFROM pg_namespace n\nLEFT JOIN LATERAL aclexplode(\n    COALESCE(n.nspacl, acldefault('n', n.nspowner))\n) AS acl ON true\nWHERE n.nspname = 'migration_internal'\nORDER BY grantee, acl.privilege_type;"
  },
  {
-  "start_line": 1931,
+  "start_line": 1935,
   "sql": "SELECT n.nspname AS schema_name,\n       pg_get_userbyid(n.nspowner) AS schema_owner,\n       has_schema_privilege(\n           '<exact STRIKENOVA_OWNER_ROLE value>', n.oid, 'USAGE'\n       ) AS ddl_owner_can_use,\n       has_schema_privilege(\n           '<exact STRIKENOVA_OWNER_ROLE value>', n.oid, 'CREATE'\n       ) AS ddl_owner_can_create\nFROM pg_namespace n\nWHERE n.nspname = 'migration_internal';"
  },
  {
-  "start_line": 1949,
+  "start_line": 1953,
   "sql": "SELECT n.nspname AS schema_name,\n       pg_get_userbyid(n.nspowner) AS schema_owner,\n       has_schema_privilege(\n           '<exact STRIKENOVA_OWNER_ROLE value>', n.oid, 'USAGE'\n       ) AS ddl_owner_can_use,\n       has_schema_privilege(\n           '<exact STRIKENOVA_OWNER_ROLE value>', n.oid, 'CREATE'\n       ) AS ddl_owner_can_create,\n       has_schema_privilege('strikenova_staging_app', n.oid, 'CREATE')\n           AS app_can_create,\n       has_schema_privilege('public', n.oid, 'CREATE')\n           AS public_can_create\nFROM pg_namespace n\nWHERE n.nspname = 'public';"
  },
  {
-  "start_line": 1969,
+  "start_line": 1973,
   "sql": "SELECT n.nspname AS schema_name,\n       p.proname AS routine_name,\n       pg_get_function_identity_arguments(p.oid) AS identity_arguments,\n       pg_get_userbyid(p.proowner) AS routine_owner,\n       p.prosecdef AS is_security_definer,\n       p.proconfig AS routine_settings,\n       CASE WHEN acl.grantee = 0::oid\n            THEN 'PUBLIC'\n            ELSE pg_get_userbyid(acl.grantee) END AS grantee,\n       pg_get_userbyid(acl.grantor) AS grantor,\n       acl.privilege_type,\n       acl.is_grantable,\n       has_function_privilege(\n           'strikenova_staging_migrator', p.oid, 'EXECUTE'\n       ) AS migrator_can_execute,\n       has_function_privilege(\n           'strikenova_staging_app', p.oid, 'EXECUTE'\n       ) AS app_can_execute,\n       has_function_privilege(\n           'strikenova_staging_owner', p.oid, 'EXECUTE'\n       ) AS provisioner_can_execute\nFROM pg_proc p\nJOIN pg_namespace n ON n.oid = p.pronamespace\nLEFT JOIN LATERAL aclexplode(\n    COALESCE(p.proacl, acldefault('f', p.proowner))\n) AS acl ON true\nWHERE n.nspname = 'migration_internal'\nORDER BY p.proname, identity_arguments, grantee;"
  },
  {
-  "start_line": 2011,
+  "start_line": 2015,
   "sql": "SELECT n.nspname AS schema_name,\n       p.proname AS routine_name,\n       pg_get_userbyid(p.proowner) AS routine_owner,\n       has_function_privilege(\n           '<exact STRIKENOVA_OWNER_ROLE value>', p.oid, 'EXECUTE'\n       ) AS ddl_owner_can_execute\nFROM pg_proc p\nJOIN pg_namespace n ON n.oid = p.pronamespace\nWHERE n.nspname = 'migration_internal';"
  },
  {
-  "start_line": 2060,
+  "start_line": 2064,
   "sql": "SELECT c.relname AS table_name,\n       priv.privilege_type,\n       has_table_privilege(\n           '<exact STRIKENOVA_OWNER_ROLE value>', c.oid, priv.privilege_type\n       ) AS ddl_owner_has_privilege\nFROM pg_class c\nJOIN pg_namespace n ON n.oid = c.relnamespace\nCROSS JOIN (VALUES\n    ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'),\n    ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')\n) AS priv(privilege_type)\nWHERE n.nspname = 'migration_internal'\n  AND c.relkind IN ('r', 'p')\n  AND c.relname IN ('migration_lease', 'lease_protocol')\nORDER BY c.relname, priv.privilege_type;"
  },
  {
-  "start_line": 2117,
+  "start_line": 2121,
   "sql": "SELECT d.defaclrole::regrole AS owner_role,\n       n.nspname AS schema_name,\n       d.defaclobjtype AS object_type,\n       CASE WHEN a.grantee = 0::oid\n            THEN 'PUBLIC'\n            ELSE a.grantee::regrole::text END AS grantee,\n       a.grantor::regrole AS grantor,\n       a.privilege_type,\n       a.is_grantable\nFROM pg_default_acl d\nLEFT JOIN LATERAL aclexplode(d.defaclacl) AS a ON true\nLEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace\nWHERE n.nspname IS NULL\n   OR (n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')\n       AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$');"
  },
  {
-  "start_line": 2162,
+  "start_line": 2166,
   "sql": "SELECT r.rolname AS role_name,\n       n.nspname AS schema_name,\n       c.relname AS object_name,\n       c.relkind AS object_type,\n       CASE WHEN c.relkind IN ('r', 'v', 'm', 'f', 'p')\n            THEN has_table_privilege(r.rolname, c.oid, 'SELECT') END AS can_select,\n       CASE WHEN c.relkind IN ('r', 'v', 'm', 'f', 'p')\n            THEN has_table_privilege(r.rolname, c.oid, 'INSERT') END AS can_insert,\n       CASE WHEN c.relkind IN ('r', 'v', 'm', 'f', 'p')\n            THEN has_table_privilege(r.rolname, c.oid, 'UPDATE') END AS can_update,\n       CASE WHEN c.relkind IN ('r', 'v', 'm', 'f', 'p')\n            THEN has_table_privilege(r.rolname, c.oid, 'DELETE') END AS can_delete,\n       CASE WHEN c.relkind IN ('r', 'v', 'm', 'f', 'p')\n            THEN has_table_privilege(r.rolname, c.oid, 'TRUNCATE') END AS can_truncate,\n       CASE WHEN c.relkind IN ('r', 'v', 'm', 'f', 'p')\n            THEN has_table_privilege(r.rolname, c.oid, 'REFERENCES') END AS can_reference,\n       CASE WHEN c.relkind IN ('r', 'v', 'm', 'f', 'p')\n            THEN has_table_privilege(r.rolname, c.oid, 'TRIGGER') END AS can_trigger,\n       CASE WHEN c.relkind = 'S'\n            THEN has_sequence_privilege(r.rolname, c.oid, 'USAGE') END AS seq_usage,\n       CASE WHEN c.relkind = 'S'\n            THEN has_sequence_privilege(r.rolname, c.oid, 'SELECT') END AS seq_select,\n       CASE WHEN c.relkind = 'S'\n            THEN has_sequence_privilege(r.rolname, c.oid, 'UPDATE') END AS seq_update\nFROM pg_class c\nJOIN pg_namespace n ON n.oid = c.relnamespace\nCROSS JOIN pg_roles r\nWHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')\n  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$'\n  AND c.relkind IN ('r', 'v', 'm', 'f', 'p', 'S')\n  AND r.rolname IN ('strikenova_staging_owner',\n                    'strikenova_staging_migrator',\n                    'strikenova_staging_app')\nORDER BY n.nspname, c.relname, r.rolname;"
  },
  {
-  "start_line": 2208,
+  "start_line": 2212,
   "sql": "SELECT r.rolname AS role_name,\n       n.nspname AS schema_name,\n       t.typname AS type_name,\n       has_type_privilege(r.rolname, t.oid, 'USAGE') AS can_use\nFROM pg_type t\nJOIN pg_namespace n ON n.oid = t.typnamespace\nCROSS JOIN pg_roles r\nWHERE t.typtype = 'c'\n  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')\n  AND n.nspname::text !~ '^pg_(toast_)?temp_[0-9]+$'\n  AND r.rolname IN ('strikenova_staging_owner',\n                    'strikenova_staging_migrator',\n                    'strikenova_staging_app');"
  }
 ]
