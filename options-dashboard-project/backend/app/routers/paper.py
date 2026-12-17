@@ -15,6 +15,7 @@ from app.schemas import (
     BulkExitRequestIn,
     CapitalOut,
     ExecutionOut,
+    AcknowledgementRequestIn,
     ExecutionRequestIn,
     ExitIntentOut,
     ExitIntentPreviewOut,
@@ -621,16 +622,23 @@ def _paper_error(
         # An explicitly configured Analytics Token was rejected by Upstox for
         # read-only market data (no silent credential switch).
         "MARKET_DATA_UNAUTHORIZED": 502,
-        # Day 34: centralized-risk enforcement rejections.
-        "STRATEGY_CANDIDATE_REQUIRED": 409,
+        # Day 34: candidate provenance / acknowledgement rejections.
+        "MANUAL_ACKNOWLEDGEMENT_REQUIRED": 409,
+        "RISK_ACKNOWLEDGEMENT_REQUIRED": 409,
         "CANDIDATE_NOT_ELIGIBLE": 409,
         "CANDIDATE_LEG_MISMATCH": 409,
-        "RISK_BLOCKED": 409,
-        "RISK_PARTIAL": 409,
-        "RISK_UNAVAILABLE": 409,
         "RISK_INVALID": 409,
     }.get(exc.code, 409)
     return HTTPException(status_code=status, detail=f"{exc.code}: {exc.message}")
+
+
+def _acknowledgement_signing_unavailable() -> HTTPException:
+    """Controlled 503 for missing acknowledgement signing configuration."""
+    return HTTPException(
+        status_code=503,
+        detail="ACKNOWLEDGEMENT_SIGNING_UNAVAILABLE: acknowledgement "
+               "signing is not configured on this server.",
+    )
 
 
 @router.post("/executions", response_model=ExecutionOut)
@@ -654,6 +662,8 @@ async def submit_execution(
     scoped to the authenticated user, so no other user can read the result
     this way, and nothing is re-executed or re-priced.
     """
+    from app.services.paper_acknowledgement import SigningUnavailableError
+
     user_id, _session_token = require_session(user)
     try:
         replay = find_execution_replay(user_id, request.client_order_id, db)
@@ -667,9 +677,118 @@ async def submit_execution(
         prices = await resolve_market_prices(
             market_data.token, request.symbol, request.legs, source=market_data.source
         )
-        return execute_strategy(user_id, request, db, prices)
+        return execute_strategy(
+            user_id, request, db, prices,
+            acknowledgement_token=request.acknowledgement_token,
+        )
+    except SigningUnavailableError:
+        raise _acknowledgement_signing_unavailable()
     except PaperExecutionError as exc:
         raise _paper_error(exc, db=db, user_id=user_id) from exc
+
+
+@router.post("/executions/assess")
+def assess_execution(
+    request: ExecutionRequestIn,
+    user: AuthenticatedUser = Depends(CurrentUser()),
+):
+    """Assess a paper execution request and issue an assessment token.
+
+    The backend is the sole authority on warnings.  This HTTP route has no
+    genuine candidate/Day-32/Day-33 source, so it reports manual origin and
+    unavailable assessments.  It returns an UNACKNOWLEDGED assessment
+    token plus the server-authoritative ``acknowledgement_required`` flag.
+    The user must call ``/executions/acknowledge`` with explicit consent to
+    obtain an execution token.
+    """
+    from app.services.paper_acknowledgement import (
+        SigningUnavailableError, canonical_warnings, issue_acknowledgement)
+
+    user_id = user.user_id
+    warnings = canonical_warnings(origin="manual")
+    try:
+        token = issue_acknowledgement(
+            user_id=user_id,
+            request=request,
+            origin="manual",
+            candidate_id=None,
+            risk_status="MISSING",
+            warnings=warnings,
+            acknowledged=False,
+        )
+    except SigningUnavailableError:
+        raise _acknowledgement_signing_unavailable()
+    return {
+        "origin": "manual",
+        "candidate_backed": False,
+        "opportunity_available": False,
+        "day32_status": "UNAVAILABLE",
+        "day33_status": "UNAVAILABLE",
+        "warnings": warnings,
+        "acknowledgement_required": True,
+        "assessment_token": token,
+        "acknowledgement_token": None,
+    }
+
+
+@router.post("/executions/acknowledge")
+def acknowledge_execution(
+    body: AcknowledgementRequestIn,
+    user: AuthenticatedUser = Depends(CurrentUser()),
+):
+    """Record explicit acknowledgement and issue an execution token.
+
+    The typed request requires ``acknowledged: Literal[True]``, so a missing,
+    false or invalid value is rejected with 422 before this handler runs.
+    """
+    from app.schemas import ExecutionRequestIn
+    from app.services.paper_acknowledgement import (
+        SigningUnavailableError,
+        canonical_warnings,
+        issue_acknowledgement,
+        verify_acknowledgement,
+    )
+
+    assessment_token = body.assessment_token
+    request = ExecutionRequestIn(
+        client_order_id=body.client_order_id,
+        symbol=body.symbol,
+        strategy_tag=body.strategy_tag,
+        strategy_id=body.strategy_id,
+        starting_capital=body.starting_capital,
+        legs=body.legs,
+    )
+    user_id = user.user_id
+    warnings = canonical_warnings(origin="manual")
+    # Verify the assessment token (it is not execution consent by itself).
+    try:
+        ok = verify_acknowledgement(
+            assessment_token,
+            user_id=user_id,
+            request=request,
+            origin="manual",
+            candidate_id=None,
+            risk_status="MISSING",
+            warnings=warnings,
+            require_acknowledged=False,
+        )
+    except SigningUnavailableError:
+        raise _acknowledgement_signing_unavailable()
+    if not ok:
+        raise HTTPException(status_code=409, detail="INVALID_ACKNOWLEDGEMENT")
+    try:
+        token = issue_acknowledgement(
+            user_id=user_id,
+            request=request,
+            origin="manual",
+            candidate_id=None,
+            risk_status="MISSING",
+            warnings=warnings,
+            acknowledged=True,
+        )
+    except SigningUnavailableError:
+        raise _acknowledgement_signing_unavailable()
+    return {"acknowledgement_token": token}
 
 
 @router.post("/positions/{position_id}/exit", response_model=ExitOut)

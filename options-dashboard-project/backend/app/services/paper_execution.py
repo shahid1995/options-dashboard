@@ -334,6 +334,9 @@ def execute_strategy(
     risk_candidate=None,
     risk_policy=None,
     reference_timestamp=None,
+    acknowledgement_token=None,
+    automated=False,
+    day32_result=None,
 ) -> ExecutionOut:
     """Create one strategy execution atomically.
 
@@ -346,16 +349,28 @@ def execute_strategy(
     execution untouched — no second execution, no second orders, no
     double-counted cash, no duplicate journal record.
 
-    Day 34 enforcement (centralized risk integration):
-    ``risk_candidate`` must be a GENUINE eligible Day-32 ``StrategyCandidate``
-    whose legs EXACTLY match the request legs.  A new entry with no genuine
-    candidate is rejected (``STRATEGY_CANDIDATE_REQUIRED``) before any write;
-    the candidate's Day-33 ``CentralRiskResult`` must be PASS or the entry is
-    rejected (``RISK_BLOCKED`` / ``RISK_PARTIAL`` / ``RISK_UNAVAILABLE`` /
-    ``RISK_INVALID``) with ZERO mutation.  The replay branch above stays
-    FIRST, so a previously successful ``client_order_id`` returns its
-    original execution even under a changed policy.  On PASS the audit
-    reference is stored on ``execution_metadata`` in the SAME transaction.
+    Day 34 / user-decides policy (centralized risk integration):
+    A supplied ``risk_candidate`` must be genuine and its legs must EXACTLY
+    match the request legs (integrity failure, never overridable).  Advisory
+    assessment outcomes are warnings the user may acknowledge:
+
+    * No genuine candidate (manual/custom/template/Day-32 ineligible): the
+      entry proceeds only with an explicit acknowledged token bound to the
+      canonical warnings and the exact request.
+    * Genuine candidate with Day-33 PASS: no acknowledgement is required.
+    * Genuine candidate with Day-33 BLOCKED/PARTIAL/UNAVAILABLE: proceeds
+      only with an explicit acknowledged token bound to the canonical
+      warning for that status.  Candidate provenance and the Day-33 result
+      are still preserved in the audit trail.
+    * Genuine candidate with Day-33 INVALID: hard domain-integrity rejection
+      (``RISK_INVALID``) before acknowledgement; no token can override an
+      invalid lifecycle, structure, or Day-31 evaluation.
+
+    The replay branch above stays FIRST, so a previously successful
+    ``client_order_id`` returns its original execution even under a changed
+    policy.  Every rejection precedes the first DB write.  On success the
+    audit reference is stored on ``execution_metadata`` in the SAME
+    transaction.
     """
     now = _now()
     symbol = request.symbol.upper()
@@ -374,55 +389,159 @@ def execute_strategy(
     # Every validation here precedes the first DB write (including
     # _get_or_create_account), so any rejection leaves zero rows.
     risk_metadata: str | None = None
-    if risk_candidate is None:
-        raise PaperExecutionError(
-            "STRATEGY_CANDIDATE_REQUIRED",
-            "A paper strategy entry requires a genuine Strategy Candidate "
-            "from the approved intelligence chain (Opportunity -> Day-32 "
-            "Gate -> Day-33 Central Risk). Manual/custom entries without a "
-            "candidate are rejected. Paper order was not executed.",
-        )
-    # The risked legs must be the executed legs (multiset equality).
-    from app.services.paper_risk import legs_match_request
+    origin = "manual"
+    candidate_id = None
+    risk_status = "MISSING"
+    warnings_presented: list[str] = []
+    ack_required = True
+    ack_verified = False
+    # Candidate-backed audit fields (populated only for genuine candidates).
+    candidate_risk_status = None
+    candidate_policy_version = None
+    candidate_assessment_id = None
+    candidate_reference_timestamp = None
+    candidate_calculation_version = None
+    candidate_opportunity_id = None
 
-    if not legs_match_request(risk_candidate.legs, list(request.legs)):
-        raise PaperExecutionError(
-            "CANDIDATE_LEG_MISMATCH",
-            "The requested execution legs do not exactly match the genuine "
-            "strategy candidate legs. Paper order was not executed.",
-        )
-    if risk_policy is None:
-        from app.services.paper_risk import PAPER_ENTRY_POLICY
+    if risk_candidate is not None:
+        origin = "candidate"
+        # StrategyCandidate always carries candidate_id; direct access keeps
+        # the contract consistent with the audit fields below.
+        candidate_id = risk_candidate.candidate_id
+        from app.services.paper_risk import legs_match_request
 
-        risk_policy = PAPER_ENTRY_POLICY
-    from app.central_risk.contracts import (
-        CENTRAL_RISK_CALCULATION_VERSION,
-        CentralRiskStatus,
-    )
-    from app.central_risk.engine import assess_candidate_risk
+        if not legs_match_request(risk_candidate.legs, list(request.legs)):
+            raise PaperExecutionError(
+                "CANDIDATE_LEG_MISMATCH",
+                "The requested execution legs do not exactly match the genuine "
+                "strategy candidate legs. Paper order was not executed.",
+            )
+        if risk_policy is None:
+            from app.services.paper_risk import PAPER_ENTRY_POLICY
 
-    decision = assess_candidate_risk(
-        risk_candidate, risk_policy,
-        reference_timestamp=reference_timestamp)
-    if decision.status is not CentralRiskStatus.PASS:
-        detail = "; ".join(r.message for r in decision.blocking_reasons)
-        if not detail:
-            detail = "; ".join(i.message for i in decision.issues)
-        raise PaperExecutionError(
-            f"RISK_{decision.status.value}",
-            f"Central risk {decision.status.value}: {detail} "
-            "Paper order was not executed.",
+            risk_policy = PAPER_ENTRY_POLICY
+        from app.central_risk.contracts import (
+            CENTRAL_RISK_CALCULATION_VERSION,
+            CentralRiskStatus,
         )
-    risk_metadata = json.dumps({
-        "risk_status": decision.status.value,
-        "risk_policy_version": risk_policy.policy_version,
-        "risk_assessment_id":
-            f"{risk_candidate.candidate_id}@{risk_policy.policy_version}",
-        "risk_reference_timestamp": decision.reference_timestamp.isoformat(),
-        "risk_calculation_version": CENTRAL_RISK_CALCULATION_VERSION,
-        "candidate_id": risk_candidate.candidate_id,
-        "opportunity_id": risk_candidate.opportunity_id,
-    })
+        from app.central_risk.engine import assess_candidate_risk
+
+        decision = assess_candidate_risk(
+            risk_candidate, risk_policy,
+            reference_timestamp=reference_timestamp)
+        risk_status = decision.status.value
+        # INVALID is a domain-invariant failure (non-eligible lifecycle,
+        # structurally invalid legs, or an INVALID Day-31 evaluation).
+        # Acknowledgement records consent to advisory outcomes only;
+        # it can never override a domain-integrity failure.
+        if decision.status is CentralRiskStatus.INVALID:
+            detail = "; ".join(r.message for r in decision.blocking_reasons)
+            if not detail:
+                detail = "; ".join(
+                    f"{i.code.value}: {i.message}" for i in decision.issues
+                )
+            raise PaperExecutionError(
+                "RISK_INVALID",
+                f"Central risk INVALID: {detail}. Acknowledgement cannot "
+                "override a domain-integrity failure. Paper order was not "
+                "executed.",
+            )
+        if decision.status is not CentralRiskStatus.PASS:
+            detail = "; ".join(r.message for r in decision.blocking_reasons)
+            if not detail:
+                detail = "; ".join(i.message for i in decision.issues)
+            from app.services.paper_acknowledgement import canonical_warnings
+
+            warnings_presented = canonical_warnings(
+                origin="candidate",
+                candidate_risk_status=decision.status.value,
+                candidate_risk_detail=detail,
+            )
+            ack_required = True
+        else:
+            ack_required = False
+            warnings_presented = []
+        # Capture genuine audit fields; metadata built after acknowledgement gate.
+        candidate_risk_status = decision.status.value
+        candidate_policy_version = risk_policy.policy_version
+        candidate_assessment_id = (
+            f"{risk_candidate.candidate_id}@{risk_policy.policy_version}"
+        )
+        candidate_reference_timestamp = decision.reference_timestamp.isoformat()
+        candidate_calculation_version = CENTRAL_RISK_CALCULATION_VERSION
+        candidate_opportunity_id = risk_candidate.opportunity_id
+    else:
+        # Manual/custom entry: no genuine candidate. Assessments unavailable
+        # unless a genuine Day-32 result was supplied by the caller.
+        from app.services.paper_acknowledgement import canonical_warnings
+
+        warnings_presented = canonical_warnings(
+            origin="manual", day32_result=day32_result)
+        ack_required = True
+
+    # Acknowledgement gate for warning-bearing or manual entries.
+    # Automated internal paths (e.g. AMO fill) are user-authorized at queue
+    # time and cannot collect an interactive acknowledgement.
+    if ack_required and not automated:
+        from app.services.paper_acknowledgement import verify_acknowledgement
+
+        if origin == "manual":
+            ack_code = "MANUAL_ACKNOWLEDGEMENT_REQUIRED"
+        else:
+            ack_code = "RISK_ACKNOWLEDGEMENT_REQUIRED"
+        ok = verify_acknowledgement(
+            acknowledgement_token,
+            user_id=user_id,
+            request=request,
+            origin=origin,
+            candidate_id=candidate_id,
+            risk_status=risk_status,
+            warnings=warnings_presented,
+            require_acknowledged=True,
+        )
+        if not ok:
+            raise PaperExecutionError(
+                ack_code,
+                "This paper trade requires an explicit acknowledgement of the "
+                "presented warnings before execution. Paper order was not "
+                "executed.",
+            )
+        ack_verified = True
+
+    if origin == "candidate":
+        risk_metadata = json.dumps({
+            "origin": "candidate",
+            "day32_status": "ELIGIBLE",
+            "day32_eligible": True,
+            "day33_status": candidate_risk_status,
+            "risk_status": candidate_risk_status,
+            "risk_policy_version": candidate_policy_version,
+            "risk_assessment_id": candidate_assessment_id,
+            "risk_reference_timestamp": candidate_reference_timestamp,
+            "risk_calculation_version": candidate_calculation_version,
+            "warnings": warnings_presented,
+            "candidate_id": candidate_id,
+            "opportunity_id": candidate_opportunity_id,
+            "acknowledged": ack_verified,
+            "acknowledgement_verified": ack_verified,
+            "acknowledgement_required": ack_required,
+            "automated": automated,
+        })
+    else:
+        _d32 = day32_result or {}
+        risk_metadata = json.dumps({
+            "origin": "manual",
+            "day32_status": _d32.get("status", "UNAVAILABLE"),
+            "day32_eligible": _d32.get("eligible", False),
+            "day32_findings": _d32.get("findings", []),
+            "day33_status": "MISSING",
+            "risk_status": "MISSING",
+            "warnings": warnings_presented,
+            "acknowledged": ack_verified,
+            "acknowledgement_verified": ack_verified,
+            "acknowledgement_required": ack_required,
+            "automated": automated,
+        })
 
     # Pre-validate every leg resolves to a market price before writing.
     missing = []

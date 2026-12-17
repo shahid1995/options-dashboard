@@ -13,6 +13,8 @@ import {
   getPaperCapital,
   getBrokerProfile,
   submitPaperExecution,
+  assessPaperExecution,
+  acknowledgePaperExecution,
   exitPaperPosition,
   exitPaperStrategy,
   exitAllPaperPositions,
@@ -766,8 +768,50 @@ export default function PaperTradingPage() {
         multiplier,
         startingCapital: paperStartingCapital,
       });
+      // Assess first: the backend is the sole authority on warnings. The user
+      // must explicitly acknowledge them before any paper trade is executed.
+      let assessment = null;
       try {
-        await submitPaperExecution(order);
+        assessment = await assessPaperExecution(order);
+      } catch (e) {
+        if (isAuthError(e)) {
+          setSessionExpired(true);
+          return;
+        }
+        alert(paperErrorMessage(e));
+        return;
+      }
+      const warnings = Array.isArray(assessment?.warnings) ? assessment.warnings : [];
+      const assessmentToken = assessment?.assessment_token || null;
+      // Server-authoritative: never infer consent from an empty warning list.
+      const needsAcknowledgement = assessment?.acknowledgement_required !== false;
+      let executionToken = null;
+      if (needsAcknowledgement || warnings.length > 0) {
+        const accepted = window.confirm(
+          "Paper trade warnings:\n\n" +
+            (warnings.length ? warnings.join("\n") : "Confirm this paper trade.") +
+            "\n\nProceed with the paper trade?"
+        );
+        if (!accepted) return;
+        // Separate acknowledgement operation: the assessment alone is not
+        // proof of the user's decision to proceed.
+        try {
+          const ack = await acknowledgePaperExecution(assessmentToken, order);
+          executionToken = ack?.acknowledgement_token || null;
+        } catch (e) {
+          if (isAuthError(e)) {
+            setSessionExpired(true);
+            return;
+          }
+          alert(paperErrorMessage(e));
+          return;
+        }
+      }
+      const executionOrder = executionToken
+        ? { ...order, acknowledgement_token: executionToken }
+        : order;
+      try {
+        await submitPaperExecution(executionOrder);
       } catch (e) {
         if (isAuthError(e)) {
           setSessionExpired(true);
@@ -854,12 +898,62 @@ export default function PaperTradingPage() {
     // Phase 6.10: reuse the clientOrderId from the current logical execution attempt.
     // This ensures retries use the same idempotency key.
     const clientOrderId = currentClientOrderIdRef.current;
+    // Build an assess request from the freshly resolved preview legs so the
+    // backend can issue an acknowledgement token bound to the exact resolved
+    // execution. Changed resolution later invalidates this token.
+    const assessOrder = {
+      client_order_id: clientOrderId,
+      symbol: preview.symbol,
+      strategy_tag: preview.template_name || "Template",
+      strategy_id: String(preview.template_id),
+      starting_capital: paperStartingCapital,
+      legs: (preview.legs || []).map((leg) => ({
+        symbol: leg.symbol,
+        expiration_date: leg.expiration_date,
+        strike_price: leg.strike_price,
+        option_type: leg.option_type,
+        action: leg.action,
+        quantity: leg.quantity,
+        lot_size: leg.lot_size,
+      })),
+    };
+    // Assess first: backend is sole authority on warnings.
+    let assessment = null;
+    try {
+      assessment = await assessPaperExecution(assessOrder);
+    } catch (e) {
+      if (isAuthError(e)) { setSessionExpired(true); return; }
+      alert(paperErrorMessage(e));
+      return;
+    }
+    const warnings = Array.isArray(assessment?.warnings) ? assessment.warnings : [];
+    const assessmentToken = assessment?.assessment_token || null;
+    // Server-authoritative: never infer consent from an empty warning list.
+    const needsAcknowledgement = assessment?.acknowledgement_required !== false;
+    let executionToken = null;
+    if (needsAcknowledgement || warnings.length > 0) {
+      const accepted = window.confirm(
+        "Paper trade warnings:\n\n" +
+          (warnings.length ? warnings.join("\n") : "Confirm this paper trade.") +
+          "\n\nProceed with the paper trade?"
+      );
+      if (!accepted) return;
+      try {
+        const ack = await acknowledgePaperExecution(assessmentToken, assessOrder);
+        executionToken = ack?.acknowledgement_token || null;
+      } catch (e) {
+        if (isAuthError(e)) { setSessionExpired(true); return; }
+        alert(paperErrorMessage(e));
+        return;
+      }
+    }
     try {
       await executeTemplate(dynamicTemplateId, {
         client_order_id: clientOrderId,
         starting_capital: paperStartingCapital,
         confirmed_strikes: confirmed.strikes || null,
         confirmed_expiries: confirmed.expiries || null,
+        ...(executionToken ? { acknowledgement_token: executionToken } : {}),
       });
     } catch (e) {
       if (isAuthError(e)) { setSessionExpired(true); return; }
