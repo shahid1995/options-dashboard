@@ -11,12 +11,15 @@ if len(sys.argv) != 2 or sys.argv[1] not in ("A", "B"):
     raise SystemExit("usage: neg_b5.py A|B")
 
 TOPO = sys.argv[1]
-DB_BY_TOPO = {"A": "staging_topo_a", "B": "staging_topo_b"}
-OUT_BY_TOPO = {"A": "neg_results_topoA.json", "B": "neg_results_topoB.json"}
-DB = DB_BY_TOPO[TOPO]
-CREATOR = "strikenova_staging_migrator" if TOPO == "A" else "strikenova_staging_ddl_owner"
+if TOPO == "A":
+    DB = "staging_topo_a"
+    CREATOR = "strikenova_staging_migrator"
+    OUT_PATH = os.path.join(HERE, "neg_results_topoA.json")
+else:
+    DB = "staging_topo_b"
+    CREATOR = "strikenova_staging_ddl_owner"
+    OUT_PATH = os.path.join(HERE, "neg_results_topoB.json")
 APP = "strikenova_staging_app"
-OUT_PATH = os.path.join(HERE, OUT_BY_TOPO[TOPO])
 
 
 def reset(with_defaults=True):

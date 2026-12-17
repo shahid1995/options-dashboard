@@ -3,7 +3,7 @@
 **Evidence date:** 2026-12-17
 **Issue:** https://github.com/shahid1995/options-dashboard/issues/193
 **Related PR:** https://github.com/shahid1995/options-dashboard/pull/191
-**Validated PR #191 head:** `1c8b8a0259a578abbbc8e04779f001aadc521c21`
+**Validated PR #191 head:** `70d7211303896a353be7c326a972edd242fc5f8c` (includes the `NOT r.rolsuper` filter in the Topology B DDL-owner check)
 **Harness:** `pgval/` (committed in PR #194)
 
 ## 1. Server proof
@@ -44,7 +44,7 @@ Topology B baseline (5 rows) adds:
 | `strikenova_staging_owner` | `strikenova_staging_ddl_owner` | true | false | false | `postgres` |
 | `strikenova_staging_migrator` | `strikenova_staging_ddl_owner` | false | false | true | `postgres` |
 
-Topology A has no DDL-owner role or DDL-owner membership. The recursive and outgoing effective-membership outputs agree with these direct edges; the Topology B recursive output also shows the two-hop display path `owner -> migrator -> ddl_owner` caused by the allowed membership rows, with `owner` not holding effective USAGE/SET on the migrator or runtime roles.
+Topology A has no DDL-owner role or DDL-owner membership. The recursive and outgoing effective-membership outputs agree with these direct edges; the Topology B recursive output also shows the two-hop display path `owner -> migrator -> ddl_owner` caused by the allowed membership rows, with `owner` not holding effective USAGE/SET on the migrator or runtime roles. The three-statement Topology B block captures every result set: the reverse check with `NOT r.rolsuper` returns only `strikenova_staging_owner` (member true, USAGE false, SET false, ADMIN true) and `strikenova_staging_migrator` (member true, USAGE false, SET true, ADMIN false), with superusers excluded; the effective check returns `migrator_is_member=true`, `migrator_can_set=true`, `migrator_can_administer=false`, `app_is_member=false`.
 
 **Grantor limitation (not a pass for Neon):** PostgreSQL 16 records the bootstrap superuser (`postgres`) as grantor when a superuser issues `GRANT` without `GRANTED BY`. Creating a clean `GRANTED BY cloud_admin` row requires giving `cloud_admin` an ADMIN membership in each target role, which adds extra membership rows and cannot be removed without cascading the grant. This fixture therefore records `grantor=postgres`. Neon's documented `grantor=cloud_admin` rows are a provider-managed contract and remain unproven by this disposable fixture; the live Neon read-only check remains founder-only. Membership shape and ADMIN/SET/INHERIT options match the accepted topology apart from that grantor literal.
 

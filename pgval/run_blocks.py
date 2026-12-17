@@ -15,8 +15,6 @@ sys.path.insert(0, HERE)
 from common import conn, server_version
 
 BLOCKS_PATH = os.path.join(HERE, "blocks_current.json")
-DB_BY_TOPO = {"A": "staging_topo_a", "B": "staging_topo_b"}
-OUT_BY_TOPO = {"A": "results_topoA.json", "B": "results_topoB.json"}
 OWNER_ROLE_VALUE = "strikenova_staging_ddl_owner"
 
 
@@ -48,14 +46,29 @@ def run_database(db, blocks, owner_role_value=OWNER_ROLE_VALUE):
                     continue
                 try:
                     cur = c.execute(sql)
-                    rows = cur.fetchall() if cur.description else []
-                    cols = [d.name for d in cur.description] if cur.description else []
-                    results[block["start_line"]] = {
+                    result_sets = []
+                    while True:
+                        rows = cur.fetchall() if cur.description else []
+                        cols = [d.name for d in cur.description] if cur.description else []
+                        result_sets.append(
+                            {
+                                "cols": cols,
+                                "rowcount": len(rows),
+                                "rows": _sort_rows(rows),
+                            }
+                        )
+                        if not cur.nextset():
+                            break
+                    first = result_sets[0]
+                    entry = {
                         "ok": True,
-                        "cols": cols,
-                        "rowcount": len(rows),
-                        "rows": _sort_rows(rows),
+                        "cols": first["cols"],
+                        "rowcount": first["rowcount"],
+                        "rows": first["rows"],
                     }
+                    if len(result_sets) > 1:
+                        entry["result_sets"] = result_sets
+                    results[block["start_line"]] = entry
                 except Exception as e:
                     results[block["start_line"]] = {
                         "ok": False,
@@ -75,8 +88,12 @@ def main():
     if len(sys.argv) != 2 or sys.argv[1] not in ("A", "B"):
         raise SystemExit("usage: run_blocks.py A|B")
     topo = sys.argv[1]
-    db = DB_BY_TOPO[topo]
-    out_path = os.path.join(HERE, OUT_BY_TOPO[topo])
+    if topo == "A":
+        db = "staging_topo_a"
+        out_path = os.path.join(HERE, "results_topoA.json")
+    else:
+        db = "staging_topo_b"
+        out_path = os.path.join(HERE, "results_topoB.json")
 
     result = {"topology": topo, "database": db}
     fatal = None

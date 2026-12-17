@@ -1,6 +1,6 @@
 {
  "blocks": {
-  "1315": {
+  "1322": {
    "cols": [
     "rolname",
     "rolsuper",
@@ -54,10 +54,10 @@
     ]
    ]
   },
-  "1349": {
+  "1356": {
    "skipped": "topology-B-only placeholder not substituted (topo A)"
   },
-  "1371": {
+  "1378": {
    "cols": [
     "member",
     "granted_role",
@@ -95,7 +95,7 @@
     ]
    ]
   },
-  "1391": {
+  "1398": {
    "cols": [
     "member_role",
     "granted_role",
@@ -125,7 +125,7 @@
     ]
    ]
   },
-  "1419": {
+  "1426": {
    "cols": [
     "role_name",
     "potential_member_of",
@@ -537,7 +537,7 @@
     ]
    ]
   },
-  "1435": {
+  "1442": {
    "cols": [
     "rolname",
     "rolcanlogin",
@@ -567,7 +567,7 @@
     ]
    ]
   },
-  "1472": {
+  "1479": {
    "cols": [
     "potential_member",
     "protected_role",
@@ -597,7 +597,7 @@
     ]
    ]
   },
-  "1503": {
+  "1510": {
    "cols": [
     "role_name",
     "potential_admin_of",
@@ -653,10 +653,10 @@
     ]
    ]
   },
-  "1545": {
+  "1552": {
    "skipped": "topology-B-only placeholder not substituted (topo A)"
   },
-  "1621": {
+  "1631": {
    "cols": [
     "schema_name",
     "object_name",
@@ -746,7 +746,7 @@
     ]
    ]
   },
-  "1637": {
+  "1647": {
    "cols": [
     "schema_name",
     "owner"
@@ -764,7 +764,7 @@
     ]
    ]
   },
-  "1665": {
+  "1675": {
    "cols": [
     "grantor",
     "grantee",
@@ -1103,7 +1103,7 @@
     ]
    ]
   },
-  "1691": {
+  "1701": {
    "cols": [
     "object_schema",
     "object_name",
@@ -1406,7 +1406,7 @@
     ]
    ]
   },
-  "1718": {
+  "1728": {
    "cols": [
     "grantor",
     "grantee",
@@ -2082,7 +2082,7 @@
     ]
    ]
   },
-  "1743": {
+  "1753": {
    "cols": [
     "table_schema",
     "table_name",
@@ -2096,7 +2096,7 @@
    "rowcount": 0,
    "rows": []
   },
-  "1772": {
+  "1782": {
    "cols": [
     "role_name",
     "schema_name",
@@ -2532,7 +2532,7 @@
     ]
    ]
   },
-  "1797": {
+  "1807": {
    "cols": [
     "role_name",
     "schema_name",
@@ -2618,7 +2618,7 @@
     ]
    ]
   },
-  "1817": {
+  "1827": {
    "cols": [
     "role_name",
     "schema_name",
@@ -2666,7 +2666,7 @@
     ]
    ]
   },
-  "1837": {
+  "1847": {
    "cols": [
     "datname",
     "database_owner",
@@ -2716,7 +2716,7 @@
     ]
    ]
   },
-  "1861": {
+  "1871": {
    "cols": [
     "datname",
     "database_owner",
@@ -2794,7 +2794,7 @@
     ]
    ]
   },
-  "1880": {
+  "1890": {
    "cols": [
     "schema_name",
     "schema_owner",
@@ -2848,13 +2848,13 @@
     ]
    ]
   },
-  "1921": {
+  "1931": {
    "skipped": "topology-B-only placeholder not substituted (topo A)"
   },
-  "1939": {
+  "1949": {
    "skipped": "topology-B-only placeholder not substituted (topo A)"
   },
-  "1959": {
+  "1969": {
    "cols": [
     "schema_name",
     "routine_name",
@@ -2892,13 +2892,13 @@
     ]
    ]
   },
-  "2001": {
+  "2011": {
    "skipped": "topology-B-only placeholder not substituted (topo A)"
   },
-  "2050": {
+  "2060": {
    "skipped": "topology-B-only placeholder not substituted (topo A)"
   },
-  "2107": {
+  "2117": {
    "cols": [
     "owner_role",
     "schema_name",
@@ -2958,7 +2958,7 @@
     ]
    ]
   },
-  "2152": {
+  "2162": {
    "cols": [
     "role_name",
     "schema_name",
@@ -3364,7 +3364,7 @@
     ]
    ]
   },
-  "2198": {
+  "2208": {
    "cols": [
     "role_name",
     "schema_name",

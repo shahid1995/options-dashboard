@@ -15,14 +15,13 @@ if len(sys.argv) != 2 or sys.argv[1] not in ("A", "B"):
     raise SystemExit("usage: neg_empty_acl.py A|B")
 
 TOPO = sys.argv[1]
-DB_BY_TOPO = {"A": "staging_topo_a", "B": "staging_topo_b"}
-OUT_BY_TOPO = {
-    "A": "neg_empty_acl_topoA.json",
-    "B": "neg_empty_acl_topoB.json",
-}
-DB = DB_BY_TOPO[TOPO]
 DDL_OWNER = "strikenova_staging_ddl_owner"
-OUT_PATH = os.path.join(HERE, OUT_BY_TOPO[TOPO])
+if TOPO == "A":
+    DB = "staging_topo_a"
+    OUT_PATH = os.path.join(HERE, "neg_empty_acl_topoA.json")
+else:
+    DB = "staging_topo_b"
+    OUT_PATH = os.path.join(HERE, "neg_empty_acl_topoB.json")
 
 
 def reset():
