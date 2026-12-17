@@ -404,8 +404,9 @@ no restart. Documented Free-plan behaviour (connected Render tool) says Resume
   saved values, and on this actual service Resume is not proven safe. Use it only as the section 10 gate
 permits, and only if the gate proves on this actual service that it cannot
 start, restart, or deploy the old build and cannot apply saved values; verify
-that no deploy, build, restart, or Resume event other than the exact-SHA deploy
-occurs. If the
+that no deploy, build, or restart occurs and that no Resume event occurs except
+the gate-authorized post-deploy bring-up in section 10 step 6, if the gate
+proved it is required. If the
 gate cannot prove a safe bring-up path, stop. Verify live SHA, then `/health`,
 then startup identity proof. Keep
 `TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED=false` (code default; do not set it true
@@ -721,9 +722,12 @@ service, the gate remains BLOCKED; public documentation is not a substitute
 for actual-service assurance.
 
 The evidence must prove all five points, or Phase 1 stays **BLOCKED**:
-1. Manual Suspend works on this actual service: it takes effect, the service
-   is offline (`suspended: suspended`, `service_suspended` event, no running
-   instance).
+1. Manual Suspend is confirmed to work on this actual service: Option A
+   requires written Support confirmation that the action takes effect and what
+   state/events prove it; Option B records the observed pre-change test. The
+   actual offline state (`suspended: suspended`, `service_suspended` event, no
+   running instance) is verified at Phase 1 step 2 before any password reset;
+   it is not a precondition for the gate itself to pass.
 2. Suspension remains effective against Free-plan idle spin-up and unexpected
    platform restarts throughout the required window.
 3. Save only while suspended triggers no deploy, restart, or Resume.
