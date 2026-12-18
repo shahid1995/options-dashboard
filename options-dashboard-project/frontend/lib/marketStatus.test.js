@@ -156,15 +156,15 @@ describe("expiry-aware F&O schedule parity (effective 2026-12-07)", () => {
   });
 
   it("expiring index contract is open at 15:29:59 and closed at 15:30:00 on its expiry day", () => {
-    expect(nseCalendarStatus(expiryDay(15, 29, 59), { expiries: ["2026-08-27"] }).status).toBe("open");
-    expect(nseCalendarStatus(expiryDay(15, 30, 0), { expiries: ["2026-08-27"] }).status).toBe("closed");
+    expect(nseCalendarStatus(expiryDay(15, 29, 59), INDEX_DERIVATIVES, { expiries: ["2026-08-27"] }).status).toBe("open");
+    expect(nseCalendarStatus(expiryDay(15, 30, 0), INDEX_DERIVATIVES, { expiries: ["2026-08-27"] }).status).toBe("closed");
   });
 
   it("non-expiring index contract stays open on another contract's expiry day until 15:45", () => {
     const expiries = ["2026-09-24"];
-    expect(nseCalendarStatus(expiryDay(15, 30, 0), { expiries }).status).toBe("open");
-    expect(nseCalendarStatus(expiryDay(15, 44, 59), { expiries }).status).toBe("open");
-    expect(nseCalendarStatus(expiryDay(15, 45, 0), { expiries }).status).toBe("closed");
+    expect(nseCalendarStatus(expiryDay(15, 30, 0), INDEX_DERIVATIVES, { expiries }).status).toBe("open");
+    expect(nseCalendarStatus(expiryDay(15, 44, 59), INDEX_DERIVATIVES, { expiries }).status).toBe("open");
+    expect(nseCalendarStatus(expiryDay(15, 45, 0), INDEX_DERIVATIVES, { expiries }).status).toBe("closed");
   });
 
   it("stock derivative on its expiry day stays open until 15:45", () => {
@@ -176,20 +176,20 @@ describe("expiry-aware F&O schedule parity (effective 2026-12-07)", () => {
 
   it("rejects the whole multi-leg group when one index leg is expiring after 15:30", () => {
     const mixed = ["2026-08-27", "2026-09-24"];
-    expect(nseCalendarStatus(expiryDay(15, 30, 0), { expiries: mixed }).status).toBe("closed");
-    expect(nseCalendarStatus(expiryDay(15, 29, 59), { expiries: mixed }).status).toBe("open");
+    expect(nseCalendarStatus(expiryDay(15, 30, 0), INDEX_DERIVATIVES, { expiries: mixed }).status).toBe("closed");
+    expect(nseCalendarStatus(expiryDay(15, 29, 59), INDEX_DERIVATIVES, { expiries: mixed }).status).toBe("open");
   });
 
   it("expired, missing or malformed expiry never opens", () => {
-    expect(nseCalendarStatus(expiryDay(10, 0), { expiries: ["2026-08-20"] }).status).toBe("closed");
-    expect(nseCalendarStatus(expiryDay(10, 0), { expiries: [null] }).status).toBe("unknown");
-    expect(nseCalendarStatus(expiryDay(10, 0), { expiries: ["bad-date"] }).status).toBe("unknown");
-    expect(nseCalendarStatus(expiryDay(10, 0), { expiries: ["2026-02-30"] }).status).toBe("unknown");
+    expect(nseCalendarStatus(expiryDay(10, 0), INDEX_DERIVATIVES, { expiries: ["2026-08-20"] }).status).toBe("closed");
+    expect(nseCalendarStatus(expiryDay(10, 0), INDEX_DERIVATIVES, { expiries: [null] }).status).toBe("unknown");
+    expect(nseCalendarStatus(expiryDay(10, 0), INDEX_DERIVATIVES, { expiries: ["bad-date"] }).status).toBe("unknown");
+    expect(nseCalendarStatus(expiryDay(10, 0), INDEX_DERIVATIVES, { expiries: ["2026-02-30"] }).status).toBe("unknown");
   });
 
   it("weekends and NSE holidays remain closed", () => {
-    expect(nseCalendarStatus(ist(2026, 8, 15, 15, 30), { expiries: ["2026-08-15"] }).status).toBe("closed");
-    expect(nseCalendarStatus(ist(2026, 12, 25, 15, 30), { expiries: ["2026-12-25"] }).status).toBe("closed");
+    expect(nseCalendarStatus(ist(2026, 8, 15, 15, 30), INDEX_DERIVATIVES, { expiries: ["2026-08-15"] }).status).toBe("closed");
+    expect(nseCalendarStatus(ist(2026, 12, 25, 15, 30), INDEX_DERIVATIVES, { expiries: ["2026-12-25"] }).status).toBe("closed");
   });
 
   it("classifies index vs stock symbols for contract eligibility", () => {

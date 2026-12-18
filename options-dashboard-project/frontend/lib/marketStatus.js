@@ -259,15 +259,10 @@ export function istDateIso(date = new Date()) {
 }
 
 // Deterministic NSE calendar status: open / closed / unknown + reason.
-// Accepts `nseCalendarStatus(date, segment, { expiries })` or
-// `nseCalendarStatus(date, { segment, expiries })`.
+// Signature: `nseCalendarStatus(date, segment, { expiries })`.
 export function nseCalendarStatus(date = new Date(), segment = INDEX_DERIVATIVES, options = {}) {
-  let resolvedSegment = segment;
-  let resolvedOptions = options || {};
-  if (segment && typeof segment === "object") {
-    resolvedOptions = segment;
-    resolvedSegment = segment.segment ?? INDEX_DERIVATIVES;
-  }
+  const resolvedSegment = typeof segment === "string" && segment ? segment : INDEX_DERIVATIVES;
+  const resolvedOptions = options || {};
   const expiries = resolvedOptions.expiries;
   const def = SESSION_DEFINITIONS[resolvedSegment] ?? SESSION_DEFINITIONS[INDEX_DERIVATIVES];
   const openMinutes = minutesOf(def.continuousOpen);

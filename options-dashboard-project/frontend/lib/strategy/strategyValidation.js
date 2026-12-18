@@ -102,8 +102,7 @@ export function validateExecution(
     }
     if (Array.isArray(legs) && legs.length > 0) {
       const resolvedSegment = segment ?? (symbol ? segmentForSymbol(symbol) : undefined);
-      const local = nseCalendarStatus(clock, {
-        segment: resolvedSegment,
+      const local = nseCalendarStatus(clock, resolvedSegment ?? "INDEX_DERIVATIVES", {
         expiries: legs.map((l) => l?.expiry),
       });
       if (local.status === "unknown") issues.push(MARKET_UNKNOWN_MSG);
