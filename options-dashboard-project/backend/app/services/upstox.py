@@ -20,6 +20,10 @@ class UpstoxError(Exception):
         self.message = message
 
 
+class UpstoxMalformedResponseError(UpstoxError):
+    """Upstox returned HTTP 200 with a body that is not valid JSON."""
+
+
 def _error_message(resp: httpx.Response) -> str:
     try:
         body = resp.json()
@@ -50,7 +54,9 @@ async def _request(method: str, path: str, base_url: str = BASE_URL, **kwargs) -
         return resp.json()
     except ValueError as e:
         logger.error("Upstox %s %s returned non-JSON response", method, path)
-        raise UpstoxError(502, "Upstox returned an unreadable (non-JSON) response") from e
+        raise UpstoxMalformedResponseError(
+            502, "Upstox returned an unreadable (non-JSON) response"
+        ) from e
 
 
 def get_login_url(

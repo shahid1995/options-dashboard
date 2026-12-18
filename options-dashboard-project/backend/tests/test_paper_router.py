@@ -83,6 +83,20 @@ def headers(session_id):
     return {"X-Session-Id": session_id}
 
 
+def test_legacy_fill_gate_passes_each_leg_symbol_and_expiry(client, logged_in):
+    payload = spread_order(symbol="RELIANCE")
+    payload["legs"][0]["symbol"] = "RELIANCE"
+    payload["legs"][1]["symbol"] = "NIFTY"
+    with patch("app.routers.paper.require_market_open", new=AsyncMock()) as gate:
+        resp = client.post("/paper/fills", headers=headers(logged_in), json=payload)
+    assert resp.status_code == 201, resp.text
+    assert gate.await_args.kwargs["contracts"] == [
+        {"symbol": "RELIANCE", "expiry": "2026-08-27"},
+        {"symbol": "NIFTY", "expiry": "2026-08-27"},
+    ]
+    assert gate.await_args.kwargs["expiries"] is None
+
+
 # Bear call spread: sell 25000 CE @ 200, buy 25100 CE @ 80 (NIFTY, lot 65).
 # Net credit received at entry = (200 - 80) * 65 = 7,800 -> entry_net = -7800.
 def spread_order(**overrides):

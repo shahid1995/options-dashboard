@@ -136,6 +136,7 @@ export default function PaperTradingPage() {
   const [strategyCreatedAt, setStrategyCreatedAt] = useState(() => new Date().toISOString());
   const [strategySource, setStrategySource] = useState("custom");
   const [reviewOpen, setReviewOpen] = useState(false);
+  const [validationClock, setValidationClock] = useState(() => new Date());
   const [multiplier, setMultiplier] = useState(1);
   const [lotSize, setLotSize] = useState(LOT_SIZES.NIFTY);
   const [category, setCategory] = useState("Bullish");
@@ -617,21 +618,60 @@ export default function PaperTradingPage() {
     });
     return out;
   }, [chainCache]);
-  const executionValidation = useMemo(
-    () => validateExecution(legs, {
+  const executionValidation = useMemo(() => {
+    if (dynamicTemplateId) {
+      if (dynamicResolutionLoading) {
+        return { valid: false, issues: ["Resolving dynamic template contracts…"] };
+      }
+      if (dynamicResolutionError) {
+        return { valid: false, issues: [dynamicResolutionError] };
+      }
+      const resolvedStatus = dynamicResolution?.status;
+      const resolvedLegs = Array.isArray(dynamicResolution?.legs) ? dynamicResolution.legs : [];
+      if (
+        !["RESOLVED", "RESOLVED_WITH_WARNINGS"].includes(resolvedStatus) ||
+        resolvedLegs.length === 0 ||
+        resolvedLegs.length !== legs.length
+      ) {
+        return { valid: false, issues: ["Resolve the dynamic template before executing."] };
+      }
+      const validatedLegs = resolvedLegs.map((resolved, i) => ({
+        ...legs[i],
+        expiry: resolved.resolved_expiry,
+        strike: resolved.resolved_strike,
+        price: resolved.current_price != null ? resolved.current_price : legs[i]?.price,
+      }));
+      return validateExecution(validatedLegs, {
+        marketStatus,
+        now: validationClock,
+        symbol,
+      });
+    }
+    return validateExecution(legs, {
       marketStatus,
       chains: chainStrikesByExpiry,
       expiries,
-      now: new Date(),
+      now: validationClock,
       symbol,
-    }),
-    [legs, marketStatus, chainStrikesByExpiry, expiries, symbol]
-  );
+    });
+  }, [
+    legs, marketStatus, chainStrikesByExpiry, expiries, symbol, validationClock,
+    dynamicTemplateId, dynamicResolution, dynamicResolutionLoading, dynamicResolutionError,
+  ]);
 
   // The review flow never survives an emptied builder.
   useEffect(() => {
     if (legs.length === 0) setReviewOpen(false);
   }, [legs]);
+
+  // Refresh the contract-cutoff validation while the review panel is open so
+  // an expiry cutoff reached during review disables Execute without a state change.
+  useEffect(() => {
+    if (!reviewOpen) return undefined;
+    setValidationClock(new Date());
+    const timer = setInterval(() => setValidationClock(new Date()), 1000);
+    return () => clearInterval(timer);
+  }, [reviewOpen]);
 
   // Display price grid for the payoff chart: strategy strikes + visible
   // chain + spot + padded tails (never below 0). Visualization only — the
@@ -853,6 +893,7 @@ export default function PaperTradingPage() {
     if (legs.length === 0 || orderInFlightRef.current) return;
     if (!validation.valid) return; // issues are already shown under the legs table
     setShowAddLeg(false);
+    setValidationClock(new Date());
     setReviewOpen(true);
   };
 

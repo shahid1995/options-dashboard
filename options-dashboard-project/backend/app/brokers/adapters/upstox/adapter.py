@@ -44,7 +44,7 @@ from app.brokers.domain.models import (
     InstrumentIdentity,
 )
 from app.services import upstox
-from app.services.upstox import UpstoxError
+from app.services.upstox import UpstoxError, UpstoxMalformedResponseError
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +131,12 @@ class UpstoxAdapter:
             return BrokerError(
                 BrokerErrorCode.RATE_LIMITED,
                 "Upstox rate limit reached — try again shortly.",
+                status_code=status,
+            )
+        if isinstance(exc, UpstoxMalformedResponseError):
+            return BrokerError(
+                BrokerErrorCode.INVALID_MARKET_DATA,
+                exc.message,
                 status_code=status,
             )
         if status == 502 and str(exc.message).startswith("Could not reach Upstox"):

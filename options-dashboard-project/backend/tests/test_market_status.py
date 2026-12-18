@@ -142,6 +142,20 @@ def test_multi_leg_group_rejected_when_any_leg_is_expiring_after_1530():
     assert mixed.status == "closed"
 
 
+def test_per_leg_contract_symbols_override_stock_root_at_index_cutoff():
+    contracts = [
+        {"symbol": "RELIANCE", "expiry": "2026-08-27"},
+        {"symbol": "NIFTY", "expiry": "2026-08-27"},
+    ]
+    st = market_status.calendar_status(
+        ist(2026, 8, 27, 15, 30, 0),
+        segment=market_status.STOCK_DERIVATIVES,
+        contracts=contracts,
+    )
+    assert st.status == "closed"
+    assert "Expiring index derivative" in st.message
+
+
 def test_expired_contract_is_ineligible():
     st = market_status.calendar_status(
         ist(2026, 8, 27, 10, 0),
@@ -537,6 +551,20 @@ async def test_malformed_response_envelopes_fail_closed():
         assert st.source == "upstox", payload
         assert st.session_state == "UNKNOWN", payload
         assert st.open is False, payload
+
+
+@respx.mock
+async def test_unreadable_non_json_http_200_fails_closed_without_calendar_fallback():
+    respx.get(f"{upstox.BASE_URL}/market/status/NFO").mock(
+        return_value=httpx.Response(200, text="<html>not an upstream JSON payload</html>")
+    )
+    st = await market_status.get_market_status("tok-123", now=ist(2026, 8, 14, 10, 0))
+    assert st.status == "closed"
+    assert st.source == "upstox"
+    assert st.session_state == "UNKNOWN"
+    assert st.open is False
+    assert "parsed" in st.message
+    assert "malformed" in (st.error or "").lower()
 
 
 @respx.mock

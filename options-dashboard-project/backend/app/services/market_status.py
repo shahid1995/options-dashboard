@@ -39,6 +39,7 @@ from datetime import date, datetime, timezone
 from typing import Literal
 
 from app.brokers.domain.enums import BROKER_ID_UPSTOX
+from app.brokers.domain.errors import BrokerErrorCode
 from app.brokers.gateway import gateway
 
 logger = logging.getLogger(__name__)
@@ -341,8 +342,9 @@ def _contract_eligibility(
         if is_index_contract and expiry == day:
             expiring_index_today = True
 
-    if expiring_index_today and definition.expiry_day_close:
-        cutoff_h, cutoff_m = definition.expiry_day_close
+    expiry_close = definition.expiry_day_close or session_definition(INDEX_DERIVATIVES).expiry_day_close
+    if expiring_index_today and expiry_close:
+        cutoff_h, cutoff_m = expiry_close
         cutoff_minutes = cutoff_h * 60 + cutoff_m
         if minutes >= cutoff_minutes:
             return (
@@ -663,6 +665,19 @@ async def get_market_status(
         except Exception as exc:  # canonical BrokerError, network timeouts, ...
             if surface_auth_rejection and _is_auth_rejection(exc):
                 raise
+            if getattr(exc, "code", None) == BrokerErrorCode.INVALID_MARKET_DATA:
+                logger.warning(
+                    "Upstox market status response malformed/unreadable for "
+                    "exchange=%s; failing closed",
+                    exchange,
+                )
+                return MarketStatus(
+                    "closed", "upstox", None, checked_at,
+                    f"Upstox {exchange} market-status response could not be parsed — "
+                    "orders are blocked.",
+                    error="Upstox market-status response was malformed or unreadable",
+                    segment=segment, session_state="UNKNOWN",
+                )
             if _is_invalid_exchange_error(exc):
                 logger.error(
                     "Upstox market-status exchange identifier rejected for exchange=%s "

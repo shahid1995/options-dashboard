@@ -390,6 +390,7 @@ async def _require_journal_market_open(
     *,
     symbol: str | None = None,
     expiries=None,
+    contracts=None,
 ) -> None:
     """Market-hours gate for the LEGACY journal routes (`/fills`, leg close).
 
@@ -426,6 +427,7 @@ async def _require_journal_market_open(
             ),
             symbol=symbol,
             expiries=expiries,
+            contracts=contracts,
         )
     except BrokerError as exc:
         raise _paper_error(
@@ -462,7 +464,10 @@ async def submit_fill(
         db,
         user,
         symbol=order.symbol,
-        expiries=[leg.expiration_date for leg in order.legs],
+        contracts=[
+            {"symbol": leg.symbol, "expiry": leg.expiration_date}
+            for leg in order.legs
+        ],
     )
     trade = handlePaperOrderFill(user_id, order, db)
     return trade
