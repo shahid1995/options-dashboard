@@ -180,9 +180,13 @@ async def get_option_contracts(access_token: str, instrument_key: str) -> dict:
     )
 
 
-# Documented exchange identifiers accepted by GET /market/status/{exchange}.
+# Documented exchange identifiers accepted by GET /market/status/{exchange},
+# per the current Upstox Exchange Appendix:
+# NSE, NFO, BSE, BFO, CDS, BCD, MCX, NSCOM.
 # These are NOT instrument-key segments: NSE_FO remains valid elsewhere.
-MARKET_STATUS_EXCHANGES = frozenset({"NSE", "NFO", "BSE", "BFO", "CDS", "BCD", "MCX", "NCDEX"})
+MARKET_STATUS_EXCHANGES = frozenset({
+    "NSE", "NFO", "BSE", "BFO", "CDS", "BCD", "MCX", "NSCOM",
+})
 
 
 async def get_market_status(access_token: str, exchange: str = "NFO") -> dict:
@@ -190,12 +194,12 @@ async def get_market_status(access_token: str, exchange: str = "NFO") -> dict:
 
     ``exchange`` must be a documented market-status exchange identifier:
     ``NFO`` for NSE F&O, ``NSE`` for NSE equity cash, ``CDS`` for currency,
-    ``MCX`` for commodities. ``NSE_FO`` is an instrument-key segment and is
-    rejected here before an invalid HTTP request can be emitted. Returns the
-    full response body; the ``data`` object carries ``exchange``,
-    ``status`` (e.g. ``NORMAL_OPEN`` / ``NORMAL_CLOSE``) and
-    ``last_updated``. Raises :class:`UpstoxError` when the exchange is
-    unreachable, invalid, or the request fails.
+    ``MCX`` for MCX commodities, ``NSCOM`` for NSE commodity derivatives.
+    ``NSE_FO`` is an instrument-key segment and is rejected here before an
+    invalid HTTP request can be emitted. Returns the full response body; the
+    ``data`` object carries ``exchange``, ``status`` (e.g. ``NORMAL_OPEN`` /
+    ``NORMAL_CLOSE``) and ``last_updated``. Raises :class:`UpstoxError` when
+    the exchange is unreachable, invalid, or the request fails.
     """
     normalized = (exchange or "").strip().upper()
     if normalized not in MARKET_STATUS_EXCHANGES:

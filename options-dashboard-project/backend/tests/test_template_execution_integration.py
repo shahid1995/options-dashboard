@@ -616,7 +616,7 @@ class TestExecuteEndpoint:
         before = _db_counts(db_session)
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_market_open", new_callable=AsyncMock) as gate:
             mock_resolve.return_value = _resolve_failed(tid, "Failed Resolution")
 
             resp = client.post(
@@ -632,6 +632,11 @@ class TestExecuteEndpoint:
 
         assert resp.status_code == 409
         assert _db_counts(db_session) == before
+        # A failed resolution must not pass an empty contract list and skip
+        # the gate; it falls back to the symbol-level market-hours gate.
+        gate.assert_awaited_once()
+        assert "contracts" not in gate.await_args.kwargs
+        assert gate.await_args.kwargs["symbol"] == "NIFTY"
 
     def test_execute_requires_auth(self, client):
         resp = client.post(

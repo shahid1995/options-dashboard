@@ -16,8 +16,12 @@ The engine is SEGMENT-AWARE and CONTRACT-AWARE:
   other segments keep their own windows.
 * Upstox is authoritative. ``GET /market/status/{exchange}`` is called with
   the exchange identifier documented for that endpoint (NFO for NSE F&O,
-  NSE for equity cash, CDS for currency, MCX for commodity). Only
-  ``NORMAL_OPEN`` plus a consistent local schedule authorizes orders.
+  NSE for equity cash, CDS for currency, MCX for commodities, NSCOM for NSE
+  commodities). A validated, current ``NORMAL_OPEN`` response is authoritative
+  for the actual exchange session, including announced special sessions on a
+  weekend or holiday. Only ``NORMAL_OPEN`` authorizes orders, and contract
+  specific restrictions (expired or expiring index contracts after their
+  expiry-day cutoff) still apply.
 * The local NSE calendar is the fallback for non-authentication network or
   availability failures. It models the segment window, the contract expiry
   cutoff, weekends and the NSE trading holiday list. A malformed/unknown
@@ -201,23 +205,32 @@ MARKET_OPEN_MINUTES = 9 * 60 + 15
 MARKET_CLOSE_MINUTES = 15 * 60 + 45
 INDEX_EXPIRY_DAY_CLOSE_MINUTES = 15 * 60 + 30
 
-# The only Upstox market status that authorizes order execution. Pre-open,
-# closing phases, halts and any unrecognized value are never treated as open.
+# The only Upstox market status that authorizes order execution.
 UPSTOX_OPEN_STATUSES = frozenset({"NORMAL_OPEN"})
 
-# Upstox statuses that unambiguously mean the exchange is closed.
-UPSTOX_CLOSED_STATUSES = frozenset({"NORMAL_CLOSE", "CLOSED", "CLOSE"})
-
-# Documented transitional / non-open states (pre-open and closing phases).
+# Documented ordinary statuses from the Upstox Market Status Appendix.
+UPSTOX_CLOSED_STATUSES = frozenset({"NORMAL_CLOSE"})
 UPSTOX_TRANSITION_STATUSES = frozenset({
-    "PRE_OPEN_START", "PRE_OPEN_END", "PRE_OPEN_M_END", "PRE_OPEN", "PRE_CLOSE",
-    "CLOSING_START", "CLOSING_END", "CLOSING",
-    "HALT", "HALTED", "SUSPENDED",
+    "PRE_OPEN_START", "PRE_OPEN_END", "PRE_OPEN_M_END",
+    "CLOSING_START", "CLOSING_END",
 })
+
+# Documented Closing Auction Session (CAS) statuses. These belong to the
+# optional ``cas_eligible_status`` object and never authorize ordinary trading.
+UPSTOX_CAS_STATUSES = frozenset({
+    "CTS_CLOSE", "CAS_LM_START", "CAS_M_STOP", "CAS_STOP",
+})
+
+# Recognized values are limited to the current official appendix. Any other
+# value is unverifiable and fails closed.
+UPSTOX_DOCUMENTED_STATUSES = (
+    UPSTOX_OPEN_STATUSES | UPSTOX_CLOSED_STATUSES
+    | UPSTOX_TRANSITION_STATUSES | UPSTOX_CAS_STATUSES
+)
 
 
 def session_state_for(upstream: str, segment: str = INDEX_DERIVATIVES) -> str:
-    """Map an upstream (broker/exchange) status to an explicit session state.
+    """Map a documented upstream status to an explicit session state.
 
     OPEN is the only state that authorizes orders. CLOSING_AUCTION is only
     ever derived for the cash segment (SEBI's Closing Auction Session) — an
@@ -226,12 +239,12 @@ def session_state_for(upstream: str, segment: str = INDEX_DERIVATIVES) -> str:
     upstream = (upstream or "").strip().upper()
     if upstream in UPSTOX_OPEN_STATUSES:
         return "OPEN"
+    if upstream in UPSTOX_CAS_STATUSES:
+        return "CLOSING_AUCTION" if segment == EQUITY_CASH else "TRANSITION"
     if upstream in UPSTOX_TRANSITION_STATUSES:
-        if upstream in {"CLOSING", "CLOSING_START", "CLOSING_END"} and segment == EQUITY_CASH:
+        if upstream in {"CLOSING_START", "CLOSING_END"} and segment == EQUITY_CASH:
             return "CLOSING_AUCTION"
         return "TRANSITION"
-    if upstream in {"CLOSING_AUCTION", "CAS"}:
-        return "CLOSING_AUCTION" if segment == EQUITY_CASH else "TRANSITION"
     if upstream in UPSTOX_CLOSED_STATUSES:
         return "CLOSED"
     return "UNKNOWN"
@@ -251,6 +264,7 @@ class MarketStatus:
     session_state: str = "UNKNOWN"  # OPEN | CLOSING_AUCTION | TRANSITION | CLOSED | UNKNOWN
     timezone: str = "Asia/Kolkata"
     trading_allowed: bool = False
+    cas_status: str | None = None
 
     @property
     def open(self) -> bool:
@@ -425,73 +439,103 @@ def _is_invalid_exchange_error(exc: BaseException) -> bool:
     return status_code == 400
 
 
+def _parse_epoch_ms(value):
+    """Parse an Upstox millisecond epoch timestamp into an aware UTC datetime."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return datetime.fromtimestamp(float(value) / 1000.0, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def _parse_market_status_response(
     body,
     exchange: str,
-    local_trade_date: str,
     now_ist: datetime,
-) -> tuple[str | None, str | None, str | None]:
-    """Validate Upstox's market-status envelope.
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Validate the documented Upstox market-status response contract.
 
-    Returns ``(upstream_status, trade_date, error)``. ``error`` describes a
-    malformed or stale payload; callers fail closed in that case.
+    Returns ``(upstream_status, exchange_date, cas_status, error)``. The
+    documented fields are ``status``, ``data.exchange``, ``data.status``,
+    ``data.last_updated`` (milliseconds), and optional ``data.cas_eligible_status``.
+    ``trade_date`` is not part of the documented contract and is neither required
+    nor used. A missing, malformed, stale, mismatched, or unrecognized value is
+    unverifiable and returns an error so callers fail closed.
     """
     if not isinstance(body, dict):
-        return None, None, "Upstox returned a non-object market-status response."
+        return None, None, None, "Upstox returned a non-object market-status response."
     if body.get("status") != "success":
-        return None, None, "Upstox market-status envelope did not report success."
+        return None, None, None, "Upstox market-status envelope did not report success."
     data = body.get("data")
     if not isinstance(data, dict):
-        return None, None, "Upstox market-status response has no data object."
+        return None, None, None, "Upstox market-status response has no data object."
 
     response_exchange = data.get("exchange")
     if not isinstance(response_exchange, str) or not response_exchange.strip():
-        return None, None, "Upstox market-status response omitted the exchange identifier."
+        return None, None, None, "Upstox market-status response omitted the exchange identifier."
     if response_exchange.strip().upper() != exchange.upper():
-        return None, None, (
+        return None, None, None, (
             f"Upstox market-status response exchange '{response_exchange}' does not match "
             f"the requested exchange '{exchange}'."
         )
 
     raw_status = data.get("status")
     if not isinstance(raw_status, str) or not raw_status.strip():
-        return None, None, "Upstox market-status response omitted the status value."
+        return None, None, None, "Upstox market-status response omitted the status value."
     upstream = raw_status.strip().upper()
+    if upstream not in UPSTOX_DOCUMENTED_STATUSES:
+        return None, None, None, f"Unrecognized Upstox market status '{upstream}'."
 
-    trade_date = local_trade_date
-    raw_trade_date = data.get("trade_date")
-    if raw_trade_date is not None:
-        parsed_trade_date = _parse_iso_date(raw_trade_date)
-        if parsed_trade_date is None:
-            return None, None, "Upstox market-status response contained a malformed trade_date."
-        trade_date = parsed_trade_date.isoformat()
-        if trade_date != local_trade_date:
-            return None, trade_date, (
-                f"Upstox market-status trade_date {trade_date} does not match the local "
-                f"trade date {local_trade_date}."
+    # last_updated is a documented required field. Its epoch-millisecond value
+    # must resolve to the current exchange date in IST. The docs do not promise
+    # an update frequency, so no arbitrary age threshold is invented here.
+    if "last_updated" not in data or data.get("last_updated") is None:
+        return None, None, None, "Upstox market-status response omitted the required last_updated timestamp."
+    updated_at = _parse_epoch_ms(data.get("last_updated"))
+    if updated_at is None:
+        return None, None, None, "Upstox market-status response contained a malformed last_updated."
+    updated_ist = updated_at.astimezone(IST)
+    exchange_date = updated_ist.date()
+    if exchange_date != now_ist.date():
+        return None, exchange_date.isoformat(), None, (
+            f"Upstox market-status last_updated date {exchange_date.isoformat()} is stale "
+            f"for the current exchange date {now_ist.date().isoformat()}."
+        )
+
+    cas_status = None
+    cas = data.get("cas_eligible_status")
+    if cas is not None:
+        if not isinstance(cas, dict):
+            return None, exchange_date.isoformat(), None, (
+                "Upstox market-status cas_eligible_status must be an object."
+            )
+        raw_cas = cas.get("status")
+        if not isinstance(raw_cas, str) or not raw_cas.strip():
+            return None, exchange_date.isoformat(), None, (
+                "Upstox market-status cas_eligible_status omitted its status value."
+            )
+        cas_status = raw_cas.strip().upper()
+        if cas_status not in UPSTOX_DOCUMENTED_STATUSES:
+            return None, exchange_date.isoformat(), None, (
+                f"Unrecognized Upstox CAS market status '{cas_status}'."
+            )
+        if "last_updated" not in cas or cas.get("last_updated") is None:
+            return None, exchange_date.isoformat(), None, (
+                "Upstox market-status cas_eligible_status omitted its last_updated timestamp."
+            )
+        cas_updated = _parse_epoch_ms(cas.get("last_updated"))
+        if cas_updated is None:
+            return None, exchange_date.isoformat(), None, (
+                "Upstox market-status cas_eligible_status contained a malformed last_updated."
+            )
+        if cas_updated.astimezone(IST).date() != now_ist.date():
+            return None, exchange_date.isoformat(), None, (
+                "Upstox market-status cas_eligible_status last_updated is stale for the "
+                "current exchange date."
             )
 
-    last_updated = data.get("last_updated")
-    if last_updated is not None:
-        if isinstance(last_updated, bool) or not isinstance(last_updated, (int, float)):
-            return None, None, "Upstox market-status response contained a malformed last_updated."
-        try:
-            updated_at = datetime.fromtimestamp(float(last_updated) / 1000.0, tz=timezone.utc)
-        except (OverflowError, OSError, ValueError):
-            return None, None, "Upstox market-status response contained an invalid last_updated."
-        updated_date = updated_at.astimezone(IST).date().isoformat()
-        if updated_date != trade_date:
-            return None, trade_date, (
-                f"Upstox market-status last_updated date {updated_date} does not match "
-                f"trade date {trade_date}."
-            )
-        if upstream in UPSTOX_OPEN_STATUSES and updated_date != now_ist.date().isoformat():
-            return None, trade_date, (
-                f"Upstox market-status last_updated date {updated_date} is stale for "
-                f"local trade date {now_ist.date().isoformat()}."
-            )
-
-    return upstream, trade_date, None
+    return upstream, exchange_date.isoformat(), cas_status, None
 
 
 async def get_market_status(
@@ -506,17 +550,21 @@ async def get_market_status(
     """Resolve the current market status for one segment and contract set.
 
     Upstox is authoritative (called with the documented market-status
-    exchange identifier); only an explicit NORMAL_OPEN response that agrees
-    with the local time/expiry/holiday schedule authorizes orders. Non-auth
-    network/availability failures fall back to the local calendar. An HTTP
-    400 invalid-exchange rejection, malformed/stale response, or malformed
-    contract expiry fails closed instead of being hidden by a fallback.
+    exchange identifier). A validated, current ``NORMAL_OPEN`` response
+    authorizes the actual exchange session, including announced special
+    sessions on a weekend or holiday. The local calendar is only the fallback
+    for non-authentication network/availability failures and does not override
+    a valid upstream ``NORMAL_OPEN``. Contract-specific restrictions (expired
+    contracts and the expiring-index 15:30 cutoff on its expiry day) still
+    apply to upstream opens. Non-open, malformed, stale, mismatched, invalid-
+    exchange, and unrecognized responses fail closed.
 
     ``surface_auth_rejection`` keeps the explicit-Analytics-Token policy:
     a 401/403 rejection is re-raised so the caller reports the rejected token
     instead of a misleading "market closed".
     """
     when = now or ist_now()
+    now_ist = when.astimezone(IST)
     checked_at = when.isoformat()
     definition = session_definition(segment)
     exchange = SEGMENT_MARKET_STATUS_EXCHANGE.get(
@@ -525,14 +573,13 @@ async def get_market_status(
     local = calendar_status(
         when, segment=segment, expiries=expiries, contracts=contracts
     )
-    default_trade_date = local.trade_date
 
     if access_token:
         try:
             adapter = gateway.create(BROKER_ID_UPSTOX, access_token=access_token)
             body = await adapter.get_market_status(exchange=exchange)
-            upstream, trade_date, parse_error = _parse_market_status_response(
-                body, exchange, default_trade_date, when.astimezone(IST)
+            upstream, trade_date, cas_status, parse_error = _parse_market_status_response(
+                body, exchange, now_ist
             )
             if parse_error:
                 logger.warning(
@@ -540,7 +587,7 @@ async def get_market_status(
                     exchange, parse_error,
                 )
                 return MarketStatus(
-                    "closed", "upstox", trade_date or default_trade_date, checked_at,
+                    "closed", "upstox", trade_date, checked_at,
                     f"Upstox {exchange} market-status response could not be verified — "
                     "orders are blocked.",
                     error=parse_error,
@@ -554,26 +601,47 @@ async def get_market_status(
                         f"{definition.segment} trading is not enabled.",
                         segment=segment, session_state="CLOSED",
                     )
-                if local.status == "unknown":
-                    return MarketStatus(
-                        "unknown", "none", trade_date, checked_at,
-                        "Upstox reports the exchange open, but local contract "
-                        f"eligibility could not be verified: {local.message}",
-                        error=local.error or local.message,
-                        segment=segment, session_state="UNKNOWN",
-                    )
-                if local.status != "open":
+                # Upstox is authoritative for the session itself (weekend,
+                # holiday, special session, or revised hours). Only contract
+                # specific restrictions are checked locally.
+                day = now_ist.date()
+                minutes = now_ist.hour * 60 + now_ist.minute + now_ist.second / 60
+                contract_issue = _contract_eligibility(
+                    day, minutes, definition, segment,
+                    expiries=expiries, contracts=contracts,
+                )
+                if contract_issue is not None:
+                    issue_status, issue_message = contract_issue
+                    if issue_status == "unknown":
+                        return MarketStatus(
+                            "unknown", "none", trade_date, checked_at,
+                            "Upstox reports the exchange open, but contract "
+                            f"eligibility could not be verified: {issue_message}",
+                            error=issue_message,
+                            segment=segment, session_state="UNKNOWN",
+                        )
                     return MarketStatus(
                         "closed", "upstox", trade_date, checked_at,
-                        f"Upstox reports {exchange} NORMAL_OPEN, but the local "
-                        f"schedule blocks execution: {local.message}",
+                        f"Upstox reports {exchange} NORMAL_OPEN, but contract "
+                        f"eligibility blocks execution: {issue_message}",
                         segment=segment, session_state="CLOSED",
+                    )
+                # CAS is reported separately and applies only to cash-eligible
+                # securities. It never authorizes F&O or overrides NFO.
+                if segment == EQUITY_CASH and cas_status in UPSTOX_CAS_STATUSES:
+                    return MarketStatus(
+                        "closed", "upstox", trade_date, checked_at,
+                        f"Upstox reports {exchange} CAS status '{cas_status}' — "
+                        "cash closing-auction orders are blocked.",
+                        segment=segment, session_state="CLOSING_AUCTION",
+                        cas_status=cas_status,
                     )
                 return MarketStatus(
                     "open", "upstox", trade_date, checked_at,
                     f"Upstox reports {exchange} market status OPEN "
                     f"({definition.segment}).",
                     segment=segment, session_state="OPEN", trading_allowed=True,
+                    cas_status=cas_status,
                 )
 
             if upstream in UPSTOX_CLOSED_STATUSES:
@@ -581,6 +649,7 @@ async def get_market_status(
                     "closed", "upstox", trade_date, checked_at,
                     f"Upstox reports {exchange} market status CLOSED.",
                     segment=segment, session_state="CLOSED",
+                    cas_status=cas_status,
                 )
 
             session_state = session_state_for(upstream, segment)
@@ -588,11 +657,8 @@ async def get_market_status(
                 "closed", "upstox", trade_date, checked_at,
                 f"Upstox reports {exchange} market status '{upstream}' — "
                 "orders are blocked.",
-                error=(
-                    f"Unrecognized Upstox market status '{upstream}'"
-                    if session_state == "UNKNOWN" else None
-                ),
                 segment=segment, session_state=session_state,
+                cas_status=cas_status,
             )
         except Exception as exc:  # canonical BrokerError, network timeouts, ...
             if surface_auth_rejection and _is_auth_rejection(exc):
@@ -604,7 +670,7 @@ async def get_market_status(
                     exchange,
                 )
                 return MarketStatus(
-                    "closed", "none", default_trade_date, checked_at,
+                    "closed", "none", None, checked_at,
                     "Upstox rejected the market-status exchange identifier — "
                     "orders are blocked.",
                     error=f"Upstox market status HTTP 400 for exchange '{exchange}'",

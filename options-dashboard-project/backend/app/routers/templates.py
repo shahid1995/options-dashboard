@@ -697,14 +697,21 @@ async def execute_template(
         template_id=template.id,
         template_name=template.name,
     )
-    await require_market_open(
-        access_token,
-        symbol=template.symbol,
-        contracts=[
-            {"symbol": leg.symbol, "expiry": leg.expiration_date}
-            for leg in fresh_result.legs
-        ],
-    )
+    if fresh_result.status != "FAILED" and fresh_result.legs:
+        await require_market_open(
+            access_token,
+            symbol=template.symbol,
+            contracts=[
+                {"symbol": leg.symbol, "expiry": leg.expiration_date}
+                for leg in fresh_result.legs
+            ],
+        )
+    else:
+        # Resolution failed (or returned no legs): do not pass an empty
+        # contract list and skip the gate. Run the ordinary symbol-level gate
+        # so the market-hours rejection still applies; validation below then
+        # returns the resolution failure with zero writes.
+        await require_market_open(access_token, symbol=template.symbol)
 
     # Detect changes from preview
     preview_legs = [

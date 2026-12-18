@@ -14,8 +14,9 @@
 import {
   MARKET_CLOSED_MSG,
   MARKET_UNKNOWN_MSG,
-  nseCalendarStatus,
+  contractEligibility,
   segmentForSymbol,
+  INDEX_DERIVATIVES,
 } from "../marketStatus";
 
 // Structural check for one leg. Expiry is required (every leg the builder
@@ -79,11 +80,14 @@ function chainIssuesForLeg(leg, i, chains, expiries) {
 //
 // Market rules: only a verified "open" status passes; closed, unknown or
 // missing status all block with the same user-facing messages the execution
-// gate uses. Each leg's authoritative expiry is also checked against the
-// local schedule: an expiring index contract is blocked at/after 15:30 IST on
-// its expiry day, while non-expiring index and stock derivatives remain
-// eligible until 15:45 IST. The UI uses this to disable the review's Execute
-// button; the server-side gate still re-validates at the moment of execution.
+// gate uses. The server's verified open status is authoritative for the
+// actual session (including announced weekend/holiday special sessions); the
+// frontend never overrides it with a generic weekday/holiday/normal-hours
+// calendar. Each leg's authoritative expiry is still checked: an expired leg
+// or malformed expiry blocks, and an expiring index contract is blocked
+// at/after 15:30 IST on its expiry day. The UI uses this to disable the
+// review's Execute button; the server-side gate still re-validates at the
+// moment of execution.
 export function validateExecution(
   legs,
   { marketStatus, chains, expiries, now, symbol, segment } = {}
@@ -101,12 +105,14 @@ export function validateExecution(
       if (!Number.isNaN(parsed.getTime())) clock = parsed;
     }
     if (Array.isArray(legs) && legs.length > 0) {
-      const resolvedSegment = segment ?? (symbol ? segmentForSymbol(symbol) : undefined);
-      const local = nseCalendarStatus(clock, resolvedSegment ?? "INDEX_DERIVATIVES", {
+      const resolvedSegment = segment ?? (symbol ? segmentForSymbol(symbol) : INDEX_DERIVATIVES);
+      const contract = contractEligibility(clock, {
+        symbol,
+        segment: resolvedSegment,
         expiries: legs.map((l) => l?.expiry),
       });
-      if (local.status === "unknown") issues.push(MARKET_UNKNOWN_MSG);
-      else if (local.status !== "open") issues.push(MARKET_CLOSED_MSG);
+      if (contract.status === "unknown") issues.push(MARKET_UNKNOWN_MSG);
+      else if (!contract.eligible) issues.push(MARKET_CLOSED_MSG);
     }
   } else if (status === "closed") {
     issues.push(MARKET_CLOSED_MSG);

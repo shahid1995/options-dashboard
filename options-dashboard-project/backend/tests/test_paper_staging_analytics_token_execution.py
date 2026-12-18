@@ -159,6 +159,11 @@ def upstox(monkeypatch):
                 "data": {
                     "exchange": exchange,
                     "status": "NORMAL_OPEN",
+                    # Documented millisecond timestamp, current for the frozen
+                    # exchange clock used by this test module.
+                    "last_updated": int(
+                        _market_status_service.ist_now().timestamp() * 1000
+                    ),
                 },
             }
 
@@ -668,6 +673,98 @@ def test_expiring_index_contract_after_1530_is_blocked_without_mutation(
 
     assert resp.status_code == 409, resp.text
     assert upstox.status_token, "the market-hours gate must have run"
+    assert upstox.chain_token == []
+    assert financial_records(db_session) == before
+
+
+@pytest.mark.parametrize(
+    "probe_state",
+    ["missing_timestamp", "wrong_exchange", "stale", "invalid_exchange_400", "normal_close"],
+)
+def test_unverifiable_or_invalid_market_status_blocks_without_mutation(
+    client, db_session, upstox, probe_state
+):
+    """Malformed, stale, wrong-exchange, HTTP 400 and closed statuses never write."""
+    from app.services import market_status as market_status_service
+
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    now = market_status_service.ist_now()
+    if probe_state == "missing_timestamp":
+        upstox.status_response = {
+            "status": "success",
+            "data": {"exchange": "NFO", "status": "NORMAL_OPEN"},
+        }
+    elif probe_state == "wrong_exchange":
+        upstox.status_response = {
+            "status": "success",
+            "data": {
+                "exchange": "NSE",
+                "status": "NORMAL_OPEN",
+                "last_updated": int(now.timestamp() * 1000),
+            },
+        }
+    elif probe_state == "stale":
+        upstox.status_response = {
+            "status": "success",
+            "data": {
+                "exchange": "NFO",
+                "status": "NORMAL_OPEN",
+                "last_updated": int((now - timedelta(days=1)).timestamp() * 1000),
+            },
+        }
+    elif probe_state == "invalid_exchange_400":
+        upstox.status_error = BrokerError(
+            BrokerErrorCode.UPSTREAM_ERROR, "Invalid exchange", status_code=400
+        )
+    else:
+        upstox.status_response = {
+            "status": "success",
+            "data": {
+                "exchange": "NFO",
+                "status": "NORMAL_CLOSE",
+                "last_updated": int(now.timestamp() * 1000),
+            },
+        }
+    before = financial_records(db_session)
+
+    resp = execute(client, session_id, exec_payload(f"exec-bad-status-{probe_state}-1"))
+
+    assert resp.status_code == 409, resp.text
+    assert upstox.status_token, "the market-hours gate must have run"
+    assert upstox.chain_token == []
+    assert financial_records(db_session) == before
+
+
+def test_acknowledgement_token_cannot_bypass_invalid_exchange_gate(
+    client, db_session, upstox
+):
+    """An acknowledgement token never bypasses an invalid-exchange fail-closed gate."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    payload = exec_payload("exec-ack-invalid-exchange-1")
+    headers = {"X-Session-Id": session_id}
+    assessed = client.post("/paper/executions/assess", headers=headers, json=payload)
+    assert assessed.status_code == 200, assessed.text
+    acknowledged = client.post(
+        "/paper/executions/acknowledge",
+        headers=headers,
+        json={
+            **payload,
+            "assessment_token": assessed.json()["assessment_token"],
+            "acknowledged": True,
+        },
+    )
+    assert acknowledged.status_code == 200, acknowledged.text
+    token = acknowledged.json()["acknowledgement_token"]
+    upstox.status_error = BrokerError(
+        BrokerErrorCode.UPSTREAM_ERROR, "Invalid exchange", status_code=400
+    )
+    before = financial_records(db_session)
+
+    resp = execute(
+        client, session_id, {**payload, "acknowledgement_token": token}
+    )
+
+    assert resp.status_code == 409, resp.text
     assert upstox.chain_token == []
     assert financial_records(db_session) == before
 

@@ -263,16 +263,20 @@ describe("validateExecution — contract-specific NSE hours (effective 2026-12-0
     expect(r.issues).toContain("Market is closed. Paper order was not executed.");
   });
 
-  it("blocks at/after 15:45:00 and treats malformed expiry as unknown", () => {
-    const atClose = new Date(Date.UTC(2026, 7, 27, 10, 15, 0)); // 15:45 IST
-    const closed = validateExecution([leg({ expiry: "2026-09-24" })], {
+  it("does not override a verified backend open after the local 15:45 close", () => {
+    const afterLocalClose = new Date(Date.UTC(2026, 7, 27, 10, 20, 0)); // 15:50 IST
+    const r = validateExecution([leg({ expiry: "2026-09-24" })], {
       marketStatus: { status: "open" },
       chains,
       expiries,
-      now: atClose,
+      now: afterLocalClose,
       symbol: "NIFTY",
     });
-    expect(closed.valid).toBe(false);
+    expect(r.valid).toBe(true);
+    expect(r.issues).toEqual([]);
+  });
+
+  it("treats malformed expiry as unknown even when backend reports open", () => {
     const malformed = validateExecution([leg({ expiry: "not-a-date" })], {
       marketStatus: { status: "open" },
       now: atExpiryCutoff,
@@ -280,6 +284,48 @@ describe("validateExecution — contract-specific NSE hours (effective 2026-12-0
     });
     expect(malformed.valid).toBe(false);
     expect(malformed.issues).toContain("Unable to verify market status. Order was not executed.");
+  });
+
+  it("allows a special Sunday session when the backend verifies open", () => {
+    // Sunday 2026-11-08 14:30 IST = 09:00 UTC; NSE Muhurat F&O session.
+    const sundayMuhurat = new Date(Date.UTC(2026, 10, 8, 9, 0, 0));
+    const r = validateExecution([leg({ expiry: "2026-11-26" })], {
+      marketStatus: { status: "open" },
+      chains: { "2026-11-26": [25000] },
+      expiries: ["2026-11-26"],
+      now: sundayMuhurat,
+      symbol: "NIFTY",
+    });
+    expect(r.valid).toBe(true);
+    expect(r.issues).toEqual([]);
+  });
+
+  it("allows a holiday special session when the backend verifies open", () => {
+    // Tuesday 2025-10-21 14:00 IST = 08:30 UTC; Diwali Muhurat F&O session.
+    const holidayMuhurat = new Date(Date.UTC(2025, 9, 21, 8, 30, 0));
+    const r = validateExecution([leg({ expiry: "2025-10-30" })], {
+      marketStatus: { status: "open" },
+      chains: { "2025-10-30": [25000] },
+      expiries: ["2025-10-30"],
+      now: holidayMuhurat,
+      symbol: "NIFTY",
+    });
+    expect(r.valid).toBe(true);
+    expect(r.issues).toEqual([]);
+  });
+
+  it("still blocks an expiring index contract on a special session after 15:30", () => {
+    // Sunday 2026-11-08 15:30 IST = 10:00 UTC.
+    const specialCutoff = new Date(Date.UTC(2026, 10, 8, 10, 0, 0));
+    const r = validateExecution([leg({ expiry: "2026-11-08" })], {
+      marketStatus: { status: "open" },
+      chains: { "2026-11-08": [25000] },
+      expiries: ["2026-11-08"],
+      now: specialCutoff,
+      symbol: "NIFTY",
+    });
+    expect(r.valid).toBe(false);
+    expect(r.issues).toContain("Market is closed. Paper order was not executed.");
   });
 
   it("unknown market status remains blocked even with valid contracts", () => {
