@@ -49,7 +49,7 @@ from app.services.market_data_authorization import (
     resolve_market_data_token,
     resolve_market_data_token_async,
 )
-from app.services.market_status import get_market_status
+from app.services.market_status import get_market_status, segment_for_symbol
 from app.services.platform_session import is_platform_session_token
 from app.services.performance import get_analytics
 from app.services.paper_execution import (
@@ -244,22 +244,40 @@ def _market_data_error(
 
 
 async def require_market_open(
-    access_token: str | None, *, surface_auth_rejection: bool = False
+    access_token: str | None,
+    *,
+    surface_auth_rejection: bool = False,
+    symbol: str | None = None,
+    segment: str | None = None,
+    expiries=None,
+    contracts=None,
 ) -> None:
-    """Centralized market-hours execution gate.
+    """Centralized market-hours execution gate (contract-aware).
 
     Every paper order — manual BUY/SELL, strategy-generated, or automated —
     must pass through here before anything is executed, and the check runs at
     the exact moment of execution. A closed or unverifiable market rejects the
     order; an unknown status is never treated as open.
 
+    ``symbol``/``expiries``/``contracts`` carry the authoritative contract
+    expiry for every leg so an expiring index contract is blocked after its
+    15:30 IST expiry-day cutoff. A multi-leg group is rejected if any leg is
+    ineligible.
+
     ``surface_auth_rejection`` forwards to :func:`get_market_status` so a
     caller that pinned an explicit Analytics Token reports the rejected token
     instead of a calendar-derived "market closed". The gate stays fail-closed
     either way.
     """
+    resolved_segment = segment
+    if resolved_segment is None:
+        resolved_segment = segment_for_symbol(symbol) if symbol else "INDEX_DERIVATIVES"
     status = await get_market_status(
-        access_token, surface_auth_rejection=surface_auth_rejection
+        access_token,
+        segment=resolved_segment,
+        expiries=expiries,
+        contracts=contracts,
+        surface_auth_rejection=surface_auth_rejection,
     )
     if status.status == "open":
         return
@@ -267,7 +285,14 @@ async def require_market_open(
     raise HTTPException(status_code=409, detail=detail)
 
 
-async def require_paper_market_open(credential: MarketDataCredential) -> None:
+async def require_paper_market_open(
+    credential: MarketDataCredential,
+    *,
+    symbol: str | None = None,
+    segment: str | None = None,
+    expiries=None,
+    contracts=None,
+) -> None:
     """Credential-aware market-hours gate for every paper execution/mutation.
 
     The caller has already resolved the READ-ONLY market-data credential
@@ -289,6 +314,10 @@ async def require_paper_market_open(credential: MarketDataCredential) -> None:
         await require_market_open(
             credential.token,
             surface_auth_rejection=credential.source == ANALYTICS_SOURCE,
+            symbol=symbol,
+            segment=segment,
+            expiries=expiries,
+            contracts=contracts,
         )
     except BrokerError as exc:
         raise _paper_error(
@@ -355,7 +384,13 @@ async def market_status(
     )
 
 
-async def _require_journal_market_open(db: Session, user: AuthenticatedUser) -> None:
+async def _require_journal_market_open(
+    db: Session,
+    user: AuthenticatedUser,
+    *,
+    symbol: str | None = None,
+    expiries=None,
+) -> None:
     """Market-hours gate for the LEGACY journal routes (`/fills`, leg close).
 
     These endpoints predate the server-authoritative execution flow: they
@@ -389,6 +424,8 @@ async def _require_journal_market_open(db: Session, user: AuthenticatedUser) -> 
             surface_auth_rejection=(
                 credential is not None and credential.source == ANALYTICS_SOURCE
             ),
+            symbol=symbol,
+            expiries=expiries,
         )
     except BrokerError as exc:
         raise _paper_error(
@@ -421,7 +458,12 @@ async def submit_fill(
     preserved: this route does not become a server-authoritative fill.
     """
     user_id, _session_token = require_session(user)
-    await _require_journal_market_open(db, user)
+    await _require_journal_market_open(
+        db,
+        user,
+        symbol=order.symbol,
+        expiries=[leg.expiration_date for leg in order.legs],
+    )
     trade = handlePaperOrderFill(user_id, order, db)
     return trade
 
@@ -442,7 +484,21 @@ async def submit_leg_close(
     and is preserved unchanged.
     """
     user_id, _session_token = require_session(user)
-    await _require_journal_market_open(db, user)
+    # Read-only lookup so the legacy close gate can apply the contract's own
+    # expiry cutoff; close_leg still validates ownership/state afterwards.
+    from app.models import Trade as TradeModel
+
+    existing_trade = db.get(TradeModel, trade_id)
+    gate_symbol = None
+    gate_expiries = None
+    if existing_trade is not None and existing_trade.user_id == user_id:
+        existing_leg = next((l for l in existing_trade.legs if l.id == leg_id), None)
+        if existing_leg is not None:
+            gate_symbol = existing_leg.symbol
+            gate_expiries = [existing_leg.expiration_date]
+    await _require_journal_market_open(
+        db, user, symbol=gate_symbol, expiries=gate_expiries
+    )
     try:
         trade = close_leg(user_id, trade_id, leg_id, body.exit_price, db)
     except TradeNotFoundError:
@@ -672,7 +728,11 @@ async def submit_execution(
     except PaperExecutionError as exc:
         raise _paper_error(exc, db=db, user_id=user_id) from exc
     market_data = await require_market_data_credential_async(db, user)
-    await require_paper_market_open(market_data)
+    await require_paper_market_open(
+        market_data,
+        symbol=request.symbol,
+        expiries=[leg.expiration_date for leg in request.legs],
+    )
     try:
         prices = await resolve_market_prices(
             market_data.token, request.symbol, request.legs, source=market_data.source
@@ -826,7 +886,9 @@ async def submit_position_exit(
         raise _paper_error(exc, db=db, user_id=user_id) from exc
 
     market_data = await require_market_data_credential_async(db, user)
-    await require_paper_market_open(market_data)
+    await require_paper_market_open(
+        market_data, symbol=position.symbol, expiries=[position.expiry]
+    )
     try:
         if position.status != "open" or position.net_quantity == 0:
             raise PaperExecutionError(
@@ -896,7 +958,6 @@ async def submit_execution_exit_all(
     if replay is not None:
         return replay
     market_data = await require_market_data_credential_async(db, user)
-    await require_paper_market_open(market_data)
     positions = db.scalars(
         select(PositionModel)
         .where(
@@ -906,6 +967,10 @@ async def submit_execution_exit_all(
         )
         .order_by(PositionModel.id.asc())
     ).all()
+    await require_paper_market_open(
+        market_data,
+        contracts=[{"symbol": p.symbol, "expiry": p.expiry} for p in positions],
+    )
     try:
         prices = await resolve_bulk_market_prices(
             market_data.token, positions, source=market_data.source
@@ -947,12 +1012,15 @@ async def submit_exit_all(
     if replay is not None:
         return replay
     market_data = await require_market_data_credential_async(db, user)
-    await require_paper_market_open(market_data)
     positions = db.scalars(
         select(PositionModel)
         .where(PositionModel.user_id == user_id, PositionModel.status == "open")
         .order_by(PositionModel.id.asc())
     ).all()
+    await require_paper_market_open(
+        market_data,
+        contracts=[{"symbol": p.symbol, "expiry": p.expiry} for p in positions],
+    )
     try:
         prices = await resolve_bulk_market_prices(
             market_data.token, positions, source=market_data.source
@@ -1236,8 +1304,12 @@ async def submit_exit_intent(
     )
 
     user_id, market_data = await require_paper_market_data_async(db, user)
-    await require_paper_market_open(market_data)
 
+    # Resolve server-authoritative targets (read-only) before the gate so each
+    # target contract's own expiry is evaluated. A selector failure still
+    # passes the market gate before returning, preserving the previous order.
+    targets = None
+    selector_error: ExitSelectorError | None = None
     try:
         # 1. Server-side resolution against authoritative DB state
         targets = resolve_server_exit_targets(
@@ -1253,10 +1325,24 @@ async def submit_exit_intent(
             quantity=request.quantity,
         )
     except ExitSelectorError as exc:
+        selector_error = exc
+
+    await require_paper_market_open(
+        market_data,
+        contracts=(
+            [{"symbol": t.symbol, "expiry": t.expiry} for t in targets]
+            if targets else None
+        ),
+    )
+    if selector_error is not None:
         return ExitIntentOut(
-            status="NO_MATCHING_TARGETS" if exc.code == "NO_MATCHING_TARGETS" else "REJECTED",
+            status=(
+                "NO_MATCHING_TARGETS"
+                if selector_error.code == "NO_MATCHING_TARGETS"
+                else "REJECTED"
+            ),
             targets_resolved=0,
-            errors=[f"{exc.code}: {exc.message}"],
+            errors=[f"{selector_error.code}: {selector_error.message}"],
         )
 
     # 2. Create ExecutionIntent from server-resolved targets

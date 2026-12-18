@@ -44,9 +44,11 @@ export function strategyStats(history) {
     .sort((a, b) => b.totalPnl - a.totalPnl);
 }
 
-// NSE index derivatives trade Monday–Friday, 09:15–15:30 IST.
+// NSE F&O trades Monday–Friday, 09:15–15:45 IST (effective 2026-12-07).
+// This helper is only for equity-curve sampling; contract-specific expiry
+// cutoffs live in `marketStatus.js` and the backend execution gate.
 const MARKET_OPEN_MINUTES = 9 * 60 + 15;
-const MARKET_CLOSE_MINUTES = 15 * 60 + 30;
+const MARKET_CLOSE_MINUTES = 15 * 60 + 45;
 
 export function istClockParts(date) {
   const parts = new Intl.DateTimeFormat("en-US", {
@@ -61,14 +63,15 @@ export function istClockParts(date) {
   return { weekday: get("weekday"), hour: Number(get("hour")), minute: Number(get("minute")), second: Number(get("second")) };
 }
 
-// True when `date` falls inside NSE market hours (Mon–Fri 09:15–15:30 IST).
-// Market holidays are not modeled (there is no holiday calendar client-side;
-// the "skip flat" rule is what keeps holiday sessions from plotting flat).
+// True when `date` falls inside NSE market hours (Mon–Fri 09:15–15:45 IST;
+// half-open, so 15:45:00 is closed). Market holidays are not modeled (there
+// is no holiday calendar client-side; the "skip flat" rule is what keeps
+// holiday sessions from plotting flat).
 export function isWithinMarketHours(date = new Date()) {
   const { weekday, hour, minute } = istClockParts(date);
   if (weekday === "Sat" || weekday === "Sun") return false;
   const minutes = hour * 60 + minute;
-  return minutes >= MARKET_OPEN_MINUTES && minutes <= MARKET_CLOSE_MINUTES;
+  return minutes >= MARKET_OPEN_MINUTES && minutes < MARKET_CLOSE_MINUTES;
 }
 
 // Appends an equity snapshot at most once per `minIntervalMs`, keeping the

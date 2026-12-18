@@ -68,9 +68,11 @@ describe("validateExecution — pre-execution gate", () => {
   const validLegs = [leg(), leg({ type: "put", strike: 24900 })];
   const chains = { "2026-08-28": [24900, 25000] };
   const expiries = ["2026-08-28"];
+  // Friday 2026-08-14 10:00 IST — deterministic open clock before all expiries.
+  const openNow = new Date(Date.UTC(2026, 7, 14, 4, 30, 0));
 
   it("a valid strategy with a verified open market can proceed", () => {
-    const r = validateExecution(validLegs, { marketStatus: { status: "open" }, chains, expiries });
+    const r = validateExecution(validLegs, { marketStatus: { status: "open" }, chains, expiries, now: openNow });
     expect(r.valid).toBe(true);
     expect(r.issues).toEqual([]);
   });
@@ -94,28 +96,28 @@ describe("validateExecution — pre-execution gate", () => {
   });
 
   it("an invalid strategy cannot execute even when the market is open", () => {
-    const r = validateExecution([leg({ qty: 0 })], { marketStatus: { status: "open" }, chains, expiries });
+    const r = validateExecution([leg({ qty: 0 })], { marketStatus: { status: "open" }, chains, expiries, now: openNow });
     expect(r.valid).toBe(false);
     expect(r.issues).toContain("Leg 1: Quantity must be at least 1.");
   });
 
   it("flags strikes that are missing from the loaded chain", () => {
-    const r = validateExecution([leg({ strike: 25100 })], { marketStatus: { status: "open" }, chains, expiries });
+    const r = validateExecution([leg({ strike: 25100 })], { marketStatus: { status: "open" }, chains, expiries, now: openNow });
     expect(r.issues).toContain("Leg 1: Strike 25100 is not available in the 2026-08-28 chain.");
   });
 
   it("flags expiries whose chain data is not loaded", () => {
-    const r = validateExecution([leg({ expiry: "2026-09-04" })], { marketStatus: { status: "open" }, chains, expiries });
+    const r = validateExecution([leg({ expiry: "2026-09-04" })], { marketStatus: { status: "open" }, chains, expiries, now: openNow });
     expect(r.issues).toContain("Leg 1: Chain data for expiry 2026-09-04 is not loaded.");
   });
 
   it("flags expiries that are not available at all", () => {
-    const r = validateExecution([leg({ expiry: "2027-01-01" })], { marketStatus: { status: "open" }, chains, expiries });
+    const r = validateExecution([leg({ expiry: "2027-01-01" })], { marketStatus: { status: "open" }, chains, expiries, now: openNow });
     expect(r.issues).toContain("Leg 1: Expiry 2027-01-01 is not available.");
   });
 
   it("skips chain checks when no chain map is provided (analysis mode)", () => {
-    const r = validateExecution(validLegs, { marketStatus: { status: "open" } });
+    const r = validateExecution(validLegs, { marketStatus: { status: "open" }, now: openNow });
     expect(r.valid).toBe(true);
   });
 });
@@ -131,12 +133,14 @@ describe("validateExecution — multi-expiry chain requirements (Phase 2.1)", ()
     "2026-09-04": [25000],
   };
   const expiriesAll = ["2026-08-28", "2026-09-04"];
+  const openNow = new Date(Date.UTC(2026, 7, 14, 4, 30, 0));
 
   it("a same-expiry strategy requires only its one chain", () => {
     const r = validateExecution([leg(), leg({ type: "put", strike: 24900 })], {
       marketStatus: { status: "open" },
       chains: { "2026-08-28": [24900, 25000] },
       expiries: ["2026-08-28"],
+      now: openNow,
     });
     expect(r.valid).toBe(true);
     expect(r.issues).toEqual([]);
@@ -147,6 +151,7 @@ describe("validateExecution — multi-expiry chain requirements (Phase 2.1)", ()
       marketStatus: { status: "open" },
       chains: { "2026-08-28": [25000] },
       expiries: expiriesAll,
+      now: openNow,
     });
     expect(r.valid).toBe(false);
     expect(r.issues).toContain("Leg 2: Chain data for expiry 2026-09-04 is not loaded.");
@@ -157,6 +162,7 @@ describe("validateExecution — multi-expiry chain requirements (Phase 2.1)", ()
       marketStatus: { status: "open" },
       chains: bothChains,
       expiries: expiriesAll,
+      now: openNow,
     });
     expect(r.valid).toBe(true);
     expect(r.issues).toEqual([]);
@@ -182,5 +188,109 @@ describe("validateExecution — multi-expiry chain requirements (Phase 2.1)", ()
     expect(r.valid).toBe(false);
     expect(r.issues).toContain("Unable to verify market status. Order was not executed.");
     expect(r.issues).toContain("Leg 2: Chain data for expiry 2026-09-04 is not loaded.");
+  });
+});
+
+describe("validateExecution — contract-specific NSE hours (effective 2026-12-07)", () => {
+  // 2026-08-27 15:30:00 IST = 10:00 UTC.
+  const atExpiryCutoff = new Date(Date.UTC(2026, 7, 27, 10, 0, 0));
+  const atExpiryOpen = new Date(Date.UTC(2026, 7, 27, 9, 59, 59));
+  const chains = {
+    "2026-08-27": [25000],
+    "2026-09-24": [25000],
+  };
+  const expiries = ["2026-08-27", "2026-09-24"];
+
+  it("still accepts an ordinary non-expiring index contract at 15:30:00", () => {
+    const r = validateExecution([leg({ expiry: "2026-09-24" })], {
+      marketStatus: { status: "open" },
+      chains,
+      expiries,
+      now: atExpiryCutoff,
+      symbol: "NIFTY",
+    });
+    expect(r.valid).toBe(true);
+    expect(r.issues).toEqual([]);
+  });
+
+  it("blocks an expiring index contract at 15:30:00 on its expiry day", () => {
+    const r = validateExecution([leg({ expiry: "2026-08-27" })], {
+      marketStatus: { status: "open" },
+      chains,
+      expiries,
+      now: atExpiryCutoff,
+      symbol: "NIFTY",
+    });
+    expect(r.valid).toBe(false);
+    expect(r.issues).toContain("Market is closed. Paper order was not executed.");
+  });
+
+  it("accepts an expiring index contract at 15:29:59", () => {
+    const r = validateExecution([leg({ expiry: "2026-08-27" })], {
+      marketStatus: { status: "open" },
+      chains,
+      expiries,
+      now: atExpiryOpen,
+      symbol: "NIFTY",
+    });
+    expect(r.valid).toBe(true);
+  });
+
+  it("allows a stock derivative on its expiry day at 15:30:00", () => {
+    const r = validateExecution([leg({ expiry: "2026-08-27" })], {
+      marketStatus: { status: "open" },
+      chains,
+      expiries,
+      now: atExpiryCutoff,
+      symbol: "RELIANCE",
+    });
+    expect(r.valid).toBe(true);
+  });
+
+  it("rejects the whole multi-leg group if one index leg is expiring at 15:30:00", () => {
+    const mixed = [
+      leg({ expiry: "2026-08-27" }),
+      leg({ expiry: "2026-09-24", type: "put", strike: 24900 }),
+    ];
+    const r = validateExecution(mixed, {
+      marketStatus: { status: "open" },
+      chains: { "2026-08-27": [25000], "2026-09-24": [24900, 25000] },
+      expiries,
+      now: atExpiryCutoff,
+      symbol: "NIFTY",
+    });
+    expect(r.valid).toBe(false);
+    expect(r.issues).toContain("Market is closed. Paper order was not executed.");
+  });
+
+  it("blocks at/after 15:45:00 and treats malformed expiry as unknown", () => {
+    const atClose = new Date(Date.UTC(2026, 7, 27, 10, 15, 0)); // 15:45 IST
+    const closed = validateExecution([leg({ expiry: "2026-09-24" })], {
+      marketStatus: { status: "open" },
+      chains,
+      expiries,
+      now: atClose,
+      symbol: "NIFTY",
+    });
+    expect(closed.valid).toBe(false);
+    const malformed = validateExecution([leg({ expiry: "not-a-date" })], {
+      marketStatus: { status: "open" },
+      now: atExpiryCutoff,
+      symbol: "NIFTY",
+    });
+    expect(malformed.valid).toBe(false);
+    expect(malformed.issues).toContain("Unable to verify market status. Order was not executed.");
+  });
+
+  it("unknown market status remains blocked even with valid contracts", () => {
+    const r = validateExecution([leg({ expiry: "2026-09-24" })], {
+      marketStatus: { status: "unknown" },
+      chains,
+      expiries,
+      now: atExpiryCutoff,
+      symbol: "NIFTY",
+    });
+    expect(r.valid).toBe(false);
+    expect(r.issues).toContain("Unable to verify market status. Order was not executed.");
   });
 });

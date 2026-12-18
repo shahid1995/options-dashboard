@@ -11,6 +11,13 @@
 // surface warnings without throwing. Issue messages are leg-indexed and
 // actionable ("Leg 2: Quantity must be at least 1."), never vague.
 
+import {
+  MARKET_CLOSED_MSG,
+  MARKET_UNKNOWN_MSG,
+  nseCalendarStatus,
+  segmentForSymbol,
+} from "../marketStatus";
+
 // Structural check for one leg. Expiry is required (every leg the builder
 // creates carries one) and the premium must be a finite, non-negative number.
 export function validateLeg(leg) {
@@ -65,23 +72,47 @@ function chainIssuesForLeg(leg, i, chains, expiries) {
 //                   when status cannot be determined (treated as blocked)
 //   chains        - { [expiry]: [strike, ...] } of currently loaded chains
 //   expiries      - list of available expiry dates (optional)
+//   now           - injectable clock (Date/number/string) for deterministic
+//                   contract-cutoff validation; defaults to the current time
+//   symbol        - underlying symbol (selects index vs stock derivatives)
+//   segment       - explicit segment override (optional)
 //
 // Market rules: only a verified "open" status passes; closed, unknown or
 // missing status all block with the same user-facing messages the execution
-// gate uses. The UI uses this to disable the review's Execute button; the
-// server-side gate still re-validates at the moment of execution.
-export function validateExecution(legs, { marketStatus, chains, expiries } = {}) {
+// gate uses. Each leg's authoritative expiry is also checked against the
+// local schedule: an expiring index contract is blocked at/after 15:30 IST on
+// its expiry day, while non-expiring index and stock derivatives remain
+// eligible until 15:45 IST. The UI uses this to disable the review's Execute
+// button; the server-side gate still re-validates at the moment of execution.
+export function validateExecution(
+  legs,
+  { marketStatus, chains, expiries, now, symbol, segment } = {}
+) {
   const issues = [];
   const structural = validateStrategy(legs);
   issues.push(...structural.issues);
 
   const status = marketStatus?.status;
   if (status === "open") {
-    // OK — proceed with chain checks below.
+    let clock = new Date();
+    if (now instanceof Date) clock = now;
+    else if (now !== undefined && now !== null) {
+      const parsed = new Date(now);
+      if (!Number.isNaN(parsed.getTime())) clock = parsed;
+    }
+    if (Array.isArray(legs) && legs.length > 0) {
+      const resolvedSegment = segment ?? (symbol ? segmentForSymbol(symbol) : undefined);
+      const local = nseCalendarStatus(clock, {
+        segment: resolvedSegment,
+        expiries: legs.map((l) => l?.expiry),
+      });
+      if (local.status === "unknown") issues.push(MARKET_UNKNOWN_MSG);
+      else if (local.status !== "open") issues.push(MARKET_CLOSED_MSG);
+    }
   } else if (status === "closed") {
-    issues.push("Market is closed. Paper order was not executed.");
+    issues.push(MARKET_CLOSED_MSG);
   } else {
-    issues.push("Unable to verify market status. Order was not executed.");
+    issues.push(MARKET_UNKNOWN_MSG);
   }
 
   if (chains && Array.isArray(legs)) {

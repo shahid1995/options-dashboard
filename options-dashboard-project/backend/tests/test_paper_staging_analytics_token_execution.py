@@ -136,17 +136,31 @@ def upstox(monkeypatch):
     """
     probe = UpstoxProbe()
 
+    # Deterministic wall clock: these integration tests use fixed 2026-08-14
+    # trade dates and 2026-08-27 expiries. The real clock would make them
+    # historical/stale once the calendar advances.
+    from app.services import market_status as _market_status_service
+
+    frozen_now = datetime(2026, 8, 14, 10, 0, tzinfo=_market_status_service.IST)
+    monkeypatch.setattr(_market_status_service, "ist_now", lambda: frozen_now)
+
     class RecordingAdapter:
         def __init__(self, access_token=None, **kwargs):
             self._access_token = access_token
 
-        async def get_market_status(self, exchange="NSE_FO"):
+        async def get_market_status(self, exchange="NFO"):
             probe.status_token.append(self._access_token)
             if probe.status_error is not None:
                 raise probe.status_error
             if probe.status_response is not None:
                 return probe.status_response
-            return {"data": {"status": "NORMAL_OPEN", "trade_date": "2026-08-14"}}
+            return {
+                "status": "success",
+                "data": {
+                    "exchange": exchange,
+                    "status": "NORMAL_OPEN",
+                },
+            }
 
         async def get_option_chain(self, symbol, expiry_date):
             probe.chain_token.append(self._access_token)
@@ -602,6 +616,81 @@ def test_closed_or_unknown_market_blocks_execution(
     assert financial_records(db_session) == before
 
 
+@pytest.mark.parametrize("status_value", ["closed", "unknown"])
+def test_acknowledgement_token_cannot_bypass_market_hours(
+    client, db_session, upstox, status_value
+):
+    """PR #195 consent authorizes advisory risk warnings, not closed trading."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    payload = exec_payload(f"exec-ack-market-{status_value}-1")
+    headers = {"X-Session-Id": session_id}
+    assessed = client.post("/paper/executions/assess", headers=headers, json=payload)
+    assert assessed.status_code == 200, assessed.text
+    acknowledged = client.post(
+        "/paper/executions/acknowledge",
+        headers=headers,
+        json={
+            **payload,
+            "assessment_token": assessed.json()["assessment_token"],
+            "acknowledged": True,
+        },
+    )
+    assert acknowledged.status_code == 200, acknowledged.text
+    token = acknowledged.json()["acknowledgement_token"]
+
+    before = financial_records(db_session)
+    with patch(
+        "app.routers.paper.get_market_status",
+        new=AsyncMock(return_value=market_status_obj(status_value)),
+    ):
+        resp = execute(
+            client, session_id, {**payload, "acknowledgement_token": token}
+        )
+
+    assert resp.status_code == 409, resp.text
+    assert upstox.chain_token == []
+    assert financial_records(db_session) == before
+
+
+def test_expiring_index_contract_after_1530_is_blocked_without_mutation(
+    client, db_session, upstox, monkeypatch
+):
+    """The execution route passes the leg expiry to the contract-aware gate."""
+    from app.services import market_status as market_status_service
+
+    late = datetime(2026, 8, 27, 15, 30, 0, tzinfo=market_status_service.IST)
+    monkeypatch.setattr(market_status_service, "ist_now", lambda: late)
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    before = financial_records(db_session)
+
+    # EXPIRY == 2026-08-27 == trade date; index contract at its 15:30 cutoff.
+    resp = execute(client, session_id, exec_payload("exec-expiry-cutoff-1"))
+
+    assert resp.status_code == 409, resp.text
+    assert upstox.status_token, "the market-hours gate must have run"
+    assert upstox.chain_token == []
+    assert financial_records(db_session) == before
+
+
+def test_nonexpiring_index_contract_after_1530_can_execute(
+    client, db_session, upstox, monkeypatch
+):
+    """A later-expiry index contract stays eligible at 15:30 on another expiry day."""
+    from app.services import market_status as market_status_service
+
+    late = datetime(2026, 8, 27, 15, 30, 0, tzinfo=market_status_service.IST)
+    monkeypatch.setattr(market_status_service, "ist_now", lambda: late)
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    payload = exec_payload("exec-nonexpiring-1530-1")
+    payload["legs"][0]["expiration_date"] = OTHER_EXPIRY
+    before = financial_records(db_session)
+
+    resp = execute(client, session_id, payload)
+
+    assert resp.status_code == 200, resp.text
+    assert financial_records(db_session)["executions"] == before["executions"] + 1
+
+
 def test_non_auth_market_status_failure_keeps_the_calendar_fallback(
     client, db_session, upstox
 ):
@@ -810,7 +899,7 @@ async def test_market_status_default_call_keeps_the_calendar_fallback():
     """The badge's existing callers are unaffected by the opt-in flag."""
     from app.services.market_status import get_market_status
 
-    async def rejected(self, exchange="NSE_FO"):
+    async def rejected(self, exchange="NFO"):
         raise BrokerError(BrokerErrorCode.TOKEN_EXPIRED, "expired", status_code=401)
 
 
@@ -1598,7 +1687,10 @@ def test_new_bulk_exit_is_refused_when_the_market_is_shut(client, db_session, up
 
     # The saved Analytics Token IS accepted; Upstox simply reports the market
     # as shut, so the fail-closed gate must refuse the new bulk exit.
-    upstox.status_response = {"data": {"status": "NORMAL_CLOSED", "trade_date": "2026-08-14"}}
+    upstox.status_response = {
+        "status": "success",
+        "data": {"exchange": "NFO", "status": "NORMAL_CLOSE", "trade_date": "2026-08-14"},
+    }
 
     resp = exit_all(client, session_id, "bulk-shut-new-1")
 
@@ -1675,7 +1767,12 @@ def test_execution_replay_survives_a_closed_market(
     assert first.status_code == 200, first.text
 
     upstox.status_response = {
-        "data": {"status": status_value, "trade_date": "2026-12-06"}
+        "status": "success",
+        "data": {
+            "exchange": "NFO",
+            "status": "NORMAL_CLOSE" if status_value == "closed" else "SOME_NEW_STATUS",
+            "trade_date": "2026-08-14",
+        },
     }
     before = financial_records(db_session)
 
@@ -1758,7 +1855,10 @@ def test_bulk_scope_conflict_is_reported_while_the_market_is_closed(
     first = exit_strategy(client, session_id, execution_id, "bulk-conflict-mkt-1")
     assert first.status_code == 200, first.text
 
-    upstox.status_response = {"data": {"status": "closed", "trade_date": "2026-12-06"}}
+    upstox.status_response = {
+        "status": "success",
+        "data": {"exchange": "NFO", "status": "NORMAL_CLOSE", "trade_date": "2026-08-14"},
+    }
 
     resp = exit_all(client, session_id, "bulk-conflict-mkt-1")
 
