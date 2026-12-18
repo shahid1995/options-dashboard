@@ -6,8 +6,10 @@
 operation is authorized by this document.
 **Supersedes:** the rotation sections of the 2026-12-10 issue-177 reports and the
 2026-12-15 plan-mode reports, where they conflict with this document.
-**Approved code tip:** `e5e151e01b398d750c7b66f577a90d127d82f5ed`
-(branch `feat/strikenova-day35-portfolio-intelligence`, PR #190 merge).
+**Founder-authorized staging deployment candidate (2026-12-18):** `3e250bae6416fd1a8ae2a20c726d76ad248b1ca5`
+(PR #195 merge; includes the manual/custom paper-trade acknowledgement fix and retains the original PR #190 tip as an ancestor).
+**Original PR #190 code tip:** `3e250bae6416fd1a8ae2a20c726d76ad248b1ca5` (historical baseline; not the candidate for the combined Phase 1 deploy).
+**Candidate reconciliation:** the `3e250bae6416fd1a8ae2a20c726d76ad248b1ca5` → `3e250bae6416fd1a8ae2a20c726d76ad248b1ca5` comparison contains the 10 PR #195 merge commits and 13 changed paths, limited to paper-execution/acknowledgement backend code, the paper UI/API client, related tests, pytest floor, and the PostgreSQL compatibility workflow. It adds no Alembic migration, database schema change, provider credential change, Render/Vercel configuration change, or infrastructure manifest. The new candidate is selected so the Phase 1 code deploy includes the user-authorized manual-entry fix. This SHA selection does not waive Phase 0, the Render stop/resume gate, identity verification, or any per-action founder authorization.
 **Last verified live staging build:** `bf6cbf5b6b97125370ddb5a717e51a398b6d6073`
 (single-key code; predates multi-key support).
 **Sequencing correction (2026-12-15):** the database credentials are prepared and
@@ -395,7 +397,7 @@ a variable at the lease project to make it connect.
 Combined Phase 1 deploy (exact): first pass the stop/resume gate, suspend the
 service, and Save only both new database values (section 10, Phase 1). Then
 Manual Deploy → Deploy a specific commit → full SHA
-`e5e151e01b398d750c7b66f577a90d127d82f5ed`. That deploy uses the saved values
+`3e250bae6416fd1a8ae2a20c726d76ad248b1ca5`. That deploy uses the saved values
 and must be the first deploy/build after Save only. There is no earlier deploy
 in the window: no Save and deploy of the old build, no Deploy latest commit, and
 no restart. Documented Free-plan behaviour (connected Render tool) says Resume
@@ -706,7 +708,7 @@ with old credentials still valid and no new values saved:
   needed after the deploy, record its exact effect and verify that only the
   probe SHA `bf6cbf5b6b97125370ddb5a717e51a398b6d6073` is brought back into
   service and that the approved SHA
-  `e5e151e01b398d750c7b66f577a90d127d82f5ed` is not started by this
+  `3e250bae6416fd1a8ae2a20c726d76ad248b1ca5` is not started by this
   pre-change test. This probe is separate from the actual Phase 1 deployment:
   after the two database credential values are saved with Save only, the first
   deploy must be the approved SHA in step 6. Do not equate "no new deploy" with
@@ -778,7 +780,7 @@ Run order inside the window:
    authorizations for suspend, resets, saves, deploy). Confirm the Render
    stop/resume gate above is PASS with evidence recorded. Record the exact
    approved full 40-character SHA
-   `e5e151e01b398d750c7b66f577a90d127d82f5ed`; this exact string, with no
+   `3e250bae6416fd1a8ae2a20c726d76ad248b1ca5`; this exact string, with no
    abbreviation, is the only commit SHA permitted in step 6. Confirm
    `TOKEN_ENCRYPTION_KEY_V2_WRITES_ENABLED=false` (code default; do not set
    it true in this rotation) and that the old token key stays current.
@@ -813,7 +815,7 @@ Run order inside the window:
    `strikenova_staging`, correct distinct usernames (parts only, no password
    shown); neither variable names the lease project or any other host;
    auto-deploy is off; the full 40-character SHA
-   `e5e151e01b398d750c7b66f577a90d127d82f5ed` is recorded exactly as the commit
+   `3e250bae6416fd1a8ae2a20c726d76ad248b1ca5` is recorded exactly as the commit
    to be pasted in step 6 and matches step 1 character-for-character. Do not
    accept an abbreviated SHA or any other commit. If a database-variable check
    fails: fix the **variable value** (a password reset never changes host,
@@ -821,7 +823,7 @@ Run order inside the window:
    if it connects".
 6. **The single deploy (first deploy after Save only):** Manual Deploy →
    Deploy a specific commit → paste the full 40-character SHA
-   `e5e151e01b398d750c7b66f577a90d127d82f5ed`. Before clicking Deploy Commit,
+   `3e250bae6416fd1a8ae2a20c726d76ad248b1ca5`. Before clicking Deploy Commit,
    verify the commit field or selected commit ID is exactly this same
    40-character SHA recorded in steps 1 and 5. This deploy, and only this
    deploy, applies the Save-only database values. There is no intermediate
@@ -837,7 +839,7 @@ Run order inside the window:
    1 NO-GO; do not improvise.
 7. **Verify, in this order:** live SHA on the Deploys page (and/or
    `RENDER_GIT_COMMIT`) equals the full approved SHA
-   `e5e151e01b398d750c7b66f577a90d127d82f5ed`; `/health` passes; startup
+   `3e250bae6416fd1a8ae2a20c726d76ad248b1ca5`; `/health` passes; startup
    identity proof passes with **both** role names — runtime
    `strikenova_staging_app` and migrator `strikenova_staging_migrator`,
    distinct; migration head as expected. Founder tests each **old** database
@@ -932,7 +934,7 @@ No gate is PASS without evidence. Unknown is not PASS.
 | Render save/deploy semantics verified | PASS | Official Render docs, 2026-12-16 (section 6) |
 | Render Suspend/Resume actions exist; Free-plan Resume documented without a new deploy | PASS (documented platform behaviour) | Official Render API docs and Dashboard changelog, 2026-12-16: Suspend/Resume endpoints/actions exist; docs do not state Resume is deployment-neutral on a paid service. Connected Render tool (render-mcp-server) documents a plan distinction: most services resume through a new deploy, whereas a Free-plan service resumes without a new deploy. For this Free-plan staging service, the only documented fact is that Free-plan Resume does not trigger a new deployment (connected Render tool documentation); whether it starts or restarts an instance, and which build and values it uses, is unproven. It is not documented to apply saved values (Save-only values apply only to deployments started after the save). Actual-service behaviour remains unproven and BLOCKED (row below). Treat unexpected start/restart/Resume on this service as a safety concern (section 6) |
 | Manual Suspend durability, Resume behaviour, and no-unintended-build behaviour verified on actual staging Free web service | BLOCKED | Read-only metadata 2026-12-16 ~07:12 UTC: `web_service`, plan `free`, `suspended: not_suspended`, no suspenders, no running instance. Documented platform behaviour (render-mcp-server) says a Free-plan service resumes without a new deploy, but official docs and metadata do not prove on this actual service that manual Suspend remains effective against idle spin-up/platform restarts, that Save only while suspended starts nothing, that Resume does not start/restart/deploy the old build or apply saved values, that the first deploy can be the exact SHA, or that no queued deploy/hook/CI trigger exists. Phase 1 stop/resume gate required before any reset (section 10) |
-| Exact approved full SHA used at pre-check and deploy | PASS (design) | `e5e151e01b398d750c7b66f577a90d127d82f5ed` at Phase 1 steps 1, 5, 6, 7; step 5 requires a character-for-character 40-character match with step 6; section 6 uses the same full SHA |
+| Exact approved full SHA used at pre-check and deploy | PASS (design) | `3e250bae6416fd1a8ae2a20c726d76ad248b1ca5` at Phase 1 steps 1, 5, 6, 7; step 5 requires a character-for-character 40-character match with step 6; section 6 uses the same full SHA |
 | Multi-key code deploy authorization | NOT STARTED | Founder decision; one deploy inside Phase 1, after stop/resume gate, suspension, both resets, and Save only |
 | Multi-key code live and tested | NOT STARTED | Live build predates multi-key code; first runs only on the Phase 1 deploy, with fresh credentials already saved |
 | Brevo replacement path verified (design) | PASS (design) | Official Brevo docs (section 7) |
