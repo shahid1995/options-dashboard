@@ -19,6 +19,17 @@ import {
   INDEX_DERIVATIVES,
 } from "../marketStatus";
 
+const DYNAMIC_RESOLUTION_PENDING = "Resolving dynamic template contracts…";
+const DYNAMIC_RESOLUTION_REQUIRED = "Resolve the dynamic template before executing.";
+const DYNAMIC_POSITION_ISSUE = "Dynamic template leg positions are missing or duplicated; re-resolve the template before executing.";
+
+function contractIssueMessage(contract) {
+  if (contract?.reason) return `${contract.reason} Paper order was not executed.`;
+  return contract?.status === "unknown"
+    ? "Unable to verify contract eligibility. Paper order was not executed."
+    : "Contract is outside its permitted trading window. Paper order was not executed.";
+}
+
 // Structural check for one leg. Expiry is required (every leg the builder
 // creates carries one) and the premium must be a finite, non-negative number.
 export function validateLeg(leg) {
@@ -111,8 +122,7 @@ export function validateExecution(
         segment: resolvedSegment,
         expiries: legs.map((l) => l?.expiry),
       });
-      if (contract.status === "unknown") issues.push(MARKET_UNKNOWN_MSG);
-      else if (!contract.eligible) issues.push(MARKET_CLOSED_MSG);
+      if (!contract.eligible) issues.push(contractIssueMessage(contract));
     }
   } else if (status === "closed") {
     issues.push(MARKET_CLOSED_MSG);
@@ -125,4 +135,82 @@ export function validateExecution(
   }
 
   return { valid: issues.length === 0, issues };
+}
+
+/**
+ * Bind dynamic-template resolution results to builder legs by stable
+ * `position`. Index-based pairing is intentionally rejected: a missing,
+ * duplicated, or inconsistent position must fail closed rather than attach
+ * one contract's expiry/strike to another leg.
+ */
+export function buildDynamicExecutionLegs(legs, resolution) {
+  const resolvedLegs = Array.isArray(resolution?.legs) ? resolution.legs : [];
+  if (
+    !Array.isArray(legs) ||
+    legs.length === 0 ||
+    resolvedLegs.length === 0 ||
+    resolvedLegs.length !== legs.length
+  ) {
+    return { valid: false, issues: [DYNAMIC_RESOLUTION_REQUIRED] };
+  }
+
+  const builderByPosition = new Map();
+  for (const leg of legs) {
+    const position = leg?.position;
+    if (!Number.isInteger(position) || builderByPosition.has(position)) {
+      return { valid: false, issues: [DYNAMIC_POSITION_ISSUE] };
+    }
+    builderByPosition.set(position, leg);
+  }
+
+  const resolvedByPosition = new Map();
+  for (const resolved of resolvedLegs) {
+    const position = resolved?.position;
+    if (!Number.isInteger(position) || resolvedByPosition.has(position)) {
+      return { valid: false, issues: [DYNAMIC_POSITION_ISSUE] };
+    }
+    resolvedByPosition.set(position, resolved);
+  }
+
+  if (
+    builderByPosition.size !== resolvedByPosition.size ||
+    [...builderByPosition.keys()].some((position) => !resolvedByPosition.has(position))
+  ) {
+    return { valid: false, issues: [DYNAMIC_POSITION_ISSUE] };
+  }
+
+  return {
+    valid: true,
+    issues: [],
+    legs: legs.map((leg) => {
+      const resolved = resolvedByPosition.get(leg.position);
+      return {
+        ...leg,
+        expiry: resolved.resolved_expiry,
+        strike: resolved.resolved_strike,
+        price: resolved.current_price != null ? resolved.current_price : leg?.price,
+      };
+    }),
+  };
+}
+
+/**
+ * Dynamic-template execution validation. Fresh resolved contracts replace the
+ * builder's saved contract fields; the stale builder chain cache is not used
+ * to reject a newly resolved expiry. Missing or inconsistent resolution data
+ * fails closed, and the normal execution validation still checks market and
+ * contract eligibility at the resolved expiry.
+ */
+export function validateDynamicTemplateExecution(
+  legs,
+  { loading, error, resolution, marketStatus, now, symbol, segment } = {}
+) {
+  if (loading) return { valid: false, issues: [DYNAMIC_RESOLUTION_PENDING] };
+  if (error) return { valid: false, issues: [error] };
+  if (!["RESOLVED", "RESOLVED_WITH_WARNINGS"].includes(resolution?.status)) {
+    return { valid: false, issues: [DYNAMIC_RESOLUTION_REQUIRED] };
+  }
+  const built = buildDynamicExecutionLegs(legs, resolution);
+  if (!built.valid) return built;
+  return validateExecution(built.legs, { marketStatus, now, symbol, segment });
 }

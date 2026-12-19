@@ -26,6 +26,7 @@ describe("templateLegToFrontend", () => {
     expect(result.price).toBe(142.5);
     expect(result.lotSize).toBe(50);
     expect(result.templateLegId).toBe(1);
+    expect(result.position).toBe(0);
   });
 
   it("uses 0 for null price", () => {
@@ -87,7 +88,9 @@ describe("templateToFrontendLegs", () => {
     const result = templateToFrontendLegs(template);
     expect(result).toHaveLength(2);
     expect(result[0].strike).toBe(24500);
+    expect(result[0].position).toBe(0);
     expect(result[1].strike).toBe(25500);
+    expect(result[1].position).toBe(1);
   });
 
   it("handles empty legs array", () => {

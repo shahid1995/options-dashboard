@@ -55,7 +55,7 @@ import {
   priceForLeg,
 } from "@/lib/strategy/strategy";
 import { buildStrategyContext, buildChainContext, requiredExpiries, missingChainExpiries } from "@/lib/strategy/strategyUtils";
-import { validateLeg, validateStrategy, validateExecution } from "@/lib/strategy/strategyValidation";
+import { validateLeg, validateStrategy, validateExecution, validateDynamicTemplateExecution } from "@/lib/strategy/strategyValidation";
 import { newStrategyId, deriveStrategy, strategySourceLabel } from "@/lib/strategy/strategyIdentity";
 import { historyToCsv, strategyStats, recordEquityPoint, isWithinMarketHours, sanitizeEquityHistory } from "@/lib/paperUtils";
 import {
@@ -620,28 +620,10 @@ export default function PaperTradingPage() {
   }, [chainCache]);
   const executionValidation = useMemo(() => {
     if (dynamicTemplateId) {
-      if (dynamicResolutionLoading) {
-        return { valid: false, issues: ["Resolving dynamic template contracts…"] };
-      }
-      if (dynamicResolutionError) {
-        return { valid: false, issues: [dynamicResolutionError] };
-      }
-      const resolvedStatus = dynamicResolution?.status;
-      const resolvedLegs = Array.isArray(dynamicResolution?.legs) ? dynamicResolution.legs : [];
-      if (
-        !["RESOLVED", "RESOLVED_WITH_WARNINGS"].includes(resolvedStatus) ||
-        resolvedLegs.length === 0 ||
-        resolvedLegs.length !== legs.length
-      ) {
-        return { valid: false, issues: ["Resolve the dynamic template before executing."] };
-      }
-      const validatedLegs = resolvedLegs.map((resolved, i) => ({
-        ...legs[i],
-        expiry: resolved.resolved_expiry,
-        strike: resolved.resolved_strike,
-        price: resolved.current_price != null ? resolved.current_price : legs[i]?.price,
-      }));
-      return validateExecution(validatedLegs, {
+      return validateDynamicTemplateExecution(legs, {
+        loading: dynamicResolutionLoading,
+        error: dynamicResolutionError,
+        resolution: dynamicResolution,
         marketStatus,
         now: validationClock,
         symbol,

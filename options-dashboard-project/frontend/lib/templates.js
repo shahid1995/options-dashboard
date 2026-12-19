@@ -22,6 +22,7 @@ import { ltpOf } from "./options";
 export function templateLegToFrontend(leg) {
   return {
     id: `tpl-${leg.template_id}-${leg.position}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    position: leg.position, // stable backend leg position for resolved-leg matching
     type: leg.option_type, // call | put
     strike: leg.strike,
     action: leg.action, // buy | sell

@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { validateLeg, validateStrategy, validateExecution } from "./strategyValidation";
+import { validateLeg, validateStrategy, validateExecution, buildDynamicExecutionLegs, validateDynamicTemplateExecution } from "./strategyValidation";
+import { MARKET_CLOSED_MSG, MARKET_UNKNOWN_MSG } from "../marketStatus";
 
 const leg = (overrides = {}) => ({ type: "call", action: "buy", strike: 25000, qty: 1, expiry: "2026-08-28", price: 200, ...overrides });
 
@@ -222,7 +223,22 @@ describe("validateExecution — contract-specific NSE hours (effective 2026-12-0
       symbol: "NIFTY",
     });
     expect(r.valid).toBe(false);
-    expect(r.issues).toContain("Market is closed. Paper order was not executed.");
+    expect(r.issues).toContain("Expiring index derivative contract ceased trading at 15:30 IST on its expiry day. Paper order was not executed.");
+    expect(r.issues).not.toContain(MARKET_CLOSED_MSG);
+  });
+
+  it("reports an expired contract as contract-specific, not market closed", () => {
+    // 2026-08-28 10:00 IST; the contract expired on 2026-08-27.
+    const afterExpiry = new Date(Date.UTC(2026, 7, 28, 4, 30, 0));
+    const r = validateExecution([leg({ expiry: "2026-08-27" })], {
+      marketStatus: { status: "open" },
+      now: afterExpiry,
+      symbol: "NIFTY",
+    });
+    expect(r.valid).toBe(false);
+    expect(r.issues).toContain("Contract expiry 2026-08-27 is before the trade date 2026-08-28 — contract is no longer eligible. Paper order was not executed.");
+    expect(r.issues).not.toContain(MARKET_CLOSED_MSG);
+    expect(r.issues).not.toContain(MARKET_UNKNOWN_MSG);
   });
 
   it("accepts an expiring index contract at 15:29:59", () => {
@@ -260,7 +276,8 @@ describe("validateExecution — contract-specific NSE hours (effective 2026-12-0
       symbol: "NIFTY",
     });
     expect(r.valid).toBe(false);
-    expect(r.issues).toContain("Market is closed. Paper order was not executed.");
+    expect(r.issues).toContain("Expiring index derivative contract ceased trading at 15:30 IST on its expiry day. Paper order was not executed.");
+    expect(r.issues).not.toContain(MARKET_CLOSED_MSG);
   });
 
   it("does not override a verified backend open after the local 15:45 close", () => {
@@ -283,7 +300,8 @@ describe("validateExecution — contract-specific NSE hours (effective 2026-12-0
       symbol: "NIFTY",
     });
     expect(malformed.valid).toBe(false);
-    expect(malformed.issues).toContain("Unable to verify market status. Order was not executed.");
+    expect(malformed.issues).toContain("Contract expiry is missing or malformed; execution eligibility cannot be verified. Paper order was not executed.");
+    expect(malformed.issues).not.toContain(MARKET_UNKNOWN_MSG);
   });
 
   it("allows a special Sunday session when the backend verifies open", () => {
@@ -325,7 +343,8 @@ describe("validateExecution — contract-specific NSE hours (effective 2026-12-0
       symbol: "NIFTY",
     });
     expect(r.valid).toBe(false);
-    expect(r.issues).toContain("Market is closed. Paper order was not executed.");
+    expect(r.issues).toContain("Expiring index derivative contract ceased trading at 15:30 IST on its expiry day. Paper order was not executed.");
+    expect(r.issues).not.toContain(MARKET_CLOSED_MSG);
   });
 
   it("unknown market status remains blocked even with valid contracts", () => {
@@ -338,5 +357,120 @@ describe("validateExecution — contract-specific NSE hours (effective 2026-12-0
     });
     expect(r.valid).toBe(false);
     expect(r.issues).toContain("Unable to verify market status. Order was not executed.");
+  });
+});
+
+describe("validateDynamicTemplateExecution — resolved legs by position", () => {
+  // 2026-08-27 15:30:00 IST = 10:00 UTC; expiry cutoff for an index contract
+  // that expires that day.
+  const atExpiryCutoff = new Date(Date.UTC(2026, 7, 27, 10, 0, 0));
+  const staleExpiry = "2026-08-20";
+  const freshExpiry = "2026-09-24";
+
+  const builderLegs = [
+    { ...leg({ expiry: staleExpiry }), position: 0 },
+    { ...leg({ expiry: staleExpiry, type: "put", strike: 24900 }), position: 1 },
+  ];
+
+  const resolution = {
+    status: "RESOLVED",
+    // Deliberately reversed order: positions, not array indexes, bind legs.
+    legs: [
+      { position: 1, resolved_strike: 24950, resolved_expiry: freshExpiry, current_price: 75 },
+      { position: 0, resolved_strike: 25050, resolved_expiry: freshExpiry, current_price: 125 },
+    ],
+  };
+
+  it("binds resolved contracts to builder legs by stable position", () => {
+    const mapped = buildDynamicExecutionLegs(builderLegs, resolution);
+    expect(mapped.valid).toBe(true);
+    expect(mapped.legs[0]).toMatchObject({
+      position: 0,
+      type: "call",
+      strike: 25050,
+      expiry: freshExpiry,
+      price: 125,
+    });
+    expect(mapped.legs[1]).toMatchObject({
+      position: 1,
+      type: "put",
+      strike: 24950,
+      expiry: freshExpiry,
+      price: 75,
+    });
+  });
+
+  it("does not falsely reject an eligible newly resolved expiry absent from the old cache", () => {
+    // The saved builder expiry (2026-08-20) is already expired at this clock.
+    // The dynamic branch must evaluate the fresh resolved expiry instead.
+    const staleValidation = validateExecution(builderLegs, {
+      marketStatus: { status: "open" },
+      chains: { [staleExpiry]: [25000, 24900] },
+      expiries: [staleExpiry],
+      now: atExpiryCutoff,
+      symbol: "NIFTY",
+    });
+    expect(staleValidation.valid).toBe(false);
+
+    const dynamicValidation = validateDynamicTemplateExecution(builderLegs, {
+      resolution,
+      marketStatus: { status: "open" },
+      now: atExpiryCutoff,
+      symbol: "NIFTY",
+    });
+    expect(dynamicValidation.valid).toBe(true);
+    expect(dynamicValidation.issues).toEqual([]);
+  });
+
+  it("keeps an ineligible resolved contract blocked", () => {
+    const expiringResolution = {
+      status: "RESOLVED",
+      legs: [
+        { position: 0, resolved_strike: 25050, resolved_expiry: "2026-08-27", current_price: 125 },
+        { position: 1, resolved_strike: 24950, resolved_expiry: freshExpiry, current_price: 75 },
+      ],
+    };
+    const r = validateDynamicTemplateExecution(builderLegs, {
+      resolution: expiringResolution,
+      marketStatus: { status: "open" },
+      now: atExpiryCutoff,
+      symbol: "NIFTY",
+    });
+    expect(r.valid).toBe(false);
+    expect(r.issues).toContain("Expiring index derivative contract ceased trading at 15:30 IST on its expiry day. Paper order was not executed.");
+    expect(r.issues).not.toContain(MARKET_CLOSED_MSG);
+  });
+
+  it("fails closed when builder or resolved positions are missing or duplicated", () => {
+    const missingPosition = validateDynamicTemplateExecution(
+      builderLegs.map(({ position, ...rest }) => rest),
+      { resolution, marketStatus: { status: "open" }, now: atExpiryCutoff, symbol: "NIFTY" }
+    );
+    expect(missingPosition.valid).toBe(false);
+    expect(missingPosition.issues).toContain("Dynamic template leg positions are missing or duplicated; re-resolve the template before executing.");
+
+    const duplicateResolution = {
+      status: "RESOLVED",
+      legs: [
+        { position: 0, resolved_strike: 25050, resolved_expiry: freshExpiry, current_price: 125 },
+        { position: 0, resolved_strike: 24950, resolved_expiry: freshExpiry, current_price: 75 },
+      ],
+    };
+    const duplicate = buildDynamicExecutionLegs(builderLegs, duplicateResolution);
+    expect(duplicate.valid).toBe(false);
+    expect(duplicate.issues).toContain("Dynamic template leg positions are missing or duplicated; re-resolve the template before executing.");
+  });
+
+  it("fails closed when resolution is loading, failed, or missing legs", () => {
+    expect(validateDynamicTemplateExecution(builderLegs, { loading: true }).valid).toBe(false);
+    expect(validateDynamicTemplateExecution(builderLegs, { error: "Resolution failed" }).issues).toContain("Resolution failed");
+    const failed = validateDynamicTemplateExecution(builderLegs, {
+      resolution: { status: "FAILED", legs: [] },
+      marketStatus: { status: "open" },
+      now: atExpiryCutoff,
+      symbol: "NIFTY",
+    });
+    expect(failed.valid).toBe(false);
+    expect(failed.issues).toContain("Resolve the dynamic template before executing.");
   });
 });
