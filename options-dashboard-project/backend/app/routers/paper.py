@@ -494,15 +494,15 @@ async def submit_leg_close(
     from app.models import Trade as TradeModel
 
     existing_trade = db.get(TradeModel, trade_id)
-    gate_symbol = None
-    gate_expiries = None
+    gate_contracts = None
     if existing_trade is not None and existing_trade.user_id == user_id:
         existing_leg = next((l for l in existing_trade.legs if l.id == leg_id), None)
         if existing_leg is not None:
-            gate_symbol = existing_leg.symbol
-            gate_expiries = [existing_leg.expiration_date]
+            gate_contracts = [
+                {"symbol": existing_leg.symbol, "expiry": existing_leg.expiration_date}
+            ]
     await _require_journal_market_open(
-        db, user, symbol=gate_symbol, expiries=gate_expiries
+        db, user, contracts=gate_contracts
     )
     try:
         trade = close_leg(user_id, trade_id, leg_id, body.exit_price, db)
@@ -735,8 +735,10 @@ async def submit_execution(
     market_data = await require_market_data_credential_async(db, user)
     await require_paper_market_open(
         market_data,
-        symbol=request.symbol,
-        expiries=[leg.expiration_date for leg in request.legs],
+        contracts=[
+            {"symbol": leg.symbol, "expiry": leg.expiration_date}
+            for leg in request.legs
+        ],
     )
     try:
         prices = await resolve_market_prices(
