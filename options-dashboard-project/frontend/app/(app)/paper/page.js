@@ -55,7 +55,7 @@ import {
   priceForLeg,
 } from "@/lib/strategy/strategy";
 import { buildStrategyContext, buildChainContext, requiredExpiries, missingChainExpiries } from "@/lib/strategy/strategyUtils";
-import { validateLeg, validateStrategy, validateExecution } from "@/lib/strategy/strategyValidation";
+import { validateLeg, validateStrategy, validateExecution, validateDynamicTemplateExecution } from "@/lib/strategy/strategyValidation";
 import { newStrategyId, deriveStrategy, strategySourceLabel } from "@/lib/strategy/strategyIdentity";
 import { historyToCsv, strategyStats, recordEquityPoint, isWithinMarketHours, sanitizeEquityHistory } from "@/lib/paperUtils";
 import {
@@ -136,6 +136,7 @@ export default function PaperTradingPage() {
   const [strategyCreatedAt, setStrategyCreatedAt] = useState(() => new Date().toISOString());
   const [strategySource, setStrategySource] = useState("custom");
   const [reviewOpen, setReviewOpen] = useState(false);
+  const [validationClock, setValidationClock] = useState(() => new Date());
   const [multiplier, setMultiplier] = useState(1);
   const [lotSize, setLotSize] = useState(LOT_SIZES.NIFTY);
   const [category, setCategory] = useState("Bullish");
@@ -617,15 +618,42 @@ export default function PaperTradingPage() {
     });
     return out;
   }, [chainCache]);
-  const executionValidation = useMemo(
-    () => validateExecution(legs, { marketStatus, chains: chainStrikesByExpiry, expiries }),
-    [legs, marketStatus, chainStrikesByExpiry, expiries]
-  );
+  const executionValidation = useMemo(() => {
+    if (dynamicTemplateId) {
+      return validateDynamicTemplateExecution(legs, {
+        loading: dynamicResolutionLoading,
+        error: dynamicResolutionError,
+        resolution: dynamicResolution,
+        marketStatus,
+        now: validationClock,
+        symbol,
+      });
+    }
+    return validateExecution(legs, {
+      marketStatus,
+      chains: chainStrikesByExpiry,
+      expiries,
+      now: validationClock,
+      symbol,
+    });
+  }, [
+    legs, marketStatus, chainStrikesByExpiry, expiries, symbol, validationClock,
+    dynamicTemplateId, dynamicResolution, dynamicResolutionLoading, dynamicResolutionError,
+  ]);
 
   // The review flow never survives an emptied builder.
   useEffect(() => {
     if (legs.length === 0) setReviewOpen(false);
   }, [legs]);
+
+  // Refresh the contract-cutoff validation while the review panel is open so
+  // an expiry cutoff reached during review disables Execute without a state change.
+  useEffect(() => {
+    if (!reviewOpen) return undefined;
+    setValidationClock(new Date());
+    const timer = setInterval(() => setValidationClock(new Date()), 1000);
+    return () => clearInterval(timer);
+  }, [reviewOpen]);
 
   // Display price grid for the payoff chart: strategy strikes + visible
   // chain + spot + padded tails (never below 0). Visualization only — the
@@ -847,6 +875,7 @@ export default function PaperTradingPage() {
     if (legs.length === 0 || orderInFlightRef.current) return;
     if (!validation.valid) return; // issues are already shown under the legs table
     setShowAddLeg(false);
+    setValidationClock(new Date());
     setReviewOpen(true);
   };
 
@@ -2852,7 +2881,7 @@ export default function PaperTradingPage() {
               </div>
               {equityHistory.length <= 1 ? (
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: 220, fontSize: 12, color: C.faint, textAlign: "center", padding: "0 20px" }}>
-                  The equity curve builds while you trade during market hours (09:15–15:30 IST). Trade a few paper positions and it will draw here.
+                  The equity curve builds while you trade during market hours (09:15–15:45 IST; expiring index contracts until 15:30 IST on expiry day). Trade a few paper positions and it will draw here.
                 </div>
               ) : (
                 <div style={{ height: 220 }}>
@@ -3066,7 +3095,7 @@ export default function PaperTradingPage() {
 function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssues, marketStatus, orderInFlight, onCancel, onExecute }) {
   const marketOpen = marketStatus?.status === "open";
   const marketClosed = marketStatus?.status === "closed";
-  const canExecute = structural.valid && !orderInFlight;
+  const canExecute = structural.valid && execIssues.length === 0 && !orderInFlight;
   // Phase 6.2: analytical capital recomputes on every strategy change (strike,
   // action, quantity, option type, expiry, leg add/remove) — a pure client
   // recompute, no market-data polling and no broker call per edit (§17).
@@ -3238,6 +3267,9 @@ function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssu
         </span>
         <span style={{ fontSize: 10.5, color: C.faint }}>final market check happens at execution time</span>
       </div>
+      <div style={{ fontSize: 9.5, color: C.faint, marginBottom: 8 }}>
+        Index &amp; stock derivatives trade until 15:45 IST; expiring index contracts stop at 15:30 IST on their expiry day.
+      </div>
 
       {!structural.valid && (
         <div style={{ marginBottom: 8 }}>
@@ -3272,11 +3304,13 @@ function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssu
           title={
             !structural.valid
               ? "Fix the strategy issues above before executing"
-              : orderInFlight
-                ? "Processing order…"
-                : marketOpen
-                  ? "Execute as a paper trade (market re-checked at execution time)"
-                  : "Execution is blocked while the market is closed / unverified — the final check happens at execution time"
+              : execIssues.length > 0
+                ? "Resolve the execution issues above before executing"
+                : orderInFlight
+                  ? "Processing order…"
+                  : marketOpen
+                    ? "Execute as a paper trade (market re-checked at execution time)"
+                    : "Execution is blocked while the market is closed / unverified — the final check happens at execution time"
           }
           style={{ fontSize: 11.5, fontWeight: 800, color: "#0B0E14", background: C.gold, border: "none", borderRadius: 8, padding: "8px 16px", cursor: canExecute ? "pointer" : "default", opacity: canExecute && marketOpen ? 1 : 0.6 }}
         >

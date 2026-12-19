@@ -104,14 +104,15 @@ describe("isWithinMarketHours", () => {
   // All times below are expressed in UTC; IST is UTC+05:30 year-round.
   const atIst = (hours, minutes) => new Date(Date.UTC(2026, 7, 13, hours - 5, minutes - 30)); // 2026-08-13 is a Thursday
 
-  it("allows 09:15 and 15:30 on a weekday", () => {
+  it("allows 09:15 and 15:44 on a weekday", () => {
     expect(isWithinMarketHours(atIst(9, 15))).toBe(true);
     expect(isWithinMarketHours(atIst(15, 30))).toBe(true);
+    expect(isWithinMarketHours(atIst(15, 44))).toBe(true);
   });
 
-  it("blocks just before open and just after close", () => {
+  it("blocks just before open and at/after 15:45 close", () => {
     expect(isWithinMarketHours(atIst(9, 14))).toBe(false);
-    expect(isWithinMarketHours(atIst(15, 31))).toBe(false);
+    expect(isWithinMarketHours(atIst(15, 45))).toBe(false);
   });
 
   it("blocks mid-session overnight hours", () => {

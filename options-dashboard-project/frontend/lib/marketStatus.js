@@ -47,13 +47,15 @@ const NSE_TRADING_HOLIDAYS = new Set([
   "2026-12-25", // Christmas
 ]);
 
-// ---- Phase 5.2.1: segment-aware session definitions --------------------------
+// ---- Segment-aware session definitions --------------------------------------
 //
-// The market is no longer one hard-coded 09:15–15:30 rule for all
-// instruments. Each segment has an explicit, configurable session definition
-// (mirroring the backend's `app/services/market_status.py`), and the status
-// badge carries an explicit session state. The product currently trades
-// NIFTY index options, so INDEX_DERIVATIVES is the default segment.
+// Mirrors the backend's `app/services/market_status.py` and NSE circular
+// NSE/FAOP/77356 (effective 2026-12-07):
+//   - Index derivatives: 09:15–15:45 IST; an expiring index contract stops at
+//     15:30 IST on its own expiry day.
+//   - Stock derivatives: 09:15–15:45 IST including expiry day.
+//   - Cash and other segments keep their own windows.
+// The product defaults to INDEX_DERIVATIVES.
 
 export const INDEX_DERIVATIVES = "INDEX_DERIVATIVES";
 export const EQUITY_CASH = "EQUITY_CASH";
@@ -62,15 +64,13 @@ export const STOCK_DERIVATIVES = "STOCK_DERIVATIVES";
 export const CURRENCY = "CURRENCY";
 export const COMMODITY = "COMMODITY";
 
-// Segment → explicit session definition. `continuousOpen/continuousClose`
-// are the normal continuous-trading window in IST; `tradingAllowed` says
-// whether the segment can accept the requested paper action while open.
 export const SESSION_DEFINITIONS = {
   [INDEX_DERIVATIVES]: {
     segment: INDEX_DERIVATIVES,
     timezone: "Asia/Kolkata",
     continuousOpen: "09:15",
-    continuousClose: "15:30",
+    continuousClose: "15:45",
+    expiryDayClose: "15:30",
     tradingAllowed: true,
     session: "CONTINUOUS",
   },
@@ -78,7 +78,7 @@ export const SESSION_DEFINITIONS = {
     segment: EQUITY_DERIVATIVES,
     timezone: "Asia/Kolkata",
     continuousOpen: "09:15",
-    continuousClose: "15:30",
+    continuousClose: "15:45",
     tradingAllowed: true,
     session: "CONTINUOUS",
   },
@@ -86,7 +86,7 @@ export const SESSION_DEFINITIONS = {
     segment: STOCK_DERIVATIVES,
     timezone: "Asia/Kolkata",
     continuousOpen: "09:15",
-    continuousClose: "15:30",
+    continuousClose: "15:45",
     tradingAllowed: true,
     session: "CONTINUOUS",
   },
@@ -127,9 +127,126 @@ export const SESSION_DEFINITIONS = {
 // status values — nothing invents a session the feed did not report.
 export const SESSION_STATES = ["OPEN", "CLOSING_AUCTION", "TRANSITION", "CLOSED", "UNKNOWN"];
 
-// NSE F&O trading hours (IST): 09:15–15:30, Mon–Fri (INDEX_DERIVATIVES).
+// NSE F&O trading hours (IST): 09:15–15:45, Mon–Fri (INDEX_DERIVATIVES).
+// Expiring index contracts stop at 15:30 IST on their expiry day.
 export const MARKET_OPEN_MINUTES = 9 * 60 + 15;
-export const MARKET_CLOSE_MINUTES = 15 * 60 + 30;
+export const MARKET_CLOSE_MINUTES = 15 * 60 + 45;
+export const INDEX_EXPIRY_DAY_CLOSE_MINUTES = 15 * 60 + 30;
+
+export const INDEX_UNDERLYINGS = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"];
+
+// Whether `symbol` is a supported index underlying. Derivatives default to
+// index contracts when no symbol is supplied (conservative expiry-day rule).
+export function isIndexSymbol(symbol) {
+  const normalized = String(symbol ?? "").trim().toUpperCase();
+  if (!normalized) return true;
+  if (INDEX_UNDERLYINGS.includes(normalized)) return true;
+  for (const prefix of INDEX_UNDERLYINGS) {
+    if (normalized.startsWith(prefix) && normalized.length > prefix.length) {
+      const suffix = normalized.slice(prefix.length);
+      if (/^\d+$/.test(suffix) || /^[A-Z]+$/.test(suffix)) return true;
+    }
+  }
+  return false;
+}
+
+export function segmentForSymbol(symbol) {
+  return isIndexSymbol(symbol) ? INDEX_DERIVATIVES : STOCK_DERIVATIVES;
+}
+
+function parseExpiryIso(value) {
+  if (typeof value !== "string") return null;
+  const s = value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+  const [y, m, d] = s.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() !== m - 1 ||
+    dt.getUTCDate() !== d
+  ) {
+    return null;
+  }
+  return s;
+}
+
+function minutesOf(hhmm) {
+  const [h, m] = String(hhmm).split(":").map(Number);
+  return h * 60 + m;
+}
+
+function contractIssue(tradeDate, minutes, def, segment, expiries) {
+  if (expiries === undefined || expiries === null) return null;
+  if (!Array.isArray(expiries)) {
+    return {
+      status: "unknown",
+      reason: "Contract expiry metadata is malformed; eligibility cannot be verified.",
+      sessionState: "UNKNOWN",
+    };
+  }
+  if (expiries.length === 0) return null;
+
+  let expiringIndexToday = false;
+  for (const raw of expiries) {
+    const expiry = parseExpiryIso(raw);
+    if (!expiry) {
+      return {
+        status: "unknown",
+        reason: "Contract expiry is missing or malformed; execution eligibility cannot be verified.",
+        sessionState: "UNKNOWN",
+      };
+    }
+    if (expiry < tradeDate) {
+      return {
+        status: "closed",
+        reason: `Contract expiry ${expiry} is before the trade date ${tradeDate} — contract is no longer eligible.`,
+        sessionState: "CLOSED",
+      };
+    }
+    if (segment === INDEX_DERIVATIVES && expiry === tradeDate) {
+      expiringIndexToday = true;
+    }
+  }
+
+  if (expiringIndexToday && def.expiryDayClose) {
+    const cutoff = minutesOf(def.expiryDayClose);
+    if (minutes >= cutoff) {
+      return {
+        status: "closed",
+        reason: `Expiring index derivative contract ceased trading at ${def.expiryDayClose} IST on its expiry day.`,
+        sessionState: "CLOSED",
+      };
+    }
+  }
+  return null;
+}
+
+// Contract-specific eligibility for one order/group. `expiries` is the
+// authoritative expiry list for every leg; if any leg is expired/malformed or
+// is an expiring index contract after 15:30 IST, the whole group is blocked.
+// Supports `{ symbol, segment, expiries }`.
+export function contractEligibility(date = new Date(), options = {}) {
+  const { symbol, expiries, segment } = options || {};
+  const resolvedSegment = symbol
+    ? segmentForSymbol(symbol)
+    : segment ?? INDEX_DERIVATIVES;
+  const def = SESSION_DEFINITIONS[resolvedSegment] ?? SESSION_DEFINITIONS[INDEX_DERIVATIVES];
+  const { hour, minute, second } = istClockParts(date);
+  const tradeDate = istDateIso(date);
+  const minutes = hour * 60 + minute + (second ?? 0) / 60;
+  const issue = contractIssue(tradeDate, minutes, def, resolvedSegment, expiries);
+  if (issue) {
+    return { ...issue, eligible: false, segment: resolvedSegment, tradeDate };
+  }
+  return {
+    eligible: true,
+    status: "open",
+    reason: null,
+    segment: resolvedSegment,
+    tradeDate,
+    sessionState: "OPEN",
+  };
+}
 
 // Calendar date (YYYY-MM-DD) in India Standard Time.
 export function istDateIso(date = new Date()) {
@@ -141,33 +258,38 @@ export function istDateIso(date = new Date()) {
   }).format(date);
 }
 
-// Deterministic NSE calendar status: open / closed + human reason.
-// Segment-aware (Phase 5.2.1): uses the segment's explicit continuous
-// window. The local calendar never invents a closing-auction window — only
-// the broker/exchange feed reports those sessions.
-export function nseCalendarStatus(date = new Date(), segment = INDEX_DERIVATIVES) {
-  const def = SESSION_DEFINITIONS[segment] ?? SESSION_DEFINITIONS[INDEX_DERIVATIVES];
-  const [openH, openM] = def.continuousOpen.split(":").map(Number);
-  const [closeH, closeM] = def.continuousClose.split(":").map(Number);
-  const openMinutes = openH * 60 + openM;
-  const closeMinutes = closeH * 60 + closeM;
+// Deterministic NSE calendar status: open / closed / unknown + reason.
+// Signature: `nseCalendarStatus(date, segment, { expiries })`.
+export function nseCalendarStatus(date = new Date(), segment = INDEX_DERIVATIVES, options = {}) {
+  const resolvedSegment = typeof segment === "string" && segment ? segment : INDEX_DERIVATIVES;
+  const resolvedOptions = options || {};
+  const expiries = resolvedOptions.expiries;
+  const def = SESSION_DEFINITIONS[resolvedSegment] ?? SESSION_DEFINITIONS[INDEX_DERIVATIVES];
+  const openMinutes = minutesOf(def.continuousOpen);
+  const closeMinutes = minutesOf(def.continuousClose);
   const { weekday, hour, minute, second } = istClockParts(date);
   const tradeDate = istDateIso(date);
   const minutes = hour * 60 + minute + (second ?? 0) / 60;
 
   if (weekday === "Sat" || weekday === "Sun") {
-    return { status: "closed", reason: "Weekend — NSE is closed (Saturday/Sunday).", tradeDate, segment, sessionState: "CLOSED" };
+    return { status: "closed", reason: "Weekend — NSE is closed (Saturday/Sunday).", tradeDate, segment: resolvedSegment, sessionState: "CLOSED" };
   }
   if (NSE_TRADING_HOLIDAYS.has(tradeDate)) {
-    return { status: "closed", reason: "NSE trading holiday.", tradeDate, segment, sessionState: "CLOSED" };
+    return { status: "closed", reason: "NSE trading holiday.", tradeDate, segment: resolvedSegment, sessionState: "CLOSED" };
   }
   if (minutes < openMinutes) {
-    return { status: "closed", reason: `Before the ${def.continuousOpen} IST market open.`, tradeDate, segment, sessionState: "CLOSED" };
+    return { status: "closed", reason: `Before the ${def.continuousOpen} IST market open.`, tradeDate, segment: resolvedSegment, sessionState: "CLOSED" };
   }
-  if (minutes > closeMinutes) {
-    return { status: "closed", reason: `After the ${def.continuousClose} IST market close.`, tradeDate, segment, sessionState: "CLOSED" };
+
+  const issue = contractIssue(tradeDate, minutes, def, resolvedSegment, expiries);
+  if (issue) {
+    return { ...issue, tradeDate, segment: resolvedSegment };
   }
-  return { status: "open", reason: `Within ${def.segment} market hours (Mon–Fri ${def.continuousOpen}–${def.continuousClose} IST).`, tradeDate, segment, sessionState: "OPEN" };
+
+  if (minutes >= closeMinutes) {
+    return { status: "closed", reason: `After the ${def.continuousClose} IST market close.`, tradeDate, segment: resolvedSegment, sessionState: "CLOSED" };
+  }
+  return { status: "open", reason: `Within ${def.segment} market hours (Mon–Fri ${def.continuousOpen}–${def.continuousClose} IST).`, tradeDate, segment: resolvedSegment, sessionState: "OPEN" };
 }
 
 export const MARKET_STATUS_LABELS = {
