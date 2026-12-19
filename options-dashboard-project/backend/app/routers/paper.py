@@ -487,23 +487,26 @@ async def submit_leg_close(
     Uses the same read-only market-data credential resolution as
     :func:`submit_fill`; the caller-supplied ``exit_price`` is journal data
     and is preserved unchanged.
+
+    This route finalizes an EXISTING journal record; it is not a new market
+    execution. The stored leg's symbol selects the current exchange segment,
+    but its original expiry is not passed to the market gate: an expired
+    contract must not prevent closing a historical journal leg during a valid
+    current exchange session. New fills and authoritative executions keep
+    enforcing per-leg expiry eligibility.
     """
     user_id, _session_token = require_session(user)
-    # Read-only lookup so the legacy close gate can apply the contract's own
-    # expiry cutoff; close_leg still validates ownership/state afterwards.
+    # Read-only lookup for the stored leg's symbol only (segment selection).
+    # close_leg still validates ownership/state afterwards.
     from app.models import Trade as TradeModel
 
     existing_trade = db.get(TradeModel, trade_id)
-    gate_contracts = None
+    gate_symbol = None
     if existing_trade is not None and existing_trade.user_id == user_id:
         existing_leg = next((l for l in existing_trade.legs if l.id == leg_id), None)
         if existing_leg is not None:
-            gate_contracts = [
-                {"symbol": existing_leg.symbol, "expiry": existing_leg.expiration_date}
-            ]
-    await _require_journal_market_open(
-        db, user, contracts=gate_contracts
-    )
+            gate_symbol = existing_leg.symbol
+    await _require_journal_market_open(db, user, symbol=gate_symbol)
     try:
         trade = close_leg(user_id, trade_id, leg_id, body.exit_price, db)
     except TradeNotFoundError:
