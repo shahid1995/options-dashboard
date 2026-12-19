@@ -503,7 +503,7 @@ async def submit_leg_close(
     existing_trade = db.get(TradeModel, trade_id)
     gate_symbol = None
     if existing_trade is not None and existing_trade.user_id == user_id:
-        existing_leg = next((l for l in existing_trade.legs if l.id == leg_id), None)
+        existing_leg = next((leg for leg in existing_trade.legs if leg.id == leg_id), None)
         if existing_leg is not None:
             gate_symbol = existing_leg.symbol
     await _require_journal_market_open(db, user, symbol=gate_symbol)
