@@ -9,7 +9,7 @@ at entry (entry_net) and when the position closes (realized P&L).
 
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.models import PaperAccount, Trade, Leg
@@ -27,6 +27,10 @@ class LegNotFoundError(Exception):
 
 
 class TradeClosedError(Exception):
+    pass
+
+
+class LegClosedError(Exception):
     pass
 
 
@@ -107,8 +111,16 @@ def close_leg(user_id: str, trade_id: int, leg_id: int, exit_price: float, db: S
     When the last open leg is closed, the whole trade is marked closed and its
     realized P&L is the sum of the legs' realized P&L — which is exactly the
     net credit received at entry minus the net debit paid at exit for spreads.
+
+    A leg can be closed only once. The parent trade row is locked for the
+    duration of the check (serializing concurrent closes on PostgreSQL), and
+    the leg write is a conditional UPDATE that succeeds only while the leg is
+    still open. A second close of an already-closed leg raises
+    ``LegClosedError`` and never overwrites its original exit data.
     """
-    trade = db.get(Trade, trade_id)
+    trade = db.scalar(
+        select(Trade).where(Trade.id == trade_id).with_for_update()
+    )
     if trade is None or trade.user_id != user_id:
         raise TradeNotFoundError("Trade not found")
     if trade.status == "closed":
@@ -117,16 +129,36 @@ def close_leg(user_id: str, trade_id: int, leg_id: int, exit_price: float, db: S
     leg = next((l for l in trade.legs if l.id == leg_id), None)
     if leg is None:
         raise LegNotFoundError("Leg not found")
+    if leg.exit_at is not None or leg.exit_price is not None:
+        raise LegClosedError("Leg already closed")
 
     now = datetime.now(timezone.utc)
-    leg.exit_price = exit_price
-    leg.exit_at = now
-    leg.realized_pnl = round(_leg_money(leg, exit_price) - _leg_money(leg, leg.premium), 2)
+    realized_pnl = round(_leg_money(leg, exit_price) - _leg_money(leg, leg.premium), 2)
+    result = db.execute(
+        update(Leg)
+        .where(
+            Leg.id == leg.id,
+            Leg.trade_id == trade.id,
+            Leg.exit_at.is_(None),
+            Leg.exit_price.is_(None),
+        )
+        .values(exit_price=exit_price, exit_at=now, realized_pnl=realized_pnl)
+        .execution_options(synchronize_session=False)
+    )
+    if (result.rowcount or 0) != 1:
+        # Lost a concurrent close race: do not overwrite the winner's data.
+        db.rollback()
+        raise LegClosedError("Leg already closed")
 
-    if all(l.exit_at is not None for l in trade.legs):
+    db.expire(leg)
+    db.refresh(leg)
+    legs = list(
+        db.scalars(select(Leg).where(Leg.trade_id == trade.id).order_by(Leg.id)).all()
+    )
+    if all(l.exit_at is not None for l in legs):
         trade.status = "closed"
         trade.exit_at = now
-        trade.realized_pnl = round(sum(l.realized_pnl or 0.0 for l in trade.legs), 2)
+        trade.realized_pnl = round(sum(l.realized_pnl or 0.0 for l in legs), 2)
         trade.updated_at = now
 
     db.commit()

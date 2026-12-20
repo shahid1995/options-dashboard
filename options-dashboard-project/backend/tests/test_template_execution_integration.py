@@ -320,7 +320,7 @@ class TestExecuteEndpoint:
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
              patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_unchanged(tid, "Unchanged Strat")
-            mock_prices.return_value = {(EXPIRY, 25000.0, "call"): 100.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 25000.0, "call"): 100.0}
 
             resp = client.post(
                 f"/paper/templates/{tid}/execute",
@@ -361,7 +361,7 @@ class TestExecuteEndpoint:
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
              patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_strike_changed(tid, "One Step", 25050.0)
-            mock_prices.return_value = {(EXPIRY, 25050.0, "call"): 110.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 25050.0, "call"): 110.0}
 
             resp = client.post(
                 f"/paper/templates/{tid}/execute",
@@ -439,7 +439,7 @@ class TestExecuteEndpoint:
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
              patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_strike_changed(tid, "Confirmed Fresh", 25050.0)
-            mock_prices.return_value = {(EXPIRY, 25050.0, "call"): 110.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 25050.0, "call"): 110.0}
 
             resp = client.post(
                 f"/paper/templates/{tid}/execute",
@@ -526,7 +526,7 @@ class TestExecuteEndpoint:
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
              patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_unchanged(tid, "Block Then Pass")
-            mock_prices.return_value = {(EXPIRY, 25000.0, "call"): 100.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 25000.0, "call"): 100.0}
 
             resp2 = client.post(
                 f"/paper/templates/{tid}/execute",
@@ -690,7 +690,7 @@ class TestExecuteEndpoint:
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
              patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_unchanged(tid, "Idempotent")
-            mock_prices.return_value = {(EXPIRY, 25000.0, "call"): 100.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 25000.0, "call"): 100.0}
 
             resp1 = client.post(
                 f"/paper/templates/{tid}/execute",
@@ -734,7 +734,7 @@ class TestExecuteEndpoint:
              patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
             # Server resolves to 25050 / EXPIRY / price 125.0
             mock_resolve.return_value = _resolve_strike_changed(tid, "Server Values", 25050.0)
-            mock_prices.return_value = {(EXPIRY, 25050.0, "call"): 125.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 25050.0, "call"): 125.0}
 
             resp = client.post(
                 f"/paper/templates/{tid}/execute",
@@ -813,7 +813,7 @@ class TestExecuteEndpointPaperExecutionError:
              patch("app.services.paper_execution.execute_strategy") as mock_exec, \
              patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_unchanged(tid, "Strategy Fail")
-            mock_prices.return_value = {(EXPIRY, 25000.0, "call"): 100.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 25000.0, "call"): 100.0}
             mock_exec.side_effect = PaperExecutionError(
                 "CHAIN_DATA_MISSING",
                 "Leg CALL 25000: market data unavailable for expiry 2026-08-27. Paper order was not executed.",
@@ -847,7 +847,7 @@ class TestExecuteEndpointPaperExecutionError:
              patch("app.services.paper_execution.execute_strategy") as mock_exec, \
              patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_unchanged(tid, "Broker Fail")
-            mock_prices.return_value = {(EXPIRY, 25000.0, "call"): 100.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 25000.0, "call"): 100.0}
             mock_exec.side_effect = PaperExecutionError(
                 "EXECUTION_FAILED",
                 "Could not load market data for NIFTY: Connection refused",

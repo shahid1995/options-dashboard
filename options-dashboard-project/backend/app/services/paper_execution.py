@@ -340,10 +340,12 @@ def execute_strategy(
 ) -> ExecutionOut:
     """Create one strategy execution atomically.
 
-    ``prices`` maps ``(expiry, strike, option_type) -> fill price`` and is
-    resolved by the router from the authoritative chain data BEFORE any
-    writes happen. Every leg must resolve; otherwise ``CHAIN_DATA_MISSING``
-    is raised and nothing is written (never a misleading partial success).
+    ``prices`` maps ``(symbol, expiry, strike, option_type) -> fill price``
+    and is resolved by the router from the authoritative chain data BEFORE
+    any writes happen. The key includes each leg's own upper-cased symbol,
+    so a quote from one underlying can never price another symbol's leg.
+    Every leg must resolve; otherwise ``CHAIN_DATA_MISSING`` is raised and
+    nothing is written (never a misleading partial success).
 
     Idempotency: a retried ``client_order_id`` returns the ORIGINAL
     execution untouched — no second execution, no second orders, no
@@ -546,12 +548,12 @@ def execute_strategy(
     # Pre-validate every leg resolves to a market price before writing.
     missing = []
     for leg in request.legs:
-        key = (leg.expiration_date, leg.strike_price, leg.option_type)
+        key = (leg.symbol.upper(), leg.expiration_date, leg.strike_price, leg.option_type)
         price = prices.get(key)
         if price is None or price <= 0:
             missing.append(
                 f"Leg {leg.option_type.upper()} {leg.strike_price:g}: market data "
-                f"unavailable for expiry {leg.expiration_date}."
+                f"unavailable for {leg.symbol.upper()} expiry {leg.expiration_date}."
             )
     if missing:
         raise PaperExecutionError(
@@ -598,8 +600,10 @@ def execute_strategy(
         # Phase 5.2.1: the authoritative fill price is already tick-aligned
         # by the router; the belt-and-braces normalization below guarantees
         # no legacy caller can write an off-tick fill.
-        fill_price = round_option_price(prices[(leg.expiration_date, leg.strike_price, leg.option_type)])
         leg_symbol = leg.symbol.upper()
+        fill_price = round_option_price(
+            prices[(leg_symbol, leg.expiration_date, leg.strike_price, leg.option_type)]
+        )
 
         order = PaperOrder(
             user_id=user_id,

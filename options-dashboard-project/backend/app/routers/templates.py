@@ -523,7 +523,12 @@ def _build_execution_metadata(
     # D+E. Execution resolution from the actual exec_legs + prices
     exec_legs_meta = []
     for leg in exec_legs:
-        key = (leg["expiration_date"], leg["strike_price"], leg["option_type"])
+        key = (
+            (leg.get("symbol") or getattr(template, "symbol", "")).upper(),
+            leg["expiration_date"],
+            leg["strike_price"],
+            leg["option_type"],
+        )
         exec_legs_meta.append({
             "resolved_strike": leg["strike_price"],
             "resolved_expiry": leg["expiration_date"],
@@ -736,6 +741,7 @@ async def execute_template(
     # Build leg-like objects for resolve_market_prices (needs attribute access)
     class _Leg:
         def __init__(self, d):
+            self.symbol = d.get("symbol") or template.symbol
             self.expiration_date = d["expiration_date"]
             self.strike_price = d["strike_price"]
             self.option_type = d["option_type"]

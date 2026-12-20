@@ -122,6 +122,8 @@ class UpstoxProbe:
         self.status_response: dict | None = None
         self.chain_error: BrokerError | None = None
         self.chain_override: dict | None = None
+        self.chain_calls: list[tuple[str, str]] = []
+        self.chain_overrides: dict[tuple[str, str], dict] = {}
 
 
 @pytest.fixture()
@@ -169,9 +171,11 @@ def upstox(monkeypatch):
 
         async def get_option_chain(self, symbol, expiry_date):
             probe.chain_token.append(self._access_token)
+            probe.chain_calls.append((symbol, expiry_date))
             if probe.chain_error is not None:
                 raise probe.chain_error
-            return {"chain": self._to_chain(probe.chain_override or chain_payload(expiry_date))}
+            override = probe.chain_overrides.get((symbol, expiry_date))
+            return {"chain": self._to_chain(override or probe.chain_override or chain_payload(expiry_date))}
 
         @staticmethod
         def _to_chain(payload):
@@ -2492,3 +2496,137 @@ def test_valuation_chain_errors_are_empty_when_every_chain_prices(
 
     assert resp.status_code == 200, resp.text
     assert resp.json()["summary"]["chain_errors"] == []
+
+
+# ---- F1 regression: symbol-aware pricing for mixed-symbol executions ------
+
+
+def _manual_ack_token(client, session_id, payload):
+    """Obtain a real acknowledged token for a manual execution payload."""
+    assessed = client.post(
+        "/paper/executions/assess",
+        headers={"X-Session-Id": session_id},
+        json=payload,
+    )
+    assert assessed.status_code == 200, assessed.text
+    acked = client.post(
+        "/paper/executions/acknowledge",
+        headers={"X-Session-Id": session_id},
+        json={
+            **payload,
+            "assessment_token": assessed.json()["assessment_token"],
+            "acknowledged": True,
+        },
+    )
+    assert acked.status_code == 200, acked.text
+    return acked.json()["acknowledgement_token"]
+
+
+def _mixed_symbol_payload(client_order_id: str) -> dict:
+    return {
+        "client_order_id": client_order_id,
+        "symbol": "NIFTY",
+        "strategy_tag": "Mixed Symbol",
+        "starting_capital": 500000,
+        "legs": [
+            {
+                "symbol": "NIFTY",
+                "expiration_date": EXPIRY,
+                "strike_price": STRIKE,
+                "option_type": "call",
+                "action": "buy",
+                "quantity": 1,
+                "lot_size": LOT,
+            },
+            {
+                "symbol": "FINNIFTY",
+                "expiration_date": EXPIRY,
+                "strike_price": STRIKE,
+                "option_type": "call",
+                "action": "sell",
+                "quantity": 1,
+                "lot_size": 40,
+            },
+        ],
+    }
+
+
+def test_mixed_symbol_execution_prices_each_leg_from_its_own_chain(
+    client, db_session, upstox
+):
+    """A parent NIFTY request cannot price its FINNIFTY leg from NIFTY data."""
+    session_id, user_id = seed_user(db_session, platform_session=True)
+    upstox.chain_overrides = {
+        ("NIFTY", EXPIRY): chain_payload(
+            EXPIRY, {STRIKE: {"call": 125.25, "put": 90.0}}
+        ),
+        ("FINNIFTY", EXPIRY): chain_payload(
+            EXPIRY, {STRIKE: {"call": 210.50, "put": 180.0}}
+        ),
+    }
+    payload = _mixed_symbol_payload("exec-mixed-symbol-1")
+    payload["acknowledgement_token"] = _manual_ack_token(client, session_id, payload)
+
+    resp = execute(client, session_id, payload)
+
+    assert resp.status_code == 200, resp.text
+    execution_id = resp.json()["execution_id"]
+
+    # The chain for EACH leg symbol was fetched (both share expiry and strike).
+    assert ("NIFTY", EXPIRY) in upstox.chain_calls
+    assert ("FINNIFTY", EXPIRY) in upstox.chain_calls
+
+    orders = db_session.scalars(
+        select(PaperOrder).where(PaperOrder.execution_id == execution_id)
+    ).all()
+    by_symbol = {order.symbol: order for order in orders}
+    assert set(by_symbol) == {"NIFTY", "FINNIFTY"}
+    assert by_symbol["NIFTY"].fill_price == pytest.approx(125.25)
+    assert by_symbol["FINNIFTY"].fill_price == pytest.approx(210.50)
+
+    positions = db_session.scalars(
+        select(Position).where(Position.strategy_execution_id == execution_id)
+    ).all()
+    by_position_symbol = {p.symbol: p for p in positions}
+    assert by_position_symbol["NIFTY"].average_entry_price == pytest.approx(125.25)
+    assert by_position_symbol["FINNIFTY"].average_entry_price == pytest.approx(210.50)
+
+    trade = db_session.scalar(
+        select(Trade).where(
+            Trade.user_id == user_id, Trade.strategy_execution_id == execution_id
+        )
+    )
+    assert trade is not None
+    trade_legs = {leg.symbol: leg for leg in trade.legs}
+    assert set(trade_legs) == {"NIFTY", "FINNIFTY"}
+    assert trade_legs["NIFTY"].premium == pytest.approx(125.25)
+    assert trade_legs["FINNIFTY"].premium == pytest.approx(210.50)
+
+
+def test_mixed_symbol_missing_quote_fails_closed_without_cross_symbol_fill(
+    client, db_session, upstox
+):
+    """A NIFTY quote cannot satisfy a FINNIFTY leg missing its own strike."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    upstox.chain_overrides = {
+        ("NIFTY", EXPIRY): chain_payload(
+            EXPIRY, {STRIKE: {"call": 125.25, "put": 90.0}}
+        ),
+        # FINNIFTY chain lacks the requested strike entirely.
+        ("FINNIFTY", EXPIRY): chain_payload(
+            EXPIRY, {OTHER_STRIKE: {"call": 210.50, "put": 180.0}}
+        ),
+    }
+    payload = _mixed_symbol_payload("exec-mixed-missing-1")
+    payload["acknowledgement_token"] = _manual_ack_token(client, session_id, payload)
+    before = financial_records(db_session)
+
+    resp = execute(client, session_id, payload)
+
+    assert resp.status_code == 409, resp.text
+    assert "CHAIN_DATA_MISSING" in resp.text
+    assert "FINNIFTY" in resp.text
+    assert ("NIFTY", EXPIRY) in upstox.chain_calls
+    assert ("FINNIFTY", EXPIRY) in upstox.chain_calls
+    # Fail closed: zero partial execution/order/position/journal writes.
+    assert financial_records(db_session) == before

@@ -34,6 +34,7 @@ from app.schemas import (
 )
 from app.services import token_store
 from app.services.journal import (
+    LegClosedError,
     LegNotFoundError,
     TradeClosedError,
     TradeNotFoundError,
@@ -515,6 +516,8 @@ async def submit_leg_close(
         raise HTTPException(status_code=404, detail="Leg not found")
     except TradeClosedError:
         raise HTTPException(status_code=400, detail="Trade already closed")
+    except LegClosedError:
+        raise HTTPException(status_code=409, detail="Leg already closed")
     return trade
 
 
@@ -531,23 +534,30 @@ async def resolve_market_prices(
     fallback); ``source`` names its provenance so a rejected Analytics Token is
     reported as such instead of being masked as a generic failure.
 
-    Fetches each required expiry's chain ONCE and maps each leg to the LTP of
-    its own strike/side (Phase 2.1 rule: every expiry uses its own chain; a
-    missing chain, strike or quote blocks execution — no fallback pricing
-    from another expiry, no stale client values).
+    Fetches each required (leg symbol, expiry) chain ONCE and maps each leg
+    to the LTP of its own symbol/strike/side (Phase 2.1 rule: every expiry uses
+    its own chain; a missing chain, strike or quote blocks execution — no
+    fallback pricing from another expiry or symbol, no stale client values).
 
-    Returns ``{(expiry, strike, option_type): ltp}``.
+    Each leg's own symbol is authoritative; ``symbol`` is only a fallback for
+    leg-like objects without a ``symbol`` attribute (for example a position
+    exit pseudo-leg, which also carries its symbol).
+
+    Returns ``{(symbol, expiry, strike, option_type): ltp}`` where ``symbol``
+    is upper-cased.
     """
-    symbol = symbol.upper()
+    fallback_symbol = symbol.upper()
     adapter = gateway.create(BROKER_ID_UPSTOX, access_token=access_token)
-    by_expiry: dict[str, list] = {}
+    by_chain: dict[tuple[str, str], list] = {}
     for leg in legs:
-        by_expiry.setdefault(leg.expiration_date, []).append(leg)
+        leg_symbol = (getattr(leg, "symbol", None) or fallback_symbol).upper()
+        by_chain.setdefault((leg_symbol, leg.expiration_date), []).append(leg)
 
     prices: dict[tuple, float] = {}
+    leg_symbol = fallback_symbol
     try:
-        for expiry, leg_list in by_expiry.items():
-            chain = (await adapter.get_option_chain(symbol, expiry))["chain"]
+        for (leg_symbol, expiry), leg_list in by_chain.items():
+            chain = (await adapter.get_option_chain(leg_symbol, expiry))["chain"]
             by_strike = {row["strike"]: row for row in chain}
             for leg in leg_list:
                 row = by_strike.get(leg.strike_price)
@@ -556,17 +566,17 @@ async def resolve_market_prices(
                 if ltp is None or ltp <= 0:
                     raise PaperExecutionError(
                         "CHAIN_DATA_MISSING",
-                        f"Market data unavailable for {symbol} {leg.strike_price:g} "
+                        f"Market data unavailable for {leg_symbol} {leg.strike_price:g} "
                         f"{leg.option_type.upper()} ({expiry}). Paper order was not executed.",
                     )
                 # Phase 5.2.1: the authoritative FILL price is normalized to
                 # the option's tick size (NIFTY index options: ₹0.05). The raw
                 # broker LTP is kept for analytics; only the tradable price
                 # crosses the fill boundary tick-aligned.
-                prices[(expiry, leg.strike_price, leg.option_type)] = round_option_price(ltp)
+                prices[(leg_symbol, expiry, leg.strike_price, leg.option_type)] = round_option_price(ltp)
     except BrokerError as exc:
         raise _market_data_error(
-            exc, f"Could not load market data for {symbol}", source
+            exc, f"Could not load market data for {leg_symbol}", source
         ) from exc
     return prices
 
@@ -908,6 +918,7 @@ async def submit_position_exit(
             "ExitLeg",
             (),
             {
+                "symbol": position.symbol,
                 "expiration_date": position.expiry,
                 "strike_price": position.strike,
                 "option_type": position.option_type,
@@ -916,7 +927,9 @@ async def submit_position_exit(
         prices = await resolve_market_prices(
             market_data.token, position.symbol, [pseudo_leg], source=market_data.source
         )
-        fill_price = prices[(position.expiry, position.strike, position.option_type)]
+        fill_price = prices[
+            (position.symbol.upper(), position.expiry, position.strike, position.option_type)
+        ]
         return exit_position(user_id, position_id, request, db, fill_price)
     except PaperExecutionError as exc:
         raise _paper_error(exc, db=db, user_id=user_id) from exc

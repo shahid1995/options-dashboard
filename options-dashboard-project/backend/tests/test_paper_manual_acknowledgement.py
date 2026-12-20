@@ -62,7 +62,7 @@ def test_manual_ack_flow(client, logged_in, db_session):
     with patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mp, \
          patch("app.routers.paper.require_market_open", new_callable=AsyncMock), \
          patch("app.routers.paper.require_market_data_credential_async", side_effect=_fake_market_data):
-        mp.return_value = {(EXPIRY, 20000.0, "call"): 100.0}
+        mp.return_value = {("NIFTY", EXPIRY, 20000.0, "call"): 100.0}
         a = client.post("/paper/executions/assess", headers=headers, json=payload)
         assert a.status_code == 200, a.text
         assessment_token = a.json()["assessment_token"]
@@ -78,7 +78,7 @@ def test_manual_ack_flow(client, logged_in, db_session):
     with patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mp, \
          patch("app.routers.paper.require_market_open", new_callable=AsyncMock), \
          patch("app.routers.paper.require_market_data_credential_async", side_effect=_fake_market_data):
-        mp.return_value = {(EXPIRY, 20000.0, "call"): 100.0}
+        mp.return_value = {("NIFTY", EXPIRY, 20000.0, "call"): 100.0}
         r2 = client.post("/paper/executions", headers=headers, json=payload3)
         assert r2.status_code == 409
         assert "MANUAL_ACKNOWLEDGEMENT_REQUIRED" in r2.json()["detail"]
