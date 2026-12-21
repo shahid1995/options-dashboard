@@ -18,6 +18,20 @@ OPT_IN_ENV = "STRIKENOVA_ENABLE_LOCAL_POSTGRES_CONCURRENCY_TEST"
 
 ALLOWED_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
+# libpq environment variables that can route the connection or load routing
+# parameters from a service file independently of the validated URL.  The
+# guard rejects any non-empty value for these variables: the URL is the only
+# accepted source of connection destination.  Developers must unset them when
+# running the integration test; CI sets none of them.
+FORBIDDEN_ROUTING_ENV_VARS = (
+    "PGHOSTADDR",
+    "PGHOST",
+    "PGPORT",
+    "PGSERVICE",
+    "PGSERVICEFILE",
+    "PGSYSCONFDIR",
+)
+
 # Query parameters that libpq/psycopg merge into the connection arguments
 # after the URL authority and path.  A URL carrying one of these cannot be
 # used as identity evidence.
@@ -65,6 +79,21 @@ def _opt_in_enabled(value: Any) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _validate_libpq_routing_environment() -> None:
+    """Reject libpq routing/service overrides before any engine is created."""
+    present = [
+        name
+        for name in FORBIDDEN_ROUTING_ENV_VARS
+        if (os.getenv(name) or "").strip()
+    ]
+    if present:
+        raise PostgresTargetUnsafeError(
+            "PostgreSQL connection-routing environment override(s) are not allowed "
+            f"for the local concurrency test: {', '.join(present)}. Unset them so "
+            "the validated TEST_DATABASE_URL is the only connection target."
+        )
+
+
 def validate_postgres_test_target(url: str, *, opt_in: Any = None) -> None:
     """Validate a candidate TEST_DATABASE_URL before any connection is opened.
 
@@ -75,6 +104,8 @@ def validate_postgres_test_target(url: str, *, opt_in: Any = None) -> None:
     url = (url or "").strip()
     if not url:
         raise PostgresTestSkip("TEST_DATABASE_URL is not configured")
+
+    _validate_libpq_routing_environment()
 
     from sqlalchemy.engine import make_url
 

@@ -189,12 +189,58 @@ def _wait_for_blocking(
     }
 
 
+WORKER_CLOSED = "closed"
+WORKER_DUPLICATE = "duplicate"
+WORKER_ERROR = "error"
+
+
+def _worker_result(role: str, price: float) -> dict:
+    """Return a fail-closed worker outcome record.
+
+    A worker starts in the error state and moves to ``closed`` or
+    ``duplicate`` only after the production call returns or raises the
+    expected domain error.  Worker threads never assert; every assertion runs
+    in the main pytest thread so an assertion failure cannot be caught and
+    reported as an ordinary worker exception.
+    """
+    return {
+        "role": role,
+        "status": WORKER_ERROR,
+        "price": price,
+        "trade": None,
+        "error": None,
+    }
+
+
+def _assert_worker_outcomes(winner_result, loser_result) -> None:
+    """Evaluate both worker outcomes in the main test thread."""
+    assert winner_result is not None, "winner thread did not report an outcome"
+    assert loser_result is not None, "loser thread did not report an outcome"
+
+    for result in (winner_result, loser_result):
+        assert result["status"] != WORKER_ERROR, (
+            f"unexpected {result['role']} failure: {result['error']}"
+        )
+
+    assert winner_result["status"] == WORKER_CLOSED, (
+        f"winner did not close the leg: {winner_result!r}"
+    )
+    assert loser_result["status"] == WORKER_DUPLICATE, (
+        "loser did not receive the expected duplicate-close rejection: "
+        f"{loser_result!r}"
+    )
+    assert "Leg already closed" in (loser_result["error"] or ""), (
+        f"loser rejection did not report an already-closed leg: {loser_result!r}"
+    )
+
+
 def test_close_leg_postgres_concurrent_duplicate_close(seeded_trade):
     trade_id, leg_id, other_leg_id = seeded_trade
 
     winner_locked = threading.Event()
     loser_pid_ready = threading.Event()
     contention_observed = threading.Event()
+    contention_verified = {"value": False}
     results = [None, None]
     winner_pid = {}
     loser_pid = {}
@@ -203,49 +249,66 @@ def test_close_leg_postgres_concurrent_duplicate_close(seeded_trade):
     monitor_closed = {"value": False}
 
     def winner() -> None:
-        session = IsolatedSession()
+        result = _worker_result("winner", 50.0)
+        session = None
         try:
+            session = IsolatedSession()
             trade = session.execute(
                 select(Trade).where(Trade.id == trade_id).with_for_update()
-            ).scalar_one()
-            assert trade is not None
+            ).scalar_one_or_none()
+            if trade is None:
+                result["error"] = "seeded trade was not found"
+                return
             winner_pid["value"] = session.execute(
                 text("SELECT pg_backend_pid()")
             ).scalar()
             winner_locked.set()
-            assert contention_observed.wait(timeout=10), (
-                "PostgreSQL lock contention was not observed"
-            )
+            if not contention_observed.wait(timeout=10):
+                result["error"] = "PostgreSQL lock contention was not observed"
+                return
+            if not contention_verified["value"]:
+                result["error"] = "PostgreSQL lock contention was not observed"
+                return
             closed_trade = close_leg(USER_ID, trade_id, leg_id, 50.0, session)
-            results[0] = {
-                "ok": True,
-                "price": 50.0,
-                "trade": closed_trade,
-            }
+            result.update(status=WORKER_CLOSED, trade=closed_trade)
         except Exception as exc:  # pragma: no cover - diagnostic path
-            results[0] = {"ok": False, "price": 50.0, "error": repr(exc)}
+            result["error"] = (
+                f"unexpected winner error: {type(exc).__name__}: {exc}"
+            )
         finally:
-            session.close()
+            if session is not None:
+                session.close()
             winner_session_closed["value"] = True
+            results[0] = result
 
     def loser() -> None:
-        assert winner_locked.wait(timeout=10), "winner did not acquire the lock"
-        session = IsolatedSession()
+        result = _worker_result("loser", 40.0)
+        session = None
         try:
+            if not winner_locked.wait(timeout=10):
+                result["error"] = "winner did not acquire the lock"
+                return
+            session = IsolatedSession()
             loser_pid["value"] = session.execute(
                 text("SELECT pg_backend_pid()")
             ).scalar()
             loser_pid_ready.set()
             try:
-                closed_trade = close_leg(USER_ID, trade_id, leg_id, 40.0, session)
-                results[1] = {"ok": True, "price": 40.0, "trade": closed_trade}
+                closed_trade = close_leg(
+                    USER_ID, trade_id, leg_id, 40.0, session
+                )
+                result.update(status=WORKER_CLOSED, trade=closed_trade)
             except LegClosedError as exc:
-                results[1] = {"ok": False, "price": 40.0, "error": str(exc)}
-            except Exception as exc:  # pragma: no cover - diagnostic path
-                results[1] = {"ok": False, "price": 40.0, "error": repr(exc)}
+                result.update(status=WORKER_DUPLICATE, error=str(exc))
+        except Exception as exc:  # pragma: no cover - diagnostic path
+            result["error"] = (
+                f"unexpected loser error: {type(exc).__name__}: {exc}"
+            )
         finally:
-            session.close()
+            if session is not None:
+                session.close()
             loser_session_closed["value"] = True
+            results[1] = result
 
     t_winner = threading.Thread(target=winner, name="pg-close-winner")
     t_loser = threading.Thread(target=loser, name="pg-close-loser")
@@ -256,8 +319,6 @@ def test_close_leg_postgres_concurrent_duplicate_close(seeded_trade):
         assert winner_locked.wait(timeout=10), "winner did not acquire the lock"
         assert loser_pid_ready.wait(timeout=10), "loser did not start"
 
-        blocked = False
-        diagnostics = {}
         with BASE_ENGINE.connect() as monitor_conn:
             blocked, diagnostics = _wait_for_blocking(
                 monitor_conn,
@@ -267,25 +328,26 @@ def test_close_leg_postgres_concurrent_duplicate_close(seeded_trade):
             )
             monitor_closed["value"] = True
 
-        try:
-            assert blocked, (
-                "loser was not blocked by winner: "
-                f"loser_pid={loser_pid['value']}, "
-                f"winner_pid={winner_pid['value']}, "
-                f"diagnostics={diagnostics}"
-            )
-        finally:
-            contention_observed.set()
+        # Release the winner only with the real observation result.  A failed
+        # observation makes the winner return an error without closing.
+        contention_verified["value"] = blocked
+        contention_observed.set()
 
         t_winner.join(timeout=30)
         t_loser.join(timeout=30)
 
-        assert not t_winner.is_alive() and not t_loser.is_alive()
-        assert sum(bool(r and r.get("ok")) for r in results) == 1
-        loser_result = next(r for r in results if r and not r.get("ok"))
-        assert "Leg already closed" in loser_result["error"]
+        assert blocked, (
+            "loser was not blocked by winner: "
+            f"loser_pid={loser_pid['value']}, "
+            f"winner_pid={winner_pid['value']}, "
+            f"diagnostics={diagnostics}"
+        )
+        assert not t_winner.is_alive(), "winner thread did not terminate"
+        assert not t_loser.is_alive(), "loser thread did not terminate"
 
-        winner_price = next(r["price"] for r in results if r and r.get("ok"))
+        winner_result, loser_result = results
+        _assert_worker_outcomes(winner_result, loser_result)
+        winner_price = winner_result["price"]
 
         assert winner_session_closed["value"] is True
         assert loser_session_closed["value"] is True
@@ -318,7 +380,177 @@ def test_close_leg_postgres_concurrent_duplicate_close(seeded_trade):
         finally:
             session.close()
     finally:
-        if not monitor_closed["value"]:
+        contention_observed.set()
+        t_winner.join(timeout=30)
+        t_loser.join(timeout=30)
+
+    assert monitor_closed["value"] is True
+
+
+def test_close_leg_postgres_concurrent_different_legs_finalizes_trade(seeded_trade):
+    trade_id, first_leg_id, second_leg_id = seeded_trade
+    first_price = 60.0
+    second_price = 40.0
+
+    leader_locked = threading.Event()
+    follower_pid_ready = threading.Event()
+    contention_observed = threading.Event()
+    contention_verified = {"value": False}
+    results = [None, None]
+    leader_pid = {}
+    follower_pid = {}
+    leader_session_closed = {"value": False}
+    follower_session_closed = {"value": False}
+    monitor_closed = {"value": False}
+
+    def leader() -> None:
+        result = _worker_result("leader", first_price)
+        session = None
+        try:
+            session = IsolatedSession()
+            trade = session.execute(
+                select(Trade).where(Trade.id == trade_id).with_for_update()
+            ).scalar_one_or_none()
+            if trade is None:
+                result["error"] = "seeded trade was not found"
+                return
+            leader_pid["value"] = session.execute(
+                text("SELECT pg_backend_pid()")
+            ).scalar()
+            leader_locked.set()
+            if not contention_observed.wait(timeout=10):
+                result["error"] = "PostgreSQL lock contention was not observed"
+                return
+            if not contention_verified["value"]:
+                result["error"] = "PostgreSQL lock contention was not observed"
+                return
+            closed_trade = close_leg(
+                USER_ID, trade_id, first_leg_id, first_price, session
+            )
+            result.update(status=WORKER_CLOSED, trade=closed_trade)
+        except Exception as exc:  # pragma: no cover - diagnostic path
+            result["error"] = (
+                f"unexpected leader error: {type(exc).__name__}: {exc}"
+            )
+        finally:
+            if session is not None:
+                session.close()
+            leader_session_closed["value"] = True
+            results[0] = result
+
+    def follower() -> None:
+        result = _worker_result("follower", second_price)
+        session = None
+        try:
+            if not leader_locked.wait(timeout=10):
+                result["error"] = "leader did not acquire the lock"
+                return
+            session = IsolatedSession()
+            follower_pid["value"] = session.execute(
+                text("SELECT pg_backend_pid()")
+            ).scalar()
+            follower_pid_ready.set()
+            closed_trade = close_leg(
+                USER_ID, trade_id, second_leg_id, second_price, session
+            )
+            result.update(status=WORKER_CLOSED, trade=closed_trade)
+        except Exception as exc:  # pragma: no cover - diagnostic path
+            result["error"] = (
+                f"unexpected follower error: {type(exc).__name__}: {exc}"
+            )
+        finally:
+            if session is not None:
+                session.close()
+            follower_session_closed["value"] = True
+            results[1] = result
+
+    t_leader = threading.Thread(target=leader, name="pg-diff-leader")
+    t_follower = threading.Thread(target=follower, name="pg-diff-follower")
+    t_leader.start()
+    t_follower.start()
+
+    try:
+        assert leader_locked.wait(timeout=10), "leader did not acquire the lock"
+        assert follower_pid_ready.wait(timeout=10), "follower did not start"
+
+        with BASE_ENGINE.connect() as monitor_conn:
+            blocked, diagnostics = _wait_for_blocking(
+                monitor_conn,
+                follower_pid["value"],
+                leader_pid["value"],
+                timeout=10.0,
+            )
             monitor_closed["value"] = True
+
+        # Release the leader only with the real observation result.  A failed
+        # observation makes the leader return an error without closing.
+        contention_verified["value"] = blocked
+        contention_observed.set()
+
+        t_leader.join(timeout=30)
+        t_follower.join(timeout=30)
+
+        assert blocked, (
+            "follower was not blocked by leader: "
+            f"follower_pid={follower_pid['value']}, "
+            f"leader_pid={leader_pid['value']}, "
+            f"diagnostics={diagnostics}"
+        )
+        assert not t_leader.is_alive(), "leader thread did not terminate"
+        assert not t_follower.is_alive(), "follower thread did not terminate"
+
+        for result in results:
+            assert result is not None, "a worker did not report an outcome"
+            assert result["status"] != WORKER_ERROR, (
+                f"unexpected {result['role']} failure: {result['error']}"
+            )
+            assert result["status"] == WORKER_CLOSED, (
+                f"{result['role']} did not close its leg: {result!r}"
+            )
+
+        leader_result, follower_result = results
+        assert leader_result["price"] == pytest.approx(first_price)
+        assert follower_result["price"] == pytest.approx(second_price)
+        assert leader_session_closed["value"] is True
+        assert follower_session_closed["value"] is True
+
+        session = IsolatedSession()
+        try:
+            first_leg = session.get(Leg, first_leg_id)
+            second_leg = session.get(Leg, second_leg_id)
+            assert first_leg is not None
+            assert second_leg is not None
+            assert first_leg.exit_price == pytest.approx(first_price)
+            assert second_leg.exit_price == pytest.approx(second_price)
+            assert first_leg.exit_at is not None
+            assert second_leg.exit_at is not None
+            assert first_leg.realized_pnl == pytest.approx(
+                (first_price - 100.0) * 65
+            )
+            assert second_leg.realized_pnl == pytest.approx(
+                (50.0 - second_price) * 65
+            )
+
+            trade = session.get(Trade, trade_id)
+            assert trade is not None
+            assert trade.status == "closed"
+            assert trade.exit_at is not None
+            assert trade.exit_at == second_leg.exit_at
+            assert trade.realized_pnl == pytest.approx(
+                (first_leg.realized_pnl or 0.0)
+                + (second_leg.realized_pnl or 0.0)
+            )
+
+            assert session.query(StrategyExecution).count() == 0
+            assert session.query(PaperOrder).count() == 0
+            assert session.query(Position).count() == 0
+            assert session.query(PaperTransaction).count() == 0
+            assert session.query(BulkExitRecord).count() == 0
+        finally:
+            session.close()
+    finally:
+        contention_observed.set()
+        t_leader.join(timeout=30)
+        t_follower.join(timeout=30)
 
     assert monitor_closed["value"] is True

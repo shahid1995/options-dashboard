@@ -12,6 +12,7 @@ import os
 import pytest
 
 from tests.postgres_target_guard import (
+    FORBIDDEN_ROUTING_ENV_VARS,
     OPT_IN_ENV,
     PostgresTargetUnsafeError,
     PostgresTestSkip,
@@ -27,6 +28,13 @@ from tests.postgres_target_guard import (
 SAFE_URL = "postgresql+psycopg://tester:secret@127.0.0.1:5432/journal_close_test"
 
 
+@pytest.fixture(autouse=True)
+def _clear_libpq_routing_env(monkeypatch):
+    """Keep guard tests independent of the developer's libpq environment."""
+    for name in FORBIDDEN_ROUTING_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+
 def test_missing_url_skips(monkeypatch):
     monkeypatch.delenv("TEST_DATABASE_URL", raising=False)
     monkeypatch.delenv(OPT_IN_ENV, raising=False)
@@ -34,9 +42,17 @@ def test_missing_url_skips(monkeypatch):
         validate_postgres_test_target("")
 
 
-def test_missing_opt_in_fails_closed():
+def test_missing_opt_in_fails_closed(monkeypatch):
+    monkeypatch.delenv(OPT_IN_ENV, raising=False)
     with pytest.raises(PostgresTargetUnsafeError):
         validate_postgres_test_target(SAFE_URL, opt_in=None)
+
+
+def test_missing_opt_in_fails_closed_with_env_url_present(monkeypatch):
+    monkeypatch.setenv("TEST_DATABASE_URL", SAFE_URL)
+    monkeypatch.delenv(OPT_IN_ENV, raising=False)
+    with pytest.raises(PostgresTargetUnsafeError, match=OPT_IN_ENV):
+        validate_postgres_test_target(os.getenv("TEST_DATABASE_URL", ""), opt_in=None)
 
 
 def test_sqlite_url_rejected():
@@ -84,6 +100,58 @@ def test_database_name_with_production_indicator_rejected():
 
 def test_local_postgres_approved_name_passes():
     validate_postgres_test_target(SAFE_URL, opt_in="1")
+
+
+def test_pghostaddr_absent_allows_safe_url():
+    validate_postgres_test_target(SAFE_URL, opt_in="1")
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("PGHOSTADDR", "203.0.113.10"),
+        ("PGHOSTADDR", "127.0.0.1"),
+        ("PGHOSTADDR", "::1"),
+        ("PGHOST", "db.example.com"),
+        ("PGHOST", "127.0.0.1"),
+        ("PGPORT", "6543"),
+        ("PGSERVICE", "production-service"),
+        ("PGSERVICEFILE", "/tmp/pg_service.conf"),
+        ("PGSYSCONFDIR", "/tmp/pgconf"),
+    ],
+)
+def test_libpq_routing_environment_overrides_rejected(monkeypatch, variable, value):
+    monkeypatch.setenv(variable, value)
+    with pytest.raises(PostgresTargetUnsafeError, match=variable):
+        validate_postgres_test_target(SAFE_URL, opt_in="1")
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("PGHOSTADDR", "203.0.113.10"),
+        ("PGSERVICE", "production-service"),
+        ("PGSERVICEFILE", "/tmp/pg_service.conf"),
+    ],
+)
+def test_routing_override_does_not_create_engine(
+    monkeypatch, variable, value
+):
+    monkeypatch.setenv("TEST_DATABASE_URL", SAFE_URL)
+    monkeypatch.setenv(OPT_IN_ENV, "1")
+    monkeypatch.setenv(variable, value)
+    called = {"n": 0}
+
+    def fake_create_engine(*args, **kwargs):
+        called["n"] += 1
+        raise AssertionError("engine must not be created for a routing override")
+
+    monkeypatch.setattr(
+        "tests.postgres_target_guard.create_engine", fake_create_engine
+    )
+    with pytest.raises(PostgresTargetUnsafeError, match=variable):
+        create_guarded_engine()
+    assert called["n"] == 0
 
 
 def test_all_opt_in_conditions_satisfied_passes(monkeypatch):
@@ -323,3 +391,95 @@ def test_drop_isolated_schema_drops_only_named_schema():
     assert drop_isolated_schema(_Engine(), schema_name, created=True) is True
     assert any("DROP SCHEMA" in call for call in calls)
     assert any(schema_name in call for call in calls)
+
+
+# ---------------------------------------------------------------------------
+# Worker outcome handling for the PostgreSQL concurrency integration test.
+# These tests never connect to a database: they prove that worker outcomes
+# are classified explicitly and that every failure mode fails the main test
+# instead of being mistaken for the expected duplicate-close rejection.
+# ---------------------------------------------------------------------------
+
+from tests.test_journal_close_postgres import (  # noqa: E402
+    WORKER_CLOSED,
+    WORKER_DUPLICATE,
+    WORKER_ERROR,
+    _assert_worker_outcomes,
+    _worker_result,
+)
+
+
+def _outcome(role, status, price, error=None):
+    return {
+        "role": role,
+        "status": status,
+        "price": price,
+        "trade": object(),
+        "error": error,
+    }
+
+
+def test_worker_result_defaults_to_error_state():
+    result = _worker_result("winner", 50.0)
+    assert result["status"] == WORKER_ERROR
+    assert result["error"] is None
+    assert result["trade"] is None
+
+
+def test_worker_outcomes_accept_closed_winner_and_duplicate_loser():
+    _assert_worker_outcomes(
+        _outcome("winner", WORKER_CLOSED, 50.0),
+        _outcome("loser", WORKER_DUPLICATE, 40.0, "Leg already closed"),
+    )
+
+
+def test_worker_outcomes_reject_unexpected_winner_failure():
+    with pytest.raises(AssertionError, match="unexpected winner failure"):
+        _assert_worker_outcomes(
+            _outcome("winner", WORKER_ERROR, 50.0, "OperationalError: boom"),
+            _outcome("loser", WORKER_DUPLICATE, 40.0, "Leg already closed"),
+        )
+
+
+def test_worker_outcomes_reject_unexpected_loser_failure():
+    with pytest.raises(AssertionError, match="unexpected loser failure"):
+        _assert_worker_outcomes(
+            _outcome("winner", WORKER_CLOSED, 50.0),
+            _outcome("loser", WORKER_ERROR, 40.0, "ProgrammingError: bad"),
+        )
+
+
+def test_worker_outcomes_reject_swapped_roles():
+    with pytest.raises(AssertionError, match="winner did not close"):
+        _assert_worker_outcomes(
+            _outcome("winner", WORKER_DUPLICATE, 50.0, "Leg already closed"),
+            _outcome("loser", WORKER_CLOSED, 40.0),
+        )
+    with pytest.raises(AssertionError, match="loser did not receive"):
+        _assert_worker_outcomes(
+            _outcome("winner", WORKER_CLOSED, 50.0),
+            _outcome("loser", WORKER_CLOSED, 40.0),
+        )
+
+
+def test_worker_outcomes_reject_missing_result():
+    with pytest.raises(AssertionError, match="winner thread did not report"):
+        _assert_worker_outcomes(
+            None,
+            _outcome("loser", WORKER_DUPLICATE, 40.0, "Leg already closed"),
+        )
+
+
+def test_worker_outcomes_reject_unverified_contention_failure():
+    with pytest.raises(
+        AssertionError, match="PostgreSQL lock contention was not observed"
+    ):
+        _assert_worker_outcomes(
+            _outcome(
+                "winner",
+                WORKER_ERROR,
+                50.0,
+                "PostgreSQL lock contention was not observed",
+            ),
+            _outcome("loser", WORKER_CLOSED, 40.0),
+        )

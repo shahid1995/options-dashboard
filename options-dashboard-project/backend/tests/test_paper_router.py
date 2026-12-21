@@ -420,9 +420,10 @@ def test_close_leg_lost_concurrent_race_does_not_overwrite_winner(tmp_path):
     finally:
         setup.close()
 
-    # Session A sees the trade/legs open, then releases its read transaction
-    # without expiring the cached (now-stale) ORM state.
+    # Sessions A and A2 see the trade/legs open, then release their read
+    # transactions without expiring the cached (now-stale) ORM state.
     stale = Session(expire_on_commit=False)
+    stale_other = Session(expire_on_commit=False)
     winner = Session()
     try:
         stale_trade = stale.scalar(
@@ -431,6 +432,13 @@ def test_close_leg_lost_concurrent_race_does_not_overwrite_winner(tmp_path):
         assert stale_trade is not None
         assert stale_trade.legs[0].exit_at is None
         stale.commit()
+
+        stale_other_trade = stale_other.scalar(
+            select(Trade).where(Trade.id == trade_id)
+        )
+        assert stale_other_trade is not None
+        assert all(leg.exit_at is None for leg in stale_other_trade.legs)
+        stale_other.commit()
 
         # Concurrent winner closes leg A first and commits.
         close_leg_service("race-user", trade_id, leg_a, 50.0, winner)
@@ -451,8 +459,30 @@ def test_close_leg_lost_concurrent_race_does_not_overwrite_winner(tmp_path):
         assert stored_a.realized_pnl == original_realized
         assert winner.get(Leg, leg_b).exit_at is None
         assert winner.get(Trade, trade_id).status == "open"
+
+        # A second stale session now closes the OTHER leg.  Even though its
+        # identity map still shows leg A open, fresh sibling state must let the
+        # parent trade finalize with both realized leg results.
+        close_leg_service("race-user", trade_id, leg_b, 30.0, stale_other)
+
+        winner.expire_all()
+        stored_a = winner.get(Leg, leg_a)
+        stored_b = winner.get(Leg, leg_b)
+        assert stored_a.exit_price == original_exit_price == 50.0
+        assert stored_a.exit_at == original_exit_at
+        assert stored_a.realized_pnl == original_realized
+        assert stored_b.exit_price == 30.0
+        assert stored_b.exit_at is not None
+        assert stored_b.realized_pnl is not None
+        parent = winner.get(Trade, trade_id)
+        assert parent.status == "closed"
+        assert parent.exit_at is not None
+        assert parent.realized_pnl == pytest.approx(
+            (stored_a.realized_pnl or 0.0) + (stored_b.realized_pnl or 0.0)
+        )
     finally:
         stale.close()
+        stale_other.close()
         winner.close()
         engine.dispose()
 

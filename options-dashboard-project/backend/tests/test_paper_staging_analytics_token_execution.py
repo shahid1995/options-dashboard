@@ -2188,19 +2188,29 @@ def test_new_bulk_exit_still_requires_market_data(client, db_session, upstox):
 
 def test_new_bulk_exit_is_refused_when_the_market_is_shut(client, db_session, upstox):
     """A NEW bulk exit is still refused while the market is closed."""
+    from app.services import market_status as market_status_service
+
     session_id, _user_id = seed_user(db_session, platform_session=True)
     assert execute(client, session_id, exec_payload("exec-bulk-shut-1")).status_code == 200
 
     # The saved Analytics Token IS accepted; Upstox simply reports the market
-    # as shut, so the fail-closed gate must refuse the new bulk exit.
+    # as shut, so the fail-closed gate must refuse the new bulk exit.  Supply a
+    # valid last_updated from the frozen exchange clock so the parser verifies
+    # the closed status instead of rejecting a malformed response.
+    now = market_status_service.ist_now()
     upstox.status_response = {
         "status": "success",
-        "data": {"exchange": "NFO", "status": "NORMAL_CLOSE", "trade_date": "2026-08-14"},
+        "data": {
+            "exchange": "NFO",
+            "status": "NORMAL_CLOSE",
+            "last_updated": int(now.timestamp() * 1000),
+        },
     }
 
     resp = exit_all(client, session_id, "bulk-shut-new-1")
 
     assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == paper_router.MARKET_CLOSED_MSG
     assert "duplicated" not in resp.text
     # The position is untouched by the refused request.
     assert financial_records(db_session)["positions"] == 1

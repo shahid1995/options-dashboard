@@ -118,15 +118,26 @@ def close_leg(user_id: str, trade_id: int, leg_id: int, exit_price: float, db: S
     still open. A second close of an already-closed leg raises
     ``LegClosedError`` and never overwrites its original exit data.
     """
+    # Refresh the parent row after taking the lock so a session that loaded
+    # the trade (and its legs) before the lock cannot act on stale state.
     trade = db.scalar(
-        select(Trade).where(Trade.id == trade_id).with_for_update()
+        select(Trade)
+        .where(Trade.id == trade_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if trade is None or trade.user_id != user_id:
         raise TradeNotFoundError("Trade not found")
     if trade.status == "closed":
         raise TradeClosedError("Trade already closed")
 
-    leg = next((l for l in trade.legs if l.id == leg_id), None)
+    # Query the target leg directly with populate_existing instead of trusting
+    # the trade.legs identity-map collection, which may hold pre-lock values.
+    leg = db.scalar(
+        select(Leg)
+        .where(Leg.id == leg_id, Leg.trade_id == trade.id)
+        .execution_options(populate_existing=True)
+    )
     if leg is None:
         raise LegNotFoundError("Leg not found")
     if leg.exit_at is not None or leg.exit_price is not None:
@@ -152,8 +163,16 @@ def close_leg(user_id: str, trade_id: int, leg_id: int, exit_price: float, db: S
 
     db.expire(leg)
     db.refresh(leg)
+    # Sibling legs must come from the committed/persisted rows, not from any
+    # pre-lock identity-map cache, so the last two distinct concurrent closes
+    # always finalize the parent trade exactly once.
     legs = list(
-        db.scalars(select(Leg).where(Leg.trade_id == trade.id).order_by(Leg.id)).all()
+        db.scalars(
+            select(Leg)
+            .where(Leg.trade_id == trade.id)
+            .order_by(Leg.id)
+            .execution_options(populate_existing=True)
+        ).all()
     )
     if all(l.exit_at is not None for l in legs):
         trade.status = "closed"

@@ -937,10 +937,15 @@ def _close_journal_legs(user_id: str, position: Position, exit_qty: int, exit_pr
     DIFFERENT execution. Positions without an execution id (legacy
     standalone) keep the historical instrument-wide FIFO behaviour.
     """
+    # Symbols are matched case-insensitively so a legacy mixed-case position
+    # still finds its canonical upper-case entry order and journal leg. The
+    # instrument identity is still exact: expiry, strike and option type must
+    # all match, so a different contract never closes this journal leg.
+    position_symbol = (position.symbol or "").upper()
     filters = [
         PaperOrder.user_id == user_id,
         PaperOrder.kind == "entry",
-        PaperOrder.symbol == position.symbol,
+        func.upper(PaperOrder.symbol) == position_symbol,
         PaperOrder.expiry == position.expiry,
         PaperOrder.strike == position.strike,
         PaperOrder.option_type == position.option_type,
