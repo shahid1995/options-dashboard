@@ -94,7 +94,9 @@ jobs:
           # OpenRouter LLM configuration (secrets/variables configured in repo settings)
           llm_url: ${{ secrets.OCR_LLM_URL }}
           llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
-          llm_model: ${{ vars.OCR_LLM_MODEL }}
+          # Gemini Helium Free Tier was limited to 5 RPM / 20 RPD in this project.
+          # Use Free-Tier-supported Flash-Lite for the current Helium setting; keep other explicit model overrides working.
+          llm_model: ${{ vars.OCR_LLM_MODEL == 'gemini-helium' && 'gemini-3.5-flash-lite' || vars.OCR_LLM_MODEL || 'gemini-3.5-flash-lite' }}
           llm_use_anthropic: ${{ vars.OCR_LLM_USE_ANTHROPIC }}
           llm_protocol: openai
           # Gemini's OpenAI-compatible API rejects OCR's default {thinking:{type:disabled}} payload.
@@ -108,8 +110,8 @@ jobs:
           head_sha: ${{ steps.resolve-pr.outputs.head_sha }}
           
           # Review quality
-          effort: high
-          review_concurrency: 5
+          effort: medium
+          review_concurrency: 1
           
           # Non-destructive incremental review
           sticky_summary: 'true'
