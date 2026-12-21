@@ -758,3 +758,202 @@ def test_reconcile_and_portfolio_consistent_after_exit_all(client, logged_in, db
 
     positions = client.get("/paper/positions", headers=headers(logged_in)).json()
     assert positions == []
+
+
+# ---- Mixed-symbol / mixed-case bulk-exit regression coverage ----------------
+
+def _mixed_bulk_payload(client_order_id: str) -> dict:
+    return {
+        "client_order_id": client_order_id,
+        "symbol": "NIFTY",
+        "strategy_tag": "Mixed Bulk",
+        "starting_capital": 500000,
+        "legs": [
+            {
+                "symbol": "NIFTY",
+                "expiration_date": EXPIRY,
+                "strike_price": 25000,
+                "option_type": "call",
+                "action": "buy",
+                "quantity": 1,
+                "lot_size": LOT,
+            },
+            {
+                "symbol": "FINNIFTY",
+                "expiration_date": EXPIRY,
+                "strike_price": 25000,
+                "option_type": "call",
+                "action": "sell",
+                "quantity": 1,
+                "lot_size": 40,
+            },
+        ],
+    }
+
+
+def test_exit_strategy_mixed_symbol_prices_each_position(client, logged_in, db_session):
+    from sqlalchemy import select
+
+    from app.models import PaperOrder, Position
+
+    session_id = logged_in
+
+    async def fake(token, instrument_key, expiry):
+        if "Fin Service" in instrument_key:
+            return chain_payload(expiry, {25000: {"call": 210.50, "put": 180.0}})
+        return chain_payload(expiry, {25000: {"call": 125.25, "put": 90.0}})
+
+    from unittest.mock import AsyncMock, patch
+
+    chain_mock = AsyncMock(side_effect=fake)
+    with patch("app.services.upstox.get_option_chain", new=chain_mock):
+        exec_resp = execute(client, session_id, _mixed_bulk_payload("mixed-bulk-exec-1"))
+        assert exec_resp.status_code == 200, exec_resp.text
+        execution_id = exec_resp.json()["execution_id"]
+
+        exit_resp = exit_strategy(
+            client, session_id, execution_id,
+            {"client_order_id": "mixed-bulk-exec-exit-1"},
+        )
+        assert exit_resp.status_code == 200, exit_resp.text
+
+    assert any("Nifty 50" in c.args[1] for c in chain_mock.call_args_list)
+    assert any("Fin Service" in c.args[1] for c in chain_mock.call_args_list)
+
+    exit_orders = db_session.scalars(
+        select(PaperOrder).where(PaperOrder.kind == "exit")
+    ).all()
+    by_symbol = {order.symbol: order for order in exit_orders}
+    assert set(by_symbol) >= {"NIFTY", "FINNIFTY"}
+    assert by_symbol["NIFTY"].fill_price == pytest.approx(125.25)
+    assert by_symbol["FINNIFTY"].fill_price == pytest.approx(210.50)
+
+    positions = db_session.scalars(
+        select(Position).where(Position.strategy_execution_id == execution_id)
+    ).all()
+    assert len(positions) == 2
+    assert all(p.status == "closed" for p in positions)
+
+
+def test_exit_all_mixed_symbol_prices_each_position(client, logged_in, db_session):
+    from sqlalchemy import select
+
+    from app.models import PaperOrder, Position
+
+    session_id = logged_in
+
+    async def fake(token, instrument_key, expiry):
+        if "Fin Service" in instrument_key:
+            return chain_payload(expiry, {25000: {"call": 210.50, "put": 180.0}})
+        return chain_payload(expiry, {25000: {"call": 125.25, "put": 90.0}})
+
+    from unittest.mock import AsyncMock, patch
+
+    chain_mock = AsyncMock(side_effect=fake)
+    with patch("app.services.upstox.get_option_chain", new=chain_mock):
+        exec_resp = execute(client, session_id, _mixed_bulk_payload("mixed-bulk-all-1"))
+        assert exec_resp.status_code == 200, exec_resp.text
+
+        exit_resp = exit_all(
+            client, session_id, {"client_order_id": "mixed-bulk-all-exit-1"}
+        )
+        assert exit_resp.status_code == 200, exit_resp.text
+
+    assert any("Nifty 50" in c.args[1] for c in chain_mock.call_args_list)
+    assert any("Fin Service" in c.args[1] for c in chain_mock.call_args_list)
+
+    exit_orders = db_session.scalars(
+        select(PaperOrder).where(PaperOrder.kind == "exit")
+    ).all()
+    by_symbol = {order.symbol: order for order in exit_orders}
+    assert set(by_symbol) >= {"NIFTY", "FINNIFTY"}
+    assert by_symbol["NIFTY"].fill_price == pytest.approx(125.25)
+    assert by_symbol["FINNIFTY"].fill_price == pytest.approx(210.50)
+
+    assert db_session.query(Position).filter(Position.status == "open").count() == 0
+
+
+def test_exit_all_mixed_symbol_missing_quote_fails_closed(client, logged_in, db_session):
+    from sqlalchemy import select
+
+    from app.models import PaperOrder, Position
+
+    session_id = logged_in
+
+    # Seed positions with valid quotes first.
+    async def valid_fake(token, instrument_key, expiry):
+        if "Fin Service" in instrument_key:
+            return chain_payload(expiry, {25000: {"call": 210.50, "put": 180.0}})
+        return chain_payload(expiry, {25000: {"call": 125.25, "put": 90.0}})
+
+    from unittest.mock import AsyncMock, patch
+
+    with patch("app.services.upstox.get_option_chain", new=AsyncMock(side_effect=valid_fake)):
+        exec_resp = execute(client, session_id, _mixed_bulk_payload("mixed-bulk-missing-1"))
+        assert exec_resp.status_code == 200, exec_resp.text
+
+    before_exit_orders = db_session.query(PaperOrder).filter(
+        PaperOrder.kind == "exit"
+    ).count()
+    before_open_positions = db_session.query(Position).filter(
+        Position.status == "open"
+    ).count()
+
+    async def missing_fake(token, instrument_key, expiry):
+        if "Fin Service" in instrument_key:
+            # Missing the required strike entirely.
+            return chain_payload(expiry, {24400: {"call": 210.50, "put": 180.0}})
+        return chain_payload(expiry, {25000: {"call": 125.25, "put": 90.0}})
+
+    missing_mock = AsyncMock(side_effect=missing_fake)
+    with patch("app.services.upstox.get_option_chain", new=missing_mock):
+        exit_resp = exit_all(
+            client, session_id, {"client_order_id": "mixed-bulk-missing-exit-1"}
+        )
+
+    assert exit_resp.status_code == 409, exit_resp.text
+    assert "BULK_EXIT_CHAIN_DATA_MISSING" in exit_resp.text
+    assert "FINNIFTY" in exit_resp.text
+    assert db_session.query(PaperOrder).filter(PaperOrder.kind == "exit").count() == before_exit_orders
+    assert db_session.query(Position).filter(Position.status == "open").count() == before_open_positions
+
+
+def test_exit_all_mixed_case_legacy_symbol_resolves(client, logged_in, db_session):
+    from sqlalchemy import select
+
+    from app.models import PaperOrder, Position
+
+    session_id = logged_in
+
+    async def fake(token, instrument_key, expiry):
+        if "Fin Service" in instrument_key:
+            return chain_payload(expiry, {25000: {"call": 210.50, "put": 180.0}})
+        return chain_payload(expiry, {25000: {"call": 125.25, "put": 90.0}})
+
+    from unittest.mock import AsyncMock, patch
+
+    chain_mock = AsyncMock(side_effect=fake)
+    with patch("app.services.upstox.get_option_chain", new=chain_mock):
+        exec_resp = execute(client, session_id, _mixed_bulk_payload("mixed-bulk-case-1"))
+        assert exec_resp.status_code == 200, exec_resp.text
+
+        # Simulate a legacy mixed-case row while keeping the chain producer
+        # on the canonical upper-case identity.
+        finnifty_position = db_session.scalars(
+            select(Position).where(Position.symbol == "FINNIFTY")
+        ).first()
+        assert finnifty_position is not None
+        finnifty_position.symbol = "finnifty"
+        db_session.commit()
+
+        exit_resp = exit_all(
+            client, session_id, {"client_order_id": "mixed-bulk-case-exit-1"}
+        )
+        assert exit_resp.status_code == 200, exit_resp.text
+
+    exit_orders = db_session.scalars(
+        select(PaperOrder).where(PaperOrder.kind == "exit")
+    ).all()
+    by_symbol = {order.symbol: order for order in exit_orders}
+    assert "finnifty" in by_symbol
+    assert by_symbol["finnifty"].fill_price == pytest.approx(210.50)

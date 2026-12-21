@@ -1075,7 +1075,7 @@ def bulk_exit(
     #    resolve to an authoritative market price. Any gap rejects the whole
     #    bulk request — no partial closure from a validation failure.
     missing = [
-        p for p in positions if prices.get((p.symbol, p.expiry, p.strike, p.option_type)) is None
+        p for p in positions if prices.get((p.symbol.upper(), p.expiry, p.strike, p.option_type)) is None
     ]
     if missing:
         bad = ", ".join(
@@ -1136,7 +1136,7 @@ def bulk_exit(
                 )
             )
             continue
-        fill_price = prices[(p.symbol, p.expiry, p.strike, p.option_type)]
+        fill_price = prices[(p.symbol.upper(), p.expiry, p.strike, p.option_type)]
         per_position = ExitRequestIn(
             client_order_id=f"{key}:pos-{p.id}", quantity=abs(p.net_quantity)
         )
