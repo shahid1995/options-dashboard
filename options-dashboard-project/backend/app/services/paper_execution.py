@@ -776,8 +776,10 @@ def _journal_entry_orders_for_position(
     When the position belongs to a strategy execution, entry orders are
     scoped to that execution so an exit of a netted position shared by
     multiple executions can never close journal legs belonging to a different
-    execution. Positions without an execution id (legacy standalone) keep the
-    historical instrument-wide FIFO behaviour.
+    execution. Standalone positions (no execution id) are scoped to entry
+    orders owned by that position, preserving FIFO across its own multiple
+    entries. Entry orders without ``position_id`` ownership are not inferred
+    or reassigned.
     """
     position_symbol = (position.symbol or "").upper()
     filters = [
@@ -791,6 +793,8 @@ def _journal_entry_orders_for_position(
     ]
     if position.strategy_execution_id:
         filters.append(PaperOrder.execution_id == position.strategy_execution_id)
+    else:
+        filters.append(PaperOrder.position_id == position.id)
     return list(
         db.scalars(
             select(PaperOrder).where(*filters).order_by(PaperOrder.id.asc())
