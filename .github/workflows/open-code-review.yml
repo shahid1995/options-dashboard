@@ -97,6 +97,8 @@ jobs:
           llm_model: ${{ vars.OCR_LLM_MODEL }}
           llm_use_anthropic: ${{ vars.OCR_LLM_USE_ANTHROPIC }}
           llm_protocol: openai
+          # Gemini's OpenAI-compatible API rejects OCR's default {thinking:{type:disabled}} payload.
+          llm_extra_body: '{}'
           
           # For issue_comment events, use the resolved PR metadata from the previous step.
           # For pull_request_target events, these are empty strings and the action uses
