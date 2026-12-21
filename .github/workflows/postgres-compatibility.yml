@@ -127,12 +127,13 @@ jobs:
           PY
 
       - name: Provision dedicated journal-close PostgreSQL database and role
+        id: provision-journal-close-postgres
         # The concurrency test gets its own login role and database inside the
         # disposable service container; the shared ``strikenova_test`` database
         # and its schemas are never used by it. The password uses the same
         # run-scoped derivation as the service password, is masked before use
         # and never printed, and the resulting URL is written only to
-        # GITHUB_ENV for the integration step.
+        # the provisioning step output for the integration step.
         env:
           JOURNAL_CLOSE_DB_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-journalclose
         run: |
@@ -160,8 +161,8 @@ jobs:
               "postgresql+psycopg://journal_close_test:"
               f"{quote(password, safe='')}@127.0.0.1:5432/test_journal_close_test"
           )
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
-              handle.write(f"TEST_DATABASE_URL={url}\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"test_database_url={url}\n")
           PY
 
       # The suites below build their schemas through
@@ -232,6 +233,7 @@ jobs:
         env:
           STRIKENOVA_ENV: ""
           STRIKENOVA_ENABLE_LOCAL_POSTGRES_CONCURRENCY_TEST: "1"
+          TEST_DATABASE_URL: ${{ steps.provision-journal-close-postgres.outputs.test_database_url }}
         run: |
           set +e
           python -m pytest -q -rs \
@@ -253,6 +255,7 @@ jobs:
           set +e
           python -m pytest -q -rs \
               tests/test_journal_close_postgres_guard.py \
+              tests/test_workflow_postgres_compatibility_isolation.py \
               tests/test_paper_router.py::test_fill_rejected_when_market_closed \
               tests/test_paper_router.py::test_close_rejected_when_market_closed \
               tests/test_paper_router.py::test_close_partial_then_full_spread \
