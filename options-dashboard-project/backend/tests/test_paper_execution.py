@@ -1046,3 +1046,258 @@ def test_open_positions_are_user_isolated(client, logged_in, db_session):
     assert all(p["strategy_execution_id"] is not None for p in active)
     assert all(p["strike"] != 24600 for p in active)
     assert len(active) == 2
+
+
+# ---- Journal parent locking and lost-update protection ----------------------
+
+
+def test_journal_trade_locks_are_acquired_in_ascending_order():
+    """Parent journal rows lock one at a time in ascending primary-key order."""
+    from types import SimpleNamespace
+
+    from app.services import paper_execution as pe
+
+    class RecordingSession:
+        def __init__(self):
+            self.locked_ids = []
+
+        def scalar(self, statement):
+            params = statement.compile().params
+            id_values = [
+                value for key, value in params.items() if key.startswith("id_")
+            ]
+            assert len(id_values) == 1
+            assert statement._for_update_arg is not None
+            assert "FOR UPDATE" in str(statement)
+            self.locked_ids.append(id_values[0])
+            return SimpleNamespace(id=id_values[0], user_id="user-1")
+
+    session = RecordingSession()
+    locked = pe._lock_journal_trades("user-1", [7, 2, 5, 2], session)
+
+    assert locked == {2, 5, 7}
+    assert session.locked_ids == [2, 5, 7]
+
+
+def test_bulk_exit_prelocks_all_touched_journal_parents_before_loop(
+    client, logged_in, db_session, monkeypatch
+):
+    """Bulk exit locks the union of touched parents before any position exit."""
+    from sqlalchemy import select
+
+    from app.models import Trade
+    from app.services import paper_execution as pe
+
+    execute(client, logged_in, single_leg_payload(client_order_id="bulk-lock-1"))
+    second = single_leg_payload(client_order_id="bulk-lock-2")
+    second["legs"] = [
+        {
+            "symbol": "NIFTY",
+            "expiration_date": EXPIRY,
+            "strike_price": 25000,
+            "option_type": "put",
+            "action": "buy",
+            "quantity": 1,
+            "lot_size": LOT,
+        }
+    ]
+    execute(client, logged_in, second)
+    expected_trade_ids = tuple(
+        sorted(db_session.scalars(select(Trade.id)).all())
+    )
+    assert len(expected_trade_ids) == 2
+
+    events = []
+    real_lock = pe._lock_journal_trades
+    real_exit = pe.exit_position
+
+    def recording_lock(user_id, trade_ids, db):
+        events.append(("lock", tuple(sorted({int(t) for t in trade_ids}))))
+        return real_lock(user_id, trade_ids, db)
+
+    def recording_exit(*args, **kwargs):
+        events.append(("exit", None))
+        return real_exit(*args, **kwargs)
+
+    monkeypatch.setattr(pe, "_lock_journal_trades", recording_lock)
+    monkeypatch.setattr(pe, "exit_position", recording_exit)
+
+    resp = client.post(
+        "/paper/positions/exit-all",
+        headers=headers(logged_in),
+        json={"client_order_id": "bulk-lock-exit"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "SUCCESS"
+    assert events[0] == ("lock", expected_trade_ids)
+    assert events[1][0] == "exit"
+
+
+def test_exit_position_preserves_previously_closed_journal_leg(tmp_path):
+    """A stale position-exit session cannot overwrite a committed leg close."""
+    from datetime import datetime, timezone
+
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models import (
+        Leg,
+        PaperOrder,
+        PaperTransaction,
+        Position,
+        Trade,
+    )
+    from app.schemas import ExitRequestIn
+    from app.services.journal import close_leg as close_leg_service
+    from app.services.paper_execution import exit_position as exit_position_service
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'position-journal-race.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+    now = datetime.now(timezone.utc)
+    setup = Session()
+    try:
+        trade = Trade(
+            user_id="race-user",
+            symbol="NIFTY",
+            strategy_tag="Race",
+            status="open",
+            entry_net=100.0 * LOT,
+            entry_at=now,
+        )
+        setup.add(trade)
+        setup.flush()
+        leg = Leg(
+            trade_id=trade.id,
+            symbol="NIFTY",
+            expiration_date=EXPIRY,
+            strike_price=25000,
+            option_type="call",
+            action="buy",
+            premium=100.0,
+            quantity=1,
+            lot_size=LOT,
+        )
+        setup.add(leg)
+        setup.flush()
+        position = Position(
+            user_id="race-user",
+            symbol="NIFTY",
+            expiry=EXPIRY,
+            strike=25000,
+            option_type="call",
+            net_quantity=1,
+            average_entry_price=100.0,
+            lot_size=LOT,
+            realized_pnl=0.0,
+            status="open",
+            strategy_execution_id=None,
+            opened_at=now,
+            updated_at=now,
+        )
+        setup.add(position)
+        setup.flush()
+        setup.add(
+            PaperOrder(
+                user_id="race-user",
+                client_order_id="position-journal-entry",
+                execution_id=None,
+                position_id=position.id,
+                kind="entry",
+                symbol="NIFTY",
+                expiry=EXPIRY,
+                strike=25000,
+                option_type="call",
+                action="buy",
+                quantity=1,
+                lot_size=LOT,
+                status="FILLED",
+                filled_quantity=1,
+                fill_price=100.0,
+                price_source="market",
+                journal_leg_id=leg.id,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        setup.commit()
+        trade_id = trade.id
+        leg_id = leg.id
+        position_id = position.id
+    finally:
+        setup.close()
+
+    stale = Session(expire_on_commit=False)
+    winner = Session()
+    try:
+        stale_trade = stale.scalar(
+            select(Trade).where(Trade.id == trade_id)
+        )
+        assert stale_trade is not None
+        assert stale_trade.legs[0].exit_at is None
+        stale.commit()
+
+        close_leg_service("race-user", trade_id, leg_id, 50.0, winner)
+        winner_leg = winner.get(Leg, leg_id)
+        original_exit_at = winner_leg.exit_at
+        original_realized = winner_leg.realized_pnl
+        assert original_exit_at is not None
+
+        # The stale session still holds the pre-close open leg in its
+        # identity map, yet the exit must leave the winner's journal values.
+        stale_leg = stale.get(Leg, leg_id)
+        assert stale_leg.exit_at is None
+        exit_position_service(
+            "race-user",
+            position_id,
+            ExitRequestIn(
+                client_order_id="position-journal-exit", quantity=1
+            ),
+            stale,
+            70.0,
+        )
+
+        stale.expire_all()
+        stored_leg = stale.get(Leg, leg_id)
+        assert stored_leg.exit_price == pytest.approx(50.0)
+        assert stored_leg.exit_at == original_exit_at
+        assert stored_leg.realized_pnl == pytest.approx(original_realized)
+
+        stored_trade = stale.get(Trade, trade_id)
+        assert stored_trade.status == "closed"
+        assert stored_trade.exit_at == original_exit_at
+        assert stored_trade.realized_pnl == pytest.approx(original_realized)
+        assert stored_trade.realized_pnl == pytest.approx(
+            stored_leg.realized_pnl or 0.0
+        )
+
+        stored_position = stale.get(Position, position_id)
+        assert stored_position.status == "closed"
+        assert stored_position.net_quantity == 0
+        assert stored_position.realized_pnl == pytest.approx(
+            (70.0 - 100.0) * LOT
+        )
+
+        orders = stale.scalars(
+            select(PaperOrder)
+            .where(PaperOrder.user_id == "race-user")
+            .order_by(PaperOrder.id)
+        ).all()
+        assert [order.kind for order in orders] == ["entry", "exit"]
+        assert orders[1].fill_price == pytest.approx(70.0)
+
+        txns = stale.scalars(
+            select(PaperTransaction).where(
+                PaperTransaction.user_id == "race-user"
+            )
+        ).all()
+        assert len(txns) == 1
+        assert txns[0].order_id == orders[1].id
+    finally:
+        stale.close()
+        winner.close()
+        engine.dispose()

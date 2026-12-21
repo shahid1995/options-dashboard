@@ -33,7 +33,9 @@ from app.models import (
     StrategyExecution,
     Trade,
 )
-from app.services.journal import LegClosedError, close_leg
+from app.schemas import ExitRequestIn
+from app.services.journal import LegClosedError, TradeClosedError, close_leg
+from app.services.paper_execution import exit_position
 
 from tests.postgres_target_guard import (
     create_isolated_schema,
@@ -41,6 +43,13 @@ from tests.postgres_target_guard import (
     drop_isolated_schema,
     generate_test_schema_name,
     validate_postgres_test_target,
+)
+from tests.postgres_worker_outcomes import (
+    WORKER_CLOSED,
+    WORKER_DUPLICATE,
+    WORKER_ERROR,
+    _assert_worker_outcomes,
+    _worker_result,
 )
 
 DB_URL = os.getenv("TEST_DATABASE_URL", "").strip()
@@ -187,51 +196,6 @@ def _wait_for_blocking(
         "wait_event": last_wait_event,
         "state": last_state,
     }
-
-
-WORKER_CLOSED = "closed"
-WORKER_DUPLICATE = "duplicate"
-WORKER_ERROR = "error"
-
-
-def _worker_result(role: str, price: float) -> dict:
-    """Return a fail-closed worker outcome record.
-
-    A worker starts in the error state and moves to ``closed`` or
-    ``duplicate`` only after the production call returns or raises the
-    expected domain error.  Worker threads never assert; every assertion runs
-    in the main pytest thread so an assertion failure cannot be caught and
-    reported as an ordinary worker exception.
-    """
-    return {
-        "role": role,
-        "status": WORKER_ERROR,
-        "price": price,
-        "trade": None,
-        "error": None,
-    }
-
-
-def _assert_worker_outcomes(winner_result, loser_result) -> None:
-    """Evaluate both worker outcomes in the main test thread."""
-    assert winner_result is not None, "winner thread did not report an outcome"
-    assert loser_result is not None, "loser thread did not report an outcome"
-
-    for result in (winner_result, loser_result):
-        assert result["status"] != WORKER_ERROR, (
-            f"unexpected {result['role']} failure: {result['error']}"
-        )
-
-    assert winner_result["status"] == WORKER_CLOSED, (
-        f"winner did not close the leg: {winner_result!r}"
-    )
-    assert loser_result["status"] == WORKER_DUPLICATE, (
-        "loser did not receive the expected duplicate-close rejection: "
-        f"{loser_result!r}"
-    )
-    assert "Leg already closed" in (loser_result["error"] or ""), (
-        f"loser rejection did not report an already-closed leg: {loser_result!r}"
-    )
 
 
 def test_close_leg_postgres_concurrent_duplicate_close(seeded_trade):
@@ -552,5 +516,506 @@ def test_close_leg_postgres_concurrent_different_legs_finalizes_trade(seeded_tra
         contention_observed.set()
         t_leader.join(timeout=30)
         t_follower.join(timeout=30)
+
+    assert monitor_closed["value"] is True
+
+
+@pytest.fixture()
+def seeded_position_journal(isolated_schema):
+    assert IsolatedSession is not None
+    session = IsolatedSession()
+    now = datetime.now(timezone.utc)
+    trade = Trade(
+        user_id=USER_ID,
+        symbol="NIFTY",
+        strategy_tag="Postgres Position Close",
+        status="open",
+        entry_net=100.0 * 65,
+        entry_at=now,
+    )
+    session.add(trade)
+    session.flush()
+    leg = Leg(
+        trade_id=trade.id,
+        symbol="NIFTY",
+        expiration_date="2026-08-27",
+        strike_price=25000,
+        option_type="call",
+        action="buy",
+        premium=100.0,
+        quantity=1,
+        lot_size=65,
+    )
+    session.add(leg)
+    session.flush()
+    position = Position(
+        user_id=USER_ID,
+        symbol="NIFTY",
+        expiry="2026-08-27",
+        strike=25000,
+        option_type="call",
+        net_quantity=1,
+        average_entry_price=100.0,
+        lot_size=65,
+        realized_pnl=0.0,
+        status="open",
+        strategy_execution_id=None,
+        opened_at=now,
+        updated_at=now,
+    )
+    session.add(position)
+    session.flush()
+    session.add(
+        PaperOrder(
+            user_id=USER_ID,
+            client_order_id="pg-position-entry",
+            execution_id=None,
+            position_id=position.id,
+            kind="entry",
+            symbol="NIFTY",
+            expiry="2026-08-27",
+            strike=25000,
+            option_type="call",
+            action="buy",
+            quantity=1,
+            lot_size=65,
+            status="FILLED",
+            filled_quantity=1,
+            fill_price=100.0,
+            price_source="market",
+            journal_leg_id=leg.id,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    session.commit()
+    ids = (trade.id, leg.id, position.id)
+    session.close()
+
+    yield ids
+
+    cleanup = IsolatedSession()
+    try:
+        cleanup.query(PaperTransaction).filter(
+            PaperTransaction.user_id == USER_ID
+        ).delete()
+        cleanup.query(PaperOrder).filter(PaperOrder.user_id == USER_ID).delete()
+        cleanup.query(Position).filter(Position.user_id == USER_ID).delete()
+        cleanup.query(Leg).filter(Leg.trade_id == ids[0]).delete()
+        cleanup.query(Trade).filter(Trade.id == ids[0]).delete()
+        cleanup.query(StrategyExecution).filter(
+            StrategyExecution.user_id == USER_ID
+        ).delete()
+        cleanup.query(BulkExitRecord).filter(
+            BulkExitRecord.user_id == USER_ID
+        ).delete()
+        cleanup.commit()
+    finally:
+        cleanup.close()
+
+
+def test_position_exit_preserves_legacy_close_that_wins_postgres(
+    seeded_position_journal,
+):
+    trade_id, leg_id, position_id = seeded_position_journal
+    legacy_price = 50.0
+    position_price = 70.0
+
+    legacy_locked = threading.Event()
+    position_pid_ready = threading.Event()
+    contention_observed = threading.Event()
+    contention_verified = {"value": False}
+    results = [None, None]
+    legacy_pid = {}
+    position_pid = {}
+    legacy_session_closed = {"value": False}
+    position_session_closed = {"value": False}
+    monitor_closed = {"value": False}
+
+    def legacy_worker() -> None:
+        result = _worker_result("legacy", legacy_price)
+        session = None
+        try:
+            session = IsolatedSession()
+            trade = session.execute(
+                select(Trade).where(Trade.id == trade_id).with_for_update()
+            ).scalar_one_or_none()
+            if trade is None:
+                result["error"] = "seeded trade was not found"
+                return
+            legacy_pid["value"] = session.execute(
+                text("SELECT pg_backend_pid()")
+            ).scalar()
+            legacy_locked.set()
+            if not contention_observed.wait(timeout=10):
+                result["error"] = "PostgreSQL lock contention was not observed"
+                return
+            if not contention_verified["value"]:
+                result["error"] = "PostgreSQL lock contention was not observed"
+                return
+            closed_trade = close_leg(
+                USER_ID, trade_id, leg_id, legacy_price, session
+            )
+            result.update(status=WORKER_CLOSED, trade=closed_trade)
+        except Exception as exc:  # pragma: no cover - diagnostic path
+            result["error"] = (
+                f"unexpected legacy error: {type(exc).__name__}: {exc}"
+            )
+        finally:
+            if session is not None:
+                session.close()
+            legacy_session_closed["value"] = True
+            results[0] = result
+
+    def position_worker() -> None:
+        result = _worker_result("position", position_price)
+        session = None
+        try:
+            if not legacy_locked.wait(timeout=10):
+                result["error"] = "legacy did not acquire the lock"
+                return
+            session = IsolatedSession()
+            position_pid["value"] = session.execute(
+                text("SELECT pg_backend_pid()")
+            ).scalar()
+            position_pid_ready.set()
+            exit_out = exit_position(
+                USER_ID,
+                position_id,
+                ExitRequestIn(
+                    client_order_id="pg-position-exit-legacy-wins", quantity=1
+                ),
+                session,
+                position_price,
+                commit=False,
+            )
+            session.commit()
+            result.update(status=WORKER_CLOSED, order=exit_out.order)
+        except Exception as exc:  # pragma: no cover - diagnostic path
+            result["error"] = (
+                f"unexpected position error: {type(exc).__name__}: {exc}"
+            )
+        finally:
+            if session is not None:
+                session.close()
+            position_session_closed["value"] = True
+            results[1] = result
+
+    t_legacy = threading.Thread(target=legacy_worker, name="pg-legacy-winner")
+    t_position = threading.Thread(target=position_worker, name="pg-position-loser")
+    t_legacy.start()
+    t_position.start()
+
+    try:
+        assert legacy_locked.wait(timeout=10), "legacy did not acquire the lock"
+        assert position_pid_ready.wait(timeout=10), "position exit did not start"
+
+        with BASE_ENGINE.connect() as monitor_conn:
+            blocked, diagnostics = _wait_for_blocking(
+                monitor_conn,
+                position_pid["value"],
+                legacy_pid["value"],
+                timeout=10.0,
+            )
+            monitor_closed["value"] = True
+
+        contention_verified["value"] = blocked
+        contention_observed.set()
+
+        t_legacy.join(timeout=30)
+        t_position.join(timeout=30)
+
+        assert blocked, (
+            "position exit was not blocked by legacy close: "
+            f"position_pid={position_pid['value']}, "
+            f"legacy_pid={legacy_pid['value']}, "
+            f"diagnostics={diagnostics}"
+        )
+        assert not t_legacy.is_alive(), "legacy thread did not terminate"
+        assert not t_position.is_alive(), "position thread did not terminate"
+
+        legacy_result, position_result = results
+        assert legacy_result is not None, "legacy did not report an outcome"
+        assert position_result is not None, "position did not report an outcome"
+        for result in (legacy_result, position_result):
+            assert result["status"] != WORKER_ERROR, (
+                f"unexpected {result['role']} failure: {result['error']}"
+            )
+            assert result["status"] == WORKER_CLOSED, (
+                f"{result['role']} did not complete: {result!r}"
+            )
+        assert legacy_session_closed["value"] is True
+        assert position_session_closed["value"] is True
+
+        legacy_exit_at = legacy_result["trade"].exit_at
+        assert legacy_exit_at is not None
+        legacy_realized = round((legacy_price - 100.0) * 65, 2)
+
+        session = IsolatedSession()
+        try:
+            leg = session.get(Leg, leg_id)
+            assert leg is not None
+            assert leg.exit_price == pytest.approx(legacy_price)
+            assert leg.exit_at == legacy_exit_at
+            assert leg.realized_pnl == pytest.approx(legacy_realized)
+
+            trade = session.get(Trade, trade_id)
+            assert trade is not None
+            assert trade.status == "closed"
+            assert trade.exit_at == legacy_exit_at
+            assert trade.realized_pnl == pytest.approx(legacy_realized)
+            assert trade.realized_pnl == pytest.approx(
+                (leg.realized_pnl or 0.0)
+            )
+
+            position = session.get(Position, position_id)
+            assert position is not None
+            assert position.status == "closed"
+            assert position.net_quantity == 0
+            assert position.realized_pnl == pytest.approx(
+                (position_price - 100.0) * 65
+            )
+
+            orders = session.scalars(
+                select(PaperOrder)
+                .where(PaperOrder.user_id == USER_ID)
+                .order_by(PaperOrder.id)
+            ).all()
+            assert len(orders) == 2
+            entry_orders = [o for o in orders if o.kind == "entry"]
+            exit_orders = [o for o in orders if o.kind == "exit"]
+            assert len(entry_orders) == 1
+            assert len(exit_orders) == 1
+            assert exit_orders[0].fill_price == pytest.approx(position_price)
+
+            txns = session.scalars(
+                select(PaperTransaction).where(
+                    PaperTransaction.user_id == USER_ID
+                )
+            ).all()
+            assert len(txns) == 1
+            assert txns[0].order_id == exit_orders[0].id
+
+            assert session.query(StrategyExecution).count() == 0
+            assert session.query(BulkExitRecord).count() == 0
+        finally:
+            session.close()
+    finally:
+        contention_observed.set()
+        t_legacy.join(timeout=30)
+        t_position.join(timeout=30)
+
+    assert monitor_closed["value"] is True
+
+
+def test_position_exit_wins_and_legacy_close_cannot_overwrite_postgres(
+    seeded_position_journal,
+):
+    trade_id, leg_id, position_id = seeded_position_journal
+    position_price = 70.0
+    legacy_price = 50.0
+
+    position_locked = threading.Event()
+    legacy_pid_ready = threading.Event()
+    contention_observed = threading.Event()
+    contention_verified = {"value": False}
+    results = [None, None]
+    position_pid = {}
+    legacy_pid = {}
+    position_session_closed = {"value": False}
+    legacy_session_closed = {"value": False}
+    monitor_closed = {"value": False}
+
+    def position_worker() -> None:
+        result = _worker_result("position", position_price)
+        session = None
+        try:
+            session = IsolatedSession()
+            trade = session.execute(
+                select(Trade).where(Trade.id == trade_id).with_for_update()
+            ).scalar_one_or_none()
+            if trade is None:
+                result["error"] = "seeded trade was not found"
+                return
+            position_pid["value"] = session.execute(
+                text("SELECT pg_backend_pid()")
+            ).scalar()
+            position_locked.set()
+            if not contention_observed.wait(timeout=10):
+                result["error"] = "PostgreSQL lock contention was not observed"
+                return
+            if not contention_verified["value"]:
+                result["error"] = "PostgreSQL lock contention was not observed"
+                return
+            exit_out = exit_position(
+                USER_ID,
+                position_id,
+                ExitRequestIn(
+                    client_order_id="pg-position-exit-position-wins", quantity=1
+                ),
+                session,
+                position_price,
+                commit=False,
+            )
+            closed_leg = session.scalar(
+                select(Leg)
+                .where(Leg.id == leg_id)
+                .execution_options(populate_existing=True)
+            )
+            if closed_leg is None:
+                result["error"] = "seeded leg was not found after exit"
+                return
+            result.update(
+                status=WORKER_CLOSED,
+                order=exit_out.order,
+                leg_exit_at=closed_leg.exit_at,
+                leg_exit_price=closed_leg.exit_price,
+                leg_realized=closed_leg.realized_pnl,
+            )
+            session.commit()
+        except Exception as exc:  # pragma: no cover - diagnostic path
+            result["error"] = (
+                f"unexpected position error: {type(exc).__name__}: {exc}"
+            )
+        finally:
+            if session is not None:
+                session.close()
+            position_session_closed["value"] = True
+            results[1] = result
+
+    def legacy_worker() -> None:
+        result = _worker_result("legacy", legacy_price)
+        session = None
+        try:
+            if not position_locked.wait(timeout=10):
+                result["error"] = "position exit did not acquire the lock"
+                return
+            session = IsolatedSession()
+            legacy_pid["value"] = session.execute(
+                text("SELECT pg_backend_pid()")
+            ).scalar()
+            legacy_pid_ready.set()
+            try:
+                closed_trade = close_leg(
+                    USER_ID, trade_id, leg_id, legacy_price, session
+                )
+                result.update(status=WORKER_CLOSED, trade=closed_trade)
+            except (TradeClosedError, LegClosedError) as exc:
+                result.update(status=WORKER_DUPLICATE, error=str(exc))
+        except Exception as exc:  # pragma: no cover - diagnostic path
+            result["error"] = (
+                f"unexpected legacy error: {type(exc).__name__}: {exc}"
+            )
+        finally:
+            if session is not None:
+                session.close()
+            legacy_session_closed["value"] = True
+            results[0] = result
+
+    t_position = threading.Thread(target=position_worker, name="pg-position-winner")
+    t_legacy = threading.Thread(target=legacy_worker, name="pg-legacy-loser")
+    t_position.start()
+    t_legacy.start()
+
+    try:
+        assert position_locked.wait(timeout=10), "position exit did not acquire the lock"
+        assert legacy_pid_ready.wait(timeout=10), "legacy close did not start"
+
+        with BASE_ENGINE.connect() as monitor_conn:
+            blocked, diagnostics = _wait_for_blocking(
+                monitor_conn,
+                legacy_pid["value"],
+                position_pid["value"],
+                timeout=10.0,
+            )
+            monitor_closed["value"] = True
+
+        contention_verified["value"] = blocked
+        contention_observed.set()
+
+        t_position.join(timeout=30)
+        t_legacy.join(timeout=30)
+
+        assert blocked, (
+            "legacy close was not blocked by position exit: "
+            f"legacy_pid={legacy_pid['value']}, "
+            f"position_pid={position_pid['value']}, "
+            f"diagnostics={diagnostics}"
+        )
+        assert not t_position.is_alive(), "position thread did not terminate"
+        assert not t_legacy.is_alive(), "legacy thread did not terminate"
+
+        legacy_result, position_result = results
+        assert legacy_result is not None, "legacy did not report an outcome"
+        assert position_result is not None, "position did not report an outcome"
+        for result in (legacy_result, position_result):
+            assert result["status"] != WORKER_ERROR, (
+                f"unexpected {result['role']} failure: {result['error']}"
+            )
+        assert position_result["status"] == WORKER_CLOSED, (
+            f"position exit did not complete: {position_result!r}"
+        )
+        assert legacy_result["status"] == WORKER_DUPLICATE, (
+            f"legacy close was not rejected: {legacy_result!r}"
+        )
+        assert "already closed" in (legacy_result["error"] or "")
+        assert position_session_closed["value"] is True
+        assert legacy_session_closed["value"] is True
+
+        expected_realized = round((position_price - 100.0) * 65, 2)
+        assert position_result["leg_exit_at"] is not None
+        assert position_result["leg_exit_price"] == pytest.approx(position_price)
+        assert position_result["leg_realized"] == pytest.approx(expected_realized)
+
+        session = IsolatedSession()
+        try:
+            leg = session.get(Leg, leg_id)
+            assert leg is not None
+            assert leg.exit_price == pytest.approx(position_price)
+            assert leg.exit_at == position_result["leg_exit_at"]
+            assert leg.realized_pnl == pytest.approx(expected_realized)
+
+            trade = session.get(Trade, trade_id)
+            assert trade is not None
+            assert trade.status == "closed"
+            assert trade.exit_at == leg.exit_at
+            assert trade.realized_pnl == pytest.approx(
+                (leg.realized_pnl or 0.0)
+            )
+
+            position = session.get(Position, position_id)
+            assert position is not None
+            assert position.status == "closed"
+            assert position.net_quantity == 0
+            assert position.realized_pnl == pytest.approx(expected_realized)
+
+            orders = session.scalars(
+                select(PaperOrder)
+                .where(PaperOrder.user_id == USER_ID)
+                .order_by(PaperOrder.id)
+            ).all()
+            assert len(orders) == 2
+            entry_orders = [o for o in orders if o.kind == "entry"]
+            exit_orders = [o for o in orders if o.kind == "exit"]
+            assert len(entry_orders) == 1
+            assert len(exit_orders) == 1
+            assert exit_orders[0].fill_price == pytest.approx(position_price)
+
+            txns = session.scalars(
+                select(PaperTransaction).where(
+                    PaperTransaction.user_id == USER_ID
+                )
+            ).all()
+            assert len(txns) == 1
+            assert txns[0].order_id == exit_orders[0].id
+
+            assert session.query(StrategyExecution).count() == 0
+            assert session.query(BulkExitRecord).count() == 0
+        finally:
+            session.close()
+    finally:
+        contention_observed.set()
+        t_position.join(timeout=30)
+        t_legacy.join(timeout=30)
 
     assert monitor_closed["value"] is True

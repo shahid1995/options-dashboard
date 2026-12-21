@@ -8,6 +8,9 @@ any connection is attempted.
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -24,7 +27,15 @@ from tests.postgres_target_guard import (
     validate_postgres_test_target,
     validate_test_schema_name,
 )
+from tests.postgres_worker_outcomes import (
+    WORKER_CLOSED,
+    WORKER_DUPLICATE,
+    WORKER_ERROR,
+    _assert_worker_outcomes,
+    _worker_result,
+)
 
+BACKEND_DIR = Path(__file__).resolve().parents[1]
 SAFE_URL = "postgresql+psycopg://tester:secret@127.0.0.1:5432/journal_close_test"
 
 
@@ -400,14 +411,6 @@ def test_drop_isolated_schema_drops_only_named_schema():
 # instead of being mistaken for the expected duplicate-close rejection.
 # ---------------------------------------------------------------------------
 
-from tests.test_journal_close_postgres import (  # noqa: E402
-    WORKER_CLOSED,
-    WORKER_DUPLICATE,
-    WORKER_ERROR,
-    _assert_worker_outcomes,
-    _worker_result,
-)
-
 
 def _outcome(role, status, price, error=None):
     return {
@@ -483,3 +486,86 @@ def test_worker_outcomes_reject_unverified_contention_failure():
             ),
             _outcome("loser", WORKER_CLOSED, 40.0),
         )
+
+
+# ---------------------------------------------------------------------------
+# Collection isolation for the guard unit tests.  The child pytest process
+# runs with a configured safe URL, no concurrency opt-in, and a libpq routing
+# override: collecting the guard tests must succeed because the guard module
+# does not import the guarded integration module, while collecting the
+# integration module must still fail closed at import time.
+# ---------------------------------------------------------------------------
+
+
+def _collection_env(*, test_database_url, enable_opt_in, routing_overrides=()):
+    env = os.environ.copy()
+    for name in (
+        "TEST_DATABASE_URL",
+        OPT_IN_ENV,
+        *FORBIDDEN_ROUTING_ENV_VARS,
+        "PYTEST_ADDOPTS",
+        "PYTEST_CURRENT_TEST",
+    ):
+        env.pop(name, None)
+    if test_database_url is not None:
+        env["TEST_DATABASE_URL"] = test_database_url
+    if enable_opt_in is not None:
+        env[OPT_IN_ENV] = enable_opt_in
+    for name, value in routing_overrides:
+        env[name] = value
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _run_collection(env, target):
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "no:cacheprovider",
+            "--collect-only",
+            "-q",
+            target,
+        ],
+        cwd=BACKEND_DIR,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def test_guard_module_collects_with_configured_url_missing_opt_in_and_routing_override():
+    env = _collection_env(
+        test_database_url=SAFE_URL,
+        enable_opt_in=None,
+        routing_overrides=(("PGHOSTADDR", "203.0.113.10"),),
+    )
+    result = _run_collection(env, "tests/test_journal_close_postgres_guard.py")
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "test_guard_module_collects" in output
+
+
+@pytest.mark.parametrize(
+    ("routing_overrides", "expected_text"),
+    [
+        ((("PGHOSTADDR", "203.0.113.10"),), "PGHOSTADDR"),
+        ((), OPT_IN_ENV),
+    ],
+)
+def test_integration_module_still_fails_closed_during_collection(
+    routing_overrides, expected_text
+):
+    env = _collection_env(
+        test_database_url=SAFE_URL,
+        enable_opt_in=None,
+        routing_overrides=routing_overrides,
+    )
+    result = _run_collection(env, "tests/test_journal_close_postgres.py")
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output
+    assert "PostgresTargetUnsafeError" in output
+    assert expected_text in output
