@@ -35,7 +35,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 
 from app.brokers.domain.enums import BROKER_ID_UPSTOX
@@ -114,7 +114,7 @@ def is_index_symbol(symbol: str | None) -> bool:
     for prefix in INDEX_SYMBOL_PREFIXES:
         if normalized.startswith(prefix) and len(normalized) > len(prefix):
             suffix = normalized[len(prefix):]
-            if suffix.isdigit() or suffix.isalpha():
+            if any(ch.isdigit() for ch in suffix):
                 # e.g. NIFTY26DECFUT; plain stock tickers are not prefixes.
                 return True
     return False
@@ -204,6 +204,8 @@ NSE_TRADING_HOLIDAYS: frozenset[date] = frozenset(
 # compatibility; per-segment times come from ``SESSION_DEFINITIONS``.
 MARKET_OPEN_MINUTES = 9 * 60 + 15
 MARKET_CLOSE_MINUTES = 15 * 60 + 45
+
+MARKET_STATUS_DATE_TOLERANCE_MINUTES = 15
 INDEX_EXPIRY_DAY_CLOSE_MINUTES = 15 * 60 + 30
 
 # The only Upstox market status that authorizes order execution.
@@ -441,6 +443,38 @@ def _is_invalid_exchange_error(exc: BaseException) -> bool:
     return status_code == 400
 
 
+def _exchange_date_is_current(updated_ist: datetime, now_ist: datetime) -> bool:
+    """Whether an Upstox timestamp date is acceptable for the current exchange date.
+
+    The normal case is an identical IST date. Around the IST midnight rollover a
+    response may still carry the previous exchange date; accept it only when both
+    the current time and the timestamp are within
+    ``MARKET_STATUS_DATE_TOLERANCE_MINUTES`` of midnight, so genuinely stale
+    responses still fail closed.
+    """
+    if updated_ist.date() == now_ist.date():
+        # Future timestamps on the same day are rejected.
+        if (now_ist - updated_ist).total_seconds() < 0:
+            return False
+        return True
+    if updated_ist.date() != now_ist.date() - timedelta(days=1):
+        return False
+    # Reject future timestamps.
+    delta = (now_ist - updated_ist).total_seconds()
+    if delta < 0:
+        return False
+    # Current time must be within the first 900 seconds after midnight (inclusive).
+    now_seconds_after_midnight = (
+        now_ist.hour * 3600 + now_ist.minute * 60 + now_ist.second
+    )
+    if now_seconds_after_midnight > MARKET_STATUS_DATE_TOLERANCE_MINUTES * 60:
+        return False
+    # Maximum permitted age is 900 seconds, inclusive.
+    if delta > MARKET_STATUS_DATE_TOLERANCE_MINUTES * 60:
+        return False
+    return True
+
+
 def _parse_epoch_ms(value):
     """Parse an Upstox millisecond epoch timestamp into an aware UTC datetime."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -455,6 +489,7 @@ def _parse_market_status_response(
     body,
     exchange: str,
     now_ist: datetime,
+    segment: str = "INDEX_DERIVATIVES",
 ) -> tuple[str | None, str | None, str | None, str | None]:
     """Validate the documented Upstox market-status response contract.
 
@@ -499,7 +534,7 @@ def _parse_market_status_response(
         return None, None, None, "Upstox market-status response contained a malformed last_updated."
     updated_ist = updated_at.astimezone(IST)
     exchange_date = updated_ist.date()
-    if exchange_date != now_ist.date():
+    if not _exchange_date_is_current(updated_ist, now_ist):
         return None, exchange_date.isoformat(), None, (
             f"Upstox market-status last_updated date {exchange_date.isoformat()} is stale "
             f"for the current exchange date {now_ist.date().isoformat()}."
@@ -507,35 +542,69 @@ def _parse_market_status_response(
 
     cas_status = None
     cas = data.get("cas_eligible_status")
+    cash_segment = segment == EQUITY_CASH
     if cas is not None:
+        # Optional CAS data. For non-cash segments any malformed/stale/
+        # unrecognized CAS value is ignored (cas_status=None) so it cannot
+        # block an otherwise valid main market-status response. For cash
+        # segments the same failures fail closed, because CAS governs the
+        # closing auction there.
+        def _cas_fail(message: str):
+            if cash_segment:
+                return ("FAIL", message)
+            return ("IGNORE", None)
+
         if not isinstance(cas, dict):
-            return None, exchange_date.isoformat(), None, (
+            verdict, msg = _cas_fail(
                 "Upstox market-status cas_eligible_status must be an object."
             )
-        raw_cas = cas.get("status")
-        if not isinstance(raw_cas, str) or not raw_cas.strip():
-            return None, exchange_date.isoformat(), None, (
-                "Upstox market-status cas_eligible_status omitted its status value."
-            )
-        cas_status = raw_cas.strip().upper()
-        if cas_status not in UPSTOX_DOCUMENTED_STATUSES:
-            return None, exchange_date.isoformat(), None, (
-                f"Unrecognized Upstox CAS market status '{cas_status}'."
-            )
-        if "last_updated" not in cas or cas.get("last_updated") is None:
-            return None, exchange_date.isoformat(), None, (
-                "Upstox market-status cas_eligible_status omitted its last_updated timestamp."
-            )
-        cas_updated = _parse_epoch_ms(cas.get("last_updated"))
-        if cas_updated is None:
-            return None, exchange_date.isoformat(), None, (
-                "Upstox market-status cas_eligible_status contained a malformed last_updated."
-            )
-        if cas_updated.astimezone(IST).date() != now_ist.date():
-            return None, exchange_date.isoformat(), None, (
-                "Upstox market-status cas_eligible_status last_updated is stale for the "
-                "current exchange date."
-            )
+            if verdict == "FAIL":
+                return None, exchange_date.isoformat(), None, msg
+            cas_status = None
+        else:
+            raw_cas = cas.get("status")
+            if not isinstance(raw_cas, str) or not raw_cas.strip():
+                verdict, msg = _cas_fail(
+                    "Upstox market-status cas_eligible_status omitted its status value."
+                )
+                if verdict == "FAIL":
+                    return None, exchange_date.isoformat(), None, msg
+                cas_status = None
+            else:
+                candidate = raw_cas.strip().upper()
+                if candidate not in UPSTOX_DOCUMENTED_STATUSES:
+                    verdict, msg = _cas_fail(
+                        f"Unrecognized Upstox CAS market status '{candidate}'."
+                    )
+                    if verdict == "FAIL":
+                        return None, exchange_date.isoformat(), None, msg
+                    cas_status = None
+                elif "last_updated" not in cas or cas.get("last_updated") is None:
+                    verdict, msg = _cas_fail(
+                        "Upstox market-status cas_eligible_status omitted its last_updated timestamp."
+                    )
+                    if verdict == "FAIL":
+                        return None, exchange_date.isoformat(), None, msg
+                    cas_status = None
+                else:
+                    cas_updated = _parse_epoch_ms(cas.get("last_updated"))
+                    if cas_updated is None:
+                        verdict, msg = _cas_fail(
+                            "Upstox market-status cas_eligible_status contained a malformed last_updated."
+                        )
+                        if verdict == "FAIL":
+                            return None, exchange_date.isoformat(), None, msg
+                        cas_status = None
+                    elif not _exchange_date_is_current(cas_updated.astimezone(IST), now_ist):
+                        verdict, msg = _cas_fail(
+                            "Upstox market-status cas_eligible_status last_updated is stale for the "
+                            "current exchange date."
+                        )
+                        if verdict == "FAIL":
+                            return None, exchange_date.isoformat(), None, msg
+                        cas_status = None
+                    else:
+                        cas_status = candidate
 
     return upstream, exchange_date.isoformat(), cas_status, None
 
@@ -581,7 +650,7 @@ async def get_market_status(
             adapter = gateway.create(BROKER_ID_UPSTOX, access_token=access_token)
             body = await adapter.get_market_status(exchange=exchange)
             upstream, trade_date, cas_status, parse_error = _parse_market_status_response(
-                body, exchange, now_ist
+                body, exchange, now_ist, segment=segment
             )
             if parse_error:
                 logger.warning(
