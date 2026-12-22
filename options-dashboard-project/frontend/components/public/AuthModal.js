@@ -5,13 +5,21 @@ import {
   loginUrl,
   registerEmail,
   loginEmail,
-  loginGoogle,
-  getGoogleState,
   registerAccount,
   resendVerification,
   forgotPassword,
   resetPassword,
 } from "@/lib/api";
+import {
+  ensureBackendReady,
+  isAbortError,
+  READINESS_MESSAGES,
+} from "@/lib/backendReadiness";
+import {
+  createGoogleAuthFlow,
+  isAuthFlowCancelled,
+  GOOGLE_AUTH_MESSAGES,
+} from "@/lib/googleAuthFlow";
 import { useRouter } from "next/navigation";
 
 const INPUT_STYLE = {
@@ -66,38 +74,70 @@ const GOOGLE_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID || "";
  * id_token that we send to POST /auth/google.
  */
 function GoogleSignInButton({ onError }) {
+  const flowRef = useRef(null);
+  const mountedRef = useRef(true);
+  const [phase, setPhase] = useState("idle"); // idle | checking | waking | initializing | redirecting
+
+  if (flowRef.current === null) {
+    flowRef.current = createGoogleAuthFlow({ clientId: GOOGLE_CLIENT_ID });
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      // Unmount/close: stop the readiness wait and suppress navigation and
+      // any stale UI update. Nothing is replayed on a later mount.
+      flowRef.current?.cancel();
+    };
+  }, []);
+
   const handleGoogleClick = () => {
     if (!GOOGLE_CLIENT_ID) {
-      onError("Google Sign-In not configured.");
+      onError(GOOGLE_AUTH_MESSAGES.notConfigured);
       return;
     }
 
-    // Phase A security: Get HMAC-signed state from backend for nonce binding.
-    // The backend generates a random nonce, embeds it in HMAC-signed state,
-    // and returns the state string.  We include:
+    // Phase A security: wait for the staging backend (it may be waking from
+    // a cold start), then request HMAC-signed state once. The backend
+    // generates a random nonce, embeds it in HMAC-signed state, and returns
+    // the state string. We include:
     //   - state: the HMAC-signed blob (returned to backend for validation)
-    //   - nonce: a simple random value Google embeds in the ID token
+    //   - nonce: the backend nonce Google embeds in the ID token
     // On callback, we send both state and credential to the backend.
     // The backend validates the HMAC, extracts the expected nonce, and
     // compares it against the JWT nonce claim.
-    getGoogleState()
-      .then(({ state, nonce }) => {
-        const redirectUri = window.location.origin;
-        const params = new URLSearchParams({
-          client_id: GOOGLE_CLIENT_ID,
-          redirect_uri: redirectUri,
-          response_type: "id_token",
-          scope: "openid email profile",
-          nonce: nonce, // Backend-generated nonce — will be in JWT and validated
-          state: state, // HMAC-signed state — sent back for nonce binding
-          prompt: "select_account",
-        });
-        window.location.href = `https://accounts.google.com/o/oauth2/v2/auth?${params}`;
+    onError("");
+    setPhase("checking");
+    flowRef.current
+      .start({
+        onWaking: () => {
+          if (mountedRef.current) setPhase("waking");
+        },
+        onPhase: (next) => {
+          if (mountedRef.current) setPhase(next);
+        },
       })
-      .catch(() => {
-        onError("Failed to initialize Google Sign-In. Please try again.");
+      .then(() => {
+        // Navigation was initiated; keep the button busy until the page unloads.
+        if (mountedRef.current) setPhase("redirecting");
+      })
+      .catch((err) => {
+        if (!mountedRef.current || isAuthFlowCancelled(err)) return;
+        setPhase("idle");
+        onError(err?.message || GOOGLE_AUTH_MESSAGES.initializeFailed);
       });
   };
+
+  const busy = phase !== "idle";
+  const statusText =
+    phase === "waking"
+      ? READINESS_MESSAGES.waking
+      : phase === "checking" || phase === "initializing"
+        ? "Checking server…"
+        : phase === "redirecting"
+          ? "Redirecting to Google…"
+          : "";
 
   if (!GOOGLE_CLIENT_ID) {
     return (
@@ -121,6 +161,8 @@ function GoogleSignInButton({ onError }) {
       <button
         type="button"
         onClick={handleGoogleClick}
+        disabled={busy}
+        aria-busy={busy}
         style={{
           width: "100%",
           padding: "12px 24px",
@@ -130,7 +172,8 @@ function GoogleSignInButton({ onError }) {
           color: C.text,
           fontSize: 14,
           fontWeight: 600,
-          cursor: "pointer",
+          cursor: busy ? "wait" : "pointer",
+          opacity: busy ? 0.75 : 1,
           fontFamily: "inherit",
           display: "flex",
           alignItems: "center",
@@ -155,6 +198,21 @@ function GoogleSignInButton({ onError }) {
         </svg>
         Continue with Google
       </button>
+      {statusText && (
+        <div
+          data-testid="auth-google-status"
+          role="status"
+          aria-live="polite"
+          style={{
+            marginTop: 8,
+            textAlign: "center",
+            fontSize: 12,
+            color: C.muted,
+          }}
+        >
+          {statusText}
+        </div>
+      )}
     </div>
   );
 }
@@ -182,11 +240,30 @@ export default function AuthModal({ open, onClose, onAuth }) {
   // user pastes it here. The token lives ONLY in transient component state.
   const [resetToken, setResetToken] = useState("");
   const [resetNewPassword, setResetNewPassword] = useState("");
+  // Cold-start status for the email/reset forms: true while waiting for the
+  // staging backend to answer GET /readiness.
+  const [waking, setWaking] = useState(false);
   const panelRef = useRef(null);
+  const abortRef = useRef(null);
+  const mountedRef = useRef(true);
 
-  // Reset state on open/close
+  // Unmount: cancel any in-flight readiness wait so no stale state updates or
+  // auth requests follow.
   useEffect(() => {
-    if (!open) return;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  // Reset state on open/close. Closing also cancels any in-flight readiness
+  // wait so a closed modal cannot continue into an auth POST.
+  useEffect(() => {
+    if (!open) {
+      abortRef.current?.abort();
+      return;
+    }
     setTab("signin");
     setEmail("");
     setPassword("");
@@ -198,6 +275,7 @@ export default function AuthModal({ open, onClose, onAuth }) {
     setResent(false);
     setForgotOpen(false);
     setForgotSent(false);
+    setWaking(false);
   }, [open]);
 
   // Close on Escape
@@ -235,33 +313,62 @@ export default function AuthModal({ open, onClose, onAuth }) {
       }
     }, 400);
   };
+  const beginBackendWait = () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    return controller;
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError("");
     setSuccess("");
+    setWaking(false);
     setLoading(true);
+    const controller = beginBackendWait();
+    const stillCurrent = () => mountedRef.current && !controller.signal.aborted;
     try {
+      // Cold-start guard: wait for the staging backend before the single auth
+      // POST below. Only readiness is retried here — the auth POST itself is
+      // never retried or replayed.
+      await ensureBackendReady({
+        signal: controller.signal,
+        onWaking: () => {
+          if (stillCurrent()) setWaking(true);
+        },
+      });
+      if (!stillCurrent()) return;
+      setWaking(false);
+
       if (forgotOpen) {
         // Enumeration-resistant by backend contract: identical response for
         // known and unknown addresses. Nothing here reveals account state.
         await forgotPassword(email);
+        if (!stillCurrent()) return;
         setForgotSent(true);
         setLoading(false);
       } else if (tab === "signin") {
         const data = await loginEmail(email, password);
+        if (!stillCurrent()) return;
         handleAuthSuccess(data);
       } else {
         // 2026-09-16 plan Task 3: registration no longer auto-logins.
         // The backend creates the account UNVERIFIED and emails a
         // single-use verification link; the user must verify, then sign in.
         await registerAccount(email, password, displayName);
+        if (!stillCurrent()) return;
         setVerificationPending(email);
         setResent(false);
         setLoading(false);
       }
     } catch (err) {
+      if (!stillCurrent() || isAbortError(err)) return;
+      setWaking(false);
       setError(err.message || "Authentication failed. Please try again.");
       setLoading(false);
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
     }
   };
 
@@ -384,6 +491,27 @@ export default function AuthModal({ open, onClose, onAuth }) {
           ))}
         </div>
 
+        {/* Cold-start status for the email/reset forms */}
+        {waking && (
+          <div
+            data-testid="auth-waking"
+            role="status"
+            aria-live="polite"
+            style={{
+              marginBottom: 14,
+              padding: "10px 14px",
+              borderRadius: 8,
+              border: `1px solid ${C.border}`,
+              background: "rgba(201,161,90,0.06)",
+              color: C.muted,
+              fontSize: 13,
+              textAlign: "center",
+            }}
+          >
+            {READINESS_MESSAGES.waking}
+          </div>
+        )}
+
         {/* Verification-required state (2026-09-16 plan Task 3) */}
         {verificationPending && (
           <div
@@ -470,17 +598,37 @@ export default function AuthModal({ open, onClose, onAuth }) {
                 e.preventDefault();
                 setError("");
                 setSuccess("");
+                setWaking(false);
                 setLoading(true);
+                const controller = beginBackendWait();
+                const stillCurrent = () => mountedRef.current && !controller.signal.aborted;
                 try {
+                  // Same cold-start guard as sign-in: readiness may retry, the
+                  // reset POST is sent once and never replayed.
+                  await ensureBackendReady({
+                    signal: controller.signal,
+                    onWaking: () => {
+                      if (stillCurrent()) setWaking(true);
+                    },
+                  });
+                  if (!stillCurrent()) return;
+                  setWaking(false);
                   await resetPassword(resetToken, resetNewPassword);
+                  if (!stillCurrent()) return;
                   setSuccess("Password updated. Please sign in with your new password.");
                   setResetToken("");
                   setResetNewPassword("");
                   setForgotOpen(false);
                 } catch (err) {
+                  if (!stillCurrent() || isAbortError(err)) return;
+                  setWaking(false);
                   setError(err.message || "Invalid or expired reset link.");
                 } finally {
-                  setLoading(false);
+                  if (abortRef.current === controller) abortRef.current = null;
+                  if (mountedRef.current) {
+                    setWaking(false);
+                    setLoading(false);
+                  }
                 }
               }}
               style={{ display: "flex", flexDirection: "column", gap: 10 }}
@@ -675,20 +823,7 @@ export default function AuthModal({ open, onClose, onAuth }) {
         </div>
 
         {/* Google Sign-In */}
-        <GoogleSignInButton
-          onSuccess={async (credential) => {
-            setLoading(true);
-            setError("");
-            try {
-              const data = await loginGoogle(credential);
-              handleAuthSuccess(data);
-            } catch (err) {
-              setError(err.message || "Google login failed. Please try again.");
-              setLoading(false);
-            }
-          }}
-          onError={(msg) => setError(msg)}
-        />
+        <GoogleSignInButton onError={(msg) => setError(msg)} />
 
         {/* Upstox OAuth */}
         <a
