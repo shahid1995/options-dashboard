@@ -414,3 +414,50 @@ The commit that adds this section changes only `options-dashboard-project/docs/S
 - **Backend readiness operational-event side effect (finding C / §7.3)** remains as-is; the follow-up optimization is outside this frontend PR and has not been filed.
 - **Fresh-review minor findings 1–3** remain open, latent/narrow as described in §8.4; findings 2 and 3 would need attention if a future consumer of `AuthModal` keeps it mounted across handoff or supplies a non-closing `onClose`.
 - **Recommendation:** the test/build/review evidence supports that `bfab5ca` implements the intended frontend cold-start protection and that the code is stable under automated checks; it is **not** by itself a recommendation to merge. The founder's next gate is the manual staging cold-start check (and a decision on the open minor findings and backend follow-up) before any merge or deploy; whether to mark the Draft PR ready, merge, or deploy remains a founder decision.
+
+## 9. Follow-up 2026-12-22 — synchronous Google cancellation
+
+### 9.1 Issue
+
+The independent read-only review of `bfab5ca` (§8.4 finding 1) identified a narrow race, and the staging CORS diagnosis at `562a096` confirmed it in source: `GoogleSignInButton` owned its `createGoogleAuthFlow` controller and cancelled it only in the passive unmount `useEffect` cleanup. `AuthModal`'s synchronous close paths (`requestClose`, the render-phase `!open` branch, the `[open]` layout effect and the unmount layout cleanup) cancelled email/reset work only, so closing via the close button, Escape, backdrop or parent `open={false}` could commit before the passive cleanup ran. If readiness resolved in that window, the Google flow could dispatch `POST /auth/google/state` and navigate after the modal had closed. Email and reset flows were not affected; their close cancellation was already synchronous as of `bfab5ca`.
+
+### 9.2 Fix
+
+Fixing commit: `73a661636b8cd12a68993742541f06edd0fe2585` (on top of `562a096`; PR #202 remains open and Draft).
+
+- `frontend/lib/cancellationRegistry.js` (new): a tiny synchronous parent-owned registry (`register`, `cancel`, `isRegistered`). `cancel()` invokes the currently registered callback immediately; registered callbacks must be idempotent; an identity-guarded unregister prevents a stale cleanup from clearing a newer registration.
+- `frontend/components/public/AuthModal.js`:
+  - `GoogleSignInButton` receives the modal's registry and registers `() => flowRef.current?.cancel()` in `useIsomorphicLayoutEffect`. Its layout-effect cleanup cancels before unregistering, so a direct child unmount is synchronous regardless of parent/child cleanup ordering; the existing passive `useEffect` cleanup remains as a fallback and for `mountedRef`.
+  - The modal owns `googleCancellationRef`, and `cancelInFlightWork()` now also calls `googleCancellationRef.current?.cancel()`. The render-phase `if (!open)` branch calls the same `cancelInFlightWork()` (previously it repeated the email/reset calls inline), and `requestClose` (close button, Escape, backdrop), the `[open]` layout effect and the unmount layout cleanup all call it.
+  - There is still exactly one Google flow controller per mounted `GoogleSignInButton`; no controller was lifted or duplicated. Readiness completion after cancellation is rejected by the flow's existing `isCurrent()` guards, so no state POST, navigation or UI callback follows. A state POST already dispatched when close occurs is not replayed or claimed to be aborted; its result cannot navigate or emit stale callbacks because cancellation clears the active run.
+  - On reopen the modal renders a fresh `GoogleSignInButton` (fresh controller and phase), and `cancel()` also leaves the controller reusable, so a new attempt starts cleanly.
+
+### 9.3 Regression tests
+
+Commands (run in `options-dashboard-project/frontend` after `npm ci` at `73a661636b8cd12a68993742541f06edd0fe2585`):
+
+- Focused: `npx vitest run lib/googleAuthFlow.test.js lib/cancellationRegistry.test.js components/public/AuthModal.test.js components/public/AuthModal.googleConfig.test.js` → **4 files passed, 45 tests passed** (`googleAuthFlow.test.js` 22, `cancellationRegistry.test.js` 4, `AuthModal.test.js` 17, `AuthModal.googleConfig.test.js` 2).
+- Full suite: `npm test` → **95 files passed, 2,036 tests passed** (baseline at `bfab5ca`: 94 files / 2,028 tests; +1 file, +8 tests).
+- Production build: `NEXT_TELEMETRY_DISABLED=1 NEXT_PUBLIC_API_URL=https://strikenova-api-staging.onrender.com NEXT_PUBLIC_GOOGLE_CLIENT_ID=test-client-id.apps.googleusercontent.com npx next build` → **exit 0**. Non-secret placeholder values, same convention as §8.2.
+- `git diff --check` → clean.
+
+New tests in `lib/googleAuthFlow.test.js` (`Google flow — synchronous modal-close cancellation`):
+
+1. close while readiness is pending → no state POST, no navigation, no callbacks after cancel;
+2. readiness resolved and close invoked in the same synchronous block → close wins, no state POST or navigation;
+3. close after the state POST is dispatched → POST resolves, no navigation, POST not replayed;
+4. close while readiness is pending, then start a fresh attempt → new readiness wait, exactly one state POST and one navigation.
+
+`lib/cancellationRegistry.test.js` covers cancel-before-registration, synchronous repeated cancel, a stale unregister not clearing a newer registration, and non-function registration.
+
+Existing exactly-once, single-flight, no-replay, state/nonce contract, missing-client-ID, readiness-failure and manual-retry tests remain in place and pass (22 tests in `googleAuthFlow.test.js`). No dependency or manifest change; no DOM test harness was added.
+
+### 9.4 Independent review
+
+Fresh read-only review of the patched snapshot against `562a096` returned **PASS WITH NOTES** (no blocker or major finding). It confirmed: synchronous parent cancellation; every close path reaching it; no state POST after close; no navigation after cancellation; no replay after an in-flight state POST; reopen; preserved OAuth/exactly-once behaviour; no email/reset regression (including TDZ safety of the reordered `cancelInFlightWork`); no new timers or controllers; and meaningful flow/module-level tests. Two minor notes were recorded: (a) DOM-level component wiring is verified by static review, not by an executable component test, and the flow tests register `flow.cancel` themselves; (b) direct unmount originally relied on parent/child layout-cleanup ordering. Note (b) was addressed before commit by cancelling in the child layout cleanup before unregistering, and the reviewer confirmed the follow-up with the same PASS WITH NOTES verdict. Note (a) remains a stated limitation.
+
+### 9.5 Resolution status and remaining limitations
+
+- **Google cancellation race:** addressed at the source level and covered by module/flow tests plus independent static review. Evidence supports that a modal closed during readiness no longer dispatches the state POST or navigates.
+- **DOM-level browser test:** still outstanding. No jsdom/RTL/browser test was added; clicks, Escape, backdrop, prop-driven close and unmount wiring were reviewed statically, not executed in a DOM. Closing during readiness on a live staging build remains unverified in a browser.
+- **Live staging cold start:** still unverified. The Render staging service, canonical origin `https://strikenova-frontend-staging.vercel.app`, CORS configuration, Vercel deployment metadata and the earlier 512 MiB OOM investigation are outside this follow-up; no live staging login or Render cold-start proof is claimed here.
