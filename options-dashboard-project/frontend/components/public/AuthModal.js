@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { C } from "@/lib/ui";
 import {
   loginUrl,
@@ -73,6 +73,12 @@ const GHOST_BTN = {
 };
 
 const GOOGLE_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID || "";
+
+// Layout effects run synchronously on the client (so a prop-driven close
+// cancels readiness before any queued promise microtask can dispatch a POST)
+// while staying warning-free during static/server rendering.
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 /**
  * Google Sign-In using OAuth redirect flow.
@@ -266,6 +272,7 @@ export default function AuthModal({ open, onClose, onAuth }) {
   const handoffTimerRef = useRef(null);
   const pendingHandoffRef = useRef(null);
   const handoffDoneRef = useRef(false);
+  const closedRef = useRef(!open);
   const [handoffPending, setHandoffPending] = useState(false);
 
   const emailLoginFlowRef = useRef(null);
@@ -276,6 +283,36 @@ export default function AuthModal({ open, onClose, onAuth }) {
   if (resetFlowRef.current === null) {
     resetFlowRef.current = createResetPasswordFlow();
   }
+
+  // Synchronous cancellation on the close render (defence in depth for a
+  // prop-driven close that arrives while a readiness wait is resolving).
+  // The flow methods only mark/abort JS state; they never call setState.
+  if (!open) {
+    closedRef.current = true;
+    abortRef.current?.abort();
+    resetFlowRef.current?.cancel();
+    emailLoginFlowRef.current?.close();
+  } else {
+    closedRef.current = false;
+  }
+
+  const cancelInFlightWork = () => {
+    abortRef.current?.abort();
+    resetFlowRef.current?.cancel();
+    emailLoginFlowRef.current?.close();
+  };
+
+  const runPendingHandoffIfAny = () => {
+    if (!pendingHandoffRef.current) return false;
+    if (handoffTimerRef.current) {
+      clearTimeout(handoffTimerRef.current);
+      handoffTimerRef.current = null;
+    }
+    const pending = pendingHandoffRef.current;
+    pendingHandoffRef.current = null;
+    pending();
+    return true;
+  };
 
   const performHandoff = () => {
     if (handoffDoneRef.current) return;
@@ -297,46 +334,35 @@ export default function AuthModal({ open, onClose, onAuth }) {
     }
   };
 
+  // All user-driven close paths cancel synchronously BEFORE notifying the
+  // parent, so a readiness wait that resolves between the click and React's
+  // re-render can never dispatch a login/reset POST.
+  const requestClose = () => {
+    closedRef.current = true;
+    cancelInFlightWork();
+    if (!runPendingHandoffIfAny()) onCloseRef.current?.();
+  };
+
   // Unmount: cancel any in-flight readiness waits so no stale state updates or
   // auth requests follow. A login POST that was already dispatched is kept
   // alive by the flow so its success can still hand off; its UI callbacks are
   // suppressed because the component is gone.
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      abortRef.current?.abort();
-      resetFlowRef.current?.cancel();
-      emailLoginFlowRef.current?.close();
-      if (pendingHandoffRef.current) {
-        if (handoffTimerRef.current) {
-          clearTimeout(handoffTimerRef.current);
-          handoffTimerRef.current = null;
-        }
-        const pending = pendingHandoffRef.current;
-        pendingHandoffRef.current = null;
-        pending();
-      }
+      cancelInFlightWork();
+      runPendingHandoffIfAny();
     };
   }, []);
 
   // Reset state on open/close. Closing cancels readiness waits that have not
   // yet dispatched a POST. A dispatched email login stays alive (the backend
   // may already have set the session cookie) and its success still hands off.
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (!open) {
-      abortRef.current?.abort();
-      resetFlowRef.current?.cancel();
-      emailLoginFlowRef.current?.close();
-      if (pendingHandoffRef.current) {
-        if (handoffTimerRef.current) {
-          clearTimeout(handoffTimerRef.current);
-          handoffTimerRef.current = null;
-        }
-        const pending = pendingHandoffRef.current;
-        pendingHandoffRef.current = null;
-        pending();
-      }
+      cancelInFlightWork();
+      runPendingHandoffIfAny();
       return;
     }
     emailLoginFlowRef.current?.open();
@@ -360,7 +386,7 @@ export default function AuthModal({ open, onClose, onAuth }) {
   useEffect(() => {
     if (!open) return;
     const onKey = (e) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") requestClose();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
@@ -428,6 +454,8 @@ export default function AuthModal({ open, onClose, onAuth }) {
         await loginFlow.start({
           email,
           password,
+          shouldDispatch: () =>
+            mountedRef.current && openRef.current && !closedRef.current,
           onWaking: () => {
             if (mountedRef.current && openRef.current) setWaking(true);
           },
@@ -524,6 +552,8 @@ export default function AuthModal({ open, onClose, onAuth }) {
     await flow.start({
       token: resetToken,
       newPassword: resetNewPassword,
+      shouldDispatch: () =>
+        mountedRef.current && openRef.current && !closedRef.current,
       onWaking: () => {
         if (mountedRef.current && openRef.current) setWaking(true);
       },
@@ -546,7 +576,7 @@ export default function AuthModal({ open, onClose, onAuth }) {
   };
 
   const handleBackdrop = (e) => {
-    if (e.target === e.currentTarget) onClose();
+    if (e.target === e.currentTarget) requestClose();
   };
 
   return (
@@ -589,7 +619,7 @@ export default function AuthModal({ open, onClose, onAuth }) {
         {/* Close button */}
         <button
           data-testid="auth-modal-close"
-          onClick={onClose}
+          onClick={requestClose}
           aria-label="Close"
           style={{
             position: "absolute",

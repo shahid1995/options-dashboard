@@ -186,6 +186,27 @@ describe("reset password flow", () => {
     expect(flow.cancel()).toBe(false);
   });
 
+  it("does not dispatch the reset POST if closed while readiness is resolving", async () => {
+    const readiness = controlledReadiness();
+    const requestReset = vi.fn().mockResolvedValue({ ok: true });
+    const flow = createResetPasswordFlow({
+      requestReset,
+      waitForReady: readiness.waitForReady,
+    });
+    let isOpen = true;
+    const promise = flow.start({
+      token: "tok",
+      newPassword: "Password1!",
+      shouldDispatch: () => isOpen,
+    });
+    await flush();
+    isOpen = false;
+    readiness.pending[0].resolve(READY);
+    expect(await promise).toEqual({ status: "cancelled" });
+    expect(requestReset).not.toHaveBeenCalled();
+    expect(flow.isActive()).toBe(false);
+  });
+
   it("reports a reset error once, releases ownership, and never replays", async () => {
     const failure = httpError(400, "Invalid or expired reset token");
     const requestReset = vi.fn().mockRejectedValue(failure);

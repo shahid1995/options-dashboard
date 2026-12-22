@@ -261,6 +261,29 @@ describe("email login flow", () => {
     expect(requestLogin).toHaveBeenCalledWith("b@example.com", "secret");
   });
 
+  it("does not dispatch the POST if the modal closes while readiness is resolving", async () => {
+    const readiness = controlledReadiness();
+    const requestLogin = vi.fn().mockResolvedValue({ ok: true });
+    const flow = createEmailLoginFlow({
+      requestLogin,
+      waitForReady: readiness.waitForReady,
+    });
+    let isOpen = true;
+    const promise = flow.start({
+      email: "a@example.com",
+      password: "secret",
+      shouldDispatch: () => isOpen,
+    });
+    await flush();
+    // Close requested synchronously (before any effect/render), then the
+    // already-resolving readiness promise settles.
+    isOpen = false;
+    readiness.pending[0].resolve(READY);
+    expect(await promise).toEqual({ status: "cancelled" });
+    expect(requestLogin).not.toHaveBeenCalled();
+    expect(flow.isActive()).toBe(false);
+  });
+
   it("reports readiness failure before dispatch without sending a POST or replaying", async () => {
     const readinessError = new Error("The server is still starting. Please try again in a moment.");
     readinessError.code = "cold_start_timeout";

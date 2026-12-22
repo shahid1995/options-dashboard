@@ -63,7 +63,14 @@ export function createResetPasswordFlow(deps = {}) {
     return Boolean(activeRun);
   }
 
-  function start({ token, newPassword, onWaking, onSuccess, onError } = {}) {
+  function start({
+    token,
+    newPassword,
+    onWaking,
+    onSuccess,
+    onError,
+    shouldDispatch,
+  } = {}) {
     // A newer submission supersedes an older one. Abort the old readiness
     // wait; the old run's ownership checks keep it from touching new state.
     const previous = activeRun;
@@ -112,6 +119,18 @@ export function createResetPasswordFlow(deps = {}) {
         }
 
         if (!isCurrent()) return { status: "cancelled" };
+
+        // Last-moment guard: if the modal closed while readiness was
+        // resolving, do not dispatch the reset POST.
+        if (typeof shouldDispatch === "function") {
+          let allowed = true;
+          try {
+            allowed = Boolean(shouldDispatch());
+          } catch {
+            allowed = false;
+          }
+          if (!allowed) return { status: "cancelled" };
+        }
 
         // The one and only reset POST for this submission.
         run.posted = true;

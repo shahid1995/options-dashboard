@@ -72,7 +72,15 @@ export function createEmailLoginFlow(deps = {}) {
    * Rejects only when another attempt is already active
    * (EmailLoginFlowError with code "already_pending").
    */
-  function start({ email, password, onWaking, onPosted, onSuccess, onError } = {}) {
+  function start({
+    email,
+    password,
+    onWaking,
+    onPosted,
+    onSuccess,
+    onError,
+    shouldDispatch,
+  } = {}) {
     if (activeRun) {
       return Promise.reject(
         new EmailLoginFlowError(EMAIL_LOGIN_MESSAGES.alreadyPending, {
@@ -138,6 +146,18 @@ export function createEmailLoginFlow(deps = {}) {
         }
 
         if (!isCurrent()) return { status: "cancelled" };
+
+        // Last-moment guard: if the modal was closed while readiness was
+        // resolving, do not dispatch the credentialed POST.
+        if (typeof shouldDispatch === "function") {
+          let allowed = true;
+          try {
+            allowed = Boolean(shouldDispatch());
+          } catch {
+            allowed = false;
+          }
+          if (!allowed) return { status: "cancelled" };
+        }
 
         // Point of no return: the single credentialed login POST. Flagged
         // before dispatch so no code path can issue a second one.
