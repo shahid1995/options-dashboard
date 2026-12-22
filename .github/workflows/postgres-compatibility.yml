@@ -238,6 +238,7 @@ jobs:
           set +e
           python -m pytest -q -rs \
               tests/test_journal_close_postgres.py \
+              tests/test_exit_all_pg_concurrency.py \
               --junitxml=journal-close-postgres.xml > journal-close-postgres.log 2>&1
           rc=$?
           echo "$rc" > journal-close-postgres.rc
