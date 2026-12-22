@@ -1,7 +1,7 @@
 # StrikeNova — cold-start login readiness (frontend)
 
 **Issue branch:** `fix/frontend-cold-start-login-readiness`
-**Code commits:** `6a285dc1fb2743e471eeb7e3921551785e127266` (implementation) and `d69b2e4c1221649f4ad7aea1ed393381e91a8010` (review follow-up: CORS-safe probe + thrown-HTTP-error classification), both on top of `3e250bae6416fd1a8ae2a20c726d76ad248b1ca5`.
+**Code commits:** `6a285dc1fb2743e471eeb7e3921551785e127266` (implementation), `d69b2e4c1221649f4ad7aea1ed393381e91a8010` (review follow-up: CORS-safe probe + thrown-HTTP-error classification) and `4e85c8f65f8e20e3757bf92d121a6b6432efcfae` (edge-case hardening: rejected status-200 / non-integer statuses), all on top of `3e250bae6416fd1a8ae2a20c726d76ad248b1ca5`.
 **Status:** Implemented and verified locally on the frontend (source + tests only).
 **Not done here:** the branch has not been pushed, no GitHub issue exists, and no Draft PR has been created — this environment has no GitHub credentials. Nothing was merged or deployed. Live Render cold-start behaviour has **not** been verified against a browser or staging deployment.
 
@@ -16,16 +16,16 @@ The Render staging backend sleeps when idle and needs tens of seconds to boot. W
 
 The backend already exposes `GET /readiness` (`backend/app/main.py`), which checks the database (`SELECT 1`) and the token store and answers `200 {"status": "ready", ...}` only when both are usable, `503 {"status": "degraded", ...}` otherwise. `/health` is liveness only (the process can be alive before it can serve requests), so readiness is the correct signal. No backend change was required.
 
-## 2. What changed (commits `6a285dc` + `d69b2e4`)
+## 2. What changed (commits `6a285dc` + `d69b2e4` + `4e85c8f`)
 
-Scope is strictly frontend source and tests — 6 files across the two commits, no backend, dependency-manifest, Vercel/Render/Google infrastructure, or production changes.
+Scope is strictly frontend source and tests — 6 files across the code commits, no backend, dependency-manifest, Vercel/Render/Google infrastructure, or production changes.
 
 | File | Purpose |
 |------|---------|
 | `frontend/lib/backendReadiness.js` | Single uncached readiness probe + shared, bounded, cancellable polling coordinator (`ensureBackendReady`) |
 | `frontend/lib/googleAuthFlow.js` | Google redirect flow controller: readiness → one `POST /auth/google/state` → redirect |
 | `frontend/components/public/AuthModal.js` | Thin UI wiring: Google button phases, waking status, email/register/forgot/reset readiness guard, unmount/close cancellation |
-| `frontend/lib/backendReadiness.test.js` | 37 tests for probe classification, CORS-safe headers, retry budget, single-flight, cancellation, timers |
+| `frontend/lib/backendReadiness.test.js` | 39 tests for probe classification, CORS-safe headers, thrown-error edge cases, retry budget, single-flight, cancellation, timers |
 | `frontend/lib/googleAuthFlow.test.js` | 18 tests for the Google flow, exactly-once state POST, no replay, dedupe, cancellation |
 | `frontend/components/public/AuthModal.googleConfig.test.js` | 2 SSR tests for the configured / not-configured Google button |
 
@@ -73,7 +73,8 @@ All required scenarios are covered with deterministic stubs and fake timers (no 
 | Missing client ID message | Google › "reports the missing client id message and makes no requests"; `AuthModal.googleConfig.test.js` fallback render |
 | 401/non-retryable is not a cold start | "does not retry a non-retryable HTTP status (401/403/404/500)…"; "does not mask a genuine HTTP error as a network error"; Google › "surfaces a non-retryable readiness HTTP error without waking or posting state" |
 | 502/503/504 retried | `probeBackendReadiness` `it.each([502, 503, 504])`; coordinator backoff test; "still retries a thrown error that carries a retryable 503 status"; Google cold-start tests |
-| CORS-safe probe | "adds no headers the backend CORS allow-list rejects (no Cache-Control/Pragma preflight failure)"; "sends no non-safelisted headers…"; default axios-client test asserts only `Accept`/`Content-Type` defaults; "uses a fresh cache-busting timestamp on every probe" |
+| CORS-safe probe | "adds no headers the backend CORS allow-list rejects (no Cache-Control/Pragma preflight failure)"; "sends a cache-busted, cookie-free GET /readiness…" (asserts `config.headers` is absent); default axios-client test asserts only `Accept`/`Content-Type` defaults reach the adapter; "uses a fresh cache-busting timestamp on every probe" |
+| Thrown-error edge cases | "never treats a rejected request carrying status 200 as ready"; "ignores non-integer or non-positive thrown status values and falls back to network" |
 | Concurrent clicks deduped | "dedupes concurrent callers into one polling loop"; Google › "dedupes concurrent clicks…"; "dedupes clicks while the state POST is already in flight" |
 | Unmount/cancellation, no stale updates | "cancels only the caller that aborted…"; "stops polling, clears timers, and does not notify wake after the last waiter cancels"; Google › "cancels during cold-start readiness…"; "cancels while the state POST is in flight…" |
 | Timer cleanup | `vi.getTimerCount() === 0` assertions after success, timeout, non-retryable error, cancellation, probe timeout and in the singleton test |
@@ -88,11 +89,11 @@ Environment: Linux workspace, Node v24.24.0, npm 11.21.3. Commands run in `optio
 | Check | Command | Result |
 |-------|---------|--------|
 | Install | `npm ci --no-audit --no-fund` | 147 packages installed, lockfile unchanged |
-| New focused tests | `npx vitest run lib/backendReadiness.test.js lib/googleAuthFlow.test.js components/public/AuthModal.googleConfig.test.js` | **57 passed** (37 + 18 + 2) |
+| New focused tests | `npx vitest run lib/backendReadiness.test.js lib/googleAuthFlow.test.js components/public/AuthModal.googleConfig.test.js` | **59 passed** (39 + 18 + 2) |
 | Auth/API/session regression set | `npx vitest run tests/auth-flow.test.js components/public/AuthModal.test.js lib/api.test.js lib/session-transport.test.js lib/useAuth.test.js lib/useAuth.behavior.test.js` | **6 files / 90 passed** |
-| Full frontend suite | `npx vitest run` | **92 files / 2,004 passed**, exit 0 (baseline: 89 files / 1,947 passed → +3 files / +57 tests) |
-| Production build | `NEXT_TELEMETRY_DISABLED=1 NEXT_PUBLIC_API_URL=https://strikenova-api-staging.onrender.com NEXT_PUBLIC_GOOGLE_CLIENT_ID=test-client-id.apps.googleusercontent.com npx next build` | Compiled successfully, 25/25 static pages, exit 0 (run after `d69b2e4`) |
-| Diff hygiene | `git diff --check`, `git show --name-only 6a285dc`, `git show --name-only d69b2e4` | clean; only `options-dashboard-project/frontend/{lib,components/public}/…` files |
+| Full frontend suite | `npx vitest run` | **92 files / 2,006 passed**, exit 0 (baseline: 89 files / 1,947 passed → +3 files / +59 tests) |
+| Production build | `NEXT_TELEMETRY_DISABLED=1 NEXT_PUBLIC_API_URL=https://strikenova-api-staging.onrender.com NEXT_PUBLIC_GOOGLE_CLIENT_ID=test-client-id.apps.googleusercontent.com npx next build` | Compiled successfully, 25/25 static pages, exit 0 (run after `4e85c8f`) |
+| Diff hygiene | `git diff --check`, `git show --name-only 6a285dc`, `git show --name-only d69b2e4`, `git show --name-only 4e85c8f` | clean; only `options-dashboard-project/frontend/{lib,components/public}/…` files |
 | Lint | — | `package.json` has no lint script and no ESLint config exists in the frontend; nothing to run |
 
 `npx next build` runs Next's own lint/type-validity phase; it reported no errors.
@@ -106,6 +107,14 @@ A separate reviewer audited the first commit against the task requirements and r
 3. **Minor — component-level behaviour untested.** The readiness/Google logic and cancellation paths are covered in the plain-JS modules with fake timers; the interactive DOM wiring inside `AuthModal` (email wait, close-aborts-wait) is not unit-tested because the project has no jsdom/testing-library dependency and dependency-manifest changes are excluded from scope. SSR tests cover the configured/not-configured Google button.
 4. **Nit — the state POST itself cannot be aborted on close.** `getGoogleState()` takes no signal, so closing the modal during the POST suppresses navigation and callbacks but the in-flight request completes server-side. No replay occurs and no stale UI update happens; left as-is to avoid touching the API client contract.
 5. **Nit (pre-existing) — resend-verification bypasses readiness.** The resend link inside the verification panel is not in the enumerated login/register/forgot/reset set and was left unchanged; on a cold backend it still shows its generic failure copy.
+
+### Second review pass (`c2101f0`) — verdict: PASS
+
+The same reviewer re-audited `d69b2e4` and `c2101f0` and returned **PASS**, confirming the CORS blocker and thrown-status finding were fixed, the tests meaningful, the docs accurate, and the scope clean (7 files, frontend source/tests + docs only). Three non-blocking notes remained; two were cleaned up in `4e85c8f` and the third was a doc wording fix committed with this doc:
+
+- **Minor — a rejected probe carrying status 200 was treated as ready by the probe but as an error by the coordinator (fixed in `4e85c8f`).** The probe now converts a `ready` classification reached through a rejection into a non-retryable `http_error` (`"Server readiness check failed (HTTP 200)."`); test added.
+- **Nit — `statusFromThrownError` accepted `NaN` and ignored numeric strings (fixed in `4e85c8f`).** Only positive integers are honoured now; `NaN`/`0` fall back to the retryable `network` classification; test added.
+- **Nit — stale test name in the coverage map (fixed in this doc).** Replaced with the actual test names; added a row for the thrown-error edge cases.
 
 ## 5. Not verified / excluded
 
@@ -171,11 +180,11 @@ Frontend-only fix for sign-in failures while the Render staging backend is wakin
 - No backend, dependency-manifest, Vercel/Render/Google, or production changes. No keep-alive/cron/monitoring. No merge/deploy in this PR.
 
 ## Verification
-- `npx vitest run lib/backendReadiness.test.js lib/googleAuthFlow.test.js components/public/AuthModal.googleConfig.test.js` → 57 passed (37 + 18 + 2)
-- Full `npx vitest run` → 92 files / 2,004 passed (baseline 89 / 1,947)
+- `npx vitest run lib/backendReadiness.test.js lib/googleAuthFlow.test.js components/public/AuthModal.googleConfig.test.js` → 59 passed (39 + 18 + 2)
+- Full `npx vitest run` → 92 files / 2,006 passed (baseline 89 / 1,947)
 - `NEXT_PUBLIC_API_URL=https://strikenova-api-staging.onrender.com NEXT_PUBLIC_GOOGLE_CLIENT_ID=test-client-id.apps.googleusercontent.com npx next build` → success (25/25 pages)
 - No lint script exists in the frontend `package.json`.
-- Independent review of `6a285dc` returned one blocker (probe CORS headers), fixed in `d69b2e4`; the probe now adds no custom headers, so it stays a CORS-simple GET (cache-busting via `_ts`).
+- Independent review of `6a285dc` returned one blocker (probe CORS headers), fixed in `d69b2e4`; the probe now adds no custom headers, so it stays a CORS-simple GET (cache-busting via `_ts`). Re-review of `c2101f0` returned PASS; its remaining edge-case notes were cleaned up in `4e85c8f`.
 
 ## Not verified
 - Live Render cold start / browser E2E: not performed (no deploy access; branch is local). Needs a manual check after the staging backend idles.
