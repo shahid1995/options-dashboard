@@ -3092,7 +3092,7 @@ export default function PaperTradingPage() {
 
 /* ---------- Review-before-execution panel (Phase 1) ---------- */
 
-function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssues, marketStatus, orderInFlight, onCancel, onExecute }) {
+export function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssues, marketStatus, orderInFlight, onCancel, onExecute }) {
   const marketOpen = marketStatus?.status === "open";
   const marketClosed = marketStatus?.status === "closed";
   const canExecute = structural.valid && execIssues.length === 0 && !orderInFlight;
@@ -3300,7 +3300,7 @@ function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssu
         </button>
         <button
           onClick={onExecute}
-          disabled={!canExecute}
+          disabled={!canExecute || !marketOpen}
           title={
             !structural.valid
               ? "Fix the strategy issues above before executing"
@@ -3312,7 +3312,7 @@ function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssu
                     ? "Execute as a paper trade (market re-checked at execution time)"
                     : "Execution is blocked while the market is closed / unverified — the final check happens at execution time"
           }
-          style={{ fontSize: 11.5, fontWeight: 800, color: "#0B0E14", background: C.gold, border: "none", borderRadius: 8, padding: "8px 16px", cursor: canExecute ? "pointer" : "default", opacity: canExecute && marketOpen ? 1 : 0.6 }}
+          style={{ fontSize: 11.5, fontWeight: 800, color: "#0B0E14", background: C.gold, border: "none", borderRadius: 8, padding: "8px 16px", cursor: canExecute && marketOpen ? "pointer" : "not-allowed", opacity: canExecute && marketOpen ? 1 : 0.6 }}
         >
           {orderInFlight ? "Placing…" : "Execute Paper Trade"}
         </button>

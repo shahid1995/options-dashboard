@@ -881,7 +881,14 @@ def exit_position(
     """
     now = _now()
 
-    position = db.get(Position, position_id)
+    # Lock the Position row first (deterministic, before journal parents) so
+    # concurrent exits serialize on the position itself, not only on journals.
+    position = db.scalar(
+        select(Position)
+        .where(Position.id == position_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if position is None or position.user_id != user_id:
         raise PaperExecutionError("POSITION_NOT_FOUND", "Position not found.")
 
@@ -1216,6 +1223,19 @@ def bulk_exit(
         _record_bulk_exit(user_id, scope, strategy_execution_id, key, result, db)
         return result
 
+    # 2b. Lock every target Position row in deterministic ascending ID order
+    #     BEFORE any validation/mutation, so concurrent exits (individual or
+    #     account-wide) serialize on the position rows themselves. Refresh ORM
+    #     state from the locked rows.
+    locked_positions = db.scalars(
+        select(Position)
+        .where(Position.id.in_([pp.id for pp in positions]))
+        .order_by(Position.id.asc())
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+    positions = list(locked_positions) if locked_positions else positions
+
     # 3. Pre-validation BEFORE any mutation: every position must be open and
     #    resolve to an authoritative market price. Any gap rejects the whole
     #    bulk request — no partial closure from a validation failure.
@@ -1266,8 +1286,15 @@ def bulk_exit(
     cash_change = 0.0
     for p in positions:
         if p.status != "open" or p.net_quantity == 0:
-            # Lost a genuine execution-time race (a concurrent individual
-            # exit closed it after pre-validation) — reported, never re-closed.
+            # Lost a genuine execution-time race. For ACCOUNT (Exit All) the
+            # owner-approved policy is all-or-nothing: abort the whole
+            # operation instead of reporting a partial result.
+            if scope == "ACCOUNT":
+                raise PaperExecutionError(
+                    "INSUFFICIENT_POSITION",
+                    f"Position {p.id} is already closed — nothing to exit.",
+                )
+            # STRATEGY scope retains per-position ALREADY_CLOSED reporting.
             failed += 1
             errors.append(
                 f"Position {p.id} ({p.symbol} {p.strike:g} {p.option_type.upper()}): "
@@ -1296,6 +1323,9 @@ def bulk_exit(
                 user_id, p.id, per_position, db, fill_price, commit=False
             )
         except PaperExecutionError as exc:
+            if scope == "ACCOUNT":
+                # All-or-nothing: propagate so the whole transaction rolls back.
+                raise
             failed += 1
             errors.append(f"Position {p.id} ({p.symbol} {p.strike:g} {p.option_type.upper()}): {exc.message}")
             status = "ALREADY_CLOSED" if exc.code == "INSUFFICIENT_POSITION" else "FAILED"

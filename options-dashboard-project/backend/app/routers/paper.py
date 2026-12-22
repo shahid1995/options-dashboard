@@ -903,6 +903,7 @@ async def submit_position_exit(
         if replay is not None:
             return replay
     except PaperExecutionError as exc:
+        db.rollback()
         raise _paper_error(exc, db=db, user_id=user_id) from exc
 
     market_data = await require_market_data_credential_async(db, user)
@@ -932,6 +933,7 @@ async def submit_position_exit(
         ]
         return exit_position(user_id, position_id, request, db, fill_price)
     except PaperExecutionError as exc:
+        db.rollback()
         raise _paper_error(exc, db=db, user_id=user_id) from exc
 
 
@@ -977,6 +979,7 @@ async def submit_execution_exit_all(
     except PaperExecutionError as exc:
         # A reused client_order_id for a DIFFERENT operation is a 409 conflict,
         # reported before the credential/market/price guards can mask it.
+        db.rollback()
         raise _paper_error(exc, db=db, user_id=user_id) from exc
     if replay is not None:
         return replay
@@ -1000,6 +1003,7 @@ async def submit_execution_exit_all(
         )
         return bulk_exit(user_id, "STRATEGY", strategy_execution_id, request, db, prices)
     except PaperExecutionError as exc:
+        db.rollback()
         raise _paper_error(exc, db=db, user_id=user_id) from exc
 
 
@@ -1031,6 +1035,7 @@ async def submit_exit_all(
             user_id, "ACCOUNT", None, request.client_order_id, db
         )
     except PaperExecutionError as exc:
+        db.rollback()
         raise _paper_error(exc, db=db, user_id=user_id) from exc
     if replay is not None:
         return replay
@@ -1050,6 +1055,7 @@ async def submit_exit_all(
         )
         return bulk_exit(user_id, "ACCOUNT", None, request, db, prices)
     except PaperExecutionError as exc:
+        db.rollback()
         raise _paper_error(exc, db=db, user_id=user_id) from exc
 
 
