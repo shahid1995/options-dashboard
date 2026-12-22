@@ -535,12 +535,6 @@ async def test_malformed_response_envelopes_fail_closed():
         {"status": "success", "data": {"exchange": "NFO", "status": "NORMAL_OPEN", "last_updated": "bad"}},
         {"status": "success", "data": {"exchange": "NFO", "status": "NORMAL_OPEN", "last_updated": None}},
         {"status": "success", "data": {"exchange": "NFO", "status": "NORMAL_OPEN", "last_updated": True}},
-        {"status": "success", "data": {"exchange": "NFO", "status": "NORMAL_OPEN", "last_updated": fresh,
-                                       "cas_eligible_status": "bad"}},
-        {"status": "success", "data": {"exchange": "NFO", "status": "NORMAL_OPEN", "last_updated": fresh,
-                                       "cas_eligible_status": {"status": "CAS_LM_START"}}},
-        {"status": "success", "data": {"exchange": "NFO", "status": "NORMAL_OPEN", "last_updated": fresh,
-                                       "cas_eligible_status": {"status": "BAD_CAS", "last_updated": fresh}}},
     ]
     respx.get(f"{upstox.BASE_URL}/market/status/NFO").mock(
         side_effect=[httpx.Response(200, json=payload) for payload in variants]
@@ -838,3 +832,288 @@ async def test_backend_gate_passes_contracts_and_segment_for_exit():
         await paper_router.require_market_open("tok-123", contracts=contracts)
     assert m.await_args.kwargs["segment"] == market_status.INDEX_DERIVATIVES
     assert m.await_args.kwargs["contracts"] == contracts
+
+
+def test_is_index_symbol_classification_regression():
+    assert market_status.is_index_symbol("NIFTY") is True
+    assert market_status.is_index_symbol("BANKNIFTY") is True
+    assert market_status.is_index_symbol("NIFTY26OCT24500CE") is True
+    assert market_status.is_index_symbol("NIFTYBANK") is False
+    assert market_status.is_index_symbol("RELIANCE") is False
+    assert market_status.is_index_symbol(None) is True
+
+
+@respx.mock
+async def test_rollover_tolerance_accepts_previous_date_within_15_minutes():
+    # now is 00:05 IST on Aug 15; upstream stamped 23:55 IST Aug 14.
+    now = ist(2026, 8, 15, 0, 5, 0)
+    upstream_time = ist(2026, 8, 14, 23, 55, 0)
+    ms = _fresh_ms(upstream_time)
+    _body = {"status": "success", "data": {"exchange": "NFO", "status": "NORMAL_OPEN", "last_updated": ms}}
+    respx.get(f"{upstox.BASE_URL}/market/status/NFO").mock(return_value=httpx.Response(200, json=_body))
+    st = await market_status.get_market_status("tok-123", now=now)
+    # Market hours still close at midnight, but the response must not be
+    # rejected as stale (source stays upstox, not an UNKNOWN parse failure).
+    assert st.source == "upstox"
+    assert st.session_state != "UNKNOWN"
+    assert "stale" not in (st.message or "").lower()
+
+
+@respx.mock
+async def test_rollover_tolerance_rejects_previous_date_outside_15_minutes():
+    now = ist(2026, 8, 15, 0, 5, 0)
+    upstream_time = ist(2026, 8, 14, 23, 30, 0)  # 35 min before
+    ms = _fresh_ms(upstream_time)
+    _body = {"status": "success", "data": {"exchange": "NFO", "status": "NORMAL_OPEN", "last_updated": ms}}
+    respx.get(f"{upstox.BASE_URL}/market/status/NFO").mock(return_value=httpx.Response(200, json=_body))
+    st = await market_status.get_market_status("tok-123", now=now)
+    assert st.status == "closed"
+    assert st.session_state == "UNKNOWN"
+
+
+# ---------------- CAS regression coverage (acceptance-audit gap) -------------
+
+@respx.mock
+async def test_cas_stale_fails_closed_for_cash_segment():
+    fresh = _fresh_ms(ist(2026, 8, 14, 10, 0))
+    stale_cas = _fresh_ms(ist(2026, 8, 13, 10, 0))
+    _mock_status(
+        "NSE", "NORMAL_OPEN", fresh_at=ist(2026, 8, 14, 10, 0),
+        last_updated=fresh,
+        cas_eligible_status={"status": "CAS_LM_START", "last_updated": stale_cas},
+    )
+    st = await market_status.get_market_status(
+        "tok-123", now=ist(2026, 8, 14, 10, 0), segment=market_status.EQUITY_CASH
+    )
+    assert st.status == "closed"
+    assert st.session_state == "UNKNOWN"
+    assert st.open is False
+
+
+@respx.mock
+async def test_cas_stale_ignored_for_noncash_segment():
+    fresh = _fresh_ms(ist(2026, 8, 14, 10, 0))
+    stale_cas = _fresh_ms(ist(2026, 8, 13, 10, 0))
+    _mock_status(
+        "NFO", "NORMAL_OPEN", fresh_at=ist(2026, 8, 14, 10, 0),
+        last_updated=fresh,
+        cas_eligible_status={"status": "CAS_LM_START", "last_updated": stale_cas},
+    )
+    st = await market_status.get_market_status(
+        "tok-123", now=ist(2026, 8, 14, 10, 0), segment=market_status.INDEX_DERIVATIVES
+    )
+    assert st.status == "open"
+    assert st.open is True
+    assert st.cas_status is None
+
+
+@respx.mock
+async def test_cas_malformed_fails_closed_for_cash_segment():
+    fresh = _fresh_ms(ist(2026, 8, 14, 10, 0))
+    _mock_status(
+        "NSE", "NORMAL_OPEN", fresh_at=ist(2026, 8, 14, 10, 0),
+        last_updated=fresh,
+        cas_eligible_status={"status": "CAS_LM_START", "last_updated": "bad"},
+    )
+    st = await market_status.get_market_status(
+        "tok-123", now=ist(2026, 8, 14, 10, 0), segment=market_status.EQUITY_CASH
+    )
+    assert st.status == "closed"
+    assert st.session_state == "UNKNOWN"
+    assert st.open is False
+
+
+@respx.mock
+async def test_cas_malformed_accepted_for_noncash_segment():
+    fresh = _fresh_ms(ist(2026, 8, 14, 10, 0))
+    _mock_status(
+        "NFO", "NORMAL_OPEN", fresh_at=ist(2026, 8, 14, 10, 0),
+        last_updated=fresh,
+        cas_eligible_status={"status": "CAS_LM_START", "last_updated": "bad"},
+    )
+    st = await market_status.get_market_status(
+        "tok-123", now=ist(2026, 8, 14, 10, 0), segment=market_status.INDEX_DERIVATIVES
+    )
+    assert st.status == "open"
+    assert st.open is True
+    assert st.cas_status is None
+
+
+@respx.mock
+async def test_cas_unrecognized_status_accepted_for_noncash_segment():
+    fresh = _fresh_ms(ist(2026, 8, 14, 10, 0))
+    _mock_status(
+        "NFO", "NORMAL_OPEN", fresh_at=ist(2026, 8, 14, 10, 0),
+        last_updated=fresh,
+        cas_eligible_status={"status": "BAD_CAS", "last_updated": fresh},
+    )
+    st = await market_status.get_market_status(
+        "tok-123", now=ist(2026, 8, 14, 10, 0), segment=market_status.INDEX_DERIVATIVES
+    )
+    assert st.status == "open"
+    assert st.open is True
+    assert st.cas_status is None
+
+
+@respx.mock
+async def test_missing_main_last_updated_fails_closed():
+    _body = {"status": "success", "data": {"exchange": "NFO", "status": "NORMAL_OPEN"}}
+    respx.get(f"{upstox.BASE_URL}/market/status/NFO").mock(
+        return_value=httpx.Response(200, json=_body)
+    )
+    st = await market_status.get_market_status("tok-123", now=ist(2026, 8, 14, 10, 0))
+    assert st.status == "closed"
+    assert st.session_state == "UNKNOWN"
+
+
+@respx.mock
+async def test_invalid_upstream_status_fails_closed():
+    _mock_status("NFO", "TOTALLY_UNKNOWN_STATUS")
+    st = await market_status.get_market_status("tok-123", now=ist(2026, 8, 14, 10, 0))
+    assert st.status == "closed"
+    assert st.open is False
+
+
+@respx.mock
+async def test_main_timestamp_authoritative_over_cas_segment():
+    stale_main = _fresh_ms(ist(2026, 8, 13, 10, 0))
+    fresh_cas = _fresh_ms(ist(2026, 8, 14, 10, 0))
+    _mock_status(
+        "NSE", "NORMAL_OPEN", fresh_at=ist(2026, 8, 14, 10, 0),
+        last_updated=stale_main,
+        cas_eligible_status={"status": "NORMAL_OPEN", "last_updated": fresh_cas},
+    )
+    st = await market_status.get_market_status(
+        "tok-123", now=ist(2026, 8, 14, 10, 0), segment=market_status.EQUITY_CASH
+    )
+    assert st.status == "closed"
+    assert st.session_state == "UNKNOWN"
+    assert st.open is False
+
+
+@respx.mock
+async def test_cas_cannot_open_when_main_status_closed():
+    fresh = _fresh_ms(ist(2026, 8, 14, 10, 0))
+    _mock_status(
+        "NFO", "NORMAL_CLOSE", fresh_at=ist(2026, 8, 14, 10, 0),
+        last_updated=fresh,
+        cas_eligible_status={"status": "NORMAL_OPEN", "last_updated": fresh},
+    )
+    st = await market_status.get_market_status(
+        "tok-123", now=ist(2026, 8, 14, 10, 0), segment=market_status.INDEX_DERIVATIVES
+    )
+    assert st.status == "closed"
+    assert st.open is False
+
+
+# ---------------- Timestamp tolerance boundary (acceptance-audit gap) --------
+
+def test_exchange_date_is_current_exact_899_seconds_accepted():
+    now_ist = ist(2026, 8, 15, 0, 0, 0)
+    updated_ist = ist(2026, 8, 14, 23, 45, 1)
+    assert market_status._exchange_date_is_current(updated_ist, now_ist) is True
+
+
+def test_exchange_date_is_current_exact_900_seconds_accepted():
+    now_ist = ist(2026, 8, 15, 0, 0, 0)
+    updated_ist = ist(2026, 8, 14, 23, 45, 0)
+    assert market_status._exchange_date_is_current(updated_ist, now_ist) is True
+
+
+def test_exchange_date_is_current_exact_901_seconds_rejected():
+    now_ist = ist(2026, 8, 15, 0, 0, 0)
+    updated_ist = ist(2026, 8, 14, 23, 44, 59)
+    assert market_status._exchange_date_is_current(updated_ist, now_ist) is False
+
+
+def test_exchange_date_is_current_00_14_59_prev_23_59_59_accepted():
+    # 900 seconds (inclusive) at the boundary.
+    now_ist = ist(2026, 8, 15, 0, 14, 59)
+    updated_ist = ist(2026, 8, 14, 23, 59, 59)
+    assert market_status._exchange_date_is_current(updated_ist, now_ist) is True
+
+
+def test_exchange_date_is_current_00_15_00_prev_23_59_59_rejected():
+    # 901 seconds old.
+    now_ist = ist(2026, 8, 15, 0, 15, 0)
+    updated_ist = ist(2026, 8, 14, 23, 59, 59)
+    assert market_status._exchange_date_is_current(updated_ist, now_ist) is False
+
+
+def test_exchange_date_is_current_00_15_00_prev_23_45_00_rejected():
+    # 1,800 seconds old.
+    now_ist = ist(2026, 8, 15, 0, 15, 0)
+    updated_ist = ist(2026, 8, 14, 23, 45, 0)
+    assert market_status._exchange_date_is_current(updated_ist, now_ist) is False
+
+
+def test_exchange_date_is_current_future_timestamp_rejected():
+    now_ist = ist(2026, 8, 15, 0, 5, 0)
+    updated_ist = ist(2026, 8, 15, 0, 10, 0)
+    assert market_status._exchange_date_is_current(updated_ist, now_ist) is False
+
+
+@respx.mock
+async def test_rollover_within_tolerance_integration():
+    now = ist(2026, 8, 15, 0, 10, 0)
+    upstream_time = ist(2026, 8, 14, 23, 55, 0)
+    ms = _fresh_ms(upstream_time)
+    _body = {"status": "success", "data": {"exchange": "NFO", "status": "NORMAL_OPEN", "last_updated": ms}}
+    respx.get(f"{upstox.BASE_URL}/market/status/NFO").mock(return_value=httpx.Response(200, json=_body))
+    st = await market_status.get_market_status("tok-123", now=now)
+    assert st.source == "upstox"
+    assert "stale" not in (st.message or "").lower()
+
+
+@respx.mock
+async def test_rollover_beyond_tolerance_rejected_integration():
+    now = ist(2026, 8, 15, 0, 10, 0)
+    upstream_time = ist(2026, 8, 14, 23, 40, 0)
+    ms = _fresh_ms(upstream_time)
+    _body = {"status": "success", "data": {"exchange": "NFO", "status": "NORMAL_OPEN", "last_updated": ms}}
+    respx.get(f"{upstox.BASE_URL}/market/status/NFO").mock(return_value=httpx.Response(200, json=_body))
+    st = await market_status.get_market_status("tok-123", now=now)
+    assert st.status == "closed"
+    assert st.session_state == "UNKNOWN"
+
+
+@respx.mock
+async def test_earlier_date_rejected():
+    now = ist(2026, 8, 15, 0, 5, 0)
+    upstream_time = ist(2026, 8, 13, 23, 55, 0)
+    ms = _fresh_ms(upstream_time)
+    _body = {"status": "success", "data": {"exchange": "NFO", "status": "NORMAL_OPEN", "last_updated": ms}}
+    respx.get(f"{upstox.BASE_URL}/market/status/NFO").mock(return_value=httpx.Response(200, json=_body))
+    st = await market_status.get_market_status("tok-123", now=now)
+    assert st.status == "closed"
+    assert st.session_state == "UNKNOWN"
+
+
+@respx.mock
+async def test_missing_timestamp_fails_closed():
+    _body = {"status": "success", "data": {"exchange": "NFO", "status": "NORMAL_OPEN"}}
+    respx.get(f"{upstox.BASE_URL}/market/status/NFO").mock(
+        return_value=httpx.Response(200, json=_body)
+    )
+    st = await market_status.get_market_status("tok-123", now=ist(2026, 8, 14, 10, 0))
+    assert st.status == "closed"
+    assert st.session_state == "UNKNOWN"
+
+
+@respx.mock
+async def test_malformed_timestamp_fails_closed():
+    _body = {"status": "success", "data": {"exchange": "NFO", "status": "NORMAL_OPEN", "last_updated": "not-a-number"}}
+    respx.get(f"{upstox.BASE_URL}/market/status/NFO").mock(
+        return_value=httpx.Response(200, json=_body)
+    )
+    st = await market_status.get_market_status("tok-123", now=ist(2026, 8, 14, 10, 0))
+    assert st.status == "closed"
+    assert st.session_state == "UNKNOWN"
+
+
+def test_ist_timezone_handling():
+    now_ist = ist(2026, 8, 15, 0, 0, 0)
+    ms = _fresh_ms(now_ist)
+    parsed = market_status._parse_epoch_ms(ms)
+    assert parsed is not None
+    assert parsed.astimezone(market_status.IST).replace(tzinfo=None) == now_ist.replace(tzinfo=None)
