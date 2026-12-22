@@ -5,6 +5,8 @@
 **Status:** Implemented and verified locally on the frontend (source + tests only).
 **Not done here:** the branch has not been pushed, no GitHub issue exists, and no Draft PR has been created — this environment has no GitHub credentials. Nothing was merged or deployed. Live Render cold-start behaviour has **not** been verified against a browser or staging deployment.
 
+> **Post-publication update (2026-12-22):** Sections 1–6 below are retained as the original pre-publication record, so statements such as "not pushed", "no GitHub issue" and "no Draft PR" describe that earlier state only. The branch was subsequently pushed, issue [#201](https://github.com/shahid1995/options-dashboard/issues/201) and Draft PR [#202](https://github.com/shahid1995/options-dashboard/pull/202) were opened, and a CodeRabbit review of `b86e49c` raised four findings. Section 7 records their remediation. Nothing was merged, deployed or marked ready; the base branch was not modified.
+
 ---
 
 ## 1. Problem
@@ -216,3 +218,86 @@ gh pr create --draft \
 ```
 
 Then: wait for CI, have a reviewer inspect the Draft PR, and perform the manual cold-start check on staging before any merge/deploy decision.
+
+---
+
+## 7. CodeRabbit review remediation (post-publication)
+
+**Base reviewed commit:** `b86e49ccc3c460ce16901fe4651d54e988f85998` (PR #202 head at review time, on base `3e250bae6416fd1a8ae2a20c726d76ad248b1ca5`).
+**Code commit:** `daf03a83202a71a054a3ea4a7368cdb984b9f474` (`fix(frontend): keep email login handoff and reset state consistent`), followed by this documentation commit. The five original commits remain ancestors; history was not rewritten.
+**Scope:** frontend source/tests plus this document only. No backend, schema, dependency, infrastructure or production changes; no merge/deploy/mark-ready. OpenCodeReview was excluded from remediation per founder direction.
+
+### 7.1 Findings and disposition
+
+| # | CodeRabbit finding (review 6459074141) | Disposition |
+|---|----------------------------------------|-------------|
+| A | Email login could establish a backend session after modal close while the frontend skipped the dashboard handoff (the aborted readiness controller suppressed `handleAuthSuccess`), leaving the user on the public page with an active HttpOnly session cookie. | **Fixed** in `daf03a8`. |
+| B | Reset form `finally` cleared `waking`/`loading` without checking that it still owned the current submission, so an old attempt settling could clear a newer submission's state. | **Fixed** in `daf03a8`. |
+| C | `GET /readiness` performs operational-event DB work while degraded; independent browsers repeat it. | **Confirmed by static backend analysis; unchanged in this frontend PR.** Follow-up recommendation recorded in §7.3. |
+| D | Readiness wait can consume the reset token's remaining lifetime; the modal should make a fresh-link request clear when a token is rejected, using the real TTL. | **Fixed** in `daf03a8` for the AuthModal reset form. |
+
+#### A. Email login after POST dispatch (`frontend/lib/emailLoginFlow.js`, `AuthModal.js`)
+
+- A per-attempt `AbortController` governs readiness **only until** the credentialed `POST /auth/login-email` is dispatched.
+- **Close/unmount during preflight:** the readiness wait is aborted, the attempt is cancelled, and no login POST is sent.
+- **Close/unmount after dispatch:** the single POST is kept alive (no replay), UI callbacks (`waking`/error) are suppressed while hidden, and a successful response still invokes the handoff exactly once (modal closed, `onAuth`, or `/dashboard` navigation, including `NEXT_PUBLIC_APP_URL`). If the 400 ms success delay is interrupted by close/unmount, the handoff completes immediately.
+- **Reopen while pending:** the modal restores the busy state and a pending notice (`Completing sign-in…`, `auth-login-pending`); a second login start is rejected with `code: "already_pending"` and sends no readiness probe or POST. Google, email submit, reset submit and forgot/register submits are guarded/disabled while a login or handoff is pending.
+- **Stale attempts:** each run verifies it is still the active, non-settled run and owns its controller before emitting any callback or releasing the active slot; a cancelled/settled attempt cannot overwrite newer state or consume a newer attempt's handoff. A success is emitted at most once (`successDelivered`). No retry/replay and no extra session-reconciliation request was needed once the handoff is consistent.
+- Focused tests (`lib/emailLoginFlow.test.js`, 8 tests) cover close-before-POST, close-after-dispatch handoff once, hidden UI suppression, reopen behaviour, overlapping starts, stale preflight vs newer attempt, readiness failure without POST, and single failed-POST reporting/no replay.
+
+#### B. Reset submission ownership (`frontend/lib/resetPasswordFlow.js`, `AuthModal.js`)
+
+- Every reset submission creates its own run + `AbortController`; a newer submission supersedes (aborts) the older one.
+- Only the current run emits `onWaking`/`onSuccess`/`onError`. The module's `finally` releases the active slot only when `activeRun === run`, so a superseded attempt settling late neither clears newer ownership nor clears the newer submission's `waking`/`loading` state (the component only clears those via the owning run's callbacks).
+- Modal close/unmount cancels the flow; the reset POST is sent at most once and never replayed. The reset button/handler also ignores submissions while a login or reset is already active.
+- Focused tests (`lib/resetPasswordFlow.test.js`) cover superseded-A vs waking-B with late A settlement, late suppress of A's success/error after B starts, cancel before POST, single error/no replay, readiness error without POST, and success releasing ownership.
+
+#### D. Reset-token expiry guidance (`frontend/lib/resetPasswordFlow.js`, `AuthModal.js`)
+
+- **Real TTL from backend source:** `backend/app/config.py` defines `PASSWORD_RESET_TTL_MINUTES: int = 60`, used by `create_reset_token`; `consume_reset_token` requires `used_at IS NULL` and `expires_at > now`. Tokens are single-use; issuing a new token invalidates prior active ones.
+- **Backend response contract:** `POST /auth/account/reset-password` returns HTTP **400** with the single detail `Invalid or expired reset token` for invalid, expired, already-used and missing-user tokens; password validation failures return HTTP **422** with their own detail. Network/readiness failures carry no HTTP response.
+- **UI mapping:** only `error.response.status === 400` from the reset POST is mapped to: “This reset link is invalid, expired, or has already been used. Reset links are valid for 60 minutes — request a new password-reset link and try again.” (`PASSWORD_RESET_TTL_MINUTES = 60` mirrors the backend default.) HTTP 422 detail, network copy, readiness errors and other statuses keep their existing wording and are never reported as an expired token. Tests cover 400, 422, network, readiness timeout, 401/500 and missing-message fallback.
+- The emailed-link page (`EmailTokenClient.js`) already tells the user to request a new reset email on HTTP 400; it was left unchanged.
+
+### 7.2 Verification for the remediation (`daf03a8`, run in `options-dashboard-project/frontend`)
+
+| Check | Command | Result |
+|-------|---------|--------|
+| New focused tests | `npx vitest run lib/emailLoginFlow.test.js lib/resetPasswordFlow.test.js` | **2 files / 20 passed** (8 + 12) |
+| Auth/UI regression set | `npx vitest run tests/auth-flow.test.js components/public/AuthModal.test.js components/public/AuthModal.googleConfig.test.js lib/api.test.js lib/session-transport.test.js lib/useAuth.test.js lib/useAuth.behavior.test.js components/AuthGate.test.js` | **8 files / 99 passed** |
+| Full frontend suite | `npx vitest run` | **94 files / 2,026 passed**, exit 0 (baseline at `b86e49c`: 92 files / 2,006 passed → +2 files / +20 tests) |
+| Production build | `NEXT_TELEMETRY_DISABLED=1 NEXT_PUBLIC_API_URL=https://strikenova-api-staging.onrender.com NEXT_PUBLIC_GOOGLE_CLIENT_ID=test-client-id.apps.googleusercontent.com npx next build` | Compiled successfully, **25/25** static pages, exit 0 |
+| Diff hygiene | `git diff --check` | clean |
+
+Interactive DOM wiring inside `AuthModal` is still not unit-tested at the DOM level (no jsdom/testing-library dependency; dependency changes are excluded). The race/ownership behaviour is covered by the extracted flow modules above, and SSR/static AuthModal tests still pass.
+
+### 7.3 Readiness endpoint operational-event analysis (finding C — backend, read-only)
+
+**Method:** static inspection of the backend source at `b86e49c`; no backend code changed, no live staging/DB run, no backend tests executed for this frontend PR. Runtime latency/pool behaviour below is inferred from configuration, not measured.
+
+**Observed in source:**
+
+- `backend/app/main.py` (`/readiness`, lines 427–488): runs a DB `SELECT 1` through `engine.connect()` and a token-store check (`get_session_count()` returns the length of the in-process `_sessions` dict under a lock; no DB access). If both are ok, it returns 200 and skips all event work.
+- If any check failed, it opens a **new** `SessionLocal()`, loops every degraded component calling `operations.record_readiness_degradation(...)`, then `db_session.commit()` and `close()`. The entire block is wrapped in `try/except Exception: pass`, so an event-path failure never changes the returned status — the response is still 503 whenever `all_ok` is false (200 on recovery, skipping the block).
+- `backend/app/services/operations.py` (`record_readiness_degradation`): publishes a platform-scoped event (`event_type="readiness.degraded"`, `severity="critical"`, `user_scope=None`, `dedup_key=f"readiness.degraded:{component}"`).
+- `backend/app/services/notifications.py` (`publish`, lines 240+): before inserting, `_dedup_exists` runs a `SELECT` on `NotificationEvent` filtered by `dedup_key`, `occurred_at >= now - 300 s` (`DEDUP_WINDOW_SECONDS = 300`), and for platform events `user_scope IS NULL`; migration `d46aa0000001` defines index `ix_notification_events_scope_dedup`. A dedup hit returns the existing event with **no insert/delivery**, but the SELECT and later session commit still happen. A miss inserts, flushes, and stages channel delivery (in-memory capture + log channel; delivery fires only on commit). Thus a new event is created at most once per degraded component per 300 s window, but the DB lookup still runs for every degraded `/readiness` call, and independent browsers/tabs each call `/readiness` (browser-local single-flight only dedupes within one tab's readiness wait).
+- **When the DB is down:** the initial `SELECT 1` fails, then the event block opens another session and issues the dedup SELECT against the same unavailable DB; it will most likely fail too and be swallowed, but this adds a second DB interaction on the degraded path. Runtime Postgres engine options (`backend/app/db.py`) are `pool_size=5`, `max_overflow=10`, `pool_timeout=30`, `pool_recycle=1800`, `pool_pre_ping=True`; no explicit `connect_timeout` appears in those options, so a connect attempt can wait on the driver/pool default. Exact staging latency was not measured.
+- **Token-store-only degradation** (hard to trigger because it is in-memory, but statically possible if DB check passes and the token-store check raises): the DB is healthy, so the event path performs the dedup SELECT and, if outside the 300 s window, an insert/commit/delivery.
+- **Recovery:** once both checks pass, `/readiness` returns 200 without entering the event block.
+
+**Risk summary:** failure to publish never masks the readiness result (still 503), and dedup bounds new inserts to one per component per 300 s. The remaining concern is that every degraded readiness probe from any browser performs synchronous DB work on the database that auth/recovery depend on, and when the DB itself is failing, a second DB session/query is attempted on the 503 path. This is a backend design issue, not a reason to replace `/readiness` with `/health` (which is liveness-only).
+
+**Recommended backend follow-up (separate issue/PR, not implemented or filed here):**
+
+1. Decouple the browser wake-up signal from operational-event publication: emit readiness degradation events from a backend-owned transition/background path or an in-process throttled emitter, rather than synchronously inside every `/readiness` request.
+2. If publication stays in-request, skip event work when the database check itself failed (no second DB session while DB is unavailable), use non-blocking/bounded publication, and preserve the `/readiness` status/body contract.
+3. Add backend tests for: DB-down readiness returning 503 promptly without a second DB session/publish attempt; token-store degradation emitting at most one event per window; recovery returning 200 without event work.
+4. No existing equivalent GitHub issue was found during the read-only check (searched issue titles/bodies for readiness operational event/degraded terms; #92 is the closed Day 46 notifications work, #201 is this cold-start issue, #176 is unrelated).
+
+### 7.4 Remaining limitations
+
+- Live browser/staging cold-start verification (including close-during-login against a real backend) has still **not** been performed; no staging or browser access is available in this workspace.
+- Vercel environment values (`NEXT_PUBLIC_GOOGLE_CLIENT_ID`, `NEXT_PUBLIC_API_URL`) remain unverified.
+- Interactive DOM behaviour is verified through extracted flow modules and SSR tests only; no jsdom/testing-library dependency was added.
+- Finding C is documented but intentionally left for a backend follow-up; no backend files, schema, dependencies or infrastructure were touched.
+- Render 512 MiB OOM remains a separate, unproven investigation.
