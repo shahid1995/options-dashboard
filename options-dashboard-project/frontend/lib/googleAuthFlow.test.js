@@ -7,6 +7,7 @@ import {
   isAuthFlowCancelled,
 } from "./googleAuthFlow";
 import { createReadinessCoordinator } from "./backendReadiness";
+import { createCancellationRegistry } from "./cancellationRegistry";
 
 const CLIENT_ID = "test-client-id.apps.googleusercontent.com";
 const ORIGIN = "https://strikenova.example";
@@ -490,6 +491,144 @@ describe("Google flow — concurrent clicks and cancellation", () => {
     expect(requestState).not.toHaveBeenCalled();
     expect(navigate).not.toHaveBeenCalled();
 
+    const second = await flow.start();
+    expect(second.status).toBe("redirecting");
+    expect(waitForReady).toHaveBeenCalledTimes(2);
+    expect(requestState).toHaveBeenCalledTimes(1);
+    expect(navigate).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Google flow — synchronous modal-close cancellation", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-22T00:00:00Z"));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("close while readiness is pending suppresses the state POST, navigation and callbacks", async () => {
+    let releaseReady;
+    const waitForReady = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          releaseReady = resolve;
+        })
+    );
+    const { flow, requestState, navigate } = makeFlow({ waitForReady });
+    const registry = createCancellationRegistry();
+    const unregister = registry.register(() => flow.cancel());
+    const onWaking = vi.fn();
+    const onPhase = vi.fn();
+
+    const outcome = settle(flow.start({ onWaking, onPhase }));
+    await vi.advanceTimersByTimeAsync(0);
+    const phasesAtCancel = onPhase.mock.calls.length;
+
+    // The parent close path cancels synchronously through the registry.
+    expect(registry.cancel()).toBe(true);
+    releaseReady(READY);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const result = await outcome;
+    expect(result.ok).toBe(false);
+    expect(result.error.code).toBe("cancelled");
+    expect(requestState).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(onWaking).not.toHaveBeenCalled();
+    expect(onPhase.mock.calls.length).toBe(phasesAtCancel);
+    unregister();
+    expect(registry.isRegistered()).toBe(false);
+  });
+
+  it("close immediately after readiness resolves wins before the continuation runs", async () => {
+    let releaseReady;
+    const waitForReady = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          releaseReady = resolve;
+        })
+    );
+    const { flow, requestState, navigate } = makeFlow({ waitForReady });
+    const registry = createCancellationRegistry();
+    registry.register(() => flow.cancel());
+    const onPhase = vi.fn();
+
+    const outcome = settle(flow.start({ onPhase }));
+    await vi.advanceTimersByTimeAsync(0);
+    const phasesAtCancel = onPhase.mock.calls.length;
+
+    // Adjacent scheduling steps: resolve readiness, then close in the same
+    // synchronous block before the awaiting continuation can run.
+    releaseReady(READY);
+    registry.cancel();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const result = await outcome;
+    expect(result.ok).toBe(false);
+    expect(result.error.code).toBe("cancelled");
+    expect(requestState).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(onPhase.mock.calls.length).toBe(phasesAtCancel);
+  });
+
+  it("close after the state POST is dispatched prevents navigation and never replays the POST", async () => {
+    let releaseState;
+    const requestState = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          releaseState = resolve;
+        })
+    );
+    const { flow, navigate } = makeFlow({ requestState });
+    const registry = createCancellationRegistry();
+    registry.register(() => flow.cancel());
+    const onPhase = vi.fn();
+
+    const outcome = settle(flow.start({ onPhase }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requestState).toHaveBeenCalledTimes(1);
+    const phasesAtCancel = onPhase.mock.calls.length;
+
+    registry.cancel();
+    releaseState(STATE_PAYLOAD);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const result = await outcome;
+    expect(result.ok).toBe(false);
+    expect(result.error.code).toBe("cancelled");
+    expect(requestState).toHaveBeenCalledTimes(1);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(onPhase.mock.calls.length).toBe(phasesAtCancel);
+  });
+
+  it("close while readiness is pending, then reopen and start a fresh flow that posts state once", async () => {
+    let releaseFirstReady;
+    const waitForReady = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            releaseFirstReady = resolve;
+          })
+      )
+      .mockResolvedValue(READY);
+    const { flow, requestState, navigate } = makeFlow({ waitForReady });
+    const registry = createCancellationRegistry();
+    registry.register(() => flow.cancel());
+
+    const first = settle(flow.start());
+    await vi.advanceTimersByTimeAsync(0);
+    registry.cancel();
+    releaseFirstReady(READY);
+    const cancelled = await first;
+    expect(cancelled.ok).toBe(false);
+    expect(cancelled.error.code).toBe("cancelled");
+    expect(requestState).not.toHaveBeenCalled();
+
+    // Reopen: the same controller accepts a new attempt after cancellation.
     const second = await flow.start();
     expect(second.status).toBe("redirecting");
     expect(waitForReady).toHaveBeenCalledTimes(2);

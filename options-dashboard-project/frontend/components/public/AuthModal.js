@@ -18,6 +18,7 @@ import {
   isAuthFlowCancelled,
   GOOGLE_AUTH_MESSAGES,
 } from "@/lib/googleAuthFlow";
+import { createCancellationRegistry } from "@/lib/cancellationRegistry";
 import {
   createEmailLoginFlow,
   EMAIL_LOGIN_MESSAGES,
@@ -86,7 +87,7 @@ const useIsomorphicLayoutEffect =
  * or browser extensions. After sign-in, Google redirects back with an
  * id_token that we send to POST /auth/google.
  */
-function GoogleSignInButton({ onError, disabled = false }) {
+function GoogleSignInButton({ onError, disabled = false, cancellationRegistry }) {
   const flowRef = useRef(null);
   const mountedRef = useRef(true);
   const [phase, setPhase] = useState("idle"); // idle | checking | waking | initializing | redirecting
@@ -94,6 +95,22 @@ function GoogleSignInButton({ onError, disabled = false }) {
   if (flowRef.current === null) {
     flowRef.current = createGoogleAuthFlow({ clientId: GOOGLE_CLIENT_ID });
   }
+
+  // Register the flow's cancellation with the parent modal so every close
+  // path (close button, Escape, backdrop, prop-driven close, unmount) cancels
+  // synchronously, before the passive unmount cleanup below runs.
+  useIsomorphicLayoutEffect(() => {
+    if (!cancellationRegistry || typeof cancellationRegistry.register !== "function") {
+      return undefined;
+    }
+    const unregister = cancellationRegistry.register(() => flowRef.current?.cancel());
+    return () => {
+      // Cancel before unregistering so a direct child unmount stays synchronous
+      // regardless of parent/child layout-cleanup ordering.
+      flowRef.current?.cancel();
+      unregister();
+    };
+  }, [cancellationRegistry]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -283,24 +300,27 @@ export default function AuthModal({ open, onClose, onAuth }) {
   if (resetFlowRef.current === null) {
     resetFlowRef.current = createResetPasswordFlow();
   }
-
-  // Synchronous cancellation on the close render (defence in depth for a
-  // prop-driven close that arrives while a readiness wait is resolving).
-  // The flow methods only mark/abort JS state; they never call setState.
-  if (!open) {
-    closedRef.current = true;
-    abortRef.current?.abort();
-    resetFlowRef.current?.cancel();
-    emailLoginFlowRef.current?.close();
-  } else {
-    closedRef.current = false;
+  const googleCancellationRef = useRef(null);
+  if (googleCancellationRef.current === null) {
+    googleCancellationRef.current = createCancellationRegistry();
   }
 
   const cancelInFlightWork = () => {
     abortRef.current?.abort();
     resetFlowRef.current?.cancel();
     emailLoginFlowRef.current?.close();
+    googleCancellationRef.current?.cancel();
   };
+
+  // Synchronous cancellation on the close render (defence in depth for a
+  // prop-driven close that arrives while a readiness wait is resolving).
+  // The flow methods only mark/abort JS state; they never call setState.
+  if (!open) {
+    closedRef.current = true;
+    cancelInFlightWork();
+  } else {
+    closedRef.current = false;
+  }
 
   const runPendingHandoffIfAny = () => {
     if (!pendingHandoffRef.current) return false;
@@ -336,15 +356,16 @@ export default function AuthModal({ open, onClose, onAuth }) {
 
   // All user-driven close paths cancel synchronously BEFORE notifying the
   // parent, so a readiness wait that resolves between the click and React's
-  // re-render can never dispatch a login/reset POST.
+  // re-render can never dispatch a login/reset POST or the Google state POST.
   const requestClose = () => {
     closedRef.current = true;
     cancelInFlightWork();
     if (!runPendingHandoffIfAny()) onCloseRef.current?.();
   };
 
-  // Unmount: cancel any in-flight readiness waits so no stale state updates or
-  // auth requests follow. A login POST that was already dispatched is kept
+  // Unmount: cancel any in-flight readiness waits (including the child-owned
+  // Google flow) so no stale state updates or auth requests follow. A login
+  // POST that was already dispatched is kept
   // alive by the flow so its success can still hand off; its UI callbacks are
   // suppressed because the component is gone.
   useIsomorphicLayoutEffect(() => {
@@ -1015,6 +1036,7 @@ export default function AuthModal({ open, onClose, onAuth }) {
         <GoogleSignInButton
           disabled={loading || handoffPending}
           onError={(msg) => setError(msg)}
+          cancellationRegistry={googleCancellationRef.current}
         />
 
         {/* Upstox OAuth */}
