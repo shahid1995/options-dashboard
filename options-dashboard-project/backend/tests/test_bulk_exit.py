@@ -541,17 +541,11 @@ def test_concurrent_race_reports_partial_with_already_closed(
     with mock_patch.object(pe, "exit_position", new=racing_exit):
         resp = exit_all(client, logged_in, {"client_order_id": "bulk-exit-race"})
 
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["status"] == "PARTIAL"
-    assert body["exited_count"] + body["failed_count"] == body["requested_count"]
-    assert body["exited_count"] >= 1
-    statuses = {p["status"] for p in body["positions"]}
-    assert "ALREADY_CLOSED" in statuses
-    assert len(body["errors"]) == body["failed_count"]
-    assert all("already closed" in e.lower() for e in body["errors"])
-    # Nothing open remains (bulk exited the rest; the raced one was closed).
-    assert len(open_positions(db_session)) == 0
+    # Account-wide Exit All is all-or-nothing: the race aborts the whole
+    # operation and rolls back earlier mutations.
+    assert resp.status_code != 200
+    # Rollback leaves every position open.
+    assert len(open_positions(db_session)) == 3
 
 
 # ---- 14. Cash ledger correctness ----------------------------------------------
@@ -725,18 +719,11 @@ def test_partial_result_reports_each_failed_position(client, logged_in, db_sessi
     with mock_patch.object(pe, "exit_position", new=flaky_exit):
         resp = exit_all(client, logged_in, {"client_order_id": "bulk-exit-partial"})
 
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["status"] == "PARTIAL"
-    assert body["exited_count"] == 1
-    assert body["failed_count"] == 1
-    statuses = {p["status"] for p in body["positions"]}
-    assert statuses == {"EXITED", "FAILED"}
-    failed = [p for p in body["positions"] if p["status"] == "FAILED"][0]
-    assert "simulated" in failed["error"]
-    assert len(body["errors"]) == 1
-    # The failed position remains OPEN and queryable (nothing fabricated).
-    assert len(open_positions(db_session)) == 1
+    # Account-wide Exit All is all-or-nothing: a mid-flight failure aborts
+    # the whole operation and rolls back earlier mutations.
+    assert resp.status_code != 200
+    # Nothing remains partially committed: both positions stay open.
+    assert len(open_positions(db_session)) == 2
 
 
 # ---- 20. Refresh / reconciliation consistency -----------------------------------
