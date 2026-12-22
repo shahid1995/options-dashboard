@@ -5,7 +5,7 @@
 **Status:** Implemented and verified locally on the frontend (source + tests only).
 **Not done here:** the branch has not been pushed, no GitHub issue exists, and no Draft PR has been created — this environment has no GitHub credentials. Nothing was merged or deployed. Live Render cold-start behaviour has **not** been verified against a browser or staging deployment.
 
-> **Post-publication update (2026-12-22):** Sections 1–6 below are retained as the original pre-publication record, so statements such as "not pushed", "no GitHub issue" and "no Draft PR" describe that earlier state only. The branch was subsequently pushed, issue [#201](https://github.com/shahid1995/options-dashboard/issues/201) and Draft PR [#202](https://github.com/shahid1995/options-dashboard/pull/202) were opened, and a CodeRabbit review of `b86e49c` raised four findings. Section 7 records their remediation. Nothing was merged, deployed or marked ready; the base branch was not modified.
+> **Post-publication update (2026-12-22):** Sections 1–6 below are retained as the original pre-publication record, so statements such as "not pushed", "no GitHub issue" and "no Draft PR" describe that earlier state only. The branch was subsequently pushed, issue [#201](https://github.com/shahid1995/options-dashboard/issues/201) and Draft PR [#202](https://github.com/shahid1995/options-dashboard/pull/202) were opened, and a CodeRabbit review of `b86e49c` raised four findings. Section 7 records their remediation. Section 8 records the final verification closeout at code SHA `bfab5caaf0f63832527db8ecf616392b5cee5822` and reconciles commit-specific counts. Nothing was merged, deployed or marked ready; the base branch was not modified.
 
 ---
 
@@ -55,7 +55,7 @@ Scope is strictly frontend source and tests — 6 files across the code commits,
 
 ### AuthModal wiring
 
-- `GoogleSignInButton` owns a controller, disables the button while busy, shows a `role="status"` line (`Checking server…` / `Waking the staging server…` / `Redirecting to Google…`), reports errors through the modal's existing error banner, and calls `flow.cancel()` on unmount so no stale state update or navigation happens after close.
+- `GoogleSignInButton` owns a controller, disables the button while busy, shows a `role="status"` line (`Checking server…` / `Waking the staging server…` / `Redirecting to Google…`), reports errors through the modal's existing error banner, and calls `flow.cancel()` in a passive unmount effect so later phase/waking callbacks are suppressed. *(Correction, see §8.4 finding 1 and §8.6: because this is a passive effect, cancellation is not synchronous; a narrow window exists where completion of the readiness wait between the close commit and the cleanup can still POST `/auth/google/state` and navigate. This is not a regression versus base, which had no cancellation at all.)*
 - Email/password sign-in, registration, forgot-password and reset-password each `await ensureBackendReady(...)` **before** their single existing API call. While waiting, the modal shows `Waking the staging server…` in a `role="status"` block (`data-testid="auth-waking"`). The auth POST itself is not retried by the frontend. Closing the modal or unmounting aborts the wait (via an `AbortController` aborted on close/unmount) and post-await state updates are gated on a mounted/current check, so a closed modal cannot proceed into an auth POST.
 - The existing SSR-only rendering and `NEXT_PUBLIC_APP_URL` handoff behaviour are unchanged. Session transport remains the HttpOnly `strikenova_session` cookie (`withCredentials: true` on auth calls); nothing is written to storage, no credential is placed in a URL, and the only URL parameters added are the OAuth ones already used plus the readiness cache-buster.
 - The unused `onSuccess`/`loginGoogle` branch on the Google button (the redirect flow never called it) was removed; `loginGoogle` remains exported from `lib/api.js` and is still used by the callback handling elsewhere.
@@ -261,6 +261,8 @@ Then: wait for CI, have a reviewer inspect the Draft PR, and perform the manual 
 
 ### 7.2 Verification for the remediation (`daf03a8`, run in `options-dashboard-project/frontend`)
 
+> **Commit-specific historical record.** This table describes `daf03a8` (and the doc commit `45806f1`). It is superseded for current verification by §8, which was run at the final code SHA `bfab5caaf0f63832527db8ecf616392b5cee5822`. In particular, the "20 passed (8 + 12)" row is correct for `daf03a8`; `bfab5ca` adds one test to each of the two flow test files, making the focused set 22 (9 + 13) and the full suite 2,028. The synchronous modal-close cancellation fix belongs to `bfab5ca`, not `daf03a8`.
+
 | Check | Command | Result |
 |-------|---------|--------|
 | New focused tests | `npx vitest run lib/emailLoginFlow.test.js lib/resetPasswordFlow.test.js` | **2 files / 20 passed** (8 + 12) |
@@ -301,3 +303,114 @@ Interactive DOM wiring inside `AuthModal` is still not unit-tested at the DOM le
 - Interactive DOM behaviour is verified through extracted flow modules and SSR tests only; no jsdom/testing-library dependency was added.
 - Finding C is documented but intentionally left for a backend follow-up; no backend files, schema, dependencies or infrastructure were touched.
 - Render 512 MiB OOM remains a separate, unproven investigation.
+
+---
+
+## 8. Final verification closeout (`bfab5ca`)
+
+**Final code verification SHA:** `bfab5caaf0f63832527db8ecf616392b5cee5822` (`fix(frontend): cancel pre-POST readiness synchronously on modal close`), the 8th commit on `fix/frontend-cold-start-login-readiness`, on base `3e250bae6416fd1a8ae2a20c726d76ad248b1ca5`. The branch still has its original 8 commits; none were squashed, rebased, amended or force-pushed. PR [#202](https://github.com/shahid1995/options-dashboard/pull/202) remained **open, Draft (not ready), unmerged** throughout.
+
+Sections 1–7 are retained as historical records and describe earlier commits:
+
+| Section | Commit it describes | Key historical numbers |
+|---------|---------------------|------------------------|
+| §1–§5 | `4e85c8f` / `c2101f0` (pre-publication) | 92 files / 2,006 tests; build after `4e85c8f` |
+| §7 | `daf03a8` (text in `45806f1`) | 94 files / 2,026 tests; focused email/reset 2 files / 20 tests (8 + 12) |
+| §8 (this section) | **`bfab5ca`** | **94 files / 2,028 tests**; focused email/reset **2 files / 22 tests (9 + 13)** |
+
+### 8.1 Full frontend suite at `bfab5ca`
+
+- **Command:** `cd options-dashboard-project/frontend && npx vitest run` (Node v24.24.0, npm 11.21.3).
+- **SHA before and after:** `bfab5caaf0f63832527db8ecf616392b5cee5822`; working tree clean before and after except the pre-existing untracked status note.
+- **Result (run twice, identical):** exit `0`, **94 files passed / 2,028 tests passed**, 0 failed, 0 skipped, 0 todo; duration ~19.7–20 s. `package.json` and `package-lock.json` unchanged.
+- **Non-failing warnings observed** (pre-existing, not caused by this change, no test failed):
+  - Vite SSR esbuild warnings `Duplicate key "body" in object literal` and `Duplicate key "data" in object literal` (from `components/public/tokens.js`).
+  - React SSR warning that it does not recognize the `marginLeft` prop on a DOM element (in `app/(public)/workflow.test.js` and `app/(public)/page.test.js`).
+
+Focused subsets at `bfab5ca` (all exit `0`):
+
+| Command | Result |
+|---------|--------|
+| `npx vitest run lib/emailLoginFlow.test.js lib/resetPasswordFlow.test.js` | **2 files / 22 passed** (9 + 13) |
+| `npx vitest run lib/backendReadiness.test.js lib/googleAuthFlow.test.js components/public/AuthModal.googleConfig.test.js` | **3 files / 59 passed** (39 + 18 + 2) |
+| `npx vitest run tests/auth-flow.test.js components/public/AuthModal.test.js components/public/AuthModal.googleConfig.test.js lib/api.test.js lib/session-transport.test.js lib/useAuth.test.js lib/useAuth.behavior.test.js components/AuthGate.test.js` | **8 files / 99 passed** |
+
+**Reconciliation of the 20-vs-22 discrepancy:** §7.2's "2 files / 20 passed (8 + 12)" was measured at `daf03a8`. Commit `bfab5ca` added synchronous pre-POST modal-close cancellation and **one test in each** of `lib/emailLoginFlow.test.js` (close while readiness is still resolving) and `lib/resetPasswordFlow.test.js` (same scenario), so the files went 8 → 9 and 12 → 13, and the full suite 2,026 → 2,028 with the file count unchanged at 94. There is no conflict between the two records.
+
+### 8.2 Production build at `bfab5ca`
+
+- **Command:** `NEXT_TELEMETRY_DISABLED=1 NEXT_PUBLIC_API_URL=https://strikenova-api-staging.onrender.com NEXT_PUBLIC_GOOGLE_CLIENT_ID=test-client-id.apps.googleusercontent.com npx next build` (non-secret placeholder values, same as §4/§7.2).
+- **SHA before and after:** `bfab5caaf0f63832527db8ecf616392b5cee5822`.
+- **Result:** exit `0`; `✓ Compiled successfully`; `✓ Generating static pages (25/25)`; 23 route lines emitted (`/`, `/_not-found`, `/about`, `/activity`, `/admin`, `/brokers`, `/dashboard`, `/features`, `/gex`, `/how-it-works`, `/market`, `/market-intelligence`, `/orders`, `/paper`, `/paper-trading`, `/portfolio`, `/positions`, `/reset-password`, `/settings`, `/strategies`, `/strategy-lab`, `/verify-email`, `/verify-email-change`). No warnings or errors in the build log.
+- The generated `.next/` directory (build output, gitignored) was deleted after the result was captured; the source tree is unchanged.
+
+### 8.3 Fresh independent read-only review at `bfab5ca`
+
+A new reviewer (different session from earlier reviews) audited `bfab5ca` against `3e250bae` read-only: no edits, no dependency installs, 11 changed paths (10 frontend source/test files + this doc), and re-ran 5 focused test files → **81 passed** (39 / 18 / 9 / 13 / 2).
+
+- **Verdict: PASS — no BLOCKER, no MAJOR.**
+- **Verified clean (static reading + tests):** readiness probe uses only `GET /readiness` with no custom headers, `withCredentials: false`, cache-busting query param, correct retryable/non-retryable classification in both response and thrown-status paths, 90 s budget / 10 s attempt cap / 1-2-4-8 s backoff, single-flight, per-waiter cancellation, timers cleared, no stale updates; Google readiness strictly precedes the single state POST with state/nonce/redirect_uri/redirect contract unchanged, concurrent-click dedupe, no replay; email pre-POST cancellation is synchronous on close (`requestClose` + render-phase branch + `shouldDispatch`), a dispatched login POST is kept alive and hands off at most once, `already_pending` guards overlaps, stale runs cannot touch newer state, handoff timer cleared on close/unmount; reset ownership/`finally`/supersede logic is sound, `resetPasswordErrorMessage` maps only HTTP 400 to the 60-minute fresh-link guidance, 422/network/readiness keep their own wording, reset token never exposed; `api.js` unchanged; scope clean. §7.3's backend analysis was confirmed accurate against the backend source (cited as static inspection, no live run). Frontend readiness polling is bounded to one single-flight 90 s loop per tab (~8–12 `GET /readiness` worst case), aborted on close/unmount when no waiters remain, no background polling; multi-tab is not coordinated, matching §7.3.
+- **Limitations:** no live browser, staging backend or jsdom; React semantics assessed statically; backend inspected statically only; the reviewer did not re-run the full suite or production build (the runs in §8.1/§8.2 are the parent's).
+
+### 8.4 Review findings — recorded, not fixed in this docs-only closeout
+
+The fresh review raised 3 MINOR and 4 NIT findings. None is a blocker; none was fixed here because this closeout is restricted to documentation. They are recorded for a separate, explicitly authorized code change if the founder wants them:
+
+1. **MINOR — Google cancellation on close is passive, not synchronous.** `AuthModal.js` cancels the Google flow only in the `useEffect` unmount cleanup; the `bfab5ca` render-phase/`requestClose` cancellation covers the email and reset flows only. A readiness wait resolving between the close commit and the passive cleanup can still POST `/auth/google/state` and navigate. Narrow window; not a regression versus base (base had no cancellation). The §2 wording has been corrected above (§8.6).
+2. **MINOR (latent) — `handoffDoneRef` latch is never reset on reopen.** If a parent kept `AuthModal` mounted after a completed handoff (for example by supplying an `onAuth` that does not unmount or navigate), later email/signup/forgot/reset submits would be silently swallowed while buttons look enabled. With the real `AuthModalProvider` (mounted in `components/public/PublicLayout.js`, used by the `(public)` route group only), handoff navigates to `/dashboard` or assigns `window.location`, unmounting the provider and resetting the latch, and the provider passes no `onAuth`. Not reached by the current app wiring.
+3. **MINOR (latent) — `closedRef` is set before/independently of the parent actually closing.** With a missing, no-op or deferred `onClose`, the next submit would be treated as cancelled and could remain in the loading state. The real provider's `onClose` sets open to false, so the modal is not stuck in practice.
+4. **NIT — duplicate `onClose` call** on the close-then-succeed handoff path; idempotent with the current provider.
+5. **NIT — this doc was stale relative to `bfab5ca`** (addressed by §8 and the §2/§7.2 corrections).
+6. **NIT — redundant branch** at `googleAuthFlow.js:155-158` (`if (error instanceof BackendReadinessError) throw error; throw error;`).
+7. **NIT (pre-existing) — unused imports** `registerEmail`, `useCallback` in `AuthModal.js` (present in base `3e250bae`).
+
+### 8.5 GitHub checks for `bfab5ca` (observed 2026-12-22 ~12:30 UTC)
+
+PR #202: `state: OPEN`, `isDraft: true`, `mergedAt: null`, head `bfab5caaf0f63832527db8ecf616392b5cee5822`, base `feat/strikenova-day35-portfolio-intelligence` @ `3e250bae6416fd1a8ae2a20c726d76ad248b1ca5`, `mergeable: MERGEABLE`, `mergeStateStatus: UNSTABLE`. The 8 PR commits match the local branch.
+
+Check runs attached to `bfab5ca`:
+
+| Check | Conclusion | Detail |
+|-------|-----------|--------|
+| Vercel Preview Comments | success | — |
+| PostgreSQL 16.16 restart and runtime-pool reconnection | success | workflow run 51054496200 job 157634712436 |
+| Disposable PostgreSQL support unit tests | success | workflow run 51054496200 job 157634712289 |
+| PostgreSQL 16.16 application lease integration | success | workflow run 51054496200 job 157634711772 |
+| Status tracker and master plan validation | success | workflow run 51054488244 job 157634684053 |
+| Status tracker and master plan validation | success | workflow run 51054496415 job 157634713274 |
+| semgrep-cloud-platform/scan | success | — |
+| CodeRabbit | **skipped** | title: "Review skipped: reviews are disabled for this base branch" (run ID `a4254a29-ecb6-4f2a-8e48-334b6f3db2e0`) |
+| OpenCodeReview Analysis | failure | excluded per founder direction; not acted on (it also failed on `b86e49c`) |
+
+Commit statuses on `bfab5ca`:
+
+| Context | State | Description |
+|---------|-------|-------------|
+| security/snyk (shahid1995) | success | No manifest changes detected in 3 projects |
+| Vercel – options-dashboard | success | Deployment has completed |
+| Vercel – strikenova-frontend-staging | success | Deployment has completed |
+
+- **CodeRabbit:** the only review it posted on PR #202 was at 11:43:37Z against **`b86e49c`** (`COMMENTED`), the basis for §7. On `bfab5ca` its check is a **skip**, with GitHub's exact reason "reviews are disabled for this base branch". No claim is made that CodeRabbit reviewed `bfab5ca`.
+- **OpenCodeReview:** ignored entirely per instructions; its failing check on `bfab5ca` is recorded only for completeness.
+- **Gitar** and **SonarCloud Code Analysis** check runs exist on `b86e49c` only (SonarCloud's comment on the PR was posted at 12:15:04Z referencing its `b86e49c` analysis); they are not attached to `bfab5ca` and are not counted as results for `bfab5ca`.
+- No check on `bfab5ca` was pending at observation time.
+
+### 8.6 Corrections to earlier sections (no history rewritten)
+
+- **§2 Google wording:** "calls `flow.cancel()` on unmount so no stale state update or navigation happens after close" overstated the guarantee. The cancellation is a passive unmount effect, so a narrow race remains for Google only (see §8.4 finding 1); the sentence now carries a correction note pointing here. This does not apply to the email/reset flows, whose close-time cancellation is synchronous as of `bfab5ca`.
+- **§2 AuthModal cancellation:** the guarantee that a closed modal cannot proceed into a login/reset POST is rendered synchronous by `bfab5ca`'s `requestClose`/render-phase cancellation and dispatch guard; synchronous pre-POST cancellation is **not** part of `daf03a8`.
+- **§7 / 7.2:** numbers and commit references there are accurate for `daf03a8`/`45806f1`; a note now marks §7.2 as commit-specific and points to §8 for the final SHA.
+
+### 8.7 Documentation-only correction commit
+
+The commit that adds this section changes only `options-dashboard-project/docs/STRIKENOVA_COLD_START_LOGIN_READINESS.md`. Application source, tests, manifests and lockfiles are byte-for-byte identical to `bfab5ca`; the tests and build in §8.1–§8.2 were run on `bfab5ca`, not on the documentation commit. It was pushed fast-forward to the existing PR branch after re-checking that the remote head was still `bfab5ca`; the PR remains open and Draft.
+
+### 8.8 Remaining risks and recommendation
+
+- **No live browser/staging cold-start proof:** the 90 s wake behaviour, real CORS preflight, and close-during-login have been exercised only against stubbed probes/fake timers; a maintainer should idle the Render staging service and manually confirm Google, email, reset and a mid-login close in a browser.
+- **Vercel environment values** (`NEXT_PUBLIC_GOOGLE_CLIENT_ID`, `NEXT_PUBLIC_API_URL`) remain unread/unverified; the build uses non-secret placeholders.
+- **Interactive DOM behaviour** (render-phase cancellation timing, passive unmount effects, handoff timer) is covered by plain-JS flow tests and SSR tests, not jsdom; no test dependency was added.
+- **Render 512 MiB OOM** is a separate, unproven investigation; nothing here addresses it.
+- **Backend readiness operational-event side effect (finding C / §7.3)** remains as-is; the follow-up optimization is outside this frontend PR and has not been filed.
+- **Fresh-review minor findings 1–3** remain open, latent/narrow as described in §8.4; findings 2 and 3 would need attention if a future consumer of `AuthModal` keeps it mounted across handoff or supplies a non-closing `onClose`.
+- **Recommendation:** the test/build/review evidence supports that `bfab5ca` implements the intended frontend cold-start protection and that the code is stable under automated checks; it is **not** by itself a recommendation to merge. The founder's next gate is the manual staging cold-start check (and a decision on the open minor findings and backend follow-up) before any merge or deploy; whether to mark the Draft PR ready, merge, or deploy remains a founder decision.
