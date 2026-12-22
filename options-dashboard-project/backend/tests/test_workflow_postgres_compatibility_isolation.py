@@ -76,3 +76,9 @@ def test_postgres_compatibility_workflow_isolates_journal_close_database_url():
     assert "TEST_DATABASE_URL" not in (
         workflow["jobs"]["postgres-compatibility"].get("env") or {}
     )
+
+
+def test_postgres_compatibility_workflow_includes_exit_all_concurrency_module():
+    integration = _step("Run PostgreSQL journal-close concurrency integration test")
+    run = str(integration.get("run", ""))
+    assert "tests/test_exit_all_pg_concurrency.py" in run
