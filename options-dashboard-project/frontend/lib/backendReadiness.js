@@ -10,7 +10,12 @@
  * Safety properties:
  *  - Only GET /readiness is issued here — no business records are read or
  *    written, no cookies/session are sent (withCredentials: false), and the
- *    request is never cached (timestamp query param + no-cache headers).
+ *    response is never served from cache (a unique `_ts` query param makes
+ *    every probe a distinct URL). No custom request headers are added: the
+ *    backend CORS allow-list only covers Content-Type and X-Session-Id, so a
+ *    Cache-Control/Pragma request header would trip a preflight and make the
+ *    probe fail before it reaches the API. Staying header-free keeps this a
+ *    CORS "simple" GET.
  *  - Only transient failures are retried: no response, timeout, and HTTP
  *    502/503/504. Any other HTTP status (400/401/403/404/500/…) is surfaced
  *    as a distinct, non-retryable error — genuine HTTP errors are never
@@ -80,6 +85,13 @@ function coldStartTimeoutError() {
   });
 }
 
+function statusFromThrownError(error) {
+  const status = error?.response?.status;
+  if (typeof status === "number") return status;
+  if (typeof error?.status === "number") return error.status;
+  return null;
+}
+
 function classifyReadinessResponse(status, data) {
   if (status === 200) {
     return { ready: true, retryable: false, status };
@@ -131,12 +143,11 @@ export async function probeBackendReadiness({
   try {
     const response = await client.get(READINESS_PATH, {
       // Cache-busting timestamp so neither the browser nor an intermediary
-      // serves a stale "ready" or "unavailable" answer.
+      // serves a stale "ready" or "unavailable" answer. Deliberately no
+      // custom request headers: Cache-Control/Pragma are not CORS-safelisted
+      // and are not in the backend's allow_headers, so they would make the
+      // preflight fail before the probe reached the API.
       params: { _ts: now() },
-      headers: {
-        "Cache-Control": "no-cache",
-        Pragma: "no-cache",
-      },
       // Per-request ceiling; the coordinator also caps each attempt against
       // the remaining total budget.
       timeout: effectiveTimeoutMs,
@@ -156,9 +167,16 @@ export async function probeBackendReadiness({
       return { ready: false, retryable: true, reason: "network" };
     }
     return classifyReadinessResponse(status, response.data);
-  } catch {
+  } catch (error) {
     if (signal?.aborted) {
       return { ready: false, retryable: false, aborted: true };
+    }
+    // If a client/adapter/interceptor rejected with an HTTP status anyway,
+    // classify it by status — never flatten a genuine HTTP error into a
+    // retryable "network" failure.
+    const status = statusFromThrownError(error);
+    if (status !== null) {
+      return classifyReadinessResponse(status, error?.response?.data ?? error?.data);
     }
     if (timedOut) {
       return { ready: false, retryable: true, reason: "timeout" };
@@ -256,9 +274,32 @@ export function createReadinessCoordinator({
         result = await probe({ signal: internalSignal, timeoutMs: attemptTimeoutMs });
       } catch (error) {
         if (internalSignal.aborted || isAbortError(error)) throw abortError();
-        // An unexpected probe failure with no response is treated as a
-        // transient connection problem, never as a confirmed HTTP answer.
-        result = { ready: false, retryable: true, reason: "network" };
+        const status = statusFromThrownError(error);
+        if (status !== null) {
+          // A thrown error that carries an HTTP status is still an HTTP
+          // answer: apply the same 502/503/504-vs-everything-else rule.
+          const classified = classifyReadinessResponse(
+            status,
+            error?.response?.data ?? error?.data
+          );
+          if (classified.retryable) {
+            result = classified;
+          } else {
+            throw new BackendReadinessError(
+              classified.message || "Server readiness check failed.",
+              {
+                code: "http_error",
+                status,
+                retryable: false,
+                reason: "http_error",
+              }
+            );
+          }
+        } else {
+          // An unexpected probe failure with no response is treated as a
+          // transient connection problem, never as a confirmed HTTP answer.
+          result = { ready: false, retryable: true, reason: "network" };
+        }
       }
 
       if (internalSignal.aborted || result?.aborted) throw abortError();

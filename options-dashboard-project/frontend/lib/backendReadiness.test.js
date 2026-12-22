@@ -51,7 +51,7 @@ describe("probeBackendReadiness — single GET /readiness classification", () =>
     });
   });
 
-  it("sends an uncached, cookie-free GET /readiness with timeout, signal and validateStatus", async () => {
+  it("sends a cache-busted, cookie-free GET /readiness with timeout, signal and validateStatus", async () => {
     client.get.mockResolvedValue({ status: 200, data: { status: "ready" } });
     const controller = new AbortController();
 
@@ -66,15 +66,38 @@ describe("probeBackendReadiness — single GET /readiness classification", () =>
     const [url, config] = client.get.mock.calls[0];
     expect(url).toBe("/readiness");
     expect(config.params).toEqual({ _ts: 1234567890 });
-    expect(config.headers).toMatchObject({
-      "Cache-Control": "no-cache",
-      Pragma: "no-cache",
-    });
     expect(config.timeout).toBe(5000);
     expect(config.signal).toBeInstanceOf(AbortSignal);
     expect(config.validateStatus(503)).toBe(true);
     expect(config.validateStatus(200)).toBe(true);
     expect(config.withCredentials).toBe(false);
+  });
+
+  it("adds no headers the backend CORS allow-list rejects (no Cache-Control/Pragma preflight failure)", async () => {
+    // The backend CORS allow_headers is only Content-Type and X-Session-Id.
+    // Any Cache-Control/Pragma request header would fail the preflight and
+    // make every probe look like a network failure in the real browser.
+    client.get.mockResolvedValue({ status: 200, data: { status: "ready" } });
+
+    await probeBackendReadiness({ client });
+
+    const [, config] = client.get.mock.calls[0];
+    const headerNames = Object.keys(config.headers || {}).map((name) => name.toLowerCase());
+    expect(headerNames).not.toContain("cache-control");
+    expect(headerNames).not.toContain("pragma");
+    expect(headerNames).toEqual([]);
+  });
+
+  it("uses a fresh cache-busting timestamp on every probe", async () => {
+    client.get.mockResolvedValue({ status: 200, data: { status: "ready" } });
+    let clock = 1000;
+    const now = () => (clock += 1);
+
+    await probeBackendReadiness({ client, now });
+    await probeBackendReadiness({ client, now });
+
+    expect(client.get.mock.calls[0][1].params._ts).toBe(1001);
+    expect(client.get.mock.calls[1][1].params._ts).toBe(1002);
   });
 
   it.each([502, 503, 504])("classifies HTTP %i as retryable unavailable", async (status) => {
@@ -118,6 +141,27 @@ describe("probeBackendReadiness — single GET /readiness classification", () =>
       ready: false,
       retryable: true,
       reason: "network",
+    });
+  });
+
+  it("classifies a rejected error that carries an HTTP status by that status", async () => {
+    client.get.mockRejectedValue({
+      response: { status: 401, data: { detail: "readiness requires auth" } },
+    });
+    await expect(probeBackendReadiness({ client })).resolves.toEqual({
+      ready: false,
+      retryable: false,
+      status: 401,
+      reason: "http_error",
+      message: "readiness requires auth",
+    });
+
+    client.get.mockRejectedValue({ response: { status: 503, data: {} } });
+    await expect(probeBackendReadiness({ client })).resolves.toMatchObject({
+      ready: false,
+      retryable: true,
+      status: 503,
+      reason: "unavailable",
     });
   });
 
@@ -209,8 +253,20 @@ describe("probeBackendReadiness — default axios client", () => {
       expect(String(seen[0].method).toLowerCase()).toBe("get");
       expect(seen[0].params._ts).toEqual(expect.any(Number));
       expect(seen[0].withCredentials).toBe(false);
-      expect(seen[0].headers["Cache-Control"]).toBe("no-cache");
-      expect(seen[0].headers.Pragma).toBe("no-cache");
+      const sentHeaders = {};
+      for (const [name, value] of Object.entries(seen[0].headers || {})) {
+        sentHeaders[name.toLowerCase()] = value;
+      }
+      expect(sentHeaders["cache-control"]).toBeUndefined();
+      expect(sentHeaders.pragma).toBeUndefined();
+      // Only axios' own defaults (Accept and Content-Type, both covered by
+      // the backend CORS allow-list) may be present — never Cache-Control or
+      // Pragma, which the backend does not allow.
+      expect(
+        Object.keys(sentHeaders).filter(
+          (name) => name !== "accept" && name !== "content-type"
+        )
+      ).toEqual([]);
     } finally {
       api.defaults.adapter = originalAdapter;
     }
@@ -382,6 +438,39 @@ describe("createReadinessCoordinator — bounded retry", () => {
     const probe = vi
       .fn()
       .mockRejectedValueOnce(new Error("socket hang up"))
+      .mockResolvedValueOnce(ok);
+    const coordinator = createReadinessCoordinator({ probe });
+
+    const outcome = settle(coordinator.wait());
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(outcome).resolves.toEqual({ ok: true, value: { ready: true } });
+    expect(probe).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry a thrown error that carries a non-retryable HTTP status", async () => {
+    const probe = vi.fn().mockRejectedValue({
+      response: { status: 500, data: { detail: "internal failure" } },
+    });
+    const onWaking = vi.fn();
+    const coordinator = createReadinessCoordinator({ probe });
+
+    const outcome = settle(coordinator.wait({ onWaking }));
+    await vi.advanceTimersByTimeAsync(0);
+    const result = await outcome;
+
+    expect(result.ok).toBe(false);
+    expect(result.error.code).toBe("http_error");
+    expect(result.error.status).toBe(500);
+    expect(result.error.message).toBe("internal failure");
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(onWaking).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("still retries a thrown error that carries a retryable 503 status", async () => {
+    const probe = vi
+      .fn()
+      .mockRejectedValueOnce({ response: { status: 503, data: {} } })
       .mockResolvedValueOnce(ok);
     const coordinator = createReadinessCoordinator({ probe });
 
