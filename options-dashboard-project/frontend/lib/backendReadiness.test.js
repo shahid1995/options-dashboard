@@ -165,6 +165,33 @@ describe("probeBackendReadiness — single GET /readiness classification", () =>
     });
   });
 
+  it("never treats a rejected request carrying status 200 as ready", async () => {
+    client.get.mockRejectedValue({ response: { status: 200, data: { status: "ready" } } });
+    await expect(probeBackendReadiness({ client })).resolves.toEqual({
+      ready: false,
+      retryable: false,
+      status: 200,
+      reason: "http_error",
+      message: "Server readiness check failed (HTTP 200).",
+    });
+  });
+
+  it("ignores non-integer or non-positive thrown status values and falls back to network", async () => {
+    client.get.mockRejectedValue({ status: NaN, data: {} });
+    await expect(probeBackendReadiness({ client })).resolves.toMatchObject({
+      ready: false,
+      retryable: true,
+      reason: "network",
+    });
+
+    client.get.mockRejectedValue({ status: 0 });
+    await expect(probeBackendReadiness({ client })).resolves.toMatchObject({
+      ready: false,
+      retryable: true,
+      reason: "network",
+    });
+  });
+
   it("classifies a per-request timeout as retryable timeout", async () => {
     vi.useFakeTimers();
     client.get.mockImplementation(

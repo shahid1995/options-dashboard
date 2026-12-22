@@ -87,8 +87,9 @@ function coldStartTimeoutError() {
 
 function statusFromThrownError(error) {
   const status = error?.response?.status;
-  if (typeof status === "number") return status;
-  if (typeof error?.status === "number") return error.status;
+  if (Number.isInteger(status) && status > 0) return status;
+  const direct = error?.status;
+  if (Number.isInteger(direct) && direct > 0) return direct;
   return null;
 }
 
@@ -176,7 +177,22 @@ export async function probeBackendReadiness({
     // retryable "network" failure.
     const status = statusFromThrownError(error);
     if (status !== null) {
-      return classifyReadinessResponse(status, error?.response?.data ?? error?.data);
+      const classified = classifyReadinessResponse(
+        status,
+        error?.response?.data ?? error?.data
+      );
+      if (classified.ready) {
+        // A rejected request is never a readiness success, even if it carries
+        // a 200 status through some custom adapter/interceptor.
+        return {
+          ready: false,
+          retryable: false,
+          status,
+          reason: "http_error",
+          message: `Server readiness check failed (HTTP ${status}).`,
+        };
+      }
+      return classified;
     }
     if (timedOut) {
       return { ready: false, retryable: true, reason: "timeout" };
