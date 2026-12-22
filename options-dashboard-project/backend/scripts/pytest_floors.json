@@ -4,7 +4,7 @@
   "support": 111,
   "restart": 45,
   "compatibility": 174,
-  "journalclose": 4,
+  "journalclose": 8,
   "closeregressions": 234,
   "tokenrotation": 219,
   "round8pg": 29
