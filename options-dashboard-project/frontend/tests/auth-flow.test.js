@@ -56,8 +56,8 @@ vi.mock("@/lib/api", () => {
     getStatus: vi.fn().mockResolvedValue({ logged_in: true }),
     logoutUser: vi.fn().mockResolvedValue({ ok: true }),
     loginEmail: vi.fn().mockResolvedValue({ ok: true, user: { user_id: "u1" } }),
-    registerEmail: vi.fn().mockResolvedValue({ ok: true, message: "Check your email to verify your account." }),
-    registerAccount: vi.fn().mockResolvedValue({ ok: true, message: "Check your email to verify your account." }),
+    registerEmail: vi.fn().mockResolvedValue({ ok: true, message: "If this address needs verification, check your inbox for a verification link. You can request a new link if it does not arrive." }),
+    registerAccount: vi.fn().mockResolvedValue({ ok: true, message: "If this address needs verification, check your inbox for a verification link. You can request a new link if it does not arrive." }),
     loginGoogle: vi.fn().mockResolvedValue({ ok: true, user: { user_id: "ug" } }),
     getGoogleState: vi.fn().mockResolvedValue({ state: "state-1", nonce: "nonce-1" }),
   };

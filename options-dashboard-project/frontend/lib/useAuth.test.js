@@ -99,7 +99,7 @@ describe("useAuth — API integration", () => {
   it("register delegates to the verified registerAccount flow (not legacy registerEmail)", async () => {
     api.registerAccount.mockResolvedValue({
       ok: true,
-      message: "Check your email to verify your account.",
+      message: "If this address needs verification, check your inbox for a verification link. You can request a new link if it does not arrive.",
     });
     const result = await api.registerAccount("new@test.com", "password123", "New User");
     expect(api.registerAccount).toHaveBeenCalledWith("new@test.com", "password123", "New User");

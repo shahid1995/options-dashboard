@@ -147,7 +147,7 @@ describe("strategy template API (Phase 6.7)", () => {
 describe("auth API (Phase 10.2B-5)", () => {
   it("registers via legacy POST /auth/register (pending-verification contract)", async () => {
     const spy = vi.spyOn(api, "post").mockResolvedValue({
-      data: { ok: true, message: "Check your email to verify your account." },
+      data: { ok: true, message: "If this address needs verification, check your inbox for a verification link. You can request a new link if it does not arrive." },
     });
     const result = await registerEmail("test@example.com", "password123", "Test User");
     expect(spy).toHaveBeenCalledWith("/auth/register", { email: "test@example.com", password: "password123", display_name: "Test User" });

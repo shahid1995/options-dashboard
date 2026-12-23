@@ -231,7 +231,7 @@ describe("useAuth checkAuth — transient failures must not log out (Issue #61)"
     api.getMe.mockRejectedValueOnce({ response: { status: 401 } });
     api.registerAccount.mockResolvedValueOnce({
       ok: true,
-      message: "Check your email to verify your account.",
+      message: "If this address needs verification, check your inbox for a verification link. You can request a new link if it does not arrive.",
     });
     mountHook();
     await readState();
@@ -242,7 +242,7 @@ describe("useAuth checkAuth — transient failures must not log out (Issue #61)"
     expect(api.registerEmail).not.toHaveBeenCalled();
     expect(result).toEqual({
       ok: true,
-      message: "Check your email to verify your account.",
+      message: "If this address needs verification, check your inbox for a verification link. You can request a new link if it does not arrive.",
     });
   });
 });
