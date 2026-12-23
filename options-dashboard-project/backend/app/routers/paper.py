@@ -785,25 +785,30 @@ def assess_execution(
         SigningUnavailableError, canonical_warnings, issue_acknowledgement)
 
     user_id = user.user_id
+    origin = "manual"
+    candidate_id = None
+    risk_status = "MISSING"
     warnings = canonical_warnings(origin="manual")
     try:
         token = issue_acknowledgement(
             user_id=user_id,
             request=request,
-            origin="manual",
-            candidate_id=None,
-            risk_status="MISSING",
+            origin=origin,
+            candidate_id=candidate_id,
+            risk_status=risk_status,
             warnings=warnings,
             acknowledged=False,
         )
     except SigningUnavailableError:
         raise _acknowledgement_signing_unavailable()
     return {
-        "origin": "manual",
+        "origin": origin,
+        "candidate_id": candidate_id,
         "candidate_backed": False,
         "opportunity_available": False,
         "day32_status": "UNAVAILABLE",
         "day33_status": "UNAVAILABLE",
+        "risk_status": risk_status,
         "warnings": warnings,
         "acknowledgement_required": True,
         "assessment_token": token,
