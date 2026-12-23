@@ -57,8 +57,10 @@ export const COLOR = {
   positiveDim: "rgba(76, 175, 125, 0.15)",
 
   // --- Semantic: Negative / Risk ---
-  negative: "#E15252",       // red — risk, loss, negative result
-  negativeDim: "rgba(225, 82, 82, 0.15)",
+  // Red stays in the risk/loss hue family and clears WCAG AA (>= 4.5:1) for
+  // normal text on all dark surfaces, including surfaceElevated (4.80:1).
+  negative: "#E45A5A",       // red — risk, loss, negative result
+  negativeDim: "rgba(228, 90, 90, 0.15)",
 
   // --- Semantic: Warning ---
   warning: "#F59E0B",        // amber — warning, caution

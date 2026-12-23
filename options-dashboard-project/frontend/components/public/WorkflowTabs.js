@@ -39,7 +39,7 @@ function StrategyMarketPanel() {
         </div>
       </div>
       <div style={{ height: 1, background: COLOR.borderSubtle }} />
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: SPACE.comp }}>
+      <div className="wf-metric-grid" style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: SPACE.comp }}>
         <Metric label="PCR" value={s.pcr} />
         <Metric label="ATM IV" value={s.atmIv} />
         <Metric label="CALL OI" value={s.callOi} />

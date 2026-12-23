@@ -110,6 +110,7 @@ export default function PublicHeader() {
         }}
       >
         <div
+          className="pub-nav-inner"
           style={{
             maxWidth: PAGE_MAX,
             margin: "0 auto",
@@ -127,7 +128,7 @@ export default function PublicHeader() {
           <a
             href="/"
             aria-label="StrikeNova — Home"
-            className="ds-focus-ring"
+            className="ds-focus-ring pub-nav-logo"
             style={{
               display: "flex",
               alignItems: "center",
@@ -154,10 +155,10 @@ export default function PublicHeader() {
               SN
             </span>
             <span>
-              <span style={{ display: "block", fontSize: 13.5, fontWeight: 800, letterSpacing: 1.2, color: COLOR.textPrimary, lineHeight: 1.2 }}>
+              <span className="pub-nav-brand" style={{ display: "block", fontSize: 13.5, fontWeight: 800, letterSpacing: 1.2, color: COLOR.textPrimary, lineHeight: 1.2 }}>
                 STRIKENOVA
               </span>
-              <span style={{ display: "block", fontSize: 11, color: COLOR.textMuted, letterSpacing: 1, lineHeight: 1.2 }}>
+              <span className="pub-nav-logo-sub" style={{ display: "block", fontSize: 11, color: COLOR.textMuted, letterSpacing: 1, lineHeight: 1.2 }}>
                 OPTIONS INTELLIGENCE
               </span>
             </span>
@@ -245,11 +246,11 @@ export default function PublicHeader() {
           )}
 
           {/* Right side */}
-          <div style={{ display: "flex", alignItems: "center", gap: SPACE.small, flexShrink: 0 }}>
+          <div className="pub-nav-actions" style={{ display: "flex", alignItems: "center", gap: SPACE.small, flexShrink: 0 }}>
             <button
               onClick={openAuth}
               data-testid="header-login-btn"
-              className="ds-focus-ring"
+              className="ds-focus-ring pub-nav-login"
               style={{
                 fontSize: 14,
                 color: COLOR.textSecondary,
@@ -270,7 +271,7 @@ export default function PublicHeader() {
             <button
               onClick={openAuth}
               data-testid="header-get-started-btn"
-              className="od-btn-gold ds-focus-ring"
+              className="od-btn-gold ds-focus-ring pub-nav-cta"
               style={{ padding: `${SPACE.small} ${SPACE.compLg}`, fontSize: 14, cursor: "pointer", borderRadius: RADIUS.md, border: "none", fontFamily: "inherit" }}
             >
               Get Started

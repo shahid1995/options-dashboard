@@ -145,3 +145,57 @@ describe("PublicHeader — responsive navigation toggle", () => {
     expect(button[0]).toContain("min-height:44px");
   });
 });
+
+// =============================================================================
+// Narrow-phone header fit — at 375/390px the brand + Log in + Get Started +
+// 44px toggle used to overflow the viewport (page scrollWidth 448px).
+// =============================================================================
+describe("PublicHeader — narrow-phone header fit", () => {
+  const renderHeader = () => renderToStaticMarkup(React.createElement(PublicHeader));
+  const mediaBlock = (query) => {
+    const start = PUBLIC_CSS.indexOf(`@media (${query})`);
+    if (start === -1) return "";
+    let depth = 0;
+    for (let i = PUBLIC_CSS.indexOf("{", start); i < PUBLIC_CSS.length; i++) {
+      if (PUBLIC_CSS[i] === "{") depth++;
+      if (PUBLIC_CSS[i] === "}") {
+        depth--;
+        if (depth === 0) return PUBLIC_CSS.slice(start, i + 1);
+      }
+    }
+    return "";
+  };
+
+  it("tags the header inner, brand, actions and controls for narrow-phone rules", () => {
+    const html = renderHeader();
+    for (const cls of [
+      "pub-nav-inner",
+      "pub-nav-brand",
+      "pub-nav-logo-sub",
+      "pub-nav-actions",
+      "pub-nav-login",
+      "pub-nav-cta",
+    ]) {
+      expect(html, `missing class ${cls}`).toContain(cls);
+    }
+  });
+
+  it("tightens padding, gaps, brand and controls below 480px", () => {
+    const block = mediaBlock("max-width: 479px");
+    expect(block).toContain(".pub-nav-inner { padding-left: 12px !important; padding-right: 12px !important; gap: 8px !important; }");
+    expect(block).toContain(".pub-nav-brand { font-size: 12.5px !important; letter-spacing: 0.5px !important; }");
+    expect(block).toContain(".pub-nav-logo-sub { display: none !important; }");
+    expect(block).toContain(".pub-nav-actions { gap: 2px !important; }");
+    expect(block).toContain(".pub-nav-login { padding: 6px 4px !important; font-size: 12.5px !important; }");
+    expect(block).toContain(".pub-nav-cta { padding: 8px 8px !important; font-size: 12.5px !important; }");
+  });
+
+  it("hides only the header Log in button below 360px and lets long CTA labels wrap", () => {
+    const block = mediaBlock("max-width: 359px");
+    expect(block).toContain(".pub-nav-login { display: none !important; }");
+    expect(block).toContain("main a { max-width: 100% !important; white-space: normal !important; }");
+    expect(block).toContain(".wf-metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }");
+    // The mobile-menu login control is not affected by the header rule.
+    expect(renderHeader()).toContain('data-testid="mobile-login-btn"');
+  });
+});

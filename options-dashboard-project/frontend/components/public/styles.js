@@ -67,6 +67,27 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 @media (min-width: 1024px) {
   .pub-mobile-menu { display: none !important; }
 }
+
+/* Narrow phones (<= 479px): the brand wordmark + Log in + Get Started +
+   44px hamburger must fit inside the viewport without horizontal scroll.
+   The "OPTIONS INTELLIGENCE" subtitle is hidden and controls are tightened
+   so the header fits at 360px; below 340px the header Log in button is
+   hidden (Log in stays available in the mobile nav menu). */
+@media (max-width: 479px) {
+  .pub-nav-inner { padding-left: 12px !important; padding-right: 12px !important; gap: 8px !important; }
+  .pub-nav-brand { font-size: 12.5px !important; letter-spacing: 0.5px !important; }
+  .pub-nav-logo-sub { display: none !important; }
+  .pub-nav-actions { gap: 2px !important; }
+  .pub-nav-login { padding: 6px 4px !important; font-size: 12.5px !important; }
+  .pub-nav-cta { padding: 8px 8px !important; font-size: 12.5px !important; }
+}
+@media (max-width: 359px) {
+  .pub-nav-login { display: none !important; }
+  /* Long single-line CTA labels wrap instead of forcing horizontal scroll. */
+  main a { max-width: 100% !important; white-space: normal !important; }
+  /* Four-up strategy metrics collapse to two columns on very narrow phones. */
+  .wf-metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+}
 `;
 
 // Reusable page container max-width

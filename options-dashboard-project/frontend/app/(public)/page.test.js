@@ -130,6 +130,25 @@ describe("HomePage — Landing", () => {
       expect(html).not.toContain("Balanced positioning with positive gamma and moderate implied volatility.");
     });
 
+    it("labels every market-state metric explicitly", () => {
+      const html = renderPage();
+      for (const label of [
+        "CALL OI",
+        "PUT OI",
+        "PCR",
+        "OI IMBALANCE",
+        "ATM IV",
+        "INDIA VIX",
+        "IV REGIME",
+        "GAMMA FLIP",
+      ]) {
+        expect(html, `missing market-state label: ${label}`).toContain(label);
+      }
+      // The gamma scale legend names both reference points.
+      expect(html).toContain("● SPOT 24,850");
+      expect(html).toContain("GAMMA FLIP 25,120");
+    });
+
     it("renders the market-state Greeks from the same scenario", () => {
       const html = renderPage();
       for (const g of MARKET_STATE_SCENARIO.greeks) {

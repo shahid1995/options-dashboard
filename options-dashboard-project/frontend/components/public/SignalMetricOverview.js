@@ -381,7 +381,7 @@ export default function SignalMetricOverview() {
             const isFlip = mark.kind === "flip";
             return (
               <React.Fragment key={mark.label}>
-                {index > 0 && <span style={{ color: COLOR.borderSubtle }}>──────</span>}
+                {index > 0 && <span aria-hidden="true" style={{ display: "inline-block", width: 40, height: 1, background: COLOR.border, flexShrink: 0 }} />}
                 {isSpot && (
                   <span
                     style={{

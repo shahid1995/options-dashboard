@@ -19,6 +19,7 @@ vi.mock("next/navigation", () => ({
 import HomePage from "./page";
 import WorkflowTabs from "@/components/public/WorkflowTabs";
 import { STRATEGY_SCENARIO } from "@/components/public/landingScenarios";
+import { COLOR } from "@/components/public/tokens";
 
 const STRATEGY_STEPS = [
   { id: "market", number: "01", label: "MARKET VIEW", sublabel: "Understand the environment" },
@@ -66,6 +67,25 @@ describe("Context to Strategy Workflow", () => {
     expect(html).not.toContain("Positive gamma with spot above the gamma flip suggests a relatively contained structure");
   });
 
+  it("labels every strategy MARKET VIEW metric explicitly", () => {
+    const html = renderPage();
+    for (const label of [
+      "NIFTY SPOT",
+      "MARKET STATE",
+      "PCR",
+      "ATM IV",
+      "CALL OI",
+      "PUT OI",
+      "GEX",
+      "GAMMA FLIP",
+      "INDIA VIX",
+      "VOL REGIME",
+      "MARKET READ",
+    ]) {
+      expect(html, `missing strategy metric label: ${label}`).toContain(label);
+    }
+  });
+
   it("renders the STRATEGY panel around the same bullish structure", () => {
     const html = renderPanel("strategy");
     const { strategy } = STRATEGY_SCENARIO;
@@ -94,9 +114,9 @@ describe("Context to Strategy Workflow", () => {
     // …then one straight rising segment capped above the short strike.
     expect(html).toContain("M286 125 L440 70 L590 70");
     expect(html).toContain("L440 70 L590 70");
-    expect(html).toContain('stroke="#E15252"');
-    expect(html).toContain('stroke="#4CAF7D"');
-    expect(html).toContain('stroke="#C9A15A"');
+    expect(html).toContain(`stroke="${COLOR.negative}"`);
+    expect(html).toContain(`stroke="${COLOR.positive}"`);
+    expect(html).toContain(`stroke="${COLOR.strategy}"`);
     expect(html).toContain("MAX PROFIT · CAPPED");
     expect(html).not.toContain('fill={COLOR.negative}');
     expect(html).not.toContain("M160 170 L440 70");

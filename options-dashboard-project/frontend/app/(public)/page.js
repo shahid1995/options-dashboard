@@ -7,6 +7,7 @@ import { DemoLabel, Eyebrow, SectionTitle } from "@/components/public/truth";
 import { COLOR, TYPE, SPACE, RADIUS } from "@/components/public/tokens";
 import { CTASection } from "@/components/public";
 import { STRATEGY_SCENARIO } from "@/components/public/landingScenarios";
+import { PaperDecision, PaperSimulation, PaperPosition, PaperReview } from "@/components/public/PaperWorkflowPanels";
 
 import HomeHero from "@/components/public/HomeHero";
 import SignalMetricOverview from "@/components/public/SignalMetricOverview";
@@ -118,86 +119,6 @@ function RiskFirstSection() {
         </div>
       </Container>
     </Section>
-  );
-}
-
-// Paper-trading panels. The single Illustrative data pill for every tab is
-// rendered once by WorkflowTabs, so these panels intentionally omit it.
-function PaperDecision() {
-  const s = STRATEGY_SCENARIO;
-  return (
-    <div>
-      <h4 style={{ margin: 0, marginBottom: SPACE.comp, color: COLOR.textPrimary }}>DECIDE</h4>
-      <div style={{ display: "grid", gridTemplateColumns: "1.25fr 0.75fr", gap: SPACE.comp, marginBottom: SPACE.compLg }}>
-        <div>
-          <div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>STRATEGY</div>
-          <div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.strategy, fontFamily: TYPE.data }}>{s.strategy.name}</div>
-          <div style={{ fontSize: "0.75rem", color: COLOR.textMuted, marginTop: SPACE.xs }}>{s.strategy.legs.map((leg) => `${leg.action === "BUY" ? "Buy" : "Sell"} ${leg.strike} ${leg.type}`).join(" · ")}</div>
-        </div>
-        <div>
-          <div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>SPOT</div>
-          <div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>{s.spot}</div>
-        </div>
-      </div>
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: SPACE.comp }}>
-        <div style={{ paddingTop: SPACE.small, borderTop: `1px solid ${COLOR.borderSubtle}` }}>
-          <div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>MAX LOSS</div>
-          <div style={{ marginTop: SPACE.xs, fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.negative, fontFamily: TYPE.data }}>{s.strategy.maxLoss}</div>
-        </div>
-        <div style={{ paddingTop: SPACE.small, borderTop: `1px solid ${COLOR.borderSubtle}` }}>
-          <div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>REWARD / RISK</div>
-          <div style={{ marginTop: SPACE.xs, fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.strategy, fontFamily: TYPE.data }}>{s.strategy.rewardRisk}</div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function PaperSimulation() {
-  return (
-    <div>
-      <h4 style={{ margin: 0, marginBottom: SPACE.comp, color: COLOR.textPrimary }}>EXECUTE</h4>
-      <div style={{ display: "flex", flexDirection: "column", gap: SPACE.small, marginBottom: SPACE.compLg }}>
-        {[["Order Status", "FILLED"], ["Entry", "45.0 pts"], ["Quantity", "1 Lot"], ["Environment", "PAPER"]].map(([label, value]) => (
-          <div key={label} style={{ display: "flex", justifyContent: "space-between", padding: `${SPACE.small} ${SPACE.comp}`, background: COLOR.baseElevated, borderRadius: RADIUS.sm }}>
-            <span style={{ color: COLOR.textMuted }}>{label}</span>
-            <span style={{ fontFamily: TYPE.data, fontWeight: 700, color: value === "FILLED" ? COLOR.strategy : COLOR.textPrimary }}>{value}</span>
-          </div>
-        ))}
-      </div>
-      <div style={{ paddingTop: SPACE.small, borderTop: `1px solid ${COLOR.borderSubtle}`, fontSize: TYPE.caption.size, color: COLOR.textMuted }}>SIMULATED EXECUTION · NO REAL BROKER ORDER</div>
-    </div>
-  );
-}
-
-function PaperPosition() {
-  return (
-    <div>
-      <h4 style={{ margin: 0, marginBottom: SPACE.comp, color: COLOR.textPrimary }}>MANAGE</h4>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: SPACE.comp, marginBottom: SPACE.compLg }}>
-        <div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>ENTRY</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>45.0</div></div>
-        <div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>CURRENT</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>58.5</div></div>
-        <div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>UNREALIZED P&L</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.positive, fontFamily: TYPE.data }}>+13.5 pts</div></div>
-      </div>
-      <div style={{ display: "flex", gap: SPACE.small, flexWrap: "wrap" }}>
-        {["HOLD", "EXIT", "REVIEW"].map((action) => (
-          <span key={action} style={{ padding: `${SPACE.xs} ${SPACE.small}`, border: `1px solid ${COLOR.borderSubtle}`, borderRadius: RADIUS.sm, color: action === "EXIT" ? COLOR.strategy : COLOR.textSecondary, fontFamily: TYPE.data, fontSize: TYPE.caption.size, letterSpacing: "0.04em" }}>{action}</span>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function PaperReview() {
-  return (
-    <div>
-      <h4 style={{ margin: 0, marginBottom: SPACE.comp, color: COLOR.textPrimary }}>REVIEW</h4>
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: SPACE.comp, marginBottom: SPACE.compLg }}>
-        <div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>OUTCOME</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.positive, fontFamily: TYPE.data }}>+13.5 pts</div></div>
-        <div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>RESULT</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>POSITIVE</div></div>
-      </div>
-      <div style={{ paddingTop: SPACE.small, borderTop: `1px solid ${COLOR.borderSubtle}`, color: COLOR.textMuted, fontSize: "0.75rem", lineHeight: 1.6 }}>Record the thesis, market context, execution result and what changed before the next decision.</div>
-    </div>
   );
 }
 

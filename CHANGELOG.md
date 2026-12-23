@@ -142,7 +142,9 @@ See the `security/auth-register-no-password-linking` pull request.
 - Each illustrative preview carries a single subtle "Illustrative data" pill; the full disclaimer is consolidated into Evidence & Trust and the footer from one shared string.
 - Hero copy now states the verified data-transparency position: NSE and BSE index options across eight indices, market data sourced through Upstox and dependent on the user's broker connection.
 - Signup microcopy near the final call to action states only verified behaviour: email/password or Google signup, no payment details requested, paper-only execution with no real broker orders.
-- Public nav hamburger is hidden at desktop widths and only shown below the 1024px (`lg`) breakpoint; muted text tokens were raised to meet WCAG AA contrast on all dark surfaces.
+- Public nav hamburger is hidden at desktop widths and only shown below the 1024px (`lg`) breakpoint; muted text tokens were raised, and the semantic `negative` red lifted to `#E45A5A` (4.80:1 on `surfaceElevated`), so every text-level token meets WCAG AA contrast on all dark surfaces (guarded by `tokens.contrast.test.js`).
+- Homepage paper-trading tab panels moved to `components/public/PaperWorkflowPanels.js` so DECIDE, EXECUTE (`SIMULATED EXECUTION · NO REAL BROKER ORDER`), MANAGE and REVIEW are directly covered by unit tests.
+- Narrow-phone header fit (<= 479px): the brand subtitle is hidden and controls/padding tightened so the 375px/390px header no longer overflows (previously the page scrolled horizontally to 448px); below 360px the header Log in button hides (Log in remains in the mobile menu), long CTA labels wrap and the four-up strategy metrics collapse to two columns instead of forcing horizontal scroll. The gamma-scale legend uses decorative CSS rules instead of low-contrast dash glyphs.
 - No routes, auth flows, backend behaviour, broker integration or deployment configuration changed.
 
 ## Change-entry template
