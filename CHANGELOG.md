@@ -22,7 +22,9 @@ provider, OAuth-configuration, or secret change.
   `_register_local_account()` contract: a new address creates a
   `pending_verification` account, a single-use hashed verification token, and
   a verification email, with no session issued; login before verification is
-  rejected (403). Any pre-existing email (local or OAuth-linked) returns the
+  rejected with the same generic 401 (`Invalid email or password`, no session
+  cookie) as an unknown address or wrong password. Any pre-existing email
+  (local or OAuth-linked) returns the
   identical generic response with no mutation — removing anonymous password
   linking onto Google/Upstox accounts, the `user_id` leak, and the
   new-vs-existing message difference.
@@ -35,7 +37,7 @@ provider, OAuth-configuration, or secret change.
   to return no `session_id` in the body and to set the `HttpOnly; Secure;
   SameSite=None; Path=/` `strikenova_session` cookie; all authenticated
   requests use the cookie jar. Registration tests assert the pending contract
-  and 403 before verification. Session-lifecycle/broker tests use
+  and the generic 401 before verification. Session-lifecycle/broker tests use
   operator-provided verified accounts (`STAGING_SMOKE_VERIFIED_EMAIL[_2]` /
   `_PASSWORD[_2]`) and skip when absent — no mailbox automation or
   verification bypass. `STAGING_SMOKE_TEST.md` updated.
@@ -59,6 +61,31 @@ provider, OAuth-configuration, or secret change.
   Docs updated: `SECURITY.md` §5.1, `STAGING_SMOKE_TEST.md`, auth design/plan,
   and the status tracker. No merge, deployment, migration, provider change,
   or live email.
+- **PR #203 follow-up (concurrency + documentation reconciliation):**
+  `POST /auth/account/verify-email` now resolves the token owner without a row
+  lock, locks the user row first, and only then performs the compare-and-set
+  token claim and retirement of remaining hashes. Verification and resend
+  therefore share one lock order (user row → token rows), eliminating the
+  PostgreSQL deadlock that previously turned one of two concurrent verifiers
+  into an unhandled `500` (`DeadlockDetected`); the loser now gets a clean
+  `400`, activation happens exactly once, and rollback/retry leaves the link
+  usable. Deterministic PostgreSQL-only regressions live in
+  `backend/tests/test_verification_concurrency_pg.py` (run when
+  `TEST_DATABASE_URL` points at a disposable PostgreSQL database, skipped on
+  SQLite). `SessionRateLimiter.check` now serializes its read-filter-check-
+  append sequence with a process-local lock so concurrent requests for the
+  same key cannot exceed the configured limit (e.g. resend's 3/60s).
+  `AuthModal` tracks the in-flight resend by unique request identity rather
+  than email, so a late response from a superseded same-email
+  re-registration cannot overwrite a newer request's state or release its
+  guard; the Settings registration copy no longer promises a resend
+  affordance that only exists in `AuthModal`. Stale `403` references for
+  pending-account login were corrected to the generic `401` contract, the
+  `SECURITY.md` §5.1 delivery-event caveat (best effort) and retirement
+  wording were clarified, and password-reset/email-change post-commit
+  unguarded sends are recorded as out-of-scope follow-ups
+  (`acceptance/PR203_OUT_OF_SCOPE_EMAIL_DELIVERY_FOLLOWUPS.md`). No merge,
+  deployment, migration, provider change, or live email.
 
 ---
 

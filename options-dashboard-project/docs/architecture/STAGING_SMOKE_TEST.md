@@ -124,9 +124,10 @@ suite never contacts the live staging service.
   cookie jar.
 * **Registration leaves accounts pending.** `POST /auth/register` now returns
   a generic body with no `user_id` and no session; login before email
-  verification is rejected with 403. The suite never auto-activates an
-  account or bypasses verification — session tests use verified
-  operator-provided accounts.
+  verification is rejected with the same generic `401` (`Invalid email or
+  password`, no session cookie) as an unknown address or wrong password. The
+  suite never auto-activates an account or bypasses verification — session
+  tests use verified operator-provided accounts.
 * **Session IDs are masked** in any output (prefix + length only).
 * **The CRDB DSN is never printed.** It is read from the environment or a
   local user-only file and used only to open a connection. The legacy local
