@@ -1,8 +1,19 @@
 """PostgreSQL-backed verification concurrency regressions (PR #203 follow-up).
 
-These tests run only when ``TEST_DATABASE_URL`` points at a disposable
-PostgreSQL database. SQLite runs skip the module: ``SELECT ... FOR UPDATE``,
-row locks, and deadlock detection cannot be exercised on SQLite.
+These tests need a real PostgreSQL server: ``SELECT ... FOR UPDATE``, row
+locks, and deadlock detection cannot be exercised on SQLite, so the module
+skips when no PostgreSQL target is configured.
+
+Two disposable-target modes are supported (never a shared, staging, or
+production database):
+
+* ``TEST_DATABASE_URL`` — a local disposable PostgreSQL database (any
+  supported server version). The module creates any missing tables itself.
+* ``ISSUE145_PG_ADMIN_URL`` — the CI PostgreSQL compatibility workflow's
+  disposable PostgreSQL 16.16 service. The module provisions and drops its
+  own uniquely named database through ``tests.issue145_pg_support``, the same
+  way the other compatibility suites do. When both variables are set,
+  ``TEST_DATABASE_URL`` wins.
 
 The tests drive the real route functions (``account_verify_email`` and
 ``account_resend_verification``) through separate SQLAlchemy sessions on
@@ -24,14 +35,20 @@ from sqlalchemy import create_engine, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
-DB_URL = os.getenv("TEST_DATABASE_URL", "")
-if not DB_URL or not DB_URL.startswith(("postgresql+psycopg://", "postgresql://")):
+TEST_DB_URL = os.getenv("TEST_DATABASE_URL", "").strip()
+ADMIN_URL = os.getenv("ISSUE145_PG_ADMIN_URL", "").strip()
+if not TEST_DB_URL and not ADMIN_URL:
+    pytest.skip(
+        "set TEST_DATABASE_URL or ISSUE145_PG_ADMIN_URL to a disposable PostgreSQL target",
+        allow_module_level=True,
+    )
+if TEST_DB_URL and not TEST_DB_URL.startswith(
+    ("postgresql+psycopg://", "postgresql://")
+):
     pytest.skip(
         "TEST_DATABASE_URL must point to PostgreSQL for verification concurrency tests",
         allow_module_level=True,
     )
-if DB_URL.startswith("postgresql://"):
-    DB_URL = DB_URL.replace("postgresql://", "postgresql+psycopg://", 1)
 
 from app.db import Base  # noqa: E402
 from app.identity import (  # noqa: E402
@@ -43,22 +60,42 @@ from app.identity import (  # noqa: E402
 from app.routers import auth as auth_router  # noqa: E402
 from app.services import account_security  # noqa: E402
 
-ENGINE = create_engine(DB_URL, pool_pre_ping=True, pool_size=10, max_overflow=10)
-TestSession = sessionmaker(bind=ENGINE, autocommit=False, autoflush=False)
-
 _PREFIX = "pr203-conc"
 
 
-@pytest.fixture(scope="module", autouse=True)
-def pg_schema():
-    """Create any missing application tables in the disposable database."""
-    Base.metadata.create_all(bind=ENGINE)
-    yield
+@pytest.fixture(scope="module")
+def pg_engine():
+    """Return a disposable PostgreSQL engine (local URL or CI-provisioned)."""
+    if TEST_DB_URL:
+        url = TEST_DB_URL
+        if url.startswith("postgresql://"):
+            url = url.replace("postgresql://", "postgresql+psycopg://", 1)
+        engine = create_engine(
+            url, pool_pre_ping=True, pool_size=10, max_overflow=10
+        )
+        try:
+            Base.metadata.create_all(bind=engine)
+            yield engine
+        finally:
+            engine.dispose()
+        return
+
+    from tests import issue145_pg_support as support
+
+    if support.admin_url() is None:
+        pytest.skip("ISSUE145_PG_ADMIN_URL is not configured")
+    prov = support.provision_schema_ready()
+    engine = support.migrator_engine(prov)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+        support.drop(prov)
 
 
 @pytest.fixture()
-def factory():
-    yield TestSession
+def factory(pg_engine):
+    return sessionmaker(bind=pg_engine, autocommit=False, autoflush=False)
 
 
 def _make_pending_user(factory, *, raw_tokens: int = 1) -> tuple[str, list[str]]:
@@ -219,7 +256,7 @@ def test_concurrent_different_tokens_do_not_deadlock_and_activate_once(factory):
         results: list[tuple | None] = [None, None]
 
         def worker(idx, fn):
-            results[idx] = fn(TestSession())
+            results[idx] = fn(factory())
 
         t1 = threading.Thread(target=worker, args=(0, verify_a), daemon=True)
         t2 = threading.Thread(target=worker, args=(1, verify_b), daemon=True)
@@ -272,7 +309,7 @@ def test_concurrent_same_token_yields_exactly_one_verification(factory):
 
     def worker(idx):
         try:
-            session = TestSession()
+            session = factory()
             try:
                 barrier.wait(timeout=10)
                 results[idx] = _route_outcome(
@@ -349,7 +386,7 @@ def test_verification_racing_with_resend_has_no_deadlock(factory, monkeypatch):
             )
 
         def worker(idx, fn):
-            results[idx] = fn(TestSession())
+            results[idx] = fn(factory())
 
         t1 = threading.Thread(target=worker, args=(0, verify), daemon=True)
         t2 = threading.Thread(target=worker, args=(1, resend), daemon=True)
@@ -382,7 +419,7 @@ def test_verification_racing_with_resend_has_no_deadlock(factory, monkeypatch):
         assert state["completed_events"] == 1
         assert state["sessions"] == 0
         for raw in delivered:
-            other = TestSession()
+            other = factory()
             try:
                 outcome = _route_outcome(
                     other,
@@ -415,7 +452,7 @@ def test_rollback_then_retry_keeps_valid_verification_path(factory, monkeypatch)
 
     monkeypatch.setattr(account_security, "record_security_event", failing_record_event)
 
-    session = TestSession()
+    session = factory()
     try:
         outcome = _route_outcome(
             session,
@@ -433,7 +470,7 @@ def test_rollback_then_retry_keeps_valid_verification_path(factory, monkeypatch)
     assert state["completed_events"] == 0
 
     # Retrying the same link after rollback succeeds.
-    retry = TestSession()
+    retry = factory()
     try:
         retry_outcome = _route_outcome(
             retry,
