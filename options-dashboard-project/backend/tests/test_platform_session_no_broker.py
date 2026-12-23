@@ -521,7 +521,7 @@ class TestFullRegressionSequence:
     active and then attempted to log in with a different address. Under the
     hardened contract (2026-12-23) registration creates a
     ``pending_verification`` account, returns a generic body without an
-    account id, and login before verification is rejected with 403.
+    account id, and login before verification is rejected with a generic 401.
     The individual broker/platform-session invariants are covered above.
     """
 
@@ -539,7 +539,10 @@ class TestFullRegressionSequence:
         body = resp.json()
         assert body == {
             "ok": True,
-            "message": "Check your email to verify your account.",
+            "message": (
+                "If this address needs verification, check your inbox for a "
+                "verification link. You can request a new link if it does not arrive."
+            ),
         }
         assert "user_id" not in body
 
@@ -548,5 +551,6 @@ class TestFullRegressionSequence:
             "/auth/login-email",
             json={"email": email, "password": "testpassword123"},
         )
-        assert login.status_code == 403
+        assert login.status_code == 401
+        assert login.json() == {"detail": "Invalid email or password"}
         assert "strikenova_session" not in login.cookies

@@ -5,7 +5,7 @@ Every request goes to the deployed Render staging service.
 Contract notes (2026-12-23):
 * Registration (``POST /auth/register``) creates a ``pending_verification``
   account and returns a generic body with no ``user_id`` and no session.
-  Login before verification is rejected with 403. Tests 03/03b call the live
+  Login before verification is rejected with the same generic 401 as bad credentials. Tests 03/03b call the live
   registration endpoint, which invokes the configured email provider and
   creates a persistent pending account, so they run ONLY against an
   explicitly authorised operator mailbox or controlled capture sink from
@@ -16,7 +16,7 @@ Contract notes (2026-12-23):
 * Tests 03/03b use the same authorised recipient: register, duplicate
   register, and login-before-verification. The recipient must be a dedicated
   staging-only address that is not verified to an active account (a pending
-  account gets 403 before the password is checked).
+  account gets the same generic 401 as bad credentials and no session).
 * The ONLY browser session transport is the HttpOnly ``strikenova_session``
   cookie (Issue #61). Login response bodies never contain ``session_id``;
   this suite asserts that and carries the session via the client cookie jar.
@@ -47,7 +47,10 @@ from tests.staging_smoke.conftest import (
 
 GENERIC_REGISTRATION_BODY = {
     "ok": True,
-    "message": "Check your email to verify your account.",
+    "message": (
+        "If this address needs verification, check your inbox for a "
+        "verification link. You can request a new link if it does not arrive."
+    ),
 }
 
 
@@ -140,9 +143,10 @@ def test_03b_login_before_verification_is_rejected(registration_account):
     with _client() as c:
         assert _register(c, account).status_code == 200
         r = _login(c, account)
-        assert r.status_code == 403, (
-            f"unverified login -> {r.status_code} (want 403): {r.text[:200]}"
+        assert r.status_code == 401, (
+            f"unverified login -> {r.status_code} (want 401): {r.text[:200]}"
         )
+        assert r.json() == {"detail": "Invalid email or password"}
         assert "session_id" not in r.json()
         assert SESSION_COOKIE_NAME not in r.cookies, (
             "a rejected unverified login must not set a session cookie"

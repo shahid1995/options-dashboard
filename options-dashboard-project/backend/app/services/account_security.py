@@ -4,7 +4,8 @@ Owns (2026-09-16 design spec §4/§5):
 - Opaque token generation: ``secrets``-based, high entropy; only the SHA-256
   digest is persisted (the raw token exists only in the returned email link).
 - Single-use, expiry-bound consumption for verification / reset / email-change
-  tokens; issuing a replacement invalidates prior active tokens of that kind.
+  tokens. Reset/email-change replacements invalidate prior active tokens;
+  verification resends keep prior hashes usable until verification succeeds.
 - Durable, append-only SecurityEvent records with sanitized, secret-free
   metadata.
 - Session helpers on the durable ``UserSession`` record — the authoritative
@@ -17,10 +18,12 @@ email-transport wiring here.
 from __future__ import annotations
 
 import hashlib
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -37,6 +40,8 @@ from app.identity import (
     revoke_session,
 )
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
     "EmailVerificationToken",
     "PasswordResetToken",
@@ -46,6 +51,8 @@ __all__ = [
     "hash_token",
     "create_verification_token",
     "consume_verification_token",
+    "invalidate_remaining_verification_tokens",
+    "deliver_verification_email",
     "create_reset_token",
     "consume_reset_token",
     "create_email_change_token",
@@ -134,8 +141,23 @@ def _consume_one(
     )
     if record is None:
         return None
-    record.used_at = now
-    db.flush()
+    # Compare-and-set on ``used_at IS NULL`` makes single-use atomic even on
+    # SQLite where SELECT ... FOR UPDATE is a no-op; exactly one caller wins.
+    result = db.execute(
+        update(model)
+        .where(
+            model.id == record.id,
+            model.used_at.is_(None),
+            model.expires_at > now,
+        )
+        .values(used_at=now)
+        # Avoid ORM in-Python criteria evaluation: SQLite returns naive
+        # datetimes while ``now`` is aware; the database comparison is correct.
+        .execution_options(synchronize_session=False)
+    )
+    db.expire(record, ["used_at"])
+    if result.rowcount != 1:
+        return None
     return record
 
 
@@ -146,18 +168,24 @@ def _create_token(
     *,
     ttl_minutes: int,
     new_email: str | None = None,
+    invalidate_prior: bool = True,
 ) -> tuple[str, object]:
-    """Issue a replacement token, invalidating prior active ones of the kind."""
+    """Issue a token, optionally invalidating prior active ones of the kind.
+
+    Verification resends pass ``invalidate_prior=False`` so a delivery failure
+    cannot destroy the last usable link; successful verification invalidates
+    all remaining hashes. Reset/email-change tokens keep replacement semantics.
+    """
     now = _utcnow()
-    # Invalidate prior active tokens for this user+kind (resend/recovery policy).
-    stale = (
-        db.query(model)
-        .filter(model.user_id == user_id, model.used_at.is_(None))
-        .all()
-    )
-    for record in stale:
-        record.used_at = now
-    db.flush()
+    if invalidate_prior:
+        stale = (
+            db.query(model)
+            .filter(model.user_id == user_id, model.used_at.is_(None))
+            .all()
+        )
+        for record in stale:
+            record.used_at = now
+        db.flush()
 
     raw = create_opaque_token()
     kwargs = {
@@ -180,7 +208,11 @@ def _create_token(
 
 
 def create_verification_token(
-    db: Session, user_id: str, *, ttl_minutes: int | None = None
+    db: Session,
+    user_id: str,
+    *,
+    ttl_minutes: int | None = None,
+    invalidate_prior: bool = True,
 ) -> tuple[str, EmailVerificationToken]:
     return _create_token(
         db,
@@ -189,11 +221,30 @@ def create_verification_token(
         ttl_minutes=ttl_minutes
         if ttl_minutes is not None
         else settings.EMAIL_VERIFICATION_TTL_MINUTES,
+        invalidate_prior=invalidate_prior,
     )
 
 
 def consume_verification_token(db: Session, raw_token: str) -> EmailVerificationToken | None:
     return _consume_one(db, EmailVerificationToken, raw_token)
+
+
+def invalidate_remaining_verification_tokens(
+    db: Session, user_id: str, *, at: datetime | None = None
+) -> int:
+    """Invalidate every still-unused verification hash for *user_id*."""
+    now = at or _utcnow()
+    result = db.execute(
+        update(EmailVerificationToken)
+        .where(
+            EmailVerificationToken.user_id == user_id,
+            EmailVerificationToken.used_at.is_(None),
+        )
+        .values(used_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    db.flush()
+    return result.rowcount or 0
 
 
 def create_reset_token(
@@ -367,6 +418,52 @@ def validate_registration(email: str, password: str) -> str | None:
     if len(password) > 128:
         return "Password must be 128 characters or fewer"
     return None
+
+
+def deliver_verification_email(
+    db: Session,
+    *,
+    user_id: str,
+    email: str,
+    raw_token: str,
+    flow: str,
+) -> bool:
+    """Send a verification email without leaking provider failures to callers.
+
+    The token/account transaction is already committed by the caller. A
+    provider exception is caught, logged with safe metadata only, and recorded
+    as a secret-free security event. The public route can therefore keep its
+    generic response while the frontend resend flow provides recovery.
+    """
+    try:
+        send_verification_email(email, raw_token)
+        return True
+    except Exception as exc:  # provider timeout/network/rejection/config failure
+        error_type = type(exc).__name__
+        logger.warning(
+            "Verification email delivery failed",
+            extra={
+                "event": "auth.verification_email.delivery_failed",
+                "flow": flow,
+                "error_type": error_type,
+            },
+        )
+        try:
+            record_security_event(
+                db,
+                user_id=user_id,
+                event_type="verification_email_delivery_failed",
+                metadata={
+                    "flow": flow,
+                    "delivery_status": "failed",
+                    "error_type": error_type,
+                },
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("Could not persist verification email delivery failure")
+        return False
 
 
 def send_verification_email(email: str, raw_token: str) -> None:

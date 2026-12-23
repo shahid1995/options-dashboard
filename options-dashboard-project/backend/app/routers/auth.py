@@ -65,6 +65,9 @@ router = APIRouter()
 
 SESSION_COOKIE_NAME = "strikenova_session"
 SESSION_COOKIE_TTL = 60 * 60 * 24
+# Dummy PBKDF2 verification for unknown/credential-less accounts keeps the
+# public login failure path closer to the bad-password path (timing residual).
+_DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(24))
 
 # ---------------------------------------------------------------------------
 # Popup OAuth kickoff — one-time pre-authorized kick token for the seamless
@@ -708,7 +711,11 @@ def connect_broker(
 # Local account registration (shared contract)
 # ---------------------------------------------------------------------------
 
-REGISTRATION_GENERIC_MESSAGE = "Check your email to verify your account."
+REGISTRATION_GENERIC_MESSAGE = (
+    "If this address needs verification, check your inbox for a verification link. "
+    "You can request a new link if it does not arrive."
+)
+RESEND_VERIFICATION_GENERIC_MESSAGE = REGISTRATION_GENERIC_MESSAGE
 
 
 def _register_local_account(
@@ -770,7 +777,13 @@ def _register_local_account(
     )
     db.commit()
 
-    account_security.send_verification_email(email, raw_token)
+    account_security.deliver_verification_email(
+        db,
+        user_id=user.id,
+        email=email,
+        raw_token=raw_token,
+        flow="registration",
+    )
 
     return {"ok": True, "message": REGISTRATION_GENERIC_MESSAGE}
 
@@ -825,10 +838,15 @@ def login_email(
 
     user = db.query(User).filter(User.email == email).one_or_none()
     if user is None or not user.password_hash:
+        # Perform the same PBKDF2 work as a real password check so unknown
+        # addresses do not return materially faster than wrong passwords.
+        verify_password(password, _DUMMY_PASSWORD_HASH)
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    if not verify_password(password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     if user.status != "active":
-        raise HTTPException(status_code=403, detail="StrikeNova account is not active")
-    if not verify_password(password, user.password_hash):
+        # Only reached after proving the password; still use the same public
+        # 401 contract so account state is not an unauthenticated oracle.
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
     # Create session — generate a unique session-bound token (not a broker
@@ -1433,11 +1451,21 @@ def account_login(
 
     user = db.query(User).filter(User.email == email).one_or_none()
     if user is None or not user.password_hash:
+        verify_password(password, _DUMMY_PASSWORD_HASH)
         account_security.record_security_event(
             db,
             user_id=None,
             event_type="login_failed",
             metadata={"reason": "unknown_email_or_no_local_password"},
+        )
+        db.commit()
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    if not verify_password(password, user.password_hash):
+        account_security.record_security_event(
+            db,
+            user_id=user.id,
+            event_type="login_failed",
+            metadata={"reason": "bad_password"},
         )
         db.commit()
         raise HTTPException(status_code=401, detail="Invalid email or password")
@@ -1447,15 +1475,6 @@ def account_login(
             user_id=user.id,
             event_type="login_failed",
             metadata={"reason": "account_not_active"},
-        )
-        db.commit()
-        raise HTTPException(status_code=403, detail="StrikeNova account is not active")
-    if not verify_password(password, user.password_hash):
-        account_security.record_security_event(
-            db,
-            user_id=user.id,
-            event_type="login_failed",
-            metadata={"reason": "bad_password"},
         )
         db.commit()
         raise HTTPException(status_code=401, detail="Invalid email or password")
@@ -1622,10 +1641,19 @@ def account_verify_email(
     if record is None:
         raise HTTPException(status_code=400, detail="Invalid or expired verification token")
 
-    user = db.query(User).filter(User.id == record.user_id).one_or_none()
-    if user is None:
+    user = (
+        db.query(User)
+        .filter(User.id == record.user_id)
+        .with_for_update()
+        .one_or_none()
+    )
+    if user is None or user.status != "pending_verification":
+        db.rollback()
         raise HTTPException(status_code=400, detail="Invalid or expired verification token")
 
+    # Successful verification retires every other still-usable link for this
+    # user; replay of this token already fails via used_at.
+    account_security.invalidate_remaining_verification_tokens(db, user.id)
     user.status = "active"
     account_security.record_security_event(
         db,
@@ -1647,15 +1675,23 @@ def account_resend_verification(
         client_id=f"acct-resend:{(email or '').strip().lower()}",
     )
 
-    """Re-issue the verification email, invalidating prior active tokens.
+    """Send a fresh verification link while preserving prior usable links.
 
-    Enumeration-resistant: unknown addresses and already-active accounts get
-    the identical generic response and no email.
+    The new hash is committed with the user row lock, so a concurrent
+    verification either retires it or is observed as active. Delivery failure
+    is caught and recorded without destroying the previous token. Enumeration-
+    resistant: unknown/active addresses get the identical generic response and
+    no email.
     """
     email = account_security.normalize_email(email)
-    generic = {"ok": True, "message": "If your email needs verification, we sent a link."}
+    generic = {"ok": True, "message": RESEND_VERIFICATION_GENERIC_MESSAGE}
 
-    user = db.query(User).filter(User.email == email).one_or_none()
+    user = (
+        db.query(User)
+        .filter(User.email == email)
+        .with_for_update()
+        .one_or_none()
+    )
     if (
         user is None
         or user.identity_source != "email"
@@ -1664,7 +1700,9 @@ def account_resend_verification(
     ):
         return generic
 
-    raw_token, _record = account_security.create_verification_token(db, user.id)
+    raw_token, _record = account_security.create_verification_token(
+        db, user.id, invalidate_prior=False
+    )
     account_security.record_security_event(
         db,
         user_id=user.id,
@@ -1673,7 +1711,13 @@ def account_resend_verification(
     )
     db.commit()
 
-    account_security.send_verification_email(email, raw_token)
+    account_security.deliver_verification_email(
+        db,
+        user_id=user.id,
+        email=email,
+        raw_token=raw_token,
+        flow="resend",
+    )
     return generic
 
 

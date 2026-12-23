@@ -305,7 +305,10 @@ def test_health(client):
 # receives the same generic response with no state change.
 # ---------------------------------------------------------------------------
 
-REGISTRATION_GENERIC_MESSAGE = "Check your email to verify your account."
+REGISTRATION_GENERIC_MESSAGE = (
+    "If this address needs verification, check your inbox for a verification link. "
+    "You can request a new link if it does not arrive."
+)
 
 
 def _register_user(client, email, password, display_name=None):
@@ -466,15 +469,62 @@ def test_register_rejects_invalid_email(client):
     assert resp.status_code == 422
 
 
-def test_login_before_verification_is_rejected(client):
-    from app.identity import User
+def test_login_before_verification_is_rejected(client, db_session):
+    from app.identity import User, UserSession
 
     resp = _register_user(client, "pending@test.com", "password123")
     assert resp.status_code == 200
     login = _login_email(client, "pending@test.com", "password123")
-    assert login.status_code == 403
-    assert "not active" in login.json()["detail"]
+    assert login.status_code == 401
+    assert login.json() == {"detail": "Invalid email or password"}
     assert SESSION_COOKIE_NAME not in login.cookies
+    assert "set-cookie" not in login.headers
+    user = db_session.query(User).filter(User.email == "pending@test.com").one()
+    assert (
+        db_session.query(UserSession).filter(UserSession.user_id == user.id).count()
+        == 0
+    )
+
+
+def test_pending_login_matches_unknown_and_wrong_password_contract(
+    client, db_session
+):
+    """Pending accounts must not be distinguishable from bad credentials."""
+    from app.identity import User, UserSession
+
+    assert _register_user(client, "pending-contract@test.com", "password123").status_code == 200
+    _create_active_email_user(db_session, "active-contract@test.com", "password123")
+
+    responses = {
+        "pending_correct": _login_email(
+            client, "pending-contract@test.com", "password123"
+        ),
+        "pending_wrong": _login_email(
+            client, "pending-contract@test.com", "wrong-password"
+        ),
+        "unknown": _login_email(client, "unknown-contract@test.com", "password123"),
+        "active_wrong": _login_email(
+            client, "active-contract@test.com", "wrong-password"
+        ),
+    }
+    for label, resp in responses.items():
+        assert resp.status_code == 401, label
+        assert resp.json() == {"detail": "Invalid email or password"}, label
+        assert SESSION_COOKIE_NAME not in resp.cookies, label
+        assert "set-cookie" not in resp.headers, label
+        assert resp.headers.get("content-type") == "application/json", label
+        assert resp.content == b'{"detail":"Invalid email or password"}', label
+
+    pending = (
+        db_session.query(User)
+        .filter(User.email == "pending-contract@test.com")
+        .one()
+    )
+    assert pending.status == "pending_verification"
+    assert (
+        db_session.query(UserSession).filter(UserSession.user_id == pending.id).count()
+        == 0
+    )
 
 
 def test_login_email_returns_unique_session(client):
@@ -618,6 +668,107 @@ def test_email_login_response_exposes_no_secrets(client, db_session):
     # Issue #61: the session identifier is transported only by the secure
     # cookie — never in the response body.
     assert "session_id" not in body
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "email"),
+    [
+        ("/auth/register", "legacy-delivery@test.com"),
+        ("/auth/account/register", "account-delivery@test.com"),
+    ],
+)
+def test_registration_delivery_timeout_stays_generic_and_resend_recovers(
+    client, db_session, monkeypatch, caplog, endpoint, email
+):
+    """A provider failure after commit must not 500 or strand the account.
+
+    Both registration entry points keep the identical neutral body, persist a
+    safe failure event, and recover through resend. The previously issued token
+    remains usable; successful verification retires all other hashes.
+    """
+    from app.identity import EmailVerificationToken, SecurityEvent, User
+    from app.services import account_security
+    from app.services.email import clear_sent_messages, get_sent_messages
+
+    original_send = account_security.send_verification_email
+    attempted_tokens = []
+
+    def flaky_send(to, raw_token):
+        attempted_tokens.append(raw_token)
+        if len(attempted_tokens) == 1:
+            raise TimeoutError("provider timeout")
+        original_send(to, raw_token)
+
+    monkeypatch.setattr(account_security, "send_verification_email", flaky_send)
+    clear_sent_messages()
+    caplog.clear()
+
+    resp = client.post(
+        endpoint,
+        json={"email": email, "password": "Sup3rSecret!", "display_name": "Timeout User"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"ok": True, "message": REGISTRATION_GENERIC_MESSAGE}
+    assert "set-cookie" not in resp.headers
+    assert get_sent_messages() == []
+    assert len(attempted_tokens) == 1
+
+    db_session.expire_all()
+    user = db_session.query(User).filter(User.email == email).one()
+    assert user.status == "pending_verification"
+    tokens = (
+        db_session.query(EmailVerificationToken)
+        .filter(EmailVerificationToken.user_id == user.id)
+        .order_by(EmailVerificationToken.created_at)
+        .all()
+    )
+    assert len(tokens) == 1 and tokens[0].used_at is None
+
+    events = (
+        db_session.query(SecurityEvent)
+        .filter(
+            SecurityEvent.user_id == user.id,
+            SecurityEvent.event_type == "verification_email_delivery_failed",
+        )
+        .all()
+    )
+    assert len(events) == 1
+    assert events[0].metadata_json == {
+        "flow": "registration",
+        "delivery_status": "failed",
+        "error_type": "TimeoutError",
+    }
+    assert attempted_tokens[0] not in str(events[0].metadata_json)
+    assert attempted_tokens[0] not in caplog.text
+    assert "Sup3rSecret!" not in caplog.text
+
+    resend = client.post(
+        "/auth/account/resend-verification", json={"email": email}
+    )
+    assert resend.status_code == 200, resend.text
+    assert resend.json() == {"ok": True, "message": REGISTRATION_GENERIC_MESSAGE}
+    sent = get_sent_messages()
+    assert len(sent) == 1
+    assert sent[0].raw_token == attempted_tokens[1]
+    assert attempted_tokens[1] != attempted_tokens[0]
+
+    old = client.post(
+        "/auth/account/verify-email", json={"token": attempted_tokens[0]}
+    )
+    assert old.status_code == 200, old.text
+    db_session.expire_all()
+    assert db_session.query(User).filter(User.id == user.id).one().status == "active"
+    new = client.post(
+        "/auth/account/verify-email", json={"token": attempted_tokens[1]}
+    )
+    assert new.status_code == 400
+    remaining = (
+        db_session.query(EmailVerificationToken)
+        .filter(EmailVerificationToken.user_id == user.id)
+        .all()
+    )
+    assert len(remaining) == 2
+    assert all(record.used_at is not None for record in remaining)
 
 
 def test_register_response_exposes_no_secrets(client):
