@@ -74,6 +74,76 @@ def mask(value: str | None) -> str:
     return f"{value[:6]}... (len={len(value)})"
 
 
+# ---------------------------------------------------------------------------
+# Session transport contract (Issue #61): the ONLY browser session transport
+# is the HttpOnly ``strikenova_session`` cookie. Login response bodies never
+# carry ``session_id``.
+# ---------------------------------------------------------------------------
+SESSION_COOKIE_NAME = "strikenova_session"
+
+
+def assert_secure_session_cookie(resp) -> str:
+    """Assert the login response sets the secure session cookie; return its value.
+
+    Diagnostic messages never include the cookie value.
+    """
+    headers = [
+        h
+        for h in resp.headers.get_list("set-cookie")
+        if h.startswith(f"{SESSION_COOKIE_NAME}=")
+    ]
+    assert headers, "response did not set the strikenova_session cookie"
+    raw = headers[0].lower()
+    assert "httponly" in raw, "strikenova_session cookie missing HttpOnly"
+    assert "secure" in raw, "strikenova_session cookie missing Secure"
+    assert "samesite=none" in raw, "strikenova_session cookie missing SameSite=None"
+    assert "path=/" in raw, "strikenova_session cookie missing Path=/"
+    value = resp.cookies.get(SESSION_COOKIE_NAME)
+    assert value, "strikenova_session cookie has no value"
+    return value
+
+
+def login_via_cookie(client, account: dict) -> str:
+    """Log in through the cookie transport and assert the full contract.
+
+    Returns the session cookie value (kept in memory only; use ``mask()`` if
+    anything is printed).
+    """
+    r = client.post(
+        "/auth/login-email",
+        json={"email": account["email"], "password": account["password"]},
+    )
+    assert r.status_code == 200, f"login-email -> {r.status_code}: {r.text[:200]}"
+    body = r.json()
+    assert "session_id" not in body, (
+        "login response body must not contain session_id; the session is "
+        "transported only by the HttpOnly strikenova_session cookie"
+    )
+    return assert_secure_session_cookie(r)
+
+
+def verified_account_from_env(suffix: str = "") -> dict:
+    """Operator-provided verified staging account, or skip.
+
+    Registration now creates ``pending_verification`` accounts, so smoke tests
+    that need a working session cannot self-register a synthetic user. The
+    operator supplies an account whose email verification was completed
+    through the real flow (mailbox link). The suite never auto-activates or
+    bypasses verification.
+    """
+    email_var = f"STAGING_SMOKE_VERIFIED_EMAIL{suffix}"
+    password_var = f"STAGING_SMOKE_VERIFIED_PASSWORD{suffix}"
+    email = os.environ.get(email_var, "").strip()
+    password = os.environ.get(password_var, "")
+    if not email or not password:
+        pytest.skip(
+            f"no verified staging account configured (set {email_var} and "
+            f"{password_var}); registration alone leaves accounts "
+            "pending_verification by design"
+        )
+    return {"email": email, "password": password}
+
+
 @pytest.fixture(scope="session")
 def crdb_dsn() -> str:
     """Return a full staging CRDB DSN, or skip.

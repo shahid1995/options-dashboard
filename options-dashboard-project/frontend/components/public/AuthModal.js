@@ -3,7 +3,6 @@ import { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react
 import { C } from "@/lib/ui";
 import {
   loginUrl,
-  registerEmail,
   registerAccount,
   resendVerification,
   forgotPassword,

@@ -33,8 +33,9 @@ export const isAuthError = (e) => e?.response?.status === 401;
 
 export const getStatus = () => api.get("/auth/status").then((r) => r.data);
 
-// ---- Phase 10.2B-5: email/password auth (manual verification) ----
-
+// ---- Phase 10.2B-5: email/password auth ----
+// Legacy registration endpoint. Shares the pending-verification contract with
+// registerAccount() below (unverified account + emailed token, no session).
 export const registerEmail = (email, password, displayName) =>
   api
     .post("/auth/register", { email, password, display_name: displayName })

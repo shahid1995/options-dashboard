@@ -15,6 +15,7 @@ vi.mock("./api", () => ({
   logoutUser: vi.fn(),
   loginEmail: vi.fn(),
   registerEmail: vi.fn(),
+  registerAccount: vi.fn(),
   loginGoogle: vi.fn(),
   getAccountSession: vi.fn(),
   logoutAccount: vi.fn(),
@@ -95,11 +96,19 @@ describe("useAuth — API integration", () => {
     expect(api.getMe).toBeDefined();
   });
 
-  it("registerEmail sends correct payload", async () => {
-    api.registerEmail.mockResolvedValue({ ok: true, user_id: "u2" });
-    const result = await api.registerEmail("new@test.com", "password123", "New User");
-    expect(api.registerEmail).toHaveBeenCalledWith("new@test.com", "password123", "New User");
-    expect(result.user_id).toBe("u2");
+  it("register delegates to the verified registerAccount flow (not legacy registerEmail)", async () => {
+    api.registerAccount.mockResolvedValue({
+      ok: true,
+      message: "Check your email to verify your account.",
+    });
+    const result = await api.registerAccount("new@test.com", "password123", "New User");
+    expect(api.registerAccount).toHaveBeenCalledWith("new@test.com", "password123", "New User");
+    expect(result.ok).toBe(true);
+    const source = await import("node:fs").then(({ readFileSync }) =>
+      readFileSync(new URL("./useAuth.js", import.meta.url), "utf8")
+    );
+    expect(source).toContain("registerAccount");
+    expect(source).not.toMatch(/\bregisterEmail\b/);
   });
 
   it("logoutUser clears session", async () => {

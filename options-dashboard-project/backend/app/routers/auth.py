@@ -705,7 +705,78 @@ def connect_broker(
 
 
 # ---------------------------------------------------------------------------
-# POST /auth/register — Email/password registration (minimal)
+# Local account registration (shared contract)
+# ---------------------------------------------------------------------------
+
+REGISTRATION_GENERIC_MESSAGE = "Check your email to verify your account."
+
+
+def _register_local_account(
+    db: Session,
+    *,
+    email: str,
+    password: str,
+    display_name: str | None,
+) -> dict:
+    """Create an unverified local account, or fail closed for any existing email.
+
+    Shared by the legacy ``POST /auth/register`` and the account-security
+    ``POST /auth/account/register`` so both endpoints enforce one contract
+    (auth design spec §6):
+
+    * A brand-new address creates a ``pending_verification`` account, a
+      single-use hashed verification token, and a verification email. No
+      session or login credential is issued before verification.
+    * ANY pre-existing address — local pending/active or Google/Upstox-linked
+      — returns the identical generic response and is never modified: no
+      password is attached or replaced, no profile field is overwritten, no
+      token is issued, no email is sent, and no account identifier is
+      returned. This keeps registration enumeration-resistant and blocks
+      anonymous credential linking onto OAuth-created accounts.
+    """
+    email = account_security.normalize_email(email)
+    detail = account_security.validate_registration(email, password)
+    if detail:
+        raise HTTPException(status_code=422, detail=detail)
+
+    existing = db.query(User).filter(User.email == email).one_or_none()
+    if existing is not None:
+        logger.info(
+            "Registration attempted for existing email",
+            extra={
+                "event": "auth.register.existing_email",
+                "email_domain": email.split("@")[-1],
+            },
+        )
+        return {"ok": True, "message": REGISTRATION_GENERIC_MESSAGE}
+
+    user = User(
+        id=str(uuid4()),
+        email=email,
+        password_hash=hash_password(password),
+        display_name=display_name or email.split("@")[0],
+        status="pending_verification",
+        identity_source="email",
+    )
+    db.add(user)
+    db.flush()
+
+    raw_token, _record = account_security.create_verification_token(db, user.id)
+    account_security.record_security_event(
+        db,
+        user_id=user.id,
+        event_type="registration_completed",
+        metadata={"identity_source": "email"},
+    )
+    db.commit()
+
+    account_security.send_verification_email(email, raw_token)
+
+    return {"ok": True, "message": REGISTRATION_GENERIC_MESSAGE}
+
+
+# ---------------------------------------------------------------------------
+# POST /auth/register — Email/password registration (legacy path)
 # ---------------------------------------------------------------------------
 
 @router.post("/register")
@@ -717,57 +788,17 @@ def register(
 ):
     """Register a new StrikeNova account with email/password.
 
-    This is a minimal registration endpoint for manual verification.
-    The primary auth flow remains Upstox OAuth.
+    Creates an unverified account and sends a verification email; no session
+    is issued. Shares the account-security registration contract with
+    ``POST /auth/account/register``.
     """
     # Rate limit: use a constant key for register (per-endpoint bucket)
     # Register uses the same key for all clients to prevent mass account
     # creation; login uses per-email to prevent brute-force on a specific account.
     rate_limiter.check(None, "/auth/register", client_id="unauth:register")
-
-    email = email.strip().lower()
-    if not email or "@" not in email:
-        raise HTTPException(status_code=422, detail="A valid email address is required")
-    if len(email) > 320:
-        raise HTTPException(status_code=422, detail="Email must be 320 characters or fewer")
-    if not password:
-        raise HTTPException(status_code=422, detail="Password must not be empty")
-    if len(password) < 8:
-        raise HTTPException(status_code=422, detail="Password must be at least 8 characters")
-    if len(password) > 128:
-        raise HTTPException(status_code=422, detail="Password must be 128 characters or fewer")
-
-    # Check if email already exists
-    existing = db.query(User).filter(User.email == email).one_or_none()
-    if existing is not None:
-        if existing.identity_source == "email" and existing.password_hash:
-            # Account enumeration protection: return 200 with generic message
-            # instead of 409 which would leak that the email is registered
-            logger.info(
-                "Registration attempted for existing email",
-                extra={"event": "auth.register.existing_email", "email_domain": email.split("@")[-1]},
-            )
-            return {"ok": True, "message": "If this email is not already registered, your account has been created."}
-        # OAuth-created account with same email — link the password
-        existing.password_hash = hash_password(password)
-        if display_name:
-            existing.display_name = display_name
-        db.commit()
-        return {"ok": True, "message": "Password set for existing account", "user_id": existing.id}
-
-    user = User(
-        id=str(uuid4()),
-        email=email,
-        password_hash=hash_password(password),
-        display_name=display_name or email.split("@")[0],
-        status="active",
-        identity_source="email",
+    return _register_local_account(
+        db, email=email, password=password, display_name=display_name
     )
-    db.add(user)
-    db.commit()
-    db.refresh(user)
-
-    return {"ok": True, "message": "Account created", "user_id": user.id}
 
 
 # ---------------------------------------------------------------------------
@@ -1560,8 +1591,6 @@ def account_register(
     display_name: str | None = Body(default=None, embed=True),
     db: Session = Depends(get_db),
 ):
-    rate_limiter.check(None, "/auth/account/register", client_id="unauth:register")
-
     """Register a StrikeNova local (email/password) account.
 
     Per design spec §6: the account is created UNVERIFIED, a single-use
@@ -1569,53 +1598,14 @@ def account_register(
     through the provider-neutral transport. No session is created — the user
     must verify their email before logging in.
 
-    Enumeration protection: a duplicate local registration returns the same
-    200 shape as a fresh one without creating accounts or tokens.
+    Enumeration protection: any pre-existing email (local or OAuth-linked)
+    returns the same 200 shape as a fresh registration without mutating
+    state — see ``_register_local_account``.
     """
-    email = account_security.normalize_email(email)
-    detail = account_security.validate_registration(email, password)
-    if detail:
-        raise HTTPException(status_code=422, detail=detail)
-
-    existing = db.query(User).filter(User.email == email).one_or_none()
-    if existing is not None:
-        if existing.identity_source == "email" and existing.password_hash:
-            # Enumeration-resistant generic response; no state change.
-            return {
-                "ok": True,
-                "message": "Check your email to verify your account.",
-            }
-        # OAuth-linked account (google/upstox) without a local password:
-        # setting a password follows the legacy /auth/register contract.
-        existing.password_hash = hash_password(password)
-        if display_name:
-            existing.display_name = display_name
-        db.commit()
-        return {"ok": True, "message": "Check your email to verify your account."}
-
-    user = User(
-        id=str(uuid4()),
-        email=email,
-        password_hash=hash_password(password),
-        display_name=display_name or email.split("@")[0],
-        status="pending_verification",
-        identity_source="email",
+    rate_limiter.check(None, "/auth/account/register", client_id="unauth:register")
+    return _register_local_account(
+        db, email=email, password=password, display_name=display_name
     )
-    db.add(user)
-    db.flush()
-
-    raw_token, _record = account_security.create_verification_token(db, user.id)
-    account_security.record_security_event(
-        db,
-        user_id=user.id,
-        event_type="registration_completed",
-        metadata={"identity_source": "email"},
-    )
-    db.commit()
-
-    account_security.send_verification_email(email, raw_token)
-
-    return {"ok": True, "message": "Check your email to verify your account."}
 
 
 @router.post("/account/verify-email")

@@ -8,6 +8,42 @@ Format: date — change — reference.
 
 ---
 
+## 2026-12-23 — Follow-up auth hardening: pending-verification registration + cookie-only staging smoke contract
+
+Follow-up to the PR #202 staging auth acceptance report (observations #5/#6),
+delivered on branch `fix/auth-registration-verification-smoke-contract` as a
+separate Draft PR against `feat/strikenova-day35-portfolio-intelligence`;
+PR #202 is not modified. No merge, deployment, production access, migration,
+provider, OAuth-configuration, or secret change.
+
+- **Legacy `POST /auth/register` hardened.** Both `/auth/register` and
+  `/auth/account/register` now delegate to a shared
+  `_register_local_account()` contract: a new address creates a
+  `pending_verification` account, a single-use hashed verification token, and
+  a verification email, with no session issued; login before verification is
+  rejected (403). Any pre-existing email (local or OAuth-linked) returns the
+  identical generic response with no mutation — removing anonymous password
+  linking onto Google/Upstox accounts, the `user_id` leak, and the
+  new-vs-existing message difference.
+- **Repository regression tests updated/added** in
+  `backend/tests/test_auth_router.py`, `test_auth_account_flows.py`,
+  `test_platform_session_no_broker.py`; frontend registration now uses
+  `registerAccount()` (`frontend/lib/useAuth.js`) and the Settings/AuthModal
+  messages reflect the verification step.
+- **Staging smoke suite aligned to the real transport.** Login is asserted
+  to return no `session_id` in the body and to set the `HttpOnly; Secure;
+  SameSite=None; Path=/` `strikenova_session` cookie; all authenticated
+  requests use the cookie jar. Registration tests assert the pending contract
+  and 403 before verification. Session-lifecycle/broker tests use
+  operator-provided verified accounts (`STAGING_SMOKE_VERIFIED_EMAIL[_2]` /
+  `_PASSWORD[_2]`) and skip when absent — no mailbox automation or
+  verification bypass. `STAGING_SMOKE_TEST.md` updated.
+- **Documentation:** `SECURITY.md` §5.1 registration contract;
+  `CHANGELOG.md`; status tracker entry in
+  `options-dashboard-project/docs/superpowers/STRIKENOVA_IMPLEMENTATION_STATUS.md`.
+
+---
+
 ## 2026-10-19 — ChatGPT Markdown-only engineering-supervisor boundary (Issue #131)
 
 - Amended the Spec Kit constitution to version 1.1.0 and added a binding

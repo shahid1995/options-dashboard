@@ -37,8 +37,26 @@ existing pytest infrastructure (no new framework, no new dependencies).
 From `options-dashboard-project/backend`:
 
 ```bash
+# Unauthenticated checks (health, readiness, registration contract, CORS,
+# Google state, WebSocket) always run:
 STAGING_SMOKE=1 python -m pytest tests/staging_smoke -v
+
+# Full session lifecycle (tests 04-09) and broker smoke need verified accounts:
+STAGING_SMOKE=1 \
+STAGING_SMOKE_VERIFIED_EMAIL="<verified staging account email>" \
+STAGING_SMOKE_VERIFIED_PASSWORD="<its password>" \
+python -m pytest tests/staging_smoke -v
+
+# Broker smoke additionally sets STAGING_BROKER_SMOKE=1 and, for the
+# two-user isolation test, STAGING_SMOKE_VERIFIED_EMAIL_2 / _PASSWORD_2:
+STAGING_SMOKE=1 STAGING_BROKER_SMOKE=1 \
+STAGING_SMOKE_VERIFIED_EMAIL="…" STAGING_SMOKE_VERIFIED_PASSWORD="…" \
+STAGING_SMOKE_VERIFIED_EMAIL_2="…" STAGING_SMOKE_VERIFIED_PASSWORD_2="…" \
+python -m pytest tests/staging_smoke/test_staging_broker_smoke.py -v
 ```
+
+Tests that need a live session skip (not fail) when the verified-account
+variables are absent.
 
 The suite is **opt-in**: without `STAGING_SMOKE=1` every test in the
 directory is skipped automatically, so a plain `pytest` run of the backend
@@ -53,15 +71,29 @@ suite never contacts the live staging service.
 | `STAGING_SMOKE=1` | yes | opt-in gate for the live suite |
 | `STAGING_API_URL` | no | override backend target (default: the Render staging URL) |
 | `STAGING_FRONTEND_URL` | no | override frontend origin used in CORS/WS checks (default: the Vercel staging URL) |
+| `STAGING_SMOKE_VERIFIED_EMAIL` / `STAGING_SMOKE_VERIFIED_PASSWORD` | for tests 04-09 and broker smoke | operator-provided staging account whose email verification was completed through the real emailed link; session tests skip without it |
+| `STAGING_SMOKE_VERIFIED_EMAIL_2` / `STAGING_SMOKE_VERIFIED_PASSWORD_2` | for broker test B08 | second verified account for two-user isolation; B08 skips without it |
 | `STAGING_CRDB_DSN` | no | full `postgres://…` DSN enabling the direct-CRDB tests |
 | `STAGING_CRDB_DSN_FILE` | no | override the DSN file path (default `~/.strikenova_staging_crdb.txt`) |
 
 ### Credential handling (safe by construction)
 
-* **No credentials are stored in the repository.** Test identities are
-  generated at runtime with `secrets` (`smoke-<hex>@smoke.example.com` +
-  a random 20-character password) and live only in test memory.
-* **Session IDs are masked** in any output (`smoke-…` prefix + length only).
+* **No credentials are stored in the repository.** Synthetic registration
+  identities are generated at runtime with `secrets`
+  (`smoke-<hex>@smoke.example.com` + a random 20-character password) and
+  live only in test memory. Verified-account env values are read from the
+  process environment and never printed.
+* **Session transport is cookie-only (Issue #61).** The suite asserts that
+  login response bodies contain no `session_id` and that the
+  `strikenova_session` cookie is set with `HttpOnly`, `Secure`,
+  `SameSite=None`, `Path=/`; authenticated requests rely on the client
+  cookie jar.
+* **Registration leaves accounts pending.** `POST /auth/register` now returns
+  a generic body with no `user_id` and no session; login before email
+  verification is rejected with 403. The suite never auto-activates an
+  account or bypasses verification — session tests use verified
+  operator-provided accounts.
+* **Session IDs are masked** in any output (prefix + length only).
 * **The CRDB DSN is never printed.** It is read from the environment or a
   local user-only file and used only to open a connection. The legacy local
   file stores `<dbname>:<password>` (not a DSN); the suite deliberately
@@ -78,19 +110,20 @@ suite never contacts the live staging service.
 | --- | --- | --- |
 | 1 | `GET /health` → 200 `{"status":"ok"}` | service is up |
 | 2 | `GET /readiness` → 200, `checks.database == "ok"` | DB connectivity from the service |
-| 3 | `POST /auth/register` → 200 `ok:true` | synthetic registration |
-| 4 | `POST /auth/login-email` → 200 `session_id` | session issuance (masked in output) |
-| 5 | `GET /auth/me` → 200, identity matches the synthetic account | session → identity resolution |
-| 6 | `GET /auth/status` → `logged_in:true` | frontend session probe contract |
-| 7 | `GET /paper/capital` → 200 (authenticated) | auth → Render → **CockroachDB** |
-| 8 | `POST /auth/logout` → 200 | session teardown |
-| 9 | `GET /auth/me` with the old session → **401** | logout invalidation |
+| 3 | `POST /auth/register` → 200 `{"ok":true,"message":"Check your email to verify your account."}`, no `user_id`/`session_id`, no session cookie; duplicate registration identical | pending-verification registration contract + enumeration resistance |
+| 3b | register then `POST /auth/login-email` before verification → **403**, no session cookie | verification gate |
+| 4 | `POST /auth/login-email` (verified account) → 200, body has **no** `session_id`, `Set-Cookie: strikenova_session=…` with `HttpOnly; Secure; SameSite=None; Path=/` | session issuance via cookie transport (value masked in output) |
+| 5 | `GET /auth/me` (cookie) → 200, identity matches the verified account | session → identity resolution |
+| 6 | `GET /auth/status` (cookie) → `logged_in:true` | frontend session probe contract |
+| 7 | `GET /paper/capital` (cookie) → 200 (authenticated) | auth → Render → **CockroachDB** |
+| 8 | `POST /auth/logout` (cookie) → 200 | session teardown |
+| 9 | `GET /auth/me` replaying the logged-out cookie → **401** | logout invalidation |
 | 10 | `POST /auth/google/state` → 200 with `state` + `nonce` (values never printed) | Google-OAuth backend handshake |
 | 11 | direct CRDB: `ON CONFLICT … RETURNING`, transaction rollback, probe cleanup | CRDB SQL features the app relies on |
 | 12 | CORS: staging-origin preflight allowed with credentials; unrelated origin rejected; no wildcard | CORS contract |
 | 13 | raw RFC 6455 handshake to `/chains/ws/NIFTY?expiry_date=…` | WebSocket connection layer |
 | — | `test_00_targets_are_staging` | guard: all targets are staging URLs |
-| B | `test_staging_broker_smoke.py` (opt-in `STAGING_BROKER_SMOKE=1`) | broker-path gates, analytics-token lifecycle, two-user isolation — see `UPSTOX_SANDBOX_STAGING_VALIDATION.md` §13 |
+| B | `test_staging_broker_smoke.py` (opt-in `STAGING_BROKER_SMOKE=1`, verified account(s) via env) | broker-path gates, analytics-token lifecycle, two-user isolation (cookie sessions) — see `UPSTOX_SANDBOX_STAGING_VALIDATION.md` §13 |
 
 ---
 
@@ -144,7 +177,12 @@ by test 7 even with the direct-CRDB tests skipped.
    "OPEN, silent" behavior. Data frames are not expected on staging without
    a broker feed, so the suite asserts only the verified connection-layer
    behavior and records the close-frame observation.
-3. **Render free-tier cold start** can add latency to the first request;
+3. **Session tests need a verified account.** Registration creates
+   `pending_verification` accounts and there is no mailbox automation in the
+   suite, so tests 04-09 and broker smoke skip unless the operator supplies
+   `STAGING_SMOKE_VERIFIED_EMAIL` / `_PASSWORD` (and `_2` variants for B08)
+   for accounts verified through the real emailed link.
+4. **Render free-tier cold start** can add latency to the first request;
    timeouts are set generously (45 s HTTP / 30 s connect) to absorb it.
 
 ---

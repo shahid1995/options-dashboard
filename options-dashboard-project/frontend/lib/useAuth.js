@@ -1,7 +1,7 @@
 "use client";
 import { useState, useEffect, useCallback } from "react";
 import { captureGoogleIdTokenFromUrl } from "./session";
-import { getMe, logoutUser, loginEmail, registerEmail, loginGoogle, getAccountSession, logoutAccount } from "./api";
+import { getMe, logoutUser, loginEmail, registerAccount, loginGoogle, getAccountSession, logoutAccount } from "./api";
 
 /**
  * Central auth hook for the StrikeNova frontend.
@@ -79,7 +79,10 @@ export function useAuth() {
   const register = useCallback(async (email, password, displayName) => {
     setError(null);
     try {
-      const result = await registerEmail(email, password, displayName);
+      // Verified registration flow: creates a pending-verification account
+      // and emails a verification link. No session is issued before the
+      // email address is verified.
+      const result = await registerAccount(email, password, displayName);
       return result;
     } catch (e) {
       const msg = e?.response?.data?.detail || e.message || "Registration failed";

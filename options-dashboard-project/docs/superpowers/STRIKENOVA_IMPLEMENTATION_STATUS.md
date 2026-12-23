@@ -1,9 +1,34 @@
 # StrikeNova Implementation Status Tracker
 
 > **Master Plan SHA:** `0a244c0` (docs: add StrikeNova master day-wise implementation plan)
-> **Last Updated:** 2026-12-10 (Issue #177 reconciliation: PR #151 merged as `c585582f`, PR #161 as `9fae1621`, PR #174 as `ebdf49f0`; post-merge Issue #145 workflow run 47300669871 success on `ebdf49f0` — its JUnit artifacts record exactly 558 tests executed and passed (integration 115 + regression 287 + support 111 + restart 45; 0 failed, 0 errored, 0 skipped), which also meets the configured floors in `pytest_floors.json` at `ebdf49f0`. Production cutover to Neon is **not** executed and not authorised by this entry.)
+> **Last Updated:** 2026-12-23 (PR #202 follow-up: pending-verification registration + cookie-only staging smoke contract — Draft PR, unmerged, not deployed; entry below)
+> **Previous update:** 2026-12-10 (Issue #177 reconciliation: PR #151 merged as `c585582f`, PR #161 as `9fae1621`, PR #174 as `ebdf49f0`; post-merge Issue #145 workflow run 47300669871 success on `ebdf49f0` — its JUnit artifacts record exactly 558 tests executed and passed (integration 115 + regression 287 + support 111 + restart 45; 0 failed, 0 errored, 0 skipped), which also meets the configured floors in `pytest_floors.json` at `ebdf49f0`. Production cutover to Neon is **not** executed and not authorised by this entry.)
 > **Previous update:** 2026-11-26 (Issue #145 migration-lease/startup-backfill remediation recorded below; at that time under review on PR #151, not merged, not deployed, not production-qualified — superseded by the merged-state correction below)
 > **Previous update:** 2026-10-06 (Day-48 fallback terminal-status correctness fix pushed as `a0a17ac` together with its regression coverage - that fix is included on this branch as a cherry-pick; earlier review corrections retained - known limitation (2) names the real CLI entry point `backend/run_backfill.py`; this branch is the isolated Day-48-only reconstruction off base `e880b62` and carries no Day-49/Day-50 stacked lineage; Day 48 governance gate still passed; no merge, no deployment, no production database action)
+
+## 2026-12-23 — PR #202 follow-up: pending-verification registration + cookie-only staging smoke contract
+
+**Status:** **IMPLEMENTED — DRAFT PR OPEN / UNMERGED / NOT DEPLOYED.** Branch
+`fix/auth-registration-verification-smoke-contract` (based on integration
+`7873355d2eeff9134bb45a3ccb2ba7e5703b251d`, the PR #202 merge commit). This
+resolves observations #5 (legacy `POST /auth/register` created active
+unverified accounts and could link passwords onto OAuth accounts) and #6
+(staging smoke suite expected `session_id` in the login body) from the PR #202
+staging auth acceptance report. No merge, deployment, production access,
+database migration, provider/secret change, or OAuth configuration change.
+
+| Item | Resolution | Evidence |
+|------|------------|----------|
+| Legacy `/auth/register` created active unverified accounts | Both `/auth/register` and `/auth/account/register` now share `_register_local_account()` in `backend/app/routers/auth.py`: new addresses create `pending_verification` accounts with a single-use hashed token + verification email and no session; login before verification returns 403. | `backend/app/routers/auth.py`; `backend/tests/test_auth_router.py::test_register_creates_pending_user_and_sends_verification`, `::test_login_before_verification_is_rejected`; `backend/tests/test_platform_session_no_broker.py::TestFullRegressionSequence` |
+| Registration enumeration + anonymous password linking onto OAuth accounts | Any pre-existing email (local pending/active or Google/Upstox) returns the identical generic body `{"ok": true, "message": "Check your email to verify your account."}` with no mutation, no token, no email, and no `user_id`. | `backend/tests/test_auth_router.py::test_register_existing_local_account_is_generic_and_unchanged`, `::test_register_oauth_linked_account_does_not_link_password`; `backend/tests/test_auth_account_flows.py::TestAccountRegistration` |
+| Frontend registration flow | `useAuth.register` calls `registerAccount()` (`/auth/account/register`), not legacy `registerEmail`; Settings/AuthModal copy reflects email verification; legacy `registerEmail` retained as compatibility export. | `frontend/lib/useAuth.js`, `app/(app)/settings/page.js`, `components/public/AuthModal.js`, `lib/useAuth.behavior.test.js`, `lib/useAuth.test.js`, `lib/api.test.js`, `tests/auth-flow.test.js` |
+| Staging smoke expected `session_id` in login body | Smoke suite asserts login body has no `session_id`, asserts the secure `strikenova_session` cookie (`HttpOnly; Secure; SameSite=None; Path=/`), and authenticates all requests via cookie jar. Registration tests assert generic pending response, duplicate indistinguishability, and 403 before verification. Session/broker tests use operator-provided verified accounts via `STAGING_SMOKE_VERIFIED_EMAIL[_2]` / `_PASSWORD[_2]` and skip when absent. | `backend/tests/staging_smoke/{conftest.py,test_staging_auth_smoke.py,test_staging_broker_smoke.py}`; `options-dashboard-project/docs/architecture/STAGING_SMOKE_TEST.md` |
+| Docs / governance | `SECURITY.md` §5.1 registration contract added; `CHANGELOG.md` entry added. | diff |
+| Verification (local) | Backend focused auth/security suite and frontend focused vitest run locally on this branch (exact commands and counts in the follow-up report under the workspace `acceptance/` directory); smoke suite collection confirmed skipped without `STAGING_SMOKE=1`. | local run |
+| Remaining limitation | Live staging smoke run against the fixes requires deploying this branch to staging (not authorised here) and a verified mailbox account; staging currently runs pre-fix code. | this entry |
+| Production isolation | No merge, deployment, production access, credential change, migration, or provider change. | this entry |
+
+---
 
 ## 2026-12-10 — Issue #177 integration-branch reconciliation; production readiness NO-GO
 

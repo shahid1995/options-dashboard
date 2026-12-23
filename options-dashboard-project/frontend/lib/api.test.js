@@ -145,11 +145,14 @@ describe("strategy template API (Phase 6.7)", () => {
 });
 
 describe("auth API (Phase 10.2B-5)", () => {
-  it("registers via POST /auth/register", async () => {
-    const spy = vi.spyOn(api, "post").mockResolvedValue({ data: { ok: true, user_id: "u1" } });
+  it("registers via legacy POST /auth/register (pending-verification contract)", async () => {
+    const spy = vi.spyOn(api, "post").mockResolvedValue({
+      data: { ok: true, message: "Check your email to verify your account." },
+    });
     const result = await registerEmail("test@example.com", "password123", "Test User");
     expect(spy).toHaveBeenCalledWith("/auth/register", { email: "test@example.com", password: "password123", display_name: "Test User" });
     expect(result.ok).toBe(true);
+    expect(result.user_id).toBeUndefined();
     spy.mockRestore();
   });
 

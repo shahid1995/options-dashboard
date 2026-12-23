@@ -526,6 +526,77 @@ class TestAccountRegistration:
         assert after == before  # no new token for the duplicate attempt
 
 
+    def test_register_oauth_linked_account_is_not_modified(self, client, db_session):
+        """An anonymous caller cannot attach a password to a Google/Upstox account.
+
+        Every pre-existing email must fail closed: identical generic response,
+        no password/display-name mutation, no token or email, no identifier.
+        """
+        oauth_user = User(
+            id=str(uuid4()),
+            email="oauth-linked@example.com",
+            password_hash=None,
+            display_name="OAuth Trader",
+            status="active",
+            identity_source="google",
+        )
+        db_session.add(oauth_user)
+        db_session.commit()
+
+        from app.identity import EmailVerificationToken
+        from app.services.email import get_sent_messages
+
+        tokens_before = db_session.query(EmailVerificationToken).count()
+        resp = client.post(
+            f"{ACCOUNT}/register",
+            json={
+                "email": "oauth-linked@example.com",
+                "password": "AttackerPass1!",
+                "display_name": "Attacker",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "ok": True,
+            "message": "Check your email to verify your account.",
+        }
+        assert "user_id" not in resp.json()
+        assert SESSION_COOKIE_NAME not in resp.cookies
+
+        db_session.expire_all()
+        stored = db_session.query(User).filter(User.id == oauth_user.id).one()
+        assert stored.password_hash is None, "password must not be linked onto OAuth account"
+        assert stored.display_name == "OAuth Trader"
+        assert stored.identity_source == "google"
+        assert stored.status == "active"
+        assert db_session.query(EmailVerificationToken).count() == tokens_before
+        assert get_sent_messages() == []
+
+        login = client.post(
+            f"{ACCOUNT}/login",
+            json={"email": "oauth-linked@example.com", "password": "AttackerPass1!"},
+        )
+        assert login.status_code == 401
+        assert "session_id" not in login.json()
+
+    def test_register_response_is_identical_for_new_and_existing_email(self, client, db_session):
+        """New vs existing registrations are indistinguishable in the body."""
+        _local_user(db_session, email="already@example.com")
+        new_resp = client.post(
+            f"{ACCOUNT}/register",
+            json={"email": "brand-new@example.com", "password": "Sup3rSecret!"},
+        )
+        existing_resp = client.post(
+            f"{ACCOUNT}/register",
+            json={"email": "already@example.com", "password": "Sup3rSecret!"},
+        )
+        assert new_resp.status_code == existing_resp.status_code == 200
+        assert new_resp.json() == existing_resp.json() == {
+            "ok": True,
+            "message": "Check your email to verify your account.",
+        }
+
+
 class TestEmailVerification:
     def _register(self, client, email="verify@example.com"):
         from app.services.email import clear_sent_messages, get_sent_messages

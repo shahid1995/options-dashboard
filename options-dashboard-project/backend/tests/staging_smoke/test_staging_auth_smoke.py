@@ -1,8 +1,21 @@
 """Live staging auth/session/CRDB-path smoke tests (Staging Tasks 1-10, 12).
 
-Every request goes to the deployed Render staging service. Synthetic
-credentials are generated at runtime and live only in this module's memory.
-Session IDs are masked in all output.
+Every request goes to the deployed Render staging service.
+
+Contract notes (2026-12-23):
+* Registration (``POST /auth/register``) creates a ``pending_verification``
+  account and returns a generic body with no ``user_id`` and no session.
+  Login before verification is rejected with 403. Synthetic registrations
+  below therefore prove the pending contract, not a live session.
+* The ONLY browser session transport is the HttpOnly ``strikenova_session``
+  cookie (Issue #61). Login response bodies never contain ``session_id``;
+  this suite asserts that and carries the session via the client cookie jar.
+* Session-lifecycle tests (04-09) need a verified account. They use the
+  operator-provided ``STAGING_SMOKE_VERIFIED_EMAIL`` /
+  ``STAGING_SMOKE_VERIFIED_PASSWORD`` pair (verification completed through
+  the real emailed link) and skip when it is absent. No mailbox automation
+  or auto-activation loophole exists.
+* Session IDs are masked in all output.
 """
 
 import secrets
@@ -14,11 +27,19 @@ from tests.staging_smoke.conftest import (
     BASE_URL,
     FRONTEND_URL,
     HTTP_TIMEOUT,
+    SESSION_COOKIE_NAME,
     UNRELATED_ORIGIN,
     generate_test_email,
     generate_test_password,
+    login_via_cookie,
     mask,
+    verified_account_from_env,
 )
+
+GENERIC_REGISTRATION_BODY = {
+    "ok": True,
+    "message": "Check your email to verify your account.",
+}
 
 
 def _client() -> httpx.Client:
@@ -47,12 +68,18 @@ def test_02_readiness():
 
 
 # ---------------------------------------------------------------------------
-# Tests 3-9: full auth lifecycle against the live stack
+# Tests 3-9: registration contract + full auth lifecycle against the live stack
 # ---------------------------------------------------------------------------
 @pytest.fixture()
 def account():
     """One synthetic account per test (runtime-generated, memory only)."""
     return {"email": generate_test_email(), "password": generate_test_password()}
+
+
+@pytest.fixture()
+def verified_account():
+    """Operator-provided verified account, or skip (see conftest)."""
+    return verified_account_from_env()
 
 
 def _register(c: httpx.Client, account: dict) -> httpx.Response:
@@ -61,93 +88,114 @@ def _register(c: httpx.Client, account: dict) -> httpx.Response:
         json={
             "email": account["email"],
             "password": account["password"],
-            "name": "Staging Smoke",
+            "display_name": "Staging Smoke",
         },
     )
 
 
-def _login(c: httpx.Client, account: dict) -> str:
-    r = c.post(
+def _login(c: httpx.Client, account: dict) -> httpx.Response:
+    return c.post(
         "/auth/login-email",
         json={"email": account["email"], "password": account["password"]},
     )
-    assert r.status_code == 200, f"login-email -> {r.status_code}: {r.text[:200]}"
-    session_id = r.json().get("session_id")
-    assert session_id, "login-email returned no session_id"
-    return session_id
 
 
-def _me(c: httpx.Client, session_id: str) -> httpx.Response:
-    return c.get("/auth/me", headers={"X-Session-Id": session_id})
-
-
-def test_03_register(account):
+def test_03_register_returns_generic_pending_response(account):
     with _client() as c:
         r = _register(c, account)
-    assert r.status_code == 200, f"register -> {r.status_code}: {r.text[:200]}"
-    body = r.json()
-    assert body.get("ok") is True, f"register body: {body}"
+        assert r.status_code == 200, f"register -> {r.status_code}: {r.text[:200]}"
+        body = r.json()
+        assert body == GENERIC_REGISTRATION_BODY, f"register body: {body}"
+        assert "user_id" not in body
+        assert "session_id" not in body
+        assert SESSION_COOKIE_NAME not in r.cookies, (
+            "registration must not issue a session before email verification"
+        )
+
+        # Registering the same address again is indistinguishable: identical
+        # generic body, no session, no identifier.
+        dup = _register(c, account)
+        assert dup.status_code == 200, f"duplicate register -> {dup.status_code}"
+        assert dup.json() == body, "new vs existing registration must be indistinguishable"
+        assert SESSION_COOKIE_NAME not in dup.cookies
 
 
-def test_04_login_returns_masked_session(account):
+def test_03b_login_before_verification_is_rejected(account):
     with _client() as c:
         assert _register(c, account).status_code == 200
-        session_id = _login(c, account)
-        # Session id stays in memory only; output is masked.
-        print(f"login session: {mask(session_id)}")
-        # Session is immediately usable (sanity for Test 5's precondition).
-        assert _me(c, session_id).status_code == 200
-        c.post("/auth/logout", headers={"X-Session-Id": session_id})
+        r = _login(c, account)
+        assert r.status_code == 403, (
+            f"unverified login -> {r.status_code} (want 403): {r.text[:200]}"
+        )
+        assert "session_id" not in r.json()
+        assert SESSION_COOKIE_NAME not in r.cookies, (
+            "a rejected unverified login must not set a session cookie"
+        )
 
 
-def test_05_me_identity_matches(account):
+def test_04_login_sets_secure_cookie(verified_account):
     with _client() as c:
-        _register(c, account)
-        session_id = _login(c, account)
-        r = _me(c, session_id)
+        session_id = login_via_cookie(c, verified_account)
+        # Session id stays in memory only; output is masked.
+        print(f"login session cookie: {mask(session_id)}")
+        # Session is immediately usable (sanity for Test 5's precondition).
+        assert c.get("/auth/me").status_code == 200
+        c.post("/auth/logout")
+
+
+def test_05_me_identity_matches(verified_account):
+    with _client() as c:
+        login_via_cookie(c, verified_account)
+        r = c.get("/auth/me")
         assert r.status_code == 200, f"/auth/me -> {r.status_code}: {r.text[:200]}"
         body = r.json()
-        assert body.get("email") == account["email"], "identity email mismatch"
+        assert body.get("email") == verified_account["email"].strip().lower(), (
+            "identity email mismatch"
+        )
         assert body.get("status") == "active", f"identity status: {body}"
         assert body.get("identity_source") == "email", f"identity source: {body}"
-        c.post("/auth/logout", headers={"X-Session-Id": session_id})
+        c.post("/auth/logout")
 
 
-def test_06_status_logged_in(account):
+def test_06_status_logged_in(verified_account):
     with _client() as c:
-        _register(c, account)
-        session_id = _login(c, account)
-        r = c.get("/auth/status", headers={"X-Session-Id": session_id})
+        login_via_cookie(c, verified_account)
+        r = c.get("/auth/status")
         assert r.status_code == 200, f"/auth/status -> {r.status_code}"
         body = r.json()
         assert body.get("logged_in") is True, f"status body: {body}"
-        c.post("/auth/logout", headers={"X-Session-Id": session_id})
+        c.post("/auth/logout")
 
 
-def test_07_paper_capital_crdb_path(account):
+def test_07_paper_capital_crdb_path(verified_account):
     """Authenticated request that must reach CockroachDB to answer."""
     with _client() as c:
-        _register(c, account)
-        session_id = _login(c, account)
-        r = c.get("/paper/capital", headers={"X-Session-Id": session_id})
+        login_via_cookie(c, verified_account)
+        r = c.get("/paper/capital")
         assert r.status_code == 200, f"/paper/capital -> {r.status_code}: {r.text[:200]}"
-        c.post("/auth/logout", headers={"X-Session-Id": session_id})
+        c.post("/auth/logout")
 
 
-def test_08_logout(account):
+def test_08_logout(verified_account):
     with _client() as c:
-        _register(c, account)
-        session_id = _login(c, account)
-        r = c.post("/auth/logout", headers={"X-Session-Id": session_id})
+        login_via_cookie(c, verified_account)
+        r = c.post("/auth/logout")
         assert r.status_code == 200, f"logout -> {r.status_code}: {r.text[:200]}"
 
 
-def test_09_post_logout_me_401(account):
+def test_09_post_logout_me_401(verified_account):
     with _client() as c:
-        _register(c, account)
-        session_id = _login(c, account)
-        assert c.post("/auth/logout", headers={"X-Session-Id": session_id}).status_code == 200
-        r = _me(c, session_id)
+        session_id = login_via_cookie(c, verified_account)
+        assert c.post("/auth/logout").status_code == 200
+        # Replay the logged-out cookie from a fresh client (the original
+        # client's cookie jar has already dropped it). Header-only so no
+        # other cookie state can influence the result.
+        with httpx.Client(
+            base_url=BASE_URL,
+            timeout=HTTP_TIMEOUT,
+            headers={"Cookie": f"{SESSION_COOKIE_NAME}={session_id}"},
+        ) as stale:
+            r = stale.get("/auth/me")
         assert r.status_code == 401, f"post-logout /auth/me -> {r.status_code} (want 401)"
 
 

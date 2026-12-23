@@ -1,6 +1,6 @@
 # StrikeNova — Security
 
-**Status:** Canonical · **Owner:** Founder · **Last reviewed:** 2026-09-18
+**Status:** Canonical · **Owner:** Founder · **Last reviewed:** 2026-12-23
 
 ---
 
@@ -83,6 +83,36 @@ release/security gate PASSED on the merged feature tip `798c6c2` — full-suite,
 migration, browser-matrix, email-link and broker-regression evidence recorded
 in ADR-013. Phase 10.2 account security is complete on this branch. Brevo
 credential handling above is unchanged.)*
+
+### 5.1 Registration contract (local email/password)
+
+Added 2026-12-23 (follow-up to PR #202 auth acceptance observations). Both
+local registration endpoints — `POST /auth/register` (legacy path) and
+`POST /auth/account/register` — enforce one shared contract
+(`app/routers/auth.py::_register_local_account`):
+
+- A brand-new address creates a **`pending_verification`** account, a
+  single-use **hashed** verification token, and sends the verification email
+  through the provider-neutral `EmailSender`. **No session is issued** and
+  login is rejected (403) until the emailed link is verified.
+- **Every pre-existing address** — local pending/active or Google/Upstox
+  linked — receives the **identical generic response**
+  (`{"ok": true, "message": "Check your email to verify your account."}`)
+  with no state change: no password is attached or overwritten, no profile
+  field is changed, no token is created, no email is sent, and no account
+  identifier is returned. An anonymous caller can never link a password onto
+  an OAuth-created account through registration.
+- The frontend registration flow uses `/auth/account/register`
+  (`registerAccount`); the legacy `registerEmail` export and endpoint remain
+  only as compatibility paths sharing the same contract.
+- Residual (documented, not fixed here): timing of new-vs-existing
+  registration still differs because a new account computes a password hash
+  and sends an email while an existing one returns immediately.
+
+Regression coverage: `backend/tests/test_auth_router.py`,
+`backend/tests/test_auth_account_flows.py`,
+`backend/tests/test_platform_session_no_broker.py`,
+`frontend/lib/useAuth.behavior.test.js`.
 
 ## 6. Credential handling
 

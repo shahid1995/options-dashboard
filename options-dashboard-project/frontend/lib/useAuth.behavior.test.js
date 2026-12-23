@@ -62,6 +62,7 @@ vi.mock("./api", () => ({
   logoutUser: vi.fn(),
   loginEmail: vi.fn(),
   registerEmail: vi.fn(),
+  registerAccount: vi.fn(),
   loginGoogle: vi.fn(),
   getAccountSession: vi.fn(),
   logoutAccount: vi.fn(),
@@ -224,5 +225,24 @@ describe("useAuth checkAuth — transient failures must not log out (Issue #61)"
     s = await readState();
     expect(s.user).toBeNull();
     expect(s.isLoggedIn).toBe(false);
+  });
+
+  it("register uses the verified /auth/account/register flow, not legacy /auth/register", async () => {
+    api.getMe.mockRejectedValueOnce({ response: { status: 401 } });
+    api.registerAccount.mockResolvedValueOnce({
+      ok: true,
+      message: "Check your email to verify your account.",
+    });
+    mountHook();
+    await readState();
+
+    const result = await authRef.register("new@test.com", "password123", "New User");
+
+    expect(api.registerAccount).toHaveBeenCalledWith("new@test.com", "password123", "New User");
+    expect(api.registerEmail).not.toHaveBeenCalled();
+    expect(result).toEqual({
+      ok: true,
+      message: "Check your email to verify your account.",
+    });
   });
 });

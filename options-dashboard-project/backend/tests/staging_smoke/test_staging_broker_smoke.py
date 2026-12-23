@@ -18,9 +18,21 @@ the broker path against live staging:
   (POST /auth/connect-analytics-token -> status -> DELETE -> status)
   using an obviously-fake opaque token value that is never printed
 
+Session transport (2026-12-23): login returns the session only as the
+HttpOnly ``strikenova_session`` cookie; the response body never carries
+``session_id``. Each synthetic client below keeps the cookie in its jar and
+all authenticated requests travel via cookie.
+
+Accounts: registration creates ``pending_verification`` accounts, so the
+suite cannot self-activate synthetic users. It uses the operator-provided
+verified accounts ``STAGING_SMOKE_VERIFIED_EMAIL`` / ``_PASSWORD`` (user A)
+and ``STAGING_SMOKE_VERIFIED_EMAIL_2`` / ``_PASSWORD_2`` (user B, for the
+two-user isolation test), skipping the dependent tests when absent. No
+mailbox automation, no auto-activation, no verification bypass.
+
 No real or sandbox Upstox credentials are used; nothing is injected into the
 OAuth/token-store path; each run creates one synthetic data-only connection
-row for its synthetic user, which the DELETE step deactivates.
+row for its verified user, which the DELETE step deactivates.
 """
 
 import os
@@ -39,79 +51,63 @@ pytestmark = pytest.mark.skipif(
 from tests.staging_smoke.conftest import (
     BASE_URL,
     HTTP_TIMEOUT,
-    generate_test_email,
-    generate_test_password,
+    login_via_cookie,
     mask,
+    verified_account_from_env,
 )
 
 
 @pytest.fixture(scope="module")
-def broker_client():
+def broker_anon():
+    """Anonymous client for negative authorization-gate checks."""
     with httpx.Client(base_url=BASE_URL, timeout=HTTP_TIMEOUT) as c:
         yield c
 
 
 @pytest.fixture(scope="module")
-def broker_account(broker_client):
-    """One synthetic user shared by the module; cleaned up at teardown."""
-    account = {
-        "email": generate_test_email(),
-        "password": generate_test_password(),
-    }
-    r = broker_client.post(
-        "/auth/register",
-        json={
+def broker_account():
+    """Verified operator-provided user A with a cookie-bound session client."""
+    account = verified_account_from_env()
+    with httpx.Client(base_url=BASE_URL, timeout=HTTP_TIMEOUT) as c:
+        session_id = login_via_cookie(c, account)
+        ctx = {
             "email": account["email"],
-            "password": account["password"],
-            "name": "Broker Smoke",
-        },
-    )
-    assert r.status_code == 200, f"register -> {r.status_code}: {r.text[:200]}"
-    login = broker_client.post(
-        "/auth/login-email",
-        json={"email": account["email"], "password": account["password"]},
-    )
-    assert login.status_code == 200, f"login -> {login.status_code}"
-    session_id = login.json().get("session_id")
-    assert session_id, "no session id"
-    account["session_id"] = session_id
-    yield account
-    broker_client.post("/auth/logout", headers={"X-Session-Id": session_id})
-
-
-def _auth(account) -> dict:
-    return {"X-Session-Id": account["session_id"]}
+            "client": c,
+            "session_id": session_id,
+        }
+        yield ctx
+        c.post("/auth/logout")
 
 
 # ---------------------------------------------------------------------------
 # Broker authorization gates (live, negative path)
 # ---------------------------------------------------------------------------
-def test_b01_oauth_login_requires_session(broker_client):
-    r = broker_client.get("/auth/login?broker=UPSTOX")
+def test_b01_oauth_login_requires_session(broker_anon):
+    r = broker_anon.get("/auth/login?broker=UPSTOX")
     assert r.status_code == 401, f"anonymous /auth/login -> {r.status_code} (want 401)"
     assert "accounts.upstox.com" not in r.text, "must never leak an Upstox URL"
 
 
-def test_b02_connect_requires_session(broker_client):
-    r = broker_client.post(
+def test_b02_connect_requires_session(broker_anon):
+    r = broker_anon.post(
         "/auth/connect",
         json={"broker": "UPSTOX", "api_key": "k", "api_secret": "s"},
     )
     assert r.status_code == 401, f"anonymous /auth/connect -> {r.status_code} (want 401)"
 
 
-def test_b03_login_without_byob_credentials(broker_account, broker_client):
+def test_b03_login_without_byob_credentials(broker_account):
     """Authenticated user with no stored BYOB creds gets a clean 400."""
-    r = broker_client.get(
-        "/auth/login?broker=UPSTOX", headers=_auth(broker_account)
-    )
+    c = broker_account["client"]
+    r = c.get("/auth/login?broker=UPSTOX")
     assert r.status_code == 400, f"/auth/login (no creds) -> {r.status_code}"
     assert "credentials" in r.json().get("detail", "").lower()
     assert "accounts.upstox.com" not in r.text
 
 
-def test_b04_profile_graceful_without_broker(broker_account, broker_client):
-    r = broker_client.get("/paper/broker/profile", headers=_auth(broker_account))
+def test_b04_profile_graceful_without_broker(broker_account):
+    c = broker_account["client"]
+    r = c.get("/paper/broker/profile")
     assert r.status_code == 200, f"/paper/broker/profile -> {r.status_code}"
     body = r.json()
     assert body["status"] == "unavailable"
@@ -122,71 +118,56 @@ def test_b04_profile_graceful_without_broker(broker_account, broker_client):
 # ---------------------------------------------------------------------------
 # App-sanctioned direct-token mechanism lifecycle (synthetic value)
 # ---------------------------------------------------------------------------
-def test_b05_analytics_token_lifecycle(broker_account, broker_client):
+def test_b05_analytics_token_lifecycle(broker_account):
     """Store -> status -> remove -> status for the data-only token path.
 
     The token value is a runtime-generated fake; it is never printed and
     never used against any Upstox endpoint.
     """
+    c = broker_account["client"]
     fake_token = f"smoke-fake-analytics-{secrets.token_hex(16)}"
 
     # store
-    r = broker_client.post(
+    r = c.post(
         "/auth/connect-analytics-token",
-        headers=_auth(broker_account),
         json={"broker": "UPSTOX", "analytics_token": fake_token},
     )
     assert r.status_code == 200, f"connect-analytics-token -> {r.status_code}: {r.text[:200]}"
     assert r.json().get("ok") is True
 
     # status reports presence (never the value)
-    r = broker_client.get(
-        "/auth/analytics-token/status",
-        headers=_auth(broker_account),
-        params={"broker": "UPSTOX"},
-    )
+    r = c.get("/auth/analytics-token/status", params={"broker": "UPSTOX"})
     assert r.status_code == 200
     body = r.json()
     assert body["has_analytics_token"] is True, f"status body: {body}"
     assert "token" not in {k.lower() for k in body if "value" in k.lower()}
 
     # remove
-    r = broker_client.delete(
-        "/auth/analytics-token",
-        headers=_auth(broker_account),
-        params={"broker": "UPSTOX"},
-    )
+    r = c.delete("/auth/analytics-token", params={"broker": "UPSTOX"})
     assert r.status_code == 200, f"DELETE analytics-token -> {r.status_code}"
 
     # status back to absent
-    r = broker_client.get(
-        "/auth/analytics-token/status",
-        headers=_auth(broker_account),
-        params={"broker": "UPSTOX"},
-    )
+    r = c.get("/auth/analytics-token/status", params={"broker": "UPSTOX"})
     assert r.status_code == 200
     assert r.json()["has_analytics_token"] is False
 
 
-def test_b06_delete_without_token_is_404(broker_account, broker_client):
-    r = broker_client.delete(
-        "/auth/analytics-token",
-        headers=_auth(broker_account),
-        params={"broker": "UPSTOX"},
-    )
+def test_b06_delete_without_token_is_404(broker_account):
+    c = broker_account["client"]
+    r = c.delete("/auth/analytics-token", params={"broker": "UPSTOX"})
     assert r.status_code == 404, f"DELETE without token -> {r.status_code}"
 
 
-def test_b07_token_value_never_in_any_response(broker_account, broker_client):
+def test_b07_token_value_never_in_any_response(broker_account):
     """Paranoia check: the fake token value must not echo in responses.
 
     Stores a distinctive fake token and asserts that the status, profile,
     and me endpoints never contain it (by value or any recognizable prefix).
     """
+    c = broker_account["client"]
     marker = secrets.token_hex(12)
-    r = broker_client.post(
+    r = c.post(
         "/auth/connect-analytics-token",
-        headers=_auth(broker_account),
         json={"broker": "UPSTOX", "analytics_token": f"smoke-{marker}"},
     )
     assert r.status_code == 200
@@ -197,82 +178,50 @@ def test_b07_token_value_never_in_any_response(broker_account, broker_client):
         ("/paper/broker/profile", "GET"),
         ("/auth/me", "GET"),
     ):
-        resp = broker_client.request(method, path, headers=_auth(broker_account))
+        resp = c.request(method, path)
         if marker in resp.text:
             leaked.append(path)
-    print(f"session used: {mask(broker_account['session_id'])}")
+    print(f"session cookie used: {mask(broker_account['session_id'])}")
     assert not leaked, f"token value echoed by: {leaked}"
 
     # cleanup for this test's row
-    broker_client.delete(
-        "/auth/analytics-token",
-        headers=_auth(broker_account),
-        params={"broker": "UPSTOX"},
-    )
+    c.delete("/auth/analytics-token", params={"broker": "UPSTOX"})
 
 
-def test_b08_two_user_isolation(broker_account, broker_client):
-    """User A's broker connection must be invisible to synthetic user B.
+def test_b08_two_user_isolation(broker_account):
+    """User A's broker connection must be invisible to verified user B.
 
-    Runs entirely through the public API with two synthetic users:
+    Runs entirely through the public API with two verified operator-provided
+    users, each with its own cookie-carrying client:
     A stores a data-only token; B must see no token, must NOT be able to
     remove A's token (404), and A's state must be untouched afterwards.
     """
-    # second synthetic user (B)
-    b_account = {
-        "email": generate_test_email(),
-        "password": generate_test_password(),
-    }
-    assert broker_client.post(
-        "/auth/register",
-        json={
-            "email": b_account["email"],
-            "password": b_account["password"],
-            "name": "Broker Smoke B",
-        },
-    ).status_code == 200
-    b_session = broker_client.post(
-        "/auth/login-email",
-        json={"email": b_account["email"], "password": b_account["password"]},
-    ).json()["session_id"]
-    try:
-        # A stores a token
-        r = broker_client.post(
-            "/auth/connect-analytics-token",
-            headers=_auth(broker_account),
-            json={"broker": "UPSTOX", "analytics_token": f"smoke-iso-{secrets.token_hex(8)}"},
-        )
-        assert r.status_code == 200
+    b_account = verified_account_from_env("_2")
+    a = broker_account["client"]
+    with httpx.Client(base_url=BASE_URL, timeout=HTTP_TIMEOUT) as b:
+        b_session = login_via_cookie(b, b_account)
+        print(f"user B session cookie: {mask(b_session)}")
+        try:
+            # A stores a token
+            r = a.post(
+                "/auth/connect-analytics-token",
+                json={"broker": "UPSTOX", "analytics_token": f"smoke-iso-{secrets.token_hex(8)}"},
+            )
+            assert r.status_code == 200
 
-        # B sees no token for themselves
-        r = broker_client.get(
-            "/auth/analytics-token/status",
-            headers={"X-Session-Id": b_session},
-            params={"broker": "UPSTOX"},
-        )
-        assert r.status_code == 200
-        assert r.json()["has_analytics_token"] is False, "B must not see A's token"
+            # B sees no token for themselves
+            r = b.get("/auth/analytics-token/status", params={"broker": "UPSTOX"})
+            assert r.status_code == 200
+            assert r.json()["has_analytics_token"] is False, "B must not see A's token"
 
-        # B cannot remove A's token
-        r = broker_client.delete(
-            "/auth/analytics-token",
-            headers={"X-Session-Id": b_session},
-            params={"broker": "UPSTOX"},
-        )
-        assert r.status_code == 404, f"B removing A's token -> {r.status_code} (want 404)"
+            # B cannot remove A's token
+            r = b.delete("/auth/analytics-token", params={"broker": "UPSTOX"})
+            assert r.status_code == 404, f"B removing A's token -> {r.status_code} (want 404)"
 
-        # A's token is untouched
-        r = broker_client.get(
-            "/auth/analytics-token/status",
-            headers=_auth(broker_account),
-            params={"broker": "UPSTOX"},
-        )
-        assert r.json()["has_analytics_token"] is True, "A's token must survive B's attempt"
-    finally:
-        # A cleanup
-        broker_client.delete(
-            "/auth/analytics-token",
-            headers=_auth(broker_account),
-            params={"broker": "UPSTOX"},
-        )
-        broker_client.post("/auth/logout", headers={"X-Session-Id": b_session})
+            # A's token is untouched
+            r = a.get("/auth/analytics-token/status", params={"broker": "UPSTOX"})
+            assert r.json()["has_analytics_token"] is True, "A's token must survive B's attempt"
+        finally:
+            # A cleanup
+            a.delete("/auth/analytics-token", params={"broker": "UPSTOX"})
+            b.post("/auth/logout")

@@ -298,7 +298,14 @@ def test_health(client):
 
 # ---------------------------------------------------------------------------
 # Email/password registration and login (Phase 10.2B-5)
+#
+# 2026-12-23: registration (legacy /auth/register and /auth/account/register)
+# creates a pending_verification account and emails a single-use verification
+# token. No session is issued before verification, and ANY pre-existing email
+# receives the same generic response with no state change.
 # ---------------------------------------------------------------------------
+
+REGISTRATION_GENERIC_MESSAGE = "Check your email to verify your account."
 
 
 def _register_user(client, email, password, display_name=None):
@@ -314,6 +321,42 @@ def _login_email(client, email, password):
     return client.post("/auth/login-email", json={"email": email, "password": password})
 
 
+def _create_active_email_user(db_session, email, password, display_name=None, status="active"):
+    """Create a local user directly (registration alone no longer activates)."""
+    from app.identity import User, hash_password
+
+    email = email.strip().lower()
+    user = User(
+        id=str(uuid4()),
+        email=email,
+        password_hash=hash_password(password),
+        display_name=display_name or email.split("@")[0],
+        status=status,
+        identity_source="email",
+    )
+    db_session.add(user)
+    db_session.commit()
+    db_session.refresh(user)
+    return user
+
+
+def _register_and_verify(client, email, password, display_name=None):
+    """Register via /auth/register and consume the emailed verification token."""
+    from app.services.email import clear_sent_messages, get_sent_messages
+
+    clear_sent_messages()
+    resp = _register_user(client, email, password, display_name)
+    assert resp.status_code == 200, resp.text
+    sent = get_sent_messages()
+    assert len(sent) == 1, f"expected one verification email, got {len(sent)}"
+    assert sent[0].to == email.strip().lower()
+    token = sent[0].raw_token
+    assert token
+    verify = client.post("/auth/account/verify-email", json={"token": token})
+    assert verify.status_code == 200, verify.text
+    return resp
+
+
 def _login_session_id(resp):
     """Extract the canonical session ID from a login response's cookie.
 
@@ -323,15 +366,94 @@ def _login_session_id(resp):
     return resp.cookies.get(SESSION_COOKIE_NAME)
 
 
-def test_register_creates_user(client):
+def test_register_creates_pending_user_and_sends_verification(client, db_session):
+    from app.identity import EmailVerificationToken, User
+    from app.services.email import clear_sent_messages, get_sent_messages
+
+    clear_sent_messages()
     resp = _register_user(client, "new@test.com", "password123", "New User")
     assert resp.status_code == 200
     data = resp.json()
-    assert data["ok"] is True
-    assert "user_id" in data
+    assert data == {"ok": True, "message": REGISTRATION_GENERIC_MESSAGE}
+    assert "user_id" not in data
+    assert "session_id" not in data
+    assert SESSION_COOKIE_NAME not in resp.cookies, "registration must not issue a session"
+
+    user = db_session.query(User).filter(User.email == "new@test.com").one()
+    assert user.status == "pending_verification"
+    assert user.identity_source == "email"
+    assert user.display_name == "New User"
+    assert user.password_hash and user.password_hash != "password123"
+
+    tokens = (
+        db_session.query(EmailVerificationToken)
+        .filter(EmailVerificationToken.user_id == user.id)
+        .all()
+    )
+    assert len(tokens) == 1
+    assert tokens[0].used_at is None
+    assert "password123" not in tokens[0].token_hash
+
+    sent = get_sent_messages()
+    assert len(sent) == 1
+    assert sent[0].to == "new@test.com"
+    assert "verify" in sent[0].subject.lower()
+    assert sent[0].raw_token
+    assert sent[0].raw_token not in tokens[0].token_hash
 
 
+def test_register_existing_local_account_is_generic_and_unchanged(client, db_session):
+    from app.identity import User
+    from app.services.email import clear_sent_messages, get_sent_messages
 
+    user = _create_active_email_user(db_session, "taken@test.com", "originalpass1", "Original")
+    original_hash = user.password_hash
+    clear_sent_messages()
+
+    resp = _register_user(client, "taken@test.com", "attackerpass1", "Attacker")
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True, "message": REGISTRATION_GENERIC_MESSAGE}
+
+    db_session.expire_all()
+    stored = db_session.query(User).filter(User.id == user.id).one()
+    assert stored.password_hash == original_hash
+    assert stored.display_name == "Original"
+    assert stored.status == "active"
+    assert get_sent_messages() == [], "existing email must not receive a new token/email"
+
+    # Original credentials still work; the attacker-chosen password does not.
+    assert _login_email(client, "taken@test.com", "originalpass1").status_code == 200
+    assert _login_email(client, "taken@test.com", "attackerpass1").status_code == 401
+
+
+def test_register_oauth_linked_account_does_not_link_password(client, db_session):
+    from app.identity import User
+    from app.services.email import clear_sent_messages, get_sent_messages
+
+    oauth_user = User(
+        id=str(uuid4()),
+        email="oauth@test.com",
+        password_hash=None,
+        display_name="Google User",
+        status="active",
+        identity_source="google",
+    )
+    db_session.add(oauth_user)
+    db_session.commit()
+    clear_sent_messages()
+
+    resp = _register_user(client, "oauth@test.com", "attackerpass1", "Attacker")
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True, "message": REGISTRATION_GENERIC_MESSAGE}
+
+    db_session.expire_all()
+    stored = db_session.query(User).filter(User.id == oauth_user.id).one()
+    assert stored.password_hash is None, "anonymous caller must not attach a password"
+    assert stored.display_name == "Google User"
+    assert stored.identity_source == "google"
+    assert stored.status == "active"
+    assert get_sent_messages() == []
+    assert _login_email(client, "oauth@test.com", "attackerpass1").status_code == 401
 
 
 def test_register_rejects_short_password(client):
@@ -344,8 +466,19 @@ def test_register_rejects_invalid_email(client):
     assert resp.status_code == 422
 
 
+def test_login_before_verification_is_rejected(client):
+    from app.identity import User
+
+    resp = _register_user(client, "pending@test.com", "password123")
+    assert resp.status_code == 200
+    login = _login_email(client, "pending@test.com", "password123")
+    assert login.status_code == 403
+    assert "not active" in login.json()["detail"]
+    assert SESSION_COOKIE_NAME not in login.cookies
+
+
 def test_login_email_returns_unique_session(client):
-    _register_user(client, "unique@test.com", "password123")
+    _register_and_verify(client, "unique@test.com", "password123")
     resp = _login_email(client, "unique@test.com", "password123")
     assert resp.status_code == 200
     data = resp.json()
@@ -358,8 +491,8 @@ def test_login_email_returns_unique_session(client):
     assert len(sid) > 20  # Not a fixed short string
 
 
-def test_login_email_rejects_wrong_password(client):
-    _register_user(client, "wrong@test.com", "password123")
+def test_login_email_rejects_wrong_password(client, db_session):
+    _create_active_email_user(db_session, "wrong@test.com", "password123")
     resp = _login_email(client, "wrong@test.com", "wrongpassword")
     assert resp.status_code == 401
     assert "Invalid email or password" in resp.json()["detail"]
@@ -377,19 +510,21 @@ def test_login_email_rejects_empty_fields(client):
 
 def test_login_email_session_is_valid(client, db_session):
     """Email login session should be recognized by /auth/status."""
-    _register_user(client, "valid@test.com", "password123")
+    _create_active_email_user(db_session, "valid@test.com", "password123")
     resp = _login_email(client, "valid@test.com", "password123")
     session_id = _login_session_id(resp)
     assert session_id
 
-    status = client.get("/auth/status", cookies={SESSION_COOKIE_NAME: session_id})
+    status = client.get(
+        "/auth/status", headers={"Cookie": f"{SESSION_COOKIE_NAME}={session_id}"}
+    )
     assert status.json() == {"logged_in": True}
 
 
-def test_two_email_logins_get_unique_sessions(client):
+def test_two_email_logins_get_unique_sessions(client, db_session):
     """Two different users logging in via email get unique session IDs."""
-    _register_user(client, "user1@test.com", "password123", "User One")
-    _register_user(client, "user2@test.com", "password456", "User Two")
+    _create_active_email_user(db_session, "user1@test.com", "password123", "User One")
+    _create_active_email_user(db_session, "user2@test.com", "password456", "User Two")
 
     resp1 = _login_email(client, "user1@test.com", "password123")
     resp2 = _login_email(client, "user2@test.com", "password456")
@@ -401,9 +536,9 @@ def test_two_email_logins_get_unique_sessions(client):
     assert sid1 != sid2, "Each login must produce a unique session ID"
 
 
-def test_same_user_two_logins_get_unique_sessions(client):
+def test_same_user_two_logins_get_unique_sessions(client, db_session):
     """Same user logging in twice gets unique session IDs each time."""
-    _register_user(client, "multi@test.com", "password123")
+    _create_active_email_user(db_session, "multi@test.com", "password123")
     resp1 = _login_email(client, "multi@test.com", "password123")
     resp2 = _login_email(client, "multi@test.com", "password123")
 
@@ -419,7 +554,7 @@ def test_user_a_cannot_use_user_b_session(client, db_session):
     from tests.test_helpers import create_test_identity
 
     # User A via email login
-    _register_user(client, "emailA@test.com", "password123")
+    _create_active_email_user(db_session, "emailA@test.com", "password123")
     resp_a = _login_email(client, "emailA@test.com", "password123")
     sid_a = _login_session_id(resp_a)
 
@@ -439,10 +574,8 @@ def test_user_a_cannot_use_user_b_session(client, db_session):
 
 def test_logout_invalidates_only_correct_session(client, db_session):
     """Logging out User A does not affect User B's session."""
-    from tests.test_helpers import create_test_identity
-
-    _register_user(client, "logoutA@test.com", "password123")
-    _register_user(client, "logoutB@test.com", "password456")
+    _create_active_email_user(db_session, "logoutA@test.com", "password123")
+    _create_active_email_user(db_session, "logoutB@test.com", "password456")
 
     resp_a = _login_email(client, "logoutA@test.com", "password123")
     resp_b = _login_email(client, "logoutB@test.com", "password456")
@@ -462,9 +595,9 @@ def test_logout_invalidates_only_correct_session(client, db_session):
     assert client.get("/auth/status", headers={"X-Session-Id": sid_b}).json()["logged_in"]
 
 
-def test_email_session_token_not_fixed_string(client):
+def test_email_session_token_not_fixed_string(client, db_session):
     """The email session token must NOT be the fixed 'email-session' string."""
-    _register_user(client, "fixed@test.com", "password123")
+    _create_active_email_user(db_session, "fixed@test.com", "password123")
     resp = _login_email(client, "fixed@test.com", "password123")
     session_id = _login_session_id(resp)
     token = token_store.get_token(session_id)
@@ -472,9 +605,9 @@ def test_email_session_token_not_fixed_string(client):
     assert token.startswith("email:"), "Email session token must be user-bound"
 
 
-def test_email_login_response_exposes_no_secrets(client):
+def test_email_login_response_exposes_no_secrets(client, db_session):
     """Login response must not contain password hashes or session tokens."""
-    _register_user(client, "secret@test.com", "password123")
+    _create_active_email_user(db_session, "secret@test.com", "password123")
     resp = _login_email(client, "secret@test.com", "password123")
     body = resp.json()
     assert "password" not in body
@@ -488,9 +621,11 @@ def test_email_login_response_exposes_no_secrets(client):
 
 
 def test_register_response_exposes_no_secrets(client):
-    """Register response must not contain password hashes."""
+    """Register response must not contain password hashes or account ids."""
     resp = _register_user(client, "noreg@test.com", "password123")
     body = resp.json()
     assert "password" not in body
     assert "password_hash" not in body
-    assert body["ok"] is True
+    assert "user_id" not in body
+    assert "session_id" not in body
+    assert body == {"ok": True, "message": REGISTRATION_GENERIC_MESSAGE}
