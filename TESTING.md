@@ -39,7 +39,10 @@ python -m pytest tests/<file> -q      # focused
   `test_sqlite_postgres_migration.py`, `test_migrate_sqlite_to_postgres.py`,
   `test_rehearsal_ci_database.py`, `test_migration_hardening.py`,
   `test_migration_failure_injection.py`, `test_migration_large_rehearsal.py`,
-  `test_day5_alembic_authority.py`, `test_day6_performance_baseline.py`, plus
+  `test_day5_alembic_authority.py`, `test_day6_performance_baseline.py`,
+  `test_verification_concurrency_pg.py` (PostgreSQL-only; runs in the
+  PostgreSQL compatibility workflow, or locally with `TEST_DATABASE_URL`
+  pointing at a disposable PostgreSQL database), plus
   `test_cockroachdb_compat.py`.
 - PostgreSQL-only tests skip locally by design; the CI service container
   enforces them.

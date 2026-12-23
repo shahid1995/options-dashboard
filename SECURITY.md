@@ -170,8 +170,10 @@ Regression coverage: `backend/tests/test_auth_router.py`,
 `backend/tests/test_account_security.py`,
 `backend/tests/test_platform_session_no_broker.py`,
 `backend/tests/test_rate_limiter_concurrency.py`,
-`backend/tests/test_verification_concurrency_pg.py` (PostgreSQL-only; requires
-`TEST_DATABASE_URL` pointing at a disposable PostgreSQL database),
+`backend/tests/test_verification_concurrency_pg.py` (PostgreSQL-only; runs in
+the PostgreSQL compatibility workflow against a disposable PostgreSQL 16.16
+database, or locally with `TEST_DATABASE_URL` pointing at a disposable
+PostgreSQL database),
 `frontend/lib/useAuth.behavior.test.js`,
 `frontend/components/public/AuthModal.resend.test.js`.
 

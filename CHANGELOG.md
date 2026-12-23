@@ -69,10 +69,13 @@ provider, OAuth-configuration, or secret change.
   PostgreSQL deadlock that previously turned one of two concurrent verifiers
   into an unhandled `500` (`DeadlockDetected`); the loser now gets a clean
   `400`, activation happens exactly once, and rollback/retry leaves the link
-  usable. Deterministic PostgreSQL-only regressions live in
-  `backend/tests/test_verification_concurrency_pg.py` (run when
-  `TEST_DATABASE_URL` points at a disposable PostgreSQL database, skipped on
-  SQLite). `SessionRateLimiter.check` now serializes its read-filter-check-
+  usable. Deterministic PostgreSQL regressions live in
+  `backend/tests/test_verification_concurrency_pg.py` (skipped on SQLite; run
+  locally when `TEST_DATABASE_URL` points at a disposable PostgreSQL database,
+  and wired into the PostgreSQL compatibility workflow, where the module
+  provisions its own disposable PostgreSQL 16.16 database through
+  `ISSUE145_PG_ADMIN_URL`; the `compatibility` pytest floor rises 174 -> 178).
+  `SessionRateLimiter.check` now serializes its read-filter-check-
   append sequence with a process-local lock so concurrent requests for the
   same key cannot exceed the configured limit (e.g. resend's 3/60s).
   `AuthModal` tracks the in-flight resend by unique request identity rather
