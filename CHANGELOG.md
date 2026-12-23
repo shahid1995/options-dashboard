@@ -39,9 +39,26 @@ provider, OAuth-configuration, or secret change.
   operator-provided verified accounts (`STAGING_SMOKE_VERIFIED_EMAIL[_2]` /
   `_PASSWORD[_2]`) and skip when absent — no mailbox automation or
   verification bypass. `STAGING_SMOKE_TEST.md` updated.
-- **Documentation:** `SECURITY.md` §5.1 registration contract;
-  `CHANGELOG.md`; status tracker entry in
-  `options-dashboard-project/docs/superpowers/STRIKENOVA_IMPLEMENTATION_STATUS.md`.
+- **PR #203 review remediation (registration delivery reliability, resend
+  recovery, pending-login enumeration):** Registration and resend now route
+  provider failures through `deliver_verification_email()` — the public
+  response stays the same generic 200, the failure is recorded as a
+  secret-free `verification_email_delivery_failed` event, and no unhandled 500
+  escapes after commit. Resend creates a replacement verification hash with
+  `invalidate_prior=False`, keeping earlier unexpired unused links usable;
+  successful verification atomically consumes the winning token and retires
+  all remaining unused hashes. Pending-account login now verifies the password
+  first (dummy PBKDF2 for unknown accounts) and returns the generic 401
+  `{"detail":"Invalid email or password"}` with no session, matching unknown
+  email and wrong password. `AuthModal` keeps the resend control mounted and
+  disabled while loading, blocks duplicate clicks, shows neutral conditional
+  success copy, recovers after network/provider/429 failures, and preserves
+  the pending email + panel across close/reopen. Regression coverage added in
+  `backend/tests/test_auth_router.py`, `test_auth_account_flows.py`,
+  `test_account_security.py`, and `frontend/components/public/AuthModal.resend.test.js`.
+  Docs updated: `SECURITY.md` §5.1, `STAGING_SMOKE_TEST.md`, auth design/plan,
+  and the status tracker. No merge, deployment, migration, provider change,
+  or live email.
 
 ---
 

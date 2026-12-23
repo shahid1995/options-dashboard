@@ -92,27 +92,63 @@ local registration endpoints — `POST /auth/register` (legacy path) and
 (`app/routers/auth.py::_register_local_account`):
 
 - A brand-new address creates a **`pending_verification`** account, a
-  single-use **hashed** verification token, and sends the verification email
-  through the provider-neutral `EmailSender`. **No session is issued** and
-  login is rejected (403) until the emailed link is verified.
+  single-use **hashed** verification token, and requests verification email
+  delivery through the provider-neutral `EmailSender`. **No session is issued**
+  and login is rejected with the same generic `401
+  {"detail":"Invalid email or password"}` as an unknown address or a wrong
+  password (no `Set-Cookie`) until the emailed link is verified.
 - **Every pre-existing address** — local pending/active or Google/Upstox
   linked — receives the **identical generic response**
-  (`{"ok": true, "message": "Check your email to verify your account."}`)
+  (`{"ok": true, "message": "If this address needs verification, check your
+  inbox for a verification link. You can request a new link if it does not
+  arrive."}`)
   with no state change: no password is attached or overwritten, no profile
   field is changed, no token is created, no email is sent, and no account
   identifier is returned. An anonymous caller can never link a password onto
   an OAuth-created account through registration.
+- **Delivery failure after commit is not an oracle.** Registration and resend
+  route provider exceptions through `deliver_verification_email()`, which
+  catches them, logs only the flow and error class (never the token, email
+  body, or exception text), and records a secret-free
+  `verification_email_delivery_failed` `SecurityEvent`. The public response
+  stays the same generic `200`; no unhandled `500` escapes after commit.
+- **Resend preserves recovery.** `/auth/account/resend-verification` creates a
+  new expiring hash with `invalidate_prior=False`, so a failed or undelivered
+  replacement never destroys an earlier usable link. Any still-unexpired,
+  unused hash remains valid until one token is consumed; successful
+  verification atomically consumes the winning hash (compare-and-set on
+  `used_at IS NULL`) and retires every other unused verification hash for the
+  user. Replay and post-verification use fail closed. Reset/email-change
+  replacement behavior is unchanged (a replacement invalidates prior hashes).
+- **Pending-account login is non-enumerating.** Both local login routes verify
+  the password first; unknown accounts run a dummy PBKDF2 verification so
+  pending, unknown, and wrong-password failures share the same status, body,
+  content type, headers, and no-session contract. Auditing keeps the internal
+  reason (`account_not_active` vs `bad_password`). The per-account and
+  `acct-resend:<email>` limits remain in place.
+- **Frontend resend recovery.** `AuthModal` keeps the pending-verification
+  panel and email across close/reopen, keeps the resend control mounted and
+  disabled while a request is in flight, guards against repeated clicks,
+  shows neutral conditional success copy (never claiming delivery), and
+  returns to a retryable generic control after network, provider, or `429`
+  failures.
 - The frontend registration flow uses `/auth/account/register`
   (`registerAccount`); the legacy `registerEmail` export and endpoint remain
   only as compatibility paths sharing the same contract.
 - Residual (documented, not fixed here): timing of new-vs-existing
   registration still differs because a new account computes a password hash
-  and sends an email while an existing one returns immediately.
+  and sends an email while an existing one returns immediately. Login timing
+  is narrowed (dummy PBKDF2 for unknown accounts) but not proven constant:
+  database lookup, account-status branching, session/audit persistence, and
+  `pending_verification` vs `active` code paths can still produce small
+  timing differences; no timing-equality acceptance is claimed.
 
 Regression coverage: `backend/tests/test_auth_router.py`,
 `backend/tests/test_auth_account_flows.py`,
+`backend/tests/test_account_security.py`,
 `backend/tests/test_platform_session_no_broker.py`,
-`frontend/lib/useAuth.behavior.test.js`.
+`frontend/lib/useAuth.behavior.test.js`,
+`frontend/components/public/AuthModal.resend.test.js`.
 
 ## 6. Credential handling
 
