@@ -1,17 +1,33 @@
 "use client";
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { C } from "@/lib/ui";
 import {
   loginUrl,
   registerEmail,
-  loginEmail,
-  loginGoogle,
-  getGoogleState,
   registerAccount,
   resendVerification,
   forgotPassword,
-  resetPassword,
 } from "@/lib/api";
+import {
+  ensureBackendReady,
+  isAbortError,
+  READINESS_MESSAGES,
+} from "@/lib/backendReadiness";
+import {
+  createGoogleAuthFlow,
+  isAuthFlowCancelled,
+  GOOGLE_AUTH_MESSAGES,
+} from "@/lib/googleAuthFlow";
+import { createCancellationRegistry } from "@/lib/cancellationRegistry";
+import {
+  createEmailLoginFlow,
+  EMAIL_LOGIN_MESSAGES,
+  isEmailLoginPendingError,
+} from "@/lib/emailLoginFlow";
+import {
+  createResetPasswordFlow,
+  resetPasswordErrorMessage,
+} from "@/lib/resetPasswordFlow";
 import { useRouter } from "next/navigation";
 
 const INPUT_STYLE = {
@@ -59,45 +75,103 @@ const GHOST_BTN = {
 
 const GOOGLE_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID || "";
 
+// Layout effects run synchronously on the client (so a prop-driven close
+// cancels readiness before any queued promise microtask can dispatch a POST)
+// while staying warning-free during static/server rendering.
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
 /**
  * Google Sign-In using OAuth redirect flow.
  * Redirects to Google's auth page — can never be blocked by popup blockers
  * or browser extensions. After sign-in, Google redirects back with an
  * id_token that we send to POST /auth/google.
  */
-function GoogleSignInButton({ onError }) {
+function GoogleSignInButton({ onError, disabled = false, cancellationRegistry }) {
+  const flowRef = useRef(null);
+  const mountedRef = useRef(true);
+  const [phase, setPhase] = useState("idle"); // idle | checking | waking | initializing | redirecting
+
+  if (flowRef.current === null) {
+    flowRef.current = createGoogleAuthFlow({ clientId: GOOGLE_CLIENT_ID });
+  }
+
+  // Register the flow's cancellation with the parent modal so every close
+  // path (close button, Escape, backdrop, prop-driven close, unmount) cancels
+  // synchronously, before the passive unmount cleanup below runs.
+  useIsomorphicLayoutEffect(() => {
+    if (!cancellationRegistry || typeof cancellationRegistry.register !== "function") {
+      return undefined;
+    }
+    const unregister = cancellationRegistry.register(() => flowRef.current?.cancel());
+    return () => {
+      // Cancel before unregistering so a direct child unmount stays synchronous
+      // regardless of parent/child layout-cleanup ordering.
+      flowRef.current?.cancel();
+      unregister();
+    };
+  }, [cancellationRegistry]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      // Unmount/close: stop the readiness wait and suppress navigation and
+      // any stale UI update. Nothing is replayed on a later mount.
+      flowRef.current?.cancel();
+    };
+  }, []);
+
   const handleGoogleClick = () => {
+    // An email login POST may already be in flight (including one kept alive
+    // across a modal close/reopen); never start a competing auth redirect.
+    if (disabled) return;
     if (!GOOGLE_CLIENT_ID) {
-      onError("Google Sign-In not configured.");
+      onError(GOOGLE_AUTH_MESSAGES.notConfigured);
       return;
     }
 
-    // Phase A security: Get HMAC-signed state from backend for nonce binding.
-    // The backend generates a random nonce, embeds it in HMAC-signed state,
-    // and returns the state string.  We include:
+    // Phase A security: wait for the staging backend (it may be waking from
+    // a cold start), then request HMAC-signed state once. The backend
+    // generates a random nonce, embeds it in HMAC-signed state, and returns
+    // the state string. We include:
     //   - state: the HMAC-signed blob (returned to backend for validation)
-    //   - nonce: a simple random value Google embeds in the ID token
+    //   - nonce: the backend nonce Google embeds in the ID token
     // On callback, we send both state and credential to the backend.
     // The backend validates the HMAC, extracts the expected nonce, and
     // compares it against the JWT nonce claim.
-    getGoogleState()
-      .then(({ state, nonce }) => {
-        const redirectUri = window.location.origin;
-        const params = new URLSearchParams({
-          client_id: GOOGLE_CLIENT_ID,
-          redirect_uri: redirectUri,
-          response_type: "id_token",
-          scope: "openid email profile",
-          nonce: nonce, // Backend-generated nonce — will be in JWT and validated
-          state: state, // HMAC-signed state — sent back for nonce binding
-          prompt: "select_account",
-        });
-        window.location.href = `https://accounts.google.com/o/oauth2/v2/auth?${params}`;
+    onError("");
+    setPhase("checking");
+    flowRef.current
+      .start({
+        onWaking: () => {
+          if (mountedRef.current) setPhase("waking");
+        },
+        onPhase: (next) => {
+          if (mountedRef.current) setPhase(next);
+        },
       })
-      .catch(() => {
-        onError("Failed to initialize Google Sign-In. Please try again.");
+      .then(() => {
+        // Navigation was initiated; keep the button busy until the page unloads.
+        if (mountedRef.current) setPhase("redirecting");
+      })
+      .catch((err) => {
+        if (!mountedRef.current || isAuthFlowCancelled(err)) return;
+        setPhase("idle");
+        onError(err?.message || GOOGLE_AUTH_MESSAGES.initializeFailed);
       });
   };
+
+  const busy = phase !== "idle";
+  const blocked = busy || disabled;
+  const statusText =
+    phase === "waking"
+      ? READINESS_MESSAGES.waking
+      : phase === "checking" || phase === "initializing"
+        ? "Checking server…"
+        : phase === "redirecting"
+          ? "Redirecting to Google…"
+          : "";
 
   if (!GOOGLE_CLIENT_ID) {
     return (
@@ -121,6 +195,8 @@ function GoogleSignInButton({ onError }) {
       <button
         type="button"
         onClick={handleGoogleClick}
+        disabled={blocked}
+        aria-busy={busy}
         style={{
           width: "100%",
           padding: "12px 24px",
@@ -130,7 +206,8 @@ function GoogleSignInButton({ onError }) {
           color: C.text,
           fontSize: 14,
           fontWeight: 600,
-          cursor: "pointer",
+          cursor: blocked ? "wait" : "pointer",
+          opacity: blocked ? 0.75 : 1,
           fontFamily: "inherit",
           display: "flex",
           alignItems: "center",
@@ -155,6 +232,21 @@ function GoogleSignInButton({ onError }) {
         </svg>
         Continue with Google
       </button>
+      {statusText && (
+        <div
+          data-testid="auth-google-status"
+          role="status"
+          aria-live="polite"
+          style={{
+            marginTop: 8,
+            textAlign: "center",
+            fontSize: 12,
+            color: C.muted,
+          }}
+        >
+          {statusText}
+        </div>
+      )}
     </div>
   );
 }
@@ -182,29 +274,140 @@ export default function AuthModal({ open, onClose, onAuth }) {
   // user pastes it here. The token lives ONLY in transient component state.
   const [resetToken, setResetToken] = useState("");
   const [resetNewPassword, setResetNewPassword] = useState("");
+  // Cold-start status for the email/reset forms: true while waiting for the
+  // staging backend to answer GET /readiness.
+  const [waking, setWaking] = useState(false);
   const panelRef = useRef(null);
+  const abortRef = useRef(null);
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const onAuthRef = useRef(onAuth);
+  onAuthRef.current = onAuth;
+  const handoffTimerRef = useRef(null);
+  const pendingHandoffRef = useRef(null);
+  const handoffDoneRef = useRef(false);
+  const closedRef = useRef(!open);
+  const [handoffPending, setHandoffPending] = useState(false);
 
-  // Reset state on open/close
-  useEffect(() => {
-    if (!open) return;
+  const emailLoginFlowRef = useRef(null);
+  if (emailLoginFlowRef.current === null) {
+    emailLoginFlowRef.current = createEmailLoginFlow();
+  }
+  const resetFlowRef = useRef(null);
+  if (resetFlowRef.current === null) {
+    resetFlowRef.current = createResetPasswordFlow();
+  }
+  const googleCancellationRef = useRef(null);
+  if (googleCancellationRef.current === null) {
+    googleCancellationRef.current = createCancellationRegistry();
+  }
+
+  const cancelInFlightWork = () => {
+    abortRef.current?.abort();
+    resetFlowRef.current?.cancel();
+    emailLoginFlowRef.current?.close();
+    googleCancellationRef.current?.cancel();
+  };
+
+  // Synchronous cancellation on the close render (defence in depth for a
+  // prop-driven close that arrives while a readiness wait is resolving).
+  // The flow methods only mark/abort JS state; they never call setState.
+  if (!open) {
+    closedRef.current = true;
+    cancelInFlightWork();
+  } else {
+    closedRef.current = false;
+  }
+
+  const runPendingHandoffIfAny = () => {
+    if (!pendingHandoffRef.current) return false;
+    if (handoffTimerRef.current) {
+      clearTimeout(handoffTimerRef.current);
+      handoffTimerRef.current = null;
+    }
+    const pending = pendingHandoffRef.current;
+    pendingHandoffRef.current = null;
+    pending();
+    return true;
+  };
+
+  const performHandoff = () => {
+    if (handoffDoneRef.current) return;
+    handoffDoneRef.current = true;
+    if (handoffTimerRef.current) {
+      clearTimeout(handoffTimerRef.current);
+      handoffTimerRef.current = null;
+    }
+    pendingHandoffRef.current = null;
+    if (mountedRef.current) setHandoffPending(false);
+    onCloseRef.current?.();
+    const appUrl = process.env.NEXT_PUBLIC_APP_URL || "";
+    if (appUrl) {
+      window.location.assign(`${appUrl}/dashboard`);
+    } else if (onAuthRef.current) {
+      onAuthRef.current();
+    } else {
+      router.replace("/dashboard");
+    }
+  };
+
+  // All user-driven close paths cancel synchronously BEFORE notifying the
+  // parent, so a readiness wait that resolves between the click and React's
+  // re-render can never dispatch a login/reset POST or the Google state POST.
+  const requestClose = () => {
+    closedRef.current = true;
+    cancelInFlightWork();
+    if (!runPendingHandoffIfAny()) onCloseRef.current?.();
+  };
+
+  // Unmount: cancel any in-flight readiness waits (including the child-owned
+  // Google flow) so no stale state updates or auth requests follow. A login
+  // POST that was already dispatched is kept
+  // alive by the flow so its success can still hand off; its UI callbacks are
+  // suppressed because the component is gone.
+  useIsomorphicLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelInFlightWork();
+      runPendingHandoffIfAny();
+    };
+  }, []);
+
+  // Reset state on open/close. Closing cancels readiness waits that have not
+  // yet dispatched a POST. A dispatched email login stays alive (the backend
+  // may already have set the session cookie) and its success still hands off.
+  useIsomorphicLayoutEffect(() => {
+    if (!open) {
+      cancelInFlightWork();
+      runPendingHandoffIfAny();
+      return;
+    }
+    emailLoginFlowRef.current?.open();
     setTab("signin");
     setEmail("");
     setPassword("");
     setDisplayName("");
     setError("");
     setSuccess("");
-    setLoading(false);
+    // Reopening while a login POST is still in flight keeps the busy state
+    // and pending notice so a second credentialed login cannot be started.
+    setLoading(Boolean(emailLoginFlowRef.current?.isActive()));
     setVerificationPending("");
     setResent(false);
     setForgotOpen(false);
     setForgotSent(false);
+    setWaking(false);
   }, [open]);
 
   // Close on Escape
   useEffect(() => {
     if (!open) return;
     const onKey = (e) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") requestClose();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
@@ -220,53 +423,181 @@ export default function AuthModal({ open, onClose, onAuth }) {
 
   if (!open) return null;
 
-  const handleAuthSuccess = () => {
-    setSuccess("Authenticated! Redirecting…");
-    setLoading(false);
-    setTimeout(() => {
-      onClose();
-      const appUrl = process.env.NEXT_PUBLIC_APP_URL || "";
-      if (appUrl) {
-        window.location.assign(`${appUrl}/dashboard`);
-      } else if (onAuth) {
-        onAuth();
-      } else {
-        router.replace("/dashboard");
-      }
-    }, 400);
+  const scheduleHandoff = () => {
+    if (handoffDoneRef.current || pendingHandoffRef.current) return;
+    if (mountedRef.current && openRef.current) {
+      setSuccess("Authenticated! Redirecting…");
+      setLoading(false);
+      setWaking(false);
+      setHandoffPending(true);
+      const run = () => performHandoff();
+      pendingHandoffRef.current = run;
+      handoffTimerRef.current = setTimeout(() => {
+        handoffTimerRef.current = null;
+        pendingHandoffRef.current = null;
+        performHandoff();
+      }, 400);
+    } else {
+      // Modal closed or component unmounted after the POST was dispatched:
+      // the browser may already hold a session, so complete the handoff now.
+      performHandoff();
+    }
   };
+
+  const beginBackendWait = () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    return controller;
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
+    const loginFlow = emailLoginFlowRef.current;
+    const resetFlow = resetFlowRef.current;
+    // Never start a second credentialed submission, or race a login POST that
+    // was kept alive across close/reopen, a pending handoff, or a reset.
+    if (
+      handoffDoneRef.current ||
+      pendingHandoffRef.current ||
+      loginFlow?.isActive() ||
+      resetFlow?.isActive()
+    ) {
+      return;
+    }
     setError("");
     setSuccess("");
+    setWaking(false);
+
+    if (tab === "signin" && !forgotOpen) {
+      setLoading(true);
+      try {
+        await loginFlow.start({
+          email,
+          password,
+          shouldDispatch: () =>
+            mountedRef.current && openRef.current && !closedRef.current,
+          onWaking: () => {
+            if (mountedRef.current && openRef.current) setWaking(true);
+          },
+          onPosted: () => {
+            if (mountedRef.current && openRef.current) {
+              setWaking(false);
+              setLoading(true);
+            }
+          },
+          onSuccess: () => {
+            // Delivered even if the modal is closed/unmounted after dispatch.
+            scheduleHandoff();
+          },
+          onError: (err) => {
+            if (!mountedRef.current || !openRef.current) return;
+            setWaking(false);
+            setError(err?.message || "Authentication failed. Please try again.");
+            setLoading(false);
+          },
+        });
+      } catch (err) {
+        if (!isEmailLoginPendingError(err) && mountedRef.current && openRef.current) {
+          setWaking(false);
+          setError(err?.message || "Authentication failed. Please try again.");
+          setLoading(false);
+        }
+      }
+      return;
+    }
+
+    // Forgot-password / registration: not session-establishing. Closing the
+    // modal during readiness aborts the wait and no POST is sent.
     setLoading(true);
+    const controller = beginBackendWait();
+    const stillCurrent = () =>
+      mountedRef.current && openRef.current && !controller.signal.aborted;
     try {
+      // Cold-start guard: wait for the staging backend before the single auth
+      // POST below. Only readiness is retried here — the auth POST itself is
+      // never retried or replayed.
+      await ensureBackendReady({
+        signal: controller.signal,
+        onWaking: () => {
+          if (stillCurrent()) setWaking(true);
+        },
+      });
+      if (!stillCurrent()) return;
+      setWaking(false);
+
       if (forgotOpen) {
         // Enumeration-resistant by backend contract: identical response for
         // known and unknown addresses. Nothing here reveals account state.
         await forgotPassword(email);
+        if (!stillCurrent()) return;
         setForgotSent(true);
         setLoading(false);
-      } else if (tab === "signin") {
-        const data = await loginEmail(email, password);
-        handleAuthSuccess(data);
       } else {
         // 2026-09-16 plan Task 3: registration no longer auto-logins.
         // The backend creates the account UNVERIFIED and emails a
         // single-use verification link; the user must verify, then sign in.
         await registerAccount(email, password, displayName);
+        if (!stillCurrent()) return;
         setVerificationPending(email);
         setResent(false);
         setLoading(false);
       }
     } catch (err) {
+      if (!stillCurrent() || isAbortError(err)) return;
+      setWaking(false);
       setError(err.message || "Authentication failed. Please try again.");
       setLoading(false);
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
     }
   };
 
+  const handleResetSubmit = async (e) => {
+    e.preventDefault();
+    const flow = resetFlowRef.current;
+    const loginFlow = emailLoginFlowRef.current;
+    if (
+      !flow ||
+      flow.isActive() ||
+      loginFlow?.isActive() ||
+      handoffDoneRef.current ||
+      pendingHandoffRef.current
+    ) {
+      return;
+    }
+    setError("");
+    setSuccess("");
+    setWaking(false);
+    setLoading(true);
+    await flow.start({
+      token: resetToken,
+      newPassword: resetNewPassword,
+      shouldDispatch: () =>
+        mountedRef.current && openRef.current && !closedRef.current,
+      onWaking: () => {
+        if (mountedRef.current && openRef.current) setWaking(true);
+      },
+      onSuccess: () => {
+        if (!mountedRef.current || !openRef.current) return;
+        setWaking(false);
+        setLoading(false);
+        setSuccess("Password updated. Please sign in with your new password.");
+        setResetToken("");
+        setResetNewPassword("");
+        setForgotOpen(false);
+      },
+      onError: (err) => {
+        if (!mountedRef.current || !openRef.current) return;
+        setWaking(false);
+        setLoading(false);
+        setError(resetPasswordErrorMessage(err));
+      },
+    });
+  };
+
   const handleBackdrop = (e) => {
-    if (e.target === e.currentTarget) onClose();
+    if (e.target === e.currentTarget) requestClose();
   };
 
   return (
@@ -309,7 +640,7 @@ export default function AuthModal({ open, onClose, onAuth }) {
         {/* Close button */}
         <button
           data-testid="auth-modal-close"
-          onClick={onClose}
+          onClick={requestClose}
           aria-label="Close"
           style={{
             position: "absolute",
@@ -383,6 +714,49 @@ export default function AuthModal({ open, onClose, onAuth }) {
             </button>
           ))}
         </div>
+
+        {/* Cold-start status for the email/reset forms */}
+        {waking && (
+          <div
+            data-testid="auth-waking"
+            role="status"
+            aria-live="polite"
+            style={{
+              marginBottom: 14,
+              padding: "10px 14px",
+              borderRadius: 8,
+              border: `1px solid ${C.border}`,
+              background: "rgba(201,161,90,0.06)",
+              color: C.muted,
+              fontSize: 13,
+              textAlign: "center",
+            }}
+          >
+            {READINESS_MESSAGES.waking}
+          </div>
+        )}
+
+        {/* A dispatched login POST survives modal close/reopen. Keep the
+            pending state visible so the user cannot start a second login. */}
+        {loading && emailLoginFlowRef.current?.isActive() && !waking && (
+          <div
+            data-testid="auth-login-pending"
+            role="status"
+            aria-live="polite"
+            style={{
+              marginBottom: 14,
+              padding: "10px 14px",
+              borderRadius: 8,
+              border: `1px solid ${C.border}`,
+              background: "rgba(201,161,90,0.06)",
+              color: C.muted,
+              fontSize: 13,
+              textAlign: "center",
+            }}
+          >
+            {EMAIL_LOGIN_MESSAGES.pendingNotice}
+          </div>
+        )}
 
         {/* Verification-required state (2026-09-16 plan Task 3) */}
         {verificationPending && (
@@ -466,23 +840,7 @@ export default function AuthModal({ open, onClose, onAuth }) {
                 choose a new password. No session is created on success. */}
             <form
               data-testid="auth-reset-form"
-              onSubmit={async (e) => {
-                e.preventDefault();
-                setError("");
-                setSuccess("");
-                setLoading(true);
-                try {
-                  await resetPassword(resetToken, resetNewPassword);
-                  setSuccess("Password updated. Please sign in with your new password.");
-                  setResetToken("");
-                  setResetNewPassword("");
-                  setForgotOpen(false);
-                } catch (err) {
-                  setError(err.message || "Invalid or expired reset link.");
-                } finally {
-                  setLoading(false);
-                }
-              }}
+              onSubmit={handleResetSubmit}
               style={{ display: "flex", flexDirection: "column", gap: 10 }}
             >
               <input
@@ -509,8 +867,8 @@ export default function AuthModal({ open, onClose, onAuth }) {
               <button
                 type="submit"
                 data-testid="auth-reset-submit"
-                disabled={loading}
-                style={{ ...GOLD_BTN, opacity: loading ? 0.7 : 1 }}
+                disabled={loading || handoffPending}
+                style={{ ...GOLD_BTN, opacity: loading || handoffPending ? 0.7 : 1 }}
               >
                 {loading ? "Updating…" : "Set new password"}
               </button>
@@ -654,8 +1012,8 @@ export default function AuthModal({ open, onClose, onAuth }) {
           <button
             type="submit"
             data-testid="auth-submit"
-            disabled={loading}
-            style={{ ...GOLD_BTN, opacity: loading ? 0.7 : 1 }}
+            disabled={loading || handoffPending}
+            style={{ ...GOLD_BTN, opacity: loading || handoffPending ? 0.7 : 1 }}
           >
             {loading
               ? "Please wait…"
@@ -676,18 +1034,9 @@ export default function AuthModal({ open, onClose, onAuth }) {
 
         {/* Google Sign-In */}
         <GoogleSignInButton
-          onSuccess={async (credential) => {
-            setLoading(true);
-            setError("");
-            try {
-              const data = await loginGoogle(credential);
-              handleAuthSuccess(data);
-            } catch (err) {
-              setError(err.message || "Google login failed. Please try again.");
-              setLoading(false);
-            }
-          }}
+          disabled={loading || handoffPending}
           onError={(msg) => setError(msg)}
+          cancellationRegistry={googleCancellationRef.current}
         />
 
         {/* Upstox OAuth */}
