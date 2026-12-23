@@ -268,10 +268,12 @@ export default function AuthModal({ open, onClose, onAuth }) {
   // path, and the pending email survives close/reopen of this mounted modal.
   const [resendStatus, setResendStatus] = useState("idle");
   const [resendNotice, setResendNotice] = useState("");
-  // Holds the email whose resend request is in flight (or null). Keying by
-  // email keeps a late response for an old address from changing the state of
-  // a newly registered pending address.
+  // Holds the unique id of the resend request currently in flight (or null).
+  // Keying by request identity rather than email keeps a late response from a
+  // superseded request (including a same-email re-registration) from changing
+  // the state of, or releasing the guard for, a newer pending episode.
   const resendInFlightRef = useRef(null);
+  const resendRequestSeqRef = useRef(0);
   const verificationPendingRef = useRef("");
   // Password-recovery view (2026-09-16 plan Task 4). The submitted email is
   // transient component state; the backend always answers generically so the
@@ -619,12 +621,19 @@ export default function AuthModal({ open, onClose, onAuth }) {
     const targetEmail = verificationPending;
     if (!targetEmail || resendInFlightRef.current !== null) return;
     // Synchronous guard so rapid repeated clicks dispatch only one request.
-    resendInFlightRef.current = targetEmail;
+    // Each dispatch gets a unique identity; a response is only allowed to
+    // update state (or release the guard) while its own request is still the
+    // active in-flight request for the current pending episode.
+    const requestId = resendRequestSeqRef.current + 1;
+    resendRequestSeqRef.current = requestId;
+    resendInFlightRef.current = requestId;
     setResendStatus("loading");
     setResendNotice("");
     setError("");
     const stillCurrent = () =>
-      mountedRef.current && verificationPendingRef.current === targetEmail;
+      mountedRef.current &&
+      verificationPendingRef.current === targetEmail &&
+      resendInFlightRef.current === requestId;
     try {
       await resendVerification(targetEmail);
       if (!stillCurrent()) return;
@@ -642,11 +651,11 @@ export default function AuthModal({ open, onClose, onAuth }) {
           : "We couldn't request a new link right now. Please try again."
       );
     } finally {
-      if (resendInFlightRef.current === targetEmail) {
+      if (resendInFlightRef.current === requestId) {
         resendInFlightRef.current = null;
-      }
-      if (stillCurrent()) {
-        setResendStatus((current) => (current === "loading" ? "error" : current));
+        if (mountedRef.current && verificationPendingRef.current === targetEmail) {
+          setResendStatus((current) => (current === "loading" ? "error" : current));
+        }
       }
     }
   };

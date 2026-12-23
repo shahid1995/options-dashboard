@@ -322,6 +322,70 @@ describe("AuthModal — resend verification lifecycle", () => {
     expect(resendVerification).toHaveBeenCalledTimes(2);
   });
 
+  it("ignores a superseded same-email resend response after re-registration", async () => {
+    const { rerenderWith } = renderModal();
+    await registerPendingAccount(PENDING_EMAIL);
+
+    const stale = deferred();
+    resendVerification.mockReturnValueOnce(stale.promise);
+    fireEvent.click(getResendButton());
+    expect(resendVerification).toHaveBeenCalledTimes(1);
+    expect(getResendButton().disabled).toBe(true);
+
+    // Re-register the same address while the first resend is still in flight.
+    rerenderWith({ open: false });
+    rerenderWith({ open: true });
+    fireEvent.click(screen.getByTestId("auth-tab-signup"));
+    fireEvent.change(document.getElementById("auth-display-name"), {
+      target: { value: "Pending User" },
+    });
+    fireEvent.change(document.getElementById("auth-email"), {
+      target: { value: PENDING_EMAIL },
+    });
+    fireEvent.change(document.getElementById("auth-password"), {
+      target: { value: "Sup3rSecret!" },
+    });
+    registerAccount.mockResolvedValueOnce({ ok: true, message: "generic" });
+    fireEvent.click(screen.getByTestId("auth-submit"));
+    await waitFor(() => expect(getResendButton().disabled).toBe(false));
+    expect(screen.queryByTestId("auth-resend-status")).toBeNull();
+
+    // Start a fresh resend for the new pending episode.
+    const fresh = deferred();
+    resendVerification.mockReturnValueOnce(fresh.promise);
+    fireEvent.click(getResendButton());
+    expect(resendVerification).toHaveBeenCalledTimes(2);
+    expect(getResendButton().disabled).toBe(true);
+    expect(getResendButton().textContent).toBe("Requesting new link…");
+
+    // The superseded first request settling must not overwrite the fresh
+    // request's loading state or release its in-flight guard.
+    await act(async () => {
+      stale.resolve({ ok: true, message: "generic" });
+      await stale.promise;
+    });
+    expect(getResendButton().disabled).toBe(true);
+    expect(getResendButton().textContent).toBe("Requesting new link…");
+    expect(screen.getByTestId("auth-resend-status").textContent).toContain(
+      "Requesting a new verification link"
+    );
+    // Clicking while the fresh request is in flight dispatches nothing.
+    fireEvent.click(getResendButton());
+    expect(resendVerification).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      fresh.resolve({ ok: true, message: "generic" });
+      await fresh.promise;
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("auth-resend-status").textContent).toContain(
+        "a new link has been requested"
+      )
+    );
+    expect(getResendButton().disabled).toBe(false);
+    expect(resendVerification).toHaveBeenCalledTimes(2);
+  });
+
   it("shows the in-flight state again after close/reopen and still settles into neutral success", async () => {
     const { rerenderWith } = renderModal();
     await registerPendingAccount();
