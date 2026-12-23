@@ -120,11 +120,15 @@ function isValidConsentAssessment(assessment) {
   return true;
 }
 
+function compareKeys(a, b) {
+  return a.localeCompare(b, "en");
+}
+
 function canonicalize(value) {
   if (Array.isArray(value)) return value.map(canonicalize);
   if (value && typeof value === "object") {
     const out = {};
-    for (const key of Object.keys(value).sort()) {
+    for (const key of Object.keys(value).sort(compareKeys)) {
       out[key] = canonicalize(value[key]);
     }
     return out;
@@ -139,7 +143,7 @@ function canonicalize(value) {
 export function buildConsentSnapshot(assessment) {
   if (!isValidConsentAssessment(assessment)) return null;
   const consentFields = {};
-  for (const key of Object.keys(assessment).sort()) {
+  for (const key of Object.keys(assessment).sort(compareKeys)) {
     if (CONSENT_TOKEN_FIELDS.has(key)) continue;
     consentFields[key] = assessment[key];
   }

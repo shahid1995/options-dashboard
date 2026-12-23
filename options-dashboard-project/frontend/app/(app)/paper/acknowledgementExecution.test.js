@@ -70,9 +70,10 @@ const confirmBulkExitBlock = block(
 
 const exitFlowStart = positionsSource.indexOf("export function ExitFlow(");
 const exitFlowEnd = positionsSource.indexOf("\nexport function PositionRow", exitFlowStart);
-expect(exitFlowStart).toBeGreaterThanOrEqual(0);
-expect(exitFlowEnd).toBeGreaterThan(exitFlowStart);
-const exitFlowSource = positionsSource.slice(exitFlowStart, exitFlowEnd);
+const exitFlowSource =
+  exitFlowStart >= 0 && exitFlowEnd > exitFlowStart
+    ? positionsSource.slice(exitFlowStart, exitFlowEnd)
+    : "";
 const exitPreviewBlock = block(
   exitFlowSource,
   "  const handlePreview = async () => {",
@@ -318,6 +319,38 @@ describe("manual consent snapshot (behavioural)", () => {
     expect(consentSnapshotsEqual(buildConsentSnapshot(a), buildConsentSnapshot(b))).toBe(true);
   });
 
+  it("is stable for mixed-case and nested keys inserted in different orders", () => {
+    const first = validAssessment({
+      ZetaFlag: true,
+      alpha_flag: "a",
+      NestedExtra: { zKey: 1, AKey: 2, mKey: { zz: "z", AA: "a" } },
+    });
+    const second = {};
+    for (const key of Object.keys(first).reverse()) second[key] = first[key];
+    second.NestedExtra = {
+      mKey: { AA: "a", zz: "z" },
+      AKey: 2,
+      zKey: 1,
+    };
+    const firstSnapshot = buildConsentSnapshot(first);
+    const secondSnapshot = buildConsentSnapshot(second);
+    expect(firstSnapshot).not.toBeNull();
+    expect(consentSnapshotsEqual(firstSnapshot, secondSnapshot)).toBe(true);
+    expect(JSON.parse(firstSnapshot).ZetaFlag).toBe(true);
+    expect(JSON.parse(firstSnapshot).NestedExtra).toEqual({
+      AKey: 2,
+      mKey: { AA: "a", zz: "z" },
+      zKey: 1,
+    });
+    // A changed mixed-case field participates in consent comparison.
+    const changed = validAssessment({
+      ZetaFlag: false,
+      alpha_flag: "a",
+      NestedExtra: { zKey: 1, AKey: 2, mKey: { zz: "z", AA: "a" } },
+    });
+    expect(consentSnapshotsEqual(firstSnapshot, buildConsentSnapshot(changed))).toBe(false);
+  });
+
   it("fails closed when required consent fields are missing", () => {
     const required = [
       "origin",
@@ -416,6 +449,11 @@ describe("acknowledgement retry helpers (behavioural)", () => {
 // ---------------------------------------------------------------------------
 
 describe("source assertions: application-wide execution entry-point wiring", () => {
+  it("locates the Positions ExitFlow source block", () => {
+    expect(exitFlowStart).toBeGreaterThanOrEqual(0);
+    expect(exitFlowEnd).toBeGreaterThan(exitFlowStart);
+  });
+
   it("paper page uses the shared hook/helper and has no per-page execution refs", () => {
     expect(paperSource).toContain("useExecutionInFlight()");
     expect(paperSource).toContain("withExecutionLock(async () => {");
