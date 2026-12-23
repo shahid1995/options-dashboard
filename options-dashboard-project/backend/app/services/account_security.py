@@ -50,6 +50,7 @@ __all__ = [
     "create_opaque_token",
     "hash_token",
     "create_verification_token",
+    "lookup_verification_token_user_id",
     "consume_verification_token",
     "invalidate_remaining_verification_tokens",
     "deliver_verification_email",
@@ -223,6 +224,31 @@ def create_verification_token(
         else settings.EMAIL_VERIFICATION_TTL_MINUTES,
         invalidate_prior=invalidate_prior,
     )
+
+
+def lookup_verification_token_user_id(
+    db: Session, raw_token: str, *, at: datetime | None = None
+) -> str | None:
+    """Resolve a usable verification token's owner without locking any row.
+
+    Used to establish the account-wide lock order (user row before token row)
+    in the verification route. Returns ``None`` for empty, unknown, used or
+    expired tokens; never mutates state. The authoritative single-use claim is
+    still the compare-and-set in :func:`consume_verification_token`.
+    """
+    if not raw_token:
+        return None
+    now = at or _utcnow()
+    user_id = (
+        db.query(EmailVerificationToken.user_id)
+        .filter(
+            EmailVerificationToken.token_hash == hash_token(raw_token),
+            EmailVerificationToken.used_at.is_(None),
+            EmailVerificationToken.expires_at > now,
+        )
+        .scalar()
+    )
+    return user_id
 
 
 def consume_verification_token(db: Session, raw_token: str) -> EmailVerificationToken | None:

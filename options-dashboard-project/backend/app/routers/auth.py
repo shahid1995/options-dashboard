@@ -1637,19 +1637,33 @@ def account_verify_email(
     Expired/used/unknown tokens fail closed with 400. No session is created;
     the user logs in normally afterwards. Emits a security event.
     """
-    record = account_security.consume_verification_token(db, token)
-    if record is None:
-        raise HTTPException(status_code=400, detail="Invalid or expired verification token")
+    invalid = HTTPException(
+        status_code=400, detail="Invalid or expired verification token"
+    )
+    # Lock order: resolve the token's owner without locking the token row,
+    # then take the user row lock before claiming the token. Resend also
+    # locks the user row first, so concurrent verification/resend requests
+    # for one account serialize on the user row instead of deadlocking on
+    # crossed token-row and user-row locks.
+    token_user_id = account_security.lookup_verification_token_user_id(db, token)
+    if token_user_id is None:
+        raise invalid
 
     user = (
         db.query(User)
-        .filter(User.id == record.user_id)
+        .filter(User.id == token_user_id)
         .with_for_update()
         .one_or_none()
     )
     if user is None or user.status != "pending_verification":
+        # Release the user row lock without changing token state.
         db.rollback()
-        raise HTTPException(status_code=400, detail="Invalid or expired verification token")
+        raise invalid
+
+    record = account_security.consume_verification_token(db, token)
+    if record is None:
+        db.rollback()
+        raise invalid
 
     # Successful verification retires every other still-usable link for this
     # user; replay of this token already fails via used_at.
