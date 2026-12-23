@@ -85,7 +85,11 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .pub-nav-login { display: none !important; }
   /* Long single-line CTA labels wrap instead of forcing horizontal scroll. */
   main a { max-width: 100% !important; white-space: normal !important; }
-  /* Four-up strategy metrics collapse to two columns on very narrow phones. */
+}
+/* Strategy MARKET VIEW metrics: four columns need ~392px of panel width before
+   values such as "MODERATE" (86px) fit; below 600px viewport they collapse to
+   two columns so nothing clips or overlaps. */
+@media (max-width: 599px) {
   .wf-metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
 }
 `;

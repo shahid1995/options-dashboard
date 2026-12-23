@@ -185,7 +185,9 @@ export default function PublicHeader() {
                         display: "flex",
                         alignItems: "center",
                         gap: SPACE.micro,
-                        padding: 0,
+                        // 6px vertical padding gives the trigger a ~28px tall target
+                        // (WCAG 2.5.8 minimum is 24px) instead of a 16px text line.
+                        padding: "6px 0",
                         fontFamily: "inherit",
                         fontWeight: groupActive ? 600 : 400,
                         borderRadius: RADIUS.sm,
@@ -195,7 +197,7 @@ export default function PublicHeader() {
                       <span aria-hidden="true" style={{ fontSize: 10, opacity: 0.6 }}>&#9662;</span>
                     </button>
                     {groupActive && (
-                      <div style={{ position: "absolute", bottom: -8, left: 0, right: 0, height: 2, background: COLOR.strategy, borderRadius: 1 }} />
+                      <div style={{ position: "absolute", bottom: -2, left: 0, right: 0, height: 2, background: COLOR.strategy, borderRadius: 1 }} />
                     )}
                     {expandedGroup === group.label && (
                       <div

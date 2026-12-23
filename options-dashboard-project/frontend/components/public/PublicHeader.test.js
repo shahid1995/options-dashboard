@@ -194,8 +194,23 @@ describe("PublicHeader — narrow-phone header fit", () => {
     const block = mediaBlock("max-width: 359px");
     expect(block).toContain(".pub-nav-login { display: none !important; }");
     expect(block).toContain("main a { max-width: 100% !important; white-space: normal !important; }");
-    expect(block).toContain(".wf-metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }");
     // The mobile-menu login control is not affected by the header rule.
     expect(renderHeader()).toContain('data-testid="mobile-login-btn"');
+  });
+
+  it("collapses the strategy metric grid to two columns below 600px", () => {
+    const block = mediaBlock("max-width: 599px");
+    expect(block).toContain(".wf-metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }");
+    // It must not be scoped to a narrower block only.
+    expect(mediaBlock("max-width: 359px")).not.toContain("wf-metric-grid");
+  });
+
+  it("gives the desktop dropdown triggers at least a 24px tall target", () => {
+    const html = renderHeader();
+    const buttons = html.match(/<button[^>]*aria-haspopup="true"[^>]*>/g) || [];
+    expect(buttons.length).toBeGreaterThanOrEqual(2);
+    for (const button of buttons) {
+      expect(button).toContain("padding:6px 0");
+    }
   });
 });
