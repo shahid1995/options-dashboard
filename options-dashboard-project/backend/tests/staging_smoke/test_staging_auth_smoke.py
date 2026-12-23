@@ -5,8 +5,18 @@ Every request goes to the deployed Render staging service.
 Contract notes (2026-12-23):
 * Registration (``POST /auth/register``) creates a ``pending_verification``
   account and returns a generic body with no ``user_id`` and no session.
-  Login before verification is rejected with 403. Synthetic registrations
-  below therefore prove the pending contract, not a live session.
+  Login before verification is rejected with 403. Tests 03/03b call the live
+  registration endpoint, which invokes the configured email provider and
+  creates a persistent pending account, so they run ONLY against an
+  explicitly authorised operator mailbox or controlled capture sink from
+  ``STAGING_SMOKE_REGISTRATION_RECIPIENT``. Never use fabricated addresses
+  (``example.com`` and friends are refused by the guard); when the variable
+  is absent these tests skip. Local integration tests using the deterministic
+  in-memory sender remain the primary registration/verification evidence.
+* Tests 03/03b use the same authorised recipient: register, duplicate
+  register, and login-before-verification. The recipient must be a dedicated
+  staging-only address that is not verified to an active account (a pending
+  account gets 403 before the password is checked).
 * The ONLY browser session transport is the HttpOnly ``strikenova_session``
   cookie (Issue #61). Login response bodies never contain ``session_id``;
   this suite asserts that and carries the session via the client cookie jar.
@@ -29,10 +39,9 @@ from tests.staging_smoke.conftest import (
     HTTP_TIMEOUT,
     SESSION_COOKIE_NAME,
     UNRELATED_ORIGIN,
-    generate_test_email,
-    generate_test_password,
     login_via_cookie,
     mask,
+    registration_account_from_env,
     verified_account_from_env,
 )
 
@@ -71,9 +80,14 @@ def test_02_readiness():
 # Tests 3-9: registration contract + full auth lifecycle against the live stack
 # ---------------------------------------------------------------------------
 @pytest.fixture()
-def account():
-    """One synthetic account per test (runtime-generated, memory only)."""
-    return {"email": generate_test_email(), "password": generate_test_password()}
+def registration_account():
+    """Explicitly authorised registration recipient, or skip.
+
+    The recipient (``STAGING_SMOKE_REGISTRATION_RECIPIENT``) is a real
+    mailbox or controlled capture sink; the password is generated at runtime
+    and lives only in test memory. Fabricated addresses are refused.
+    """
+    return registration_account_from_env()
 
 
 @pytest.fixture()
@@ -100,7 +114,8 @@ def _login(c: httpx.Client, account: dict) -> httpx.Response:
     )
 
 
-def test_03_register_returns_generic_pending_response(account):
+def test_03_register_returns_generic_pending_response(registration_account):
+    account = registration_account
     with _client() as c:
         r = _register(c, account)
         assert r.status_code == 200, f"register -> {r.status_code}: {r.text[:200]}"
@@ -120,7 +135,8 @@ def test_03_register_returns_generic_pending_response(account):
         assert SESSION_COOKIE_NAME not in dup.cookies
 
 
-def test_03b_login_before_verification_is_rejected(account):
+def test_03b_login_before_verification_is_rejected(registration_account):
+    account = registration_account
     with _client() as c:
         assert _register(c, account).status_code == 200
         r = _login(c, account)
