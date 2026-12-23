@@ -1,15 +1,15 @@
 # StrikeNova Implementation Status Tracker
 
 > **Master Plan SHA:** `0a244c0` (docs: add StrikeNova master day-wise implementation plan)
-> **Last Updated:** 2026-12-23 (PR #202 follow-up: pending-verification registration + cookie-only staging smoke contract — Draft PR, unmerged, not deployed; entry below)
+> **Last Updated:** 2026-12-23 (Draft PR #203 — PR #202 follow-up: pending-verification registration + cookie-only staging smoke contract — Draft PR, unmerged, not deployed; entry below)
 > **Previous update:** 2026-12-10 (Issue #177 reconciliation: PR #151 merged as `c585582f`, PR #161 as `9fae1621`, PR #174 as `ebdf49f0`; post-merge Issue #145 workflow run 47300669871 success on `ebdf49f0` — its JUnit artifacts record exactly 558 tests executed and passed (integration 115 + regression 287 + support 111 + restart 45; 0 failed, 0 errored, 0 skipped), which also meets the configured floors in `pytest_floors.json` at `ebdf49f0`. Production cutover to Neon is **not** executed and not authorised by this entry.)
 > **Previous update:** 2026-11-26 (Issue #145 migration-lease/startup-backfill remediation recorded below; at that time under review on PR #151, not merged, not deployed, not production-qualified — superseded by the merged-state correction below)
 > **Previous update:** 2026-10-06 (Day-48 fallback terminal-status correctness fix pushed as `a0a17ac` together with its regression coverage - that fix is included on this branch as a cherry-pick; earlier review corrections retained - known limitation (2) names the real CLI entry point `backend/run_backfill.py`; this branch is the isolated Day-48-only reconstruction off base `e880b62` and carries no Day-49/Day-50 stacked lineage; Day 48 governance gate still passed; no merge, no deployment, no production database action)
 
 ## 2026-12-23 — PR #202 follow-up: pending-verification registration + cookie-only staging smoke contract
 
-**Status:** **IMPLEMENTED — DRAFT PR OPEN / UNMERGED / NOT DEPLOYED.** Branch
-`fix/auth-registration-verification-smoke-contract` (based on integration
+**Status:** **IMPLEMENTED — DRAFT PR #203 OPEN / UNMERGED / NOT DEPLOYED.**
+Branch `fix/auth-registration-verification-smoke-contract` (based on integration
 `7873355d2eeff9134bb45a3ccb2ba7e5703b251d`, the PR #202 merge commit). This
 resolves observations #5 (legacy `POST /auth/register` created active
 unverified accounts and could link passwords onto OAuth accounts) and #6

@@ -11,8 +11,9 @@ Format: date — change — reference.
 ## 2026-12-23 — Follow-up auth hardening: pending-verification registration + cookie-only staging smoke contract
 
 Follow-up to the PR #202 staging auth acceptance report (observations #5/#6),
-delivered on branch `fix/auth-registration-verification-smoke-contract` as a
-separate Draft PR against `feat/strikenova-day35-portfolio-intelligence`;
+delivered as Draft PR #203
+(`fix/auth-registration-verification-smoke-contract`) against
+`feat/strikenova-day35-portfolio-intelligence`;
 PR #202 is not modified. No merge, deployment, production access, migration,
 provider, OAuth-configuration, or secret change.
 
