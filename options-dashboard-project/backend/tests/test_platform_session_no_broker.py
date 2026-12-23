@@ -515,29 +515,42 @@ class TestIsPlatformSessionToken:
 
 
 class TestFullRegressionSequence:
-    """The complete sequence that previously failed:
+    """Registration never yields a session before email verification.
 
-    REGISTER → LOGIN → DASHBOARD → CHAINS → 403 → STILL LOGGED IN
+    Historically this sequence registered an email that was immediately
+    active and then attempted to log in with a different address. Under the
+    hardened contract (2026-12-23) registration creates a
+    ``pending_verification`` account, returns a generic body without an
+    account id, and login before verification is rejected with a generic 401.
+    The individual broker/platform-session invariants are covered above.
     """
 
     def test_register_login_chains_still_logged_in(self, client):
-        """Full end-to-end: register, login, chains, status."""
-        # Register
-        resp = client.post("/auth/register", json={
-            "email": f"test-{secrets.token_hex(4)}@example.com",
-            "password": "testpassword123",
-            "display_name": "Test User",
-        })
+        email = f"test-{secrets.token_hex(4)}@example.com"
+        resp = client.post(
+            "/auth/register",
+            json={
+                "email": email,
+                "password": "testpassword123",
+                "display_name": "Test User",
+            },
+        )
         assert resp.status_code == 200
-        user_id = resp.json()["user_id"]
+        body = resp.json()
+        assert body == {
+            "ok": True,
+            "message": (
+                "If this address needs verification, check your inbox for a "
+                "verification link. You can request a new link if it does not arrive."
+            ),
+        }
+        assert "user_id" not in body
 
-        # Login
-        resp = client.post("/auth/login-email", json={
-            "email": f"test-{secrets.token_hex(4)}@example.com",
-            "password": "testpassword123",
-        })
-        # Note: This will fail because the email doesn't match the register.
-        # The real test is the individual components above.
-
-        # This test validates the overall flow conceptually.
-        # The individual tests (A-D) cover the specific invariants.
+        # Login before verification must not mint a session.
+        login = client.post(
+            "/auth/login-email",
+            json={"email": email, "password": "testpassword123"},
+        )
+        assert login.status_code == 401
+        assert login.json() == {"detail": "Invalid email or password"}
+        assert "strikenova_session" not in login.cookies

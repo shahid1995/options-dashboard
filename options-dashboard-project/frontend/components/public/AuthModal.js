@@ -3,7 +3,6 @@ import { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react
 import { C } from "@/lib/ui";
 import {
   loginUrl,
-  registerEmail,
   registerAccount,
   resendVerification,
   forgotPassword,
@@ -264,7 +263,18 @@ export default function AuthModal({ open, onClose, onAuth }) {
   // The modal shows a verification-required state with a resend action instead
   // of auto-logging in. The pending email is transient component state only.
   const [verificationPending, setVerificationPending] = useState("");
-  const [resent, setResent] = useState(false);
+  // Resend lifecycle: idle | loading | sent | error. The control stays mounted
+  // in every state so a failed/rate-limited request never removes the retry
+  // path, and the pending email survives close/reopen of this mounted modal.
+  const [resendStatus, setResendStatus] = useState("idle");
+  const [resendNotice, setResendNotice] = useState("");
+  // Holds the unique id of the resend request currently in flight (or null).
+  // Keying by request identity rather than email keeps a late response from a
+  // superseded request (including a same-email re-registration) from changing
+  // the state of, or releasing the guard for, a newer pending episode.
+  const resendInFlightRef = useRef(null);
+  const resendRequestSeqRef = useRef(0);
+  const verificationPendingRef = useRef("");
   // Password-recovery view (2026-09-16 plan Task 4). The submitted email is
   // transient component state; the backend always answers generically so the
   // UI cannot reveal whether an account exists.
@@ -396,8 +406,8 @@ export default function AuthModal({ open, onClose, onAuth }) {
     // Reopening while a login POST is still in flight keeps the busy state
     // and pending notice so a second credentialed login cannot be started.
     setLoading(Boolean(emailLoginFlowRef.current?.isActive()));
-    setVerificationPending("");
-    setResent(false);
+    // Pending-verification state (email, resend status/notice) is intentionally
+    // kept across close/reopen so the resend recovery path stays reachable.
     setForgotOpen(false);
     setForgotSent(false);
     setWaking(false);
@@ -425,6 +435,14 @@ export default function AuthModal({ open, onClose, onAuth }) {
 
   const scheduleHandoff = () => {
     if (handoffDoneRef.current || pendingHandoffRef.current) return;
+    if (mountedRef.current) {
+      // A successful sign-in ends the registration-verification episode.
+      setVerificationPending("");
+      verificationPendingRef.current = "";
+      setResendStatus("idle");
+      setResendNotice("");
+      resendInFlightRef.current = null;
+    }
     if (mountedRef.current && openRef.current) {
       setSuccess("Authenticated! Redirecting…");
       setLoading(false);
@@ -540,7 +558,10 @@ export default function AuthModal({ open, onClose, onAuth }) {
         await registerAccount(email, password, displayName);
         if (!stillCurrent()) return;
         setVerificationPending(email);
-        setResent(false);
+        verificationPendingRef.current = email;
+        setResendStatus("idle");
+        setResendNotice("");
+        resendInFlightRef.current = null;
         setLoading(false);
       }
     } catch (err) {
@@ -594,6 +615,49 @@ export default function AuthModal({ open, onClose, onAuth }) {
         setError(resetPasswordErrorMessage(err));
       },
     });
+  };
+
+  const handleResendVerification = async () => {
+    const targetEmail = verificationPending;
+    if (!targetEmail || resendInFlightRef.current !== null) return;
+    // Synchronous guard so rapid repeated clicks dispatch only one request.
+    // Each dispatch gets a unique identity; a response is only allowed to
+    // update state (or release the guard) while its own request is still the
+    // active in-flight request for the current pending episode.
+    const requestId = resendRequestSeqRef.current + 1;
+    resendRequestSeqRef.current = requestId;
+    resendInFlightRef.current = requestId;
+    setResendStatus("loading");
+    setResendNotice("");
+    setError("");
+    const stillCurrent = () =>
+      mountedRef.current &&
+      verificationPendingRef.current === targetEmail &&
+      resendInFlightRef.current === requestId;
+    try {
+      await resendVerification(targetEmail);
+      if (!stillCurrent()) return;
+      setResendStatus("sent");
+      // Neutral: the request being accepted never proves delivery.
+      setResendNotice(
+        "If this address still needs verification, a new link has been requested. Check your inbox, including spam, before requesting another."
+      );
+    } catch (err) {
+      if (!stillCurrent()) return;
+      setResendStatus("error");
+      setError(
+        err?.response?.status === 429
+          ? "Too many requests. Please wait a moment before requesting another link."
+          : "We couldn't request a new link right now. Please try again."
+      );
+    } finally {
+      if (resendInFlightRef.current === requestId) {
+        resendInFlightRef.current = null;
+        if (mountedRef.current && verificationPendingRef.current === targetEmail) {
+          setResendStatus((current) => (current === "loading" ? "error" : current));
+        }
+      }
+    }
   };
 
   const handleBackdrop = (e) => {
@@ -776,42 +840,57 @@ export default function AuthModal({ open, onClose, onAuth }) {
             <div style={{ fontWeight: 700, color: C.gold, marginBottom: 6 }}>
               Check your email
             </div>
-            We sent a verification link to
-            {" "}
-            <strong>{verificationPending}</strong>.
-            Click the link to verify your account, then sign in.
-            {!resent && (
-              <button
-                type="button"
-                data-testid="auth-resend-verification"
-                onClick={async () => {
-                  setResent(true);
-                  setError("");
-                  try {
-                    await resendVerification(verificationPending);
-                    setSuccess("Verification email resent.");
-                  } catch {
-                    // Generic failure copy — never reveals account state.
-                    setError("Could not resend right now. Please try again later.");
-                  }
-                }}
-                style={{
-                  display: "block",
-                  marginTop: 8,
-                  background: "none",
-                  border: "none",
-                  color: C.gold,
-                  fontSize: 13,
-                  fontWeight: 600,
-                  cursor: "pointer",
-                  padding: 0,
-                  textDecoration: "underline",
-                  fontFamily: "inherit",
-                }}
+            If this address needs verification, check your inbox for a verification
+            link sent to{" "}
+            <strong>{verificationPending}</strong>. Click the link to verify your
+            account, then sign in. You can request a new link if it does not arrive.
+            {resendStatus === "loading" && (
+              <div
+                data-testid="auth-resend-status"
+                role="status"
+                aria-live="polite"
+                style={{ marginTop: 8, color: C.muted }}
               >
-                Resend verification email
-              </button>
+                Requesting a new verification link…
+              </div>
             )}
+            {resendStatus === "sent" && resendNotice && (
+              <div
+                data-testid="auth-resend-status"
+                role="status"
+                aria-live="polite"
+                style={{ marginTop: 8, color: C.green }}
+              >
+                {resendNotice}
+              </div>
+            )}
+            <button
+              type="button"
+              data-testid="auth-resend-verification"
+              onClick={handleResendVerification}
+              disabled={resendStatus === "loading"}
+              aria-busy={resendStatus === "loading" ? "true" : undefined}
+              style={{
+                display: "block",
+                marginTop: 8,
+                background: "none",
+                border: "none",
+                color: C.gold,
+                fontSize: 13,
+                fontWeight: 600,
+                cursor: resendStatus === "loading" ? "default" : "pointer",
+                opacity: resendStatus === "loading" ? 0.6 : 1,
+                padding: 0,
+                textDecoration: "underline",
+                fontFamily: "inherit",
+              }}
+            >
+              {resendStatus === "loading"
+                ? "Requesting new link…"
+                : resendStatus === "sent"
+                  ? "Resend verification email again"
+                  : "Resend verification email"}
+            </button>
           </div>
         )}
 
@@ -898,6 +977,7 @@ export default function AuthModal({ open, onClose, onAuth }) {
         {error && (
           <div
             data-testid="auth-error"
+            role="alert"
             style={{
               marginBottom: 14,
               padding: "10px 14px",
@@ -916,6 +996,8 @@ export default function AuthModal({ open, onClose, onAuth }) {
         {success && (
           <div
             data-testid="auth-success"
+            role="status"
+            aria-live="polite"
             style={{
               marginBottom: 14,
               padding: "10px 14px",

@@ -216,7 +216,9 @@ function AuthForm({ authLogin, authRegister }) {
     try {
       if (mode === "register") {
         await authRegister(email, password, displayName);
-        setMessage("Account created. You can now sign in.");
+        setMessage(
+          "If this address needs verification, check your inbox for a verification link, then sign in."
+        );
         setMode("login");
         setPassword("");
       } else {

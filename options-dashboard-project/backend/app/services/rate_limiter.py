@@ -16,6 +16,7 @@ Limits are configurable per endpoint. Default: 60 requests/minute.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -60,6 +61,11 @@ class SessionRateLimiter:
         self._rules = rules or dict(DEFAULT_RULES)
         # client_key → endpoint → list of timestamps
         self._hits: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+        # The limiter is process-global and called from FastAPI's sync
+        # threadpool. Serialize the read-filter-check-append sequence so two
+        # concurrent requests cannot both observe spare capacity and exceed
+        # the configured limit.
+        self._lock = threading.Lock()
 
     def add_rule(self, endpoint: str, rule: RateLimitRule) -> None:
         """Add or update a rate limit rule for an endpoint.
@@ -71,7 +77,8 @@ class SessionRateLimiter:
         rule : RateLimitRule
             The rate limit configuration.
         """
-        self._rules[endpoint] = rule
+        with self._lock:
+            self._rules[endpoint] = rule
 
     def check(self, session_id: str | None, endpoint: str, client_id: str | None = None) -> None:
         """Check rate limit. Raises HTTPException 429 if exceeded.
@@ -104,60 +111,64 @@ class SessionRateLimiter:
         if rule is None:
             return  # No rate limit configured for this endpoint
 
-        now = time.time()
-        window_start = now - rule.window_seconds
+        # Serialize the read-filter-check-append sequence across request
+        # threads so the configured limit holds under concurrency.
+        with self._lock:
+            now = time.time()
+            window_start = now - rule.window_seconds
 
-        # Get hits for this client+endpoint
-        hits = self._hits[key][endpoint]
+            # Get hits for this client+endpoint
+            hits = self._hits[key][endpoint]
 
-        # Remove expired entries
-        self._hits[key][endpoint] = [t for t in hits if t > window_start]
+            # Remove expired entries
+            self._hits[key][endpoint] = [t for t in hits if t > window_start]
 
-        # Check limit
-        if len(self._hits[key][endpoint]) >= rule.max_requests:
-            retry_after = int(rule.window_seconds - (now - self._hits[key][endpoint][0]))
-            raise HTTPException(
-                status_code=429,
-                detail={
-                    "error": "rate_limit_exceeded",
-                    "endpoint": endpoint,
-                    "limit": rule.max_requests,
-                    "window_seconds": rule.window_seconds,
-                    "retry_after_seconds": max(1, retry_after),
-                },
-                headers={"Retry-After": str(max(1, retry_after))},
-            )
+            # Check limit
+            if len(self._hits[key][endpoint]) >= rule.max_requests:
+                retry_after = int(rule.window_seconds - (now - self._hits[key][endpoint][0]))
+                raise HTTPException(
+                    status_code=429,
+                    detail={
+                        "error": "rate_limit_exceeded",
+                        "endpoint": endpoint,
+                        "limit": rule.max_requests,
+                        "window_seconds": rule.window_seconds,
+                        "retry_after_seconds": max(1, retry_after),
+                    },
+                    headers={"Retry-After": str(max(1, retry_after))},
+                )
 
-        # Record this hit
-        self._hits[key][endpoint].append(now)
+            # Record this hit
+            self._hits[key][endpoint].append(now)
 
     def cleanup(self, max_age_seconds: int = 600) -> int:
         """Remove stale entries for sessions inactive beyond max_age.
 
         Returns the number of session entries cleaned up.
         """
-        now = time.time()
-        cleaned = 0
-        empty_sessions = []
+        with self._lock:
+            now = time.time()
+            cleaned = 0
+            empty_sessions = []
 
-        for session_id, endpoints in self._hits.items():
-            session_active = False
-            for endpoint, hits in list(endpoints.items()):
-                # Remove old hits
-                fresh = [t for t in hits if t > now - max_age_seconds]
-                if fresh:
-                    endpoints[endpoint] = fresh
-                    session_active = True
-                else:
-                    del endpoints[endpoint]
-            if not session_active:
-                empty_sessions.append(session_id)
-                cleaned += 1
+            for session_id, endpoints in self._hits.items():
+                session_active = False
+                for endpoint, hits in list(endpoints.items()):
+                    # Remove old hits
+                    fresh = [t for t in hits if t > now - max_age_seconds]
+                    if fresh:
+                        endpoints[endpoint] = fresh
+                        session_active = True
+                    else:
+                        del endpoints[endpoint]
+                if not session_active:
+                    empty_sessions.append(session_id)
+                    cleaned += 1
 
-        for sid in empty_sessions:
-            del self._hits[sid]
+            for sid in empty_sessions:
+                del self._hits[sid]
 
-        return cleaned
+            return cleaned
 
     def _get_rule(self, endpoint: str) -> RateLimitRule | None:
         """Find the matching rate limit rule for an endpoint."""
