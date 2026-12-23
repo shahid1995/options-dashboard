@@ -64,4 +64,25 @@ describe("PublicFooter — P6 Tests", () => {
     expect(html).toContain('href="/how-it-works"');
     expect(html).toContain('href="/about"');
   });
+
+  it("renders the full consolidated disclaimer shared with Evidence & Trust", () => {
+    const html = renderFooter();
+    expect(html).toContain('data-testid="footer-disclaimer"');
+    expect(html).toContain("StrikeNova is a paper-trading, analytics and educational platform.");
+    expect(html).toContain("illustrative or hypothetical");
+    expect(html).toContain("does not provide investment advice");
+    expect(html).toContain("sourced through Upstox");
+  });
+
+  it("keeps the education / research line and NSE & BSE scope", () => {
+    const html = renderFooter();
+    expect(html).toContain("For education and research only");
+    expect(html).toContain("NSE &amp; BSE index derivatives");
+  });
+
+  it("does not claim guaranteed returns or live trading", () => {
+    const html = renderFooter().toLowerCase();
+    expect(html).not.toContain("guaranteed returns");
+    expect(html).not.toContain("live trading");
+  });
 });

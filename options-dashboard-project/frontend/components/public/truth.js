@@ -9,28 +9,43 @@ import React from "react";
 import { COLOR, RESEARCH_STATUS, DATA_STATE, TYPE } from "./tokens";
 
 /**
- * DemoLabel — a reusable "DEMO DATA · ILLUSTRATIVE VALUES ONLY" badge.
- * Use on any visualization or metric that uses fictional data.
+ * DemoLabel — the single, subtle "Illustrative data" pill used on previews
+ * that show fictional values. Render it at most once per preview.
+ * Use on any visualization or metric that uses illustrative data.
  */
 export function DemoLabel({ style, ...rest }) {
   return (
     <span
+      title="Illustrative data only — not live market data"
       style={{
-        display: "inline-block",
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "0.375rem",
         fontSize: "0.6875rem",
         fontWeight: 600,
-        letterSpacing: "0.06em",
-        color: COLOR.warning,
-        background: COLOR.warningDim,
-        border: `1px solid ${COLOR.warning}40`,
-        borderRadius: "4px",
+        letterSpacing: "0.01em",
+        lineHeight: 1.6,
+        color: COLOR.textSecondary,
+        background: COLOR.surfaceElevated,
+        border: `1px solid ${COLOR.border}`,
+        borderRadius: "9999px",
         padding: "0.125rem 0.625rem",
-        textTransform: "uppercase",
+        whiteSpace: "nowrap",
         ...style,
       }}
       {...rest}
     >
-      Demo Data · Illustrative Values Only
+      <span
+        aria-hidden="true"
+        style={{
+          width: 6,
+          height: 6,
+          borderRadius: "50%",
+          background: COLOR.warning,
+          flexShrink: 0,
+        }}
+      />
+      Illustrative data
     </span>
   );
 }

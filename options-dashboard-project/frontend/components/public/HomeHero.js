@@ -4,10 +4,19 @@
 "use client";
 import React from "react";
 import { COLOR, TYPE, SPACE, RADIUS } from "@/components/public/tokens";
-import { LinkButton } from "@/components/public/buttons";
 import { useIsMobile } from "@/lib/ui";
 import PrimaryCTA from "./PrimaryCTA";
 import SecondaryCTA from "./SecondaryCTA";
+import { DemoLabel } from "./truth";
+import { HERO_SCENARIO } from "./landingScenarios";
+
+const WORKFLOW_STAGES = ["Market State", "Market Structure", "Strategy", "Risk", "Paper Execution"];
+
+// Verified against SYMBOLS (lib/ui.js) and the Upstox instrument mapping
+// (backend/app/brokers/adapters/upstox/mapper.py). Kept qualified: market data
+// is sourced through Upstox and depends on the user's broker connection.
+const DATA_TRANSPARENCY =
+  "Built for NSE and BSE index options — NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, NIFTYNXT50, SENSEX, BANKEX and SENSEX50. Market data is sourced through Upstox and depends on your broker connection and data availability.";
 
 function HeroSignal({ label, value, detail, emphasis }) {
   return (
@@ -20,7 +29,7 @@ function HeroSignal({ label, value, detail, emphasis }) {
         borderRadius: RADIUS.md,
       }}
     >
-      <div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint, letterSpacing: "0.08em" }}>
+      <div style={{ fontSize: TYPE.caption.size, color: COLOR.textMuted, letterSpacing: "0.08em" }}>
         {label}
       </div>
       <div
@@ -43,6 +52,7 @@ function HeroSignal({ label, value, detail, emphasis }) {
 
 export default function HomeHero({ onGetStarted }) {
   const isMobile = useIsMobile();
+  const s = HERO_SCENARIO;
 
   return (
     <header
@@ -72,10 +82,10 @@ export default function HomeHero({ onGetStarted }) {
           position: "relative",
           maxWidth: 1200,
           margin: "0 auto",
-          padding: isMobile ? `${SPACE.sectionLg} ${SPACE.compLg}` : `${SPACE.hero} ${SPACE.compLg} ${SPACE.sectionLg}`,
+          padding: isMobile ? `${SPACE.sectionLg} ${SPACE.compLg}` : `3.5rem ${SPACE.compLg} 2.5rem`,
           display: "grid",
           gridTemplateColumns: isMobile ? "1fr" : "minmax(0, 1.05fr) minmax(360px, 0.95fr)",
-          gap: isMobile ? SPACE.sectionLg : SPACE.section,
+          gap: isMobile ? SPACE.sectionLg : SPACE.group,
           alignItems: "center",
         }}
       >
@@ -85,8 +95,8 @@ export default function HomeHero({ onGetStarted }) {
               display: "inline-flex",
               alignItems: "center",
               gap: SPACE.small,
-              marginBottom: SPACE.compLg,
-              color: COLOR.textFaint,
+              marginBottom: isMobile ? SPACE.compLg : SPACE.comp,
+              color: COLOR.textSecondary,
               fontSize: TYPE.labelSmall.size,
               fontWeight: 700,
               letterSpacing: "0.12em",
@@ -104,7 +114,7 @@ export default function HomeHero({ onGetStarted }) {
             style={{
               margin: 0,
               fontSize: TYPE.displayH1.size,
-              lineHeight: 1.02,
+              lineHeight: 1.04,
               fontWeight: TYPE.displayH1.weight,
               letterSpacing: TYPE.displayH1.letterSpacing,
               color: COLOR.textPrimary,
@@ -116,10 +126,10 @@ export default function HomeHero({ onGetStarted }) {
 
           <p
             style={{
-              margin: `${SPACE.compLg} 0 0`,
+              margin: `${SPACE.comp} 0 0`,
               color: COLOR.textMuted,
               fontSize: TYPE.bodyLarge.size,
-              lineHeight: 1.7,
+              lineHeight: 1.65,
               maxWidth: "54ch",
             }}
           >
@@ -131,6 +141,7 @@ export default function HomeHero({ onGetStarted }) {
               display: "flex",
               flexDirection: isMobile ? "column" : "row",
               alignItems: isMobile ? "stretch" : "center",
+              flexWrap: "wrap",
               gap: SPACE.comp,
               marginTop: SPACE.cardLg,
             }}
@@ -143,22 +154,57 @@ export default function HomeHero({ onGetStarted }) {
             </SecondaryCTA>
           </div>
 
-          <div
+          <ol
+            aria-label="Workflow stages"
             style={{
               display: "flex",
               flexWrap: "wrap",
-              gap: SPACE.compLg,
-              marginTop: SPACE.cardLg,
-              color: COLOR.textFaint,
-              fontSize: TYPE.caption.size,
+              alignItems: "center",
+              columnGap: SPACE.small,
+              rowGap: SPACE.xs,
+              margin: `${SPACE.card} 0 0`,
+              padding: 0,
+              listStyle: "none",
             }}
           >
-            <span>Market state</span>
-            <span>Market structure</span>
-            <span>Strategy</span>
-            <span>Risk</span>
-            <span>Paper execution</span>
-          </div>
+            {WORKFLOW_STAGES.map((stage, index) => (
+              <li
+                key={stage}
+                style={{ display: "inline-flex", alignItems: "center", gap: SPACE.small }}
+              >
+                <span
+                  style={{
+                    color: COLOR.textSecondary,
+                    fontSize: TYPE.bodySmall.size,
+                    fontWeight: 500,
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {stage}
+                </span>
+                {index < WORKFLOW_STAGES.length - 1 && (
+                  <span
+                    aria-hidden="true"
+                    style={{ color: COLOR.strategy, fontSize: "0.8125rem", lineHeight: 1 }}
+                  >
+                    →
+                  </span>
+                )}
+              </li>
+            ))}
+          </ol>
+
+          <p
+            style={{
+              margin: `${SPACE.comp} 0 0`,
+              color: COLOR.textMuted,
+              fontSize: TYPE.caption.size,
+              lineHeight: 1.6,
+              maxWidth: "58ch",
+            }}
+          >
+            {DATA_TRANSPARENCY}
+          </p>
         </div>
 
         <div
@@ -181,12 +227,12 @@ export default function HomeHero({ onGetStarted }) {
             }}
           >
             <div>
-              <div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint, letterSpacing: "0.08em" }}>NIFTY</div>
-              <div style={{ marginTop: SPACE.xs, fontFamily: TYPE.data, fontWeight: 700, color: COLOR.textPrimary }}>25,500</div>
+              <div style={{ fontSize: TYPE.caption.size, color: COLOR.textMuted, letterSpacing: "0.08em" }}>{s.index}</div>
+              <div style={{ marginTop: SPACE.xs, fontFamily: TYPE.data, fontWeight: 700, color: COLOR.textPrimary }}>{s.spot}</div>
             </div>
             <div style={{ textAlign: "right" }}>
-              <div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>MARKET STATE</div>
-              <div style={{ marginTop: SPACE.xs, fontFamily: TYPE.dataSmall, fontWeight: 700, color: COLOR.info }}>BALANCED</div>
+              <div style={{ fontSize: TYPE.caption.size, color: COLOR.textMuted }}>MARKET STATE</div>
+              <div style={{ marginTop: SPACE.xs, fontFamily: TYPE.dataSmall, fontWeight: 700, color: COLOR.info }}>{s.regime}</div>
             </div>
           </div>
 
@@ -198,10 +244,10 @@ export default function HomeHero({ onGetStarted }) {
               paddingTop: SPACE.comp,
             }}
           >
-            <HeroSignal label="CALL OI" value="12.4M" detail="Concentration 25,600" />
-            <HeroSignal label="PUT OI" value="11.1M" detail="Concentration 25,400" />
-            <HeroSignal label="GEX" value="+18.4M" detail="Structure context" emphasis={COLOR.strategy} />
-            <HeroSignal label="ATM IV" value="14.2%" detail="Implied volatility" />
+            <HeroSignal label="CALL OI" value={s.callOi} detail={`Concentration ${s.callConcentration}`} />
+            <HeroSignal label="PUT OI" value={s.putOi} detail={`Concentration ${s.putConcentration}`} />
+            <HeroSignal label="GEX" value={s.gex} detail="Structure context" emphasis={COLOR.strategy} />
+            <HeroSignal label="ATM IV" value={s.atmIv} detail="Implied volatility" />
           </div>
 
           <div
@@ -214,26 +260,17 @@ export default function HomeHero({ onGetStarted }) {
             }}
           >
             <div style={{ display: "flex", justifyContent: "space-between", gap: SPACE.comp }}>
-              <span style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>GAMMA FLIP</span>
-              <span style={{ fontFamily: TYPE.dataSmall, color: COLOR.textPrimary }}>25,470</span>
+              <span style={{ fontSize: TYPE.caption.size, color: COLOR.textMuted }}>GAMMA FLIP</span>
+              <span style={{ fontFamily: TYPE.dataSmall, color: COLOR.textPrimary }}>{s.gammaFlip}</span>
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", gap: SPACE.comp, marginTop: SPACE.small }}>
-              <span style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>POSITIONING</span>
-              <span style={{ fontFamily: TYPE.dataSmall, color: COLOR.info }}>BALANCED</span>
+              <span style={{ fontSize: TYPE.caption.size, color: COLOR.textMuted }}>POSITIONING</span>
+              <span style={{ fontFamily: TYPE.dataSmall, color: COLOR.info }}>{s.positioning}</span>
             </div>
           </div>
 
-          <div
-            style={{
-              marginTop: SPACE.small,
-              padding: `${SPACE.small} ${SPACE.comp}`,
-              borderTop: `1px solid ${COLOR.border}`,
-              color: COLOR.textFaint,
-              fontSize: "0.625rem",
-              letterSpacing: "0.04em",
-            }}
-          >
-            Illustrative interface preview — not live market data.
+          <div style={{ marginTop: SPACE.comp, display: "flex", alignItems: "center" }}>
+            <DemoLabel />
           </div>
         </div>
       </div>

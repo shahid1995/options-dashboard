@@ -2,6 +2,7 @@
 import { COLOR, TYPE, SPACE, RADIUS } from "@/components/public/tokens";
 import { PAGE_MAX } from "./styles";
 import { useAuthModal } from "./AuthModalContext";
+import { evidenceTrustContent } from "./EvidenceTrustContent";
 
 const FOOTER_COLS = [
   {
@@ -151,13 +152,36 @@ export default function PublicFooter() {
         </div>
       </div>
 
+      {/* Consolidated full disclaimer — same string as the Evidence & Trust
+          section so the two placements stay in sync. */}
+      <div
+        style={{
+          maxWidth: PAGE_MAX,
+          margin: "0 auto",
+          padding: `${SPACE.comp} ${SPACE.compLg} 0`,
+          borderTop: `1px solid ${COLOR.border}`,
+        }}
+      >
+        <p
+          data-testid="footer-disclaimer"
+          style={{
+            margin: 0,
+            fontSize: 11.5,
+            lineHeight: 1.7,
+            color: COLOR.textMuted,
+            maxWidth: 980,
+          }}
+        >
+          {evidenceTrustContent.disclaimer}
+        </p>
+      </div>
+
       {/* Bottom bar */}
       <div
         style={{
           maxWidth: PAGE_MAX,
           margin: "0 auto",
           padding: `${SPACE.comp} ${SPACE.compLg}`,
-          borderTop: `1px solid ${COLOR.border}`,
           display: "flex",
           justifyContent: "space-between",
           flexWrap: "wrap",

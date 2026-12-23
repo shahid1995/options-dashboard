@@ -7,18 +7,23 @@ import React from "react";
 import { COLOR, TYPE, SPACE, RADIUS } from "@/components/public/tokens";
 import { DemoLabel } from "@/components/public/truth";
 import { useIsMobile } from "@/lib/ui";
+import { MARKET_STATE_SCENARIO } from "./landingScenarios";
+
+// Bearish, elevated-volatility illustrative scenario — deliberately distinct
+// from the hero and strategy snapshots. Every value is fictional.
+const SCENARIO = MARKET_STATE_SCENARIO;
 
 // Market state metadata
 const MARKET_STATE = {
-  label: "BALANCED",
-  strength: 68,
-  direction: "NEUTRAL",
-  volatility: "MODERATE",
-  positioning: "BALANCED",
-  risk: "CONTROLLED",
+  label: SCENARIO.regime,
+  strength: SCENARIO.strength,
+  direction: SCENARIO.direction,
+  volatility: SCENARIO.volatility,
+  positioning: SCENARIO.positioning,
+  risk: SCENARIO.risk,
 };
 
-const MARKET_READ = "Balanced positioning with positive gamma and moderate implied volatility. Price remains above the gamma flip, suggesting a relatively contained near-term structure.";
+const MARKET_READ = SCENARIO.read;
 
 export default function SignalMetricOverview() {
   const isMobile = useIsMobile();
@@ -157,10 +162,10 @@ export default function SignalMetricOverview() {
           }}
         >
           {[
-            { label: "CALL OI", value: "12.4M" },
-            { label: "PUT OI", value: "11.1M" },
-            { label: "PCR", value: "1.04" },
-            { label: "OI IMBALANCE", value: "+5.8%" },
+            { label: "CALL OI", value: SCENARIO.callOi },
+            { label: "PUT OI", value: SCENARIO.putOi },
+            { label: "PCR", value: SCENARIO.pcr },
+            { label: "OI IMBALANCE", value: SCENARIO.oiImbalance, note: SCENARIO.oiBias },
           ].map((m, i) => (
             <div
               key={m.label}
@@ -191,6 +196,11 @@ export default function SignalMetricOverview() {
               >
                 {m.value}
               </div>
+              {m.note && (
+                <div style={{ marginTop: SPACE.xs, fontSize: "0.625rem", color: COLOR.textMuted }}>
+                  {m.note}
+                </div>
+              )}
             </div>
           ))}
         </div>
@@ -238,7 +248,7 @@ export default function SignalMetricOverview() {
                 fontFamily: TYPE.data,
               }}
             >
-              14.2%
+              {SCENARIO.atmIv}
             </div>
           </div>
           <div>
@@ -261,7 +271,7 @@ export default function SignalMetricOverview() {
                 fontFamily: TYPE.data,
               }}
             >
-              13.8
+              {SCENARIO.indiaVix}
             </div>
           </div>
           <div>
@@ -284,7 +294,7 @@ export default function SignalMetricOverview() {
                 fontFamily: TYPE.data,
               }}
             >
-              NORMAL
+              {SCENARIO.ivRegime}
             </div>
           </div>
         </div>
@@ -317,7 +327,7 @@ export default function SignalMetricOverview() {
             <div
               style={{
                 position: "absolute",
-                left: "45%",
+                left: `${SCENARIO.ivMarker}%`,
                 top: "50%",
                 transform: "translate(-50%, -50%)",
                 width: 8,
@@ -366,38 +376,49 @@ export default function SignalMetricOverview() {
             color: COLOR.textMuted,
           }}
         >
-          <span style={{ color: COLOR.textFaint }}>25,400</span>
-          <span style={{ color: COLOR.borderSubtle }}>────────</span>
-          <span style={{ color: COLOR.strategy, fontWeight: 700 }}>25,470</span>
-          <span style={{ color: COLOR.borderSubtle }}>──────</span>
-          <span
-            style={{
-              width: 8,
-              height: 8,
-              borderRadius: "50%",
-              background: COLOR.textPrimary,
-              display: "inline-block",
-            }}
-          />
-          <span style={{ color: COLOR.textPrimary, fontWeight: 700 }}>25,500</span>
-          <span style={{ color: COLOR.borderSubtle }}>──────</span>
-          <span style={{ color: COLOR.textFaint }}>25,600</span>
+          {SCENARIO.gammaScale.map((mark, index) => {
+            const isSpot = mark.kind === "spot";
+            const isFlip = mark.kind === "flip";
+            return (
+              <React.Fragment key={mark.label}>
+                {index > 0 && <span style={{ color: COLOR.borderSubtle }}>──────</span>}
+                {isSpot && (
+                  <span
+                    style={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: "50%",
+                      background: COLOR.textPrimary,
+                      display: "inline-block",
+                    }}
+                  />
+                )}
+                <span
+                  style={{
+                    color: isSpot ? COLOR.textPrimary : isFlip ? COLOR.strategy : COLOR.textMuted,
+                    fontWeight: isSpot || isFlip ? 700 : 400,
+                  }}
+                >
+                  {mark.label}
+                </span>
+              </React.Fragment>
+            );
+          })}
         </div>
         <div
           style={{
             display: "flex",
-            gap: SPACE.small,
+            gap: SPACE.comp,
+            flexWrap: "wrap",
             marginTop: SPACE.xs,
             fontFamily: TYPE.data,
             fontSize: "0.625rem",
-            color: COLOR.textFaint,
+            color: COLOR.textMuted,
             letterSpacing: "0.04em",
           }}
         >
-          <span marginLeft="25,400" />
-          <span style={{ color: COLOR.strategy }}>GAMMA FLIP</span>
-          <span flex={1} />
-          <span>SPOT</span>
+          <span style={{ color: COLOR.textPrimary }}>● SPOT {SCENARIO.spot}</span>
+          <span style={{ color: COLOR.strategy }}>GAMMA FLIP {SCENARIO.gammaFlip}</span>
         </div>
       </div>
 
@@ -452,10 +473,10 @@ export default function SignalMetricOverview() {
           }}
         >
           {[
-            { label: "DIRECTION", value: "NEUTRAL" },
-            { label: "VOLATILITY", value: "MODERATE" },
-            { label: "POSITIONING", value: "BALANCED" },
-            { label: "RISK", value: "CONTROLLED" },
+            { label: "DIRECTION", value: MARKET_STATE.direction },
+            { label: "VOLATILITY", value: MARKET_STATE.volatility },
+            { label: "POSITIONING", value: MARKET_STATE.positioning },
+            { label: "RISK", value: MARKET_STATE.risk },
           ].map((d) => (
             <div
               key={d.label}
@@ -513,12 +534,7 @@ export default function SignalMetricOverview() {
             gap: SPACE.comp,
           }}
         >
-          {[
-            { name: "Delta", value: "-0.02" },
-            { name: "Gamma", value: "0.0003" },
-            { name: "Theta", value: "+42.15" },
-            { name: "Vega", value: "-18.40" },
-          ].map((g) => (
+          {SCENARIO.greeks.map((g) => (
             <div key={g.name}>
               <div
                 style={{

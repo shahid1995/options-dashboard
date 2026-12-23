@@ -8,6 +8,7 @@
 
 import React from "react";
 import { COLOR, SPACE, TYPE } from "./tokens";
+import { DemoLabel } from "./truth";
 
 /**
  * VisualizationFrame — a container for public visualizations.
@@ -17,7 +18,7 @@ import { COLOR, SPACE, TYPE } from "./tokens";
  *   title         — main title string
  *   caption       — helper text below the visual
  *   legend        — array of { label, color } objects
- *   demoLabel     — boolean, show "DEMO DATA" badge
+ *   demoLabel     — boolean, show the shared "Illustrative data" pill
  *   children      — the visualization content
  *   style         — additional container styles
  */
@@ -135,25 +136,11 @@ export function VisualizationFrame({
         </p>
       )}
 
-      {/* Demo label */}
+      {/* Demo label — uses the shared subtle "Illustrative data" pill so every
+          preview on the site carries the same disclosure treatment. */}
       {demoLabel && (
-        <div
-          style={{
-            position: "absolute",
-            top: "0.75rem",
-            right: "0.75rem",
-            fontSize: "0.625rem",
-            fontWeight: 600,
-            letterSpacing: "0.06em",
-            color: COLOR.warning,
-            background: COLOR.warningDim,
-            border: `1px solid ${COLOR.warning}40`,
-            borderRadius: "4px",
-            padding: "0.125rem 0.5rem",
-            textTransform: "uppercase",
-          }}
-        >
-          Demo Data
+        <div style={{ position: "absolute", top: "0.75rem", right: "0.75rem" }}>
+          <DemoLabel style={{ fontSize: "0.625rem" }} />
         </div>
       )}
     </div>

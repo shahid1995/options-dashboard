@@ -10,6 +10,9 @@ const CTA_CSS = `
 .sn-cta-secondary {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  white-space: nowrap;
   gap: 0.625rem;
   padding: 0.875rem 1.75rem;
   background: transparent;

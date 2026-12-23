@@ -8,7 +8,7 @@
 export const evidenceTrustContent = {
   eyebrow: "EVIDENCE & TRUST",
   title: "Built on evidence. Not guarantees.",
-  description: "StrikeNova turns market data into structured analytical workflows for Indian index options (NIFTY). All outputs are designed to support your decision-making process, not to predict the future.",
+  description: "StrikeNova turns market data into structured analytical workflows for NSE and BSE index options — NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, NIFTYNXT50, SENSEX, BANKEX and SENSEX50. All outputs are designed to support your decision-making process, not to predict the future.",
   points: [
     {
       title: "Decision-Support, Not Decision-Making",
@@ -27,7 +27,9 @@ export const evidenceTrustContent = {
       body: "Options markets are inherently uncertain. No analytical framework eliminates risk. Past analytical outputs do not guarantee future outcomes."
     }
   ],
-  disclaimer: "StrikeNova is a paper-trading and analytics platform. All simulations are hypothetical and may differ from actual market conditions.",
+  // Single source of truth for the full landing-page disclaimer. The footer
+  // imports this same string so the two placements never drift apart.
+  disclaimer: "StrikeNova is a paper-trading, analytics and educational platform. All values, scenarios, payoffs, Greeks and execution simulations shown here or in the product are illustrative or hypothetical and may differ materially from actual market conditions, fills, costs, slippage and outcomes. StrikeNova does not provide investment advice, recommendations or assured returns, and nothing it presents is a recommendation to buy or sell any security. Market data is sourced through Upstox and depends on your broker connection and data availability. You are solely responsible for your own trading decisions and for any real orders you place outside StrikeNova.",
   ctaLabel: "Learn More About StrikeNova",
   ctaHref: "/about"
 };

@@ -136,6 +136,15 @@ See the `security/auth-register-no-password-linking` pull request.
 
 ---
 
+### 2026-12-23 — Landing page audit remediation
+
+- Public landing previews now draw from three named, internally consistent and clearly distinct illustrative scenarios (`components/public/landingScenarios.js`): hero (balanced), Market State (bearish / elevated IV / negative GEX) and Strategy (bullish, supporting the defined-risk 25,450 / 25,550 bull call spread).
+- Each illustrative preview carries a single subtle "Illustrative data" pill; the full disclaimer is consolidated into Evidence & Trust and the footer from one shared string.
+- Hero copy now states the verified data-transparency position: NSE and BSE index options across eight indices, market data sourced through Upstox and dependent on the user's broker connection.
+- Signup microcopy near the final call to action states only verified behaviour: email/password or Google signup, no payment details requested, paper-only execution with no real broker orders.
+- Public nav hamburger is hidden at desktop widths and only shown below the 1024px (`lg`) breakpoint; muted text tokens were raised to meet WCAG AA contrast on all dark surfaces.
+- No routes, auth flows, backend behaviour, broker integration or deployment configuration changed.
+
 ## Change-entry template
 
 Use this structure for future material changes:

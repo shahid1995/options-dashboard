@@ -30,10 +30,12 @@ export const COLOR = {
   borderStrong: "#3A4255",   // emphasized border (focus, active)
 
   // --- Text ---
-  textPrimary: "#E7E9EE",    // primary text — high emphasis
-  textSecondary: "#949CB0",  // secondary text — medium emphasis
-  textMuted: "#7B8398",      // muted text — low emphasis
-  textFaint: "#5A6376",      // faint text — lowest emphasis
+  // Text tones stay in the same slate hue family and are tuned so every
+  // emphasis level clears WCAG AA (>= 4.5:1) on all four dark surfaces above.
+  textPrimary: "#E7E9EE",    // primary text — high emphasis (14.0:1 on surfaceElevated)
+  textSecondary: "#A3ABBE",  // secondary text — medium emphasis (7.4:1 on surfaceElevated)
+  textMuted: "#8A93A8",      // muted text — low emphasis (5.5:1 on surfaceElevated)
+  textFaint: "#7F889C",      // faint text — lowest emphasis, still AA (4.8:1 on surfaceElevated)
 
   // --- Accent: Information / Live ---
   info: "#22D3EE",           // electric cyan — live data, information

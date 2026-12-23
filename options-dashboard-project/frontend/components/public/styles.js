@@ -56,11 +56,15 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .od-ticker-track { display: flex; width: max-content; animation: od-ticker 36s linear infinite; }
 .od-ticker-track:hover { animation-play-state: paused; }
 
-@media (max-width: 768px) {
+/* Desktop navigation is the default. The mobile toggle must never render as a
+   default inline-block button at desktop widths: hide it unless the viewport
+   is below the lg breakpoint (1024px), where the mobile menu takes over. */
+.pub-nav-mobile-toggle { display: none; }
+@media (max-width: 1023px) {
   .pub-nav-links { display: none !important; }
   .pub-nav-mobile-toggle { display: flex !important; }
 }
-@media (min-width: 769px) {
+@media (min-width: 1024px) {
   .pub-mobile-menu { display: none !important; }
 }
 `;

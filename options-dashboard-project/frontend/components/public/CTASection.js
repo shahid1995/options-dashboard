@@ -2,7 +2,7 @@
 import { C, useIsMobile } from "@/lib/ui";
 import { PAGE_MAX } from "./styles";
 
-export default function CTASection({ headline, body, primaryLabel, primaryHref, primaryOnClick, secondaryLabel, secondaryHref, secondaryOnClick }) {
+export default function CTASection({ headline, body, note, primaryLabel, primaryHref, primaryOnClick, secondaryLabel, secondaryHref, secondaryOnClick }) {
   const isMobile = useIsMobile();
 
   const primaryStyle = {
@@ -81,6 +81,20 @@ export default function CTASection({ headline, body, primaryLabel, primaryHref, 
             </a>
           ) : null}
         </div>
+        {note && (
+          <p
+            data-testid="cta-note"
+            style={{
+              margin: "22px auto 0",
+              maxWidth: 560,
+              fontSize: 12.5,
+              lineHeight: 1.65,
+              color: C.muted,
+            }}
+          >
+            {note}
+          </p>
+        )}
       </div>
     </section>
   );

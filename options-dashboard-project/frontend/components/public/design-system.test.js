@@ -580,7 +580,7 @@ describe("Design System — VisualizationFrame", () => {
     const html = renderToStaticMarkup(
       React.createElement(VisualizationFrame, { demoLabel: true }, "content")
     );
-    expect(html).toContain("Demo Data");
+    expect(html).toContain("Illustrative data");
   });
 
   it("renders legend items", () => {
@@ -752,8 +752,10 @@ describe("Design System — Truth Primitives", () => {
     const html = renderToStaticMarkup(
       React.createElement(DemoLabel)
     );
-    expect(html).toContain("Demo Data");
-    expect(html).toContain("Illustrative Values Only");
+    expect(html).toContain("Illustrative data");
+    expect(html).toContain('title="Illustrative data only — not live market data"');
+    expect(html).not.toContain("Demo Data");
+    expect(html).not.toContain("Illustrative Values Only");
   });
 
   it("ResearchBadge renders RESEARCH_DIRECTION by default", () => {
@@ -996,7 +998,7 @@ describe("Signal Field — Integration with VisualizationFrame", () => {
     );
     expect(html).toContain("SIGNAL FIELD");
     expect(html).toContain("Illustrative market state");
-    expect(html).toContain("Demo Data");
+    expect(html).toContain("Illustrative data");
     expect(html).toContain("25,500");
   });
 });

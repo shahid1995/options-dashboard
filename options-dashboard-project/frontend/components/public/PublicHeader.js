@@ -24,8 +24,12 @@ function isActive(currentPath, href) {
   return currentPath === href || currentPath.startsWith(href + "/");
 }
 
+// Public navigation switches to the mobile menu below the design-system `lg`
+// breakpoint (1024px). Keep this in sync with the .pub-nav-* rules in styles.js.
+const MOBILE_NAV_MAX_WIDTH = 1023;
+
 export default function PublicHeader() {
-  const isMobile = useIsMobile();
+  const isMobile = useIsMobile(MOBILE_NAV_MAX_WIDTH);
   const pathname = usePathname();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [expandedGroup, setExpandedGroup] = useState(null);
@@ -58,6 +62,21 @@ export default function PublicHeader() {
     document.addEventListener("keydown", handleKey);
     return () => document.removeEventListener("keydown", handleKey);
   }, [mobileOpen]);
+
+  // Close the mobile menu when the viewport grows to the desktop breakpoint
+  useEffect(() => {
+    if (!isMobile) setMobileOpen(false);
+  }, [isMobile]);
+
+  // Close the open desktop dropdown on Escape
+  useEffect(() => {
+    if (!expandedGroup) return;
+    const handleKey = (e) => {
+      if (e.key === "Escape") setExpandedGroup(null);
+    };
+    document.addEventListener("keydown", handleKey);
+    return () => document.removeEventListener("keydown", handleKey);
+  }, [expandedGroup]);
 
   // Close mobile menu on outside click
   useEffect(() => {
@@ -257,15 +276,17 @@ export default function PublicHeader() {
               Get Started
             </button>
 
-            {/* Mobile hamburger */}
+            {/* Mobile hamburger — hidden at lg and above via `.pub-nav-mobile-toggle` */}
             <button
               ref={mobileToggleRef}
+              data-testid="mobile-nav-toggle"
               className="pub-nav-mobile-toggle ds-focus-ring"
               onClick={() => setMobileOpen((v) => !v)}
               aria-label={mobileOpen ? "Close navigation" : "Open navigation"}
               aria-expanded={mobileOpen}
               aria-controls="mobile-nav-menu"
               style={{
+                display: "none",
                 background: "none",
                 border: `1px solid ${COLOR.border}`,
                 borderRadius: RADIUS.md,
@@ -275,6 +296,7 @@ export default function PublicHeader() {
                 padding: `${SPACE.small} ${SPACE.comp}`,
                 alignItems: "center",
                 justifyContent: "center",
+                flexShrink: 0,
                 minWidth: 44,
                 minHeight: 44,
               }}

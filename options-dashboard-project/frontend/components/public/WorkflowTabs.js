@@ -7,6 +7,7 @@ import React, { useState } from "react";
 import { COLOR, TYPE, SPACE, RADIUS, MOTION } from "@/components/public/tokens";
 import { useIsMobile } from "@/lib/ui";
 import { DemoLabel } from "@/components/public/truth";
+import { STRATEGY_SCENARIO } from "./landingScenarios";
 
 function Metric({ label, value, accent = false, note }) {
   return (
@@ -18,36 +19,40 @@ function Metric({ label, value, accent = false, note }) {
   );
 }
 
+const PANEL_LABEL_STYLE = { fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textMuted, marginBottom: SPACE.xs };
+const PANEL_HEADLINE_STYLE = { fontSize: "clamp(1.75rem, 4vw, 2.25rem)", fontWeight: 700, fontFamily: TYPE.data, lineHeight: 1 };
+
 function StrategyMarketPanel() {
+  const s = STRATEGY_SCENARIO;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: SPACE.cardLg }}>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: SPACE.cardLg }}>
         <div>
-          <div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.xs }}>NIFTY SPOT</div>
-          <div style={{ fontSize: "clamp(1.75rem, 4vw, 2.25rem)", fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data, lineHeight: 1 }}>25,500</div>
-          <div style={{ marginTop: SPACE.small, color: COLOR.textMuted, fontSize: "0.75rem" }}>Illustrative market snapshot</div>
+          <div style={PANEL_LABEL_STYLE}>{s.index} SPOT</div>
+          <div style={{ ...PANEL_HEADLINE_STYLE, color: COLOR.textPrimary }}>{s.spot}</div>
+          <div style={{ marginTop: SPACE.small, color: COLOR.textMuted, fontSize: "0.75rem" }}>{s.oiBias} positioning · spot above gamma flip</div>
         </div>
         <div>
-          <div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.xs }}>MARKET STATE</div>
-          <div style={{ fontSize: "clamp(1.75rem, 4vw, 2.25rem)", fontWeight: 700, color: COLOR.strategy, fontFamily: TYPE.data, lineHeight: 1 }}>BALANCED</div>
-          <div style={{ marginTop: SPACE.small, color: COLOR.textMuted, fontSize: "0.75rem" }}>Neutral structure with moderate volatility</div>
+          <div style={PANEL_LABEL_STYLE}>MARKET STATE</div>
+          <div style={{ ...PANEL_HEADLINE_STYLE, color: COLOR.positive }}>{s.regime}</div>
+          <div style={{ marginTop: SPACE.small, color: COLOR.textMuted, fontSize: "0.75rem" }}>Directional bias with moderate volatility</div>
         </div>
       </div>
       <div style={{ height: 1, background: COLOR.borderSubtle }} />
       <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: SPACE.comp }}>
-        <Metric label="PCR" value="1.04" />
-        <Metric label="ATM IV" value="14.2%" />
-        <Metric label="CALL OI" value="12.4M" />
-        <Metric label="PUT OI" value="11.1M" />
-        <Metric label="GEX" value="+18.4M" accent />
-        <Metric label="GAMMA FLIP" value="25,470" />
-        <Metric label="INDIA VIX" value="13.8" />
-        <Metric label="VOL REGIME" value="NORMAL" />
+        <Metric label="PCR" value={s.pcr} />
+        <Metric label="ATM IV" value={s.atmIv} />
+        <Metric label="CALL OI" value={s.callOi} />
+        <Metric label="PUT OI" value={s.putOi} />
+        <Metric label="GEX" value={s.gex} accent />
+        <Metric label="GAMMA FLIP" value={s.gammaFlip} />
+        <Metric label="INDIA VIX" value={s.indiaVix} />
+        <Metric label="VOL REGIME" value={s.ivRegime} />
       </div>
       <div style={{ paddingTop: SPACE.comp }}>
-        <div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.08em", color: COLOR.textFaint, marginBottom: SPACE.small }}>MARKET READ</div>
+        <div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.08em", color: COLOR.textMuted, marginBottom: SPACE.small }}>MARKET READ</div>
         <p style={{ margin: 0, color: COLOR.textSecondary, fontSize: "0.8125rem", lineHeight: 1.7 }}>
-          Positive gamma with spot above the gamma flip suggests a relatively contained structure in this illustrative scenario. The next step is to choose a structure that matches the intended market view.
+          {s.read}
         </p>
       </div>
     </div>
@@ -55,23 +60,21 @@ function StrategyMarketPanel() {
 }
 
 function StrategyStructurePanel() {
-  const legs = [
-    { action: "BUY", strike: "25,450", type: "CE" },
-    { action: "SELL", strike: "25,550", type: "CE" },
-  ];
+  const { strategy } = STRATEGY_SCENARIO;
+  const legs = strategy.legs;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: SPACE.cardLg }}>
       <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: SPACE.cardLg }}>
         <div>
-          <div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.xs }}>STRUCTURE</div>
-          <div style={{ fontSize: "1.5rem", fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data, lineHeight: 1.1 }}>BULL CALL SPREAD</div>
-          <div style={{ marginTop: SPACE.small, color: COLOR.textMuted, fontSize: "0.75rem", lineHeight: 1.5 }}>Defined-risk bullish structure using a debit spread.</div>
+          <div style={PANEL_LABEL_STYLE}>STRUCTURE</div>
+          <div style={{ fontSize: "1.5rem", fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data, lineHeight: 1.1 }}>{strategy.name}</div>
+          <div style={{ marginTop: SPACE.small, color: COLOR.textMuted, fontSize: "0.75rem", lineHeight: 1.5 }}>{strategy.description}</div>
         </div>
         <div>
-          <div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.small }}>MARKET FIT</div>
+          <div style={{ ...PANEL_LABEL_STYLE, marginBottom: SPACE.small }}>MARKET FIT</div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: SPACE.xs }}>
-            {["Bullish bias", "Risk capped", "1.22 : 1 R/R"].map((item, i) => (
-              <span key={item} style={{ display: "inline-flex", padding: `${SPACE.xs} ${SPACE.small}`, border: `1px solid ${COLOR.borderSubtle}`, color: i === 2 ? COLOR.strategy : COLOR.textSecondary, fontFamily: TYPE.data, fontSize: "0.6875rem", borderRadius: RADIUS.sm }}>{item}</span>
+            {strategy.fit.map((item, i) => (
+              <span key={item} style={{ display: "inline-flex", padding: `${SPACE.xs} ${SPACE.small}`, border: `1px solid ${COLOR.borderSubtle}`, color: i === strategy.fit.length - 1 ? COLOR.strategy : COLOR.textSecondary, fontFamily: TYPE.data, fontSize: "0.6875rem", borderRadius: RADIUS.sm }}>{item}</span>
             ))}
           </div>
         </div>
@@ -79,7 +82,7 @@ function StrategyStructurePanel() {
       <div style={{ height: 1, background: COLOR.borderSubtle }} />
       <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.2fr) minmax(0, 0.8fr)", gap: SPACE.cardLg }}>
         <div>
-          <div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.small }}>OPTION LEGS</div>
+          <div style={{ ...PANEL_LABEL_STYLE, marginBottom: SPACE.small }}>OPTION LEGS</div>
           <div style={{ display: "flex", flexDirection: "column", gap: SPACE.xs }}>
             {legs.map((leg) => (
               <div key={`${leg.action}-${leg.strike}`} style={{ display: "grid", gridTemplateColumns: "60px 1fr 40px", alignItems: "center", gap: SPACE.small, padding: `${SPACE.small} ${SPACE.comp}`, borderTop: `1px solid ${COLOR.borderSubtle}` }}>
@@ -91,16 +94,16 @@ function StrategyStructurePanel() {
           </div>
         </div>
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: SPACE.comp }}>
-          <Metric label="DEBIT" value="45 pts" />
-          <Metric label="SPREAD WIDTH" value="100 pts" />
-          <Metric label="MAX PROFIT" value="+55 pts" accent />
-          <Metric label="MAX LOSS" value="-45 pts" />
+          <Metric label="DEBIT" value={strategy.debit} />
+          <Metric label="SPREAD WIDTH" value={strategy.width} />
+          <Metric label="MAX PROFIT" value={strategy.maxProfit} accent />
+          <Metric label="MAX LOSS" value={strategy.maxLoss} />
         </div>
       </div>
       <div style={{ paddingTop: SPACE.small }}>
-        <div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.08em", color: COLOR.textFaint, marginBottom: SPACE.small }}>WHY THIS STRUCTURE?</div>
+        <div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.08em", color: COLOR.textMuted, marginBottom: SPACE.small }}>WHY THIS STRUCTURE?</div>
         <p style={{ margin: 0, color: COLOR.textSecondary, fontSize: "0.8125rem", lineHeight: 1.7 }}>
-          The example risks 45 points to target 55 points. That produces a reward-to-risk ratio of 55 ÷ 45 = <strong style={{ color: COLOR.strategy }}>1.22 : 1</strong> before costs, slippage or early-exit effects.
+          {strategy.thesis}
         </p>
       </div>
     </div>
