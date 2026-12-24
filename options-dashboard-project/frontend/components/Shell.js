@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { usePathname } from "next/navigation";
 import { C, useIsMobile } from "@/lib/ui";
 
@@ -346,13 +346,36 @@ function Sidebar({ activeKey, isMobile, isOpen, onClose }) {
   );
 }
 
+/* ---------- Market status normalization ---------- */
+
+export function normalizeMarketStatus(data) {
+  if (!data || typeof data !== "object") return "unknown";
+  const status = String(data.status ?? "").trim();
+  if (status === "open") {
+    if (data.open === false) return "unknown";
+    return "open";
+  }
+  if (status === "closed") {
+    if (data.open === true) return "unknown";
+    return "closed";
+  }
+  if (status === "unknown") return "unknown";
+  return "unknown";
+}
+
+export const parseMarketStatus = normalizeMarketStatus;
+export const resolveMarketStatus = normalizeMarketStatus;
+
 /* ---------- Shell ---------- */
 
-export default function Shell({ children, executionMode = "PAPER", marketStatus = "unknown" }) {
+export default function Shell({ children, executionMode = "PAPER", marketStatus: initialMarketStatus = "unknown" }) {
   const pathname = usePathname();
   const isMobile = useIsMobile(900);
   const [sidebarOpen, setSidebarOpen] = useState(!isMobile);
   const [authUser, setAuthUser] = useState(null);
+  const [marketStatus, setMarketStatus] = useState(initialMarketStatus ?? "unknown");
+  const marketStatusInFlight = useRef(false);
+  const marketStatusMounted = useRef(true);
 
   // Lightweight auth check — reads session from localStorage and checks status
   useEffect(() => {
@@ -365,12 +388,43 @@ export default function Shell({ children, executionMode = "PAPER", marketStatus 
         const status = await getStatus();
         if (status.logged_in) {
           const me = await getMe();
-          setAuthUser(me);
+          if (marketStatusMounted.current) setAuthUser(me);
         }
       } catch {
         // Not logged in or session expired — silently ignore
       }
     })();
+  }, []);
+
+  useEffect(() => {
+    marketStatusMounted.current = true;
+    let cancelled = false;
+
+    const fetchStatus = async () => {
+      if (marketStatusInFlight.current) return;
+      marketStatusInFlight.current = true;
+      try {
+        const { getMarketStatus } = await import("@/lib/api");
+        if (typeof getMarketStatus !== "function") throw new Error("missing");
+        const data = await getMarketStatus();
+        if (cancelled || !marketStatusMounted.current) return;
+        setMarketStatus(normalizeMarketStatus(data));
+      } catch {
+        if (cancelled || !marketStatusMounted.current) return;
+        setMarketStatus("unknown");
+      } finally {
+        marketStatusInFlight.current = false;
+      }
+    };
+
+    fetchStatus();
+    const interval = setInterval(fetchStatus, 60000);
+
+    return () => {
+      cancelled = true;
+      marketStatusMounted.current = false;
+      clearInterval(interval);
+    };
   }, []);
 
   const handleLogout = useCallback(async () => {
