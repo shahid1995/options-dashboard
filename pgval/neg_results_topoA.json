@@ -1,0 +1,484 @@
+{
+ "_summary": {
+  "all_negative_controls_detected": true,
+  "executed_negative_controls": [
+   "remove_table_select",
+   "remove_table_insert",
+   "remove_table_update",
+   "remove_table_delete",
+   "remove_seq_usage",
+   "remove_all_defaults",
+   "no_matching_entries"
+  ],
+  "null_defaclacl_executed": false
+ },
+ "no_matching_entries": {
+  "cols": [
+   "owner_role",
+   "schema_name",
+   "object_type",
+   "grantee",
+   "grantor",
+   "privilege_type",
+   "is_grantable"
+  ],
+  "creator_rows": 0,
+  "fail_triggered": true,
+  "precondition": "fresh fixture created with setup_db.py --no-defaults",
+  "rowcount": 0,
+  "rows": []
+ },
+ "null_acl_experiment": {
+  "b5_rowcount": 1,
+  "cols": [
+   "owner_role",
+   "schema_name",
+   "object_type",
+   "grantee",
+   "grantor",
+   "privilege_type",
+   "is_grantable"
+  ],
+  "executed_negative_control": false,
+  "null_rows_final": 0,
+  "reason": "Supported DDL (GRANT/REVOKE DEFAULT PRIVILEGES) did not produce a NULL defaclacl row; revoking all privileges removes the catalog row. The NULL-row branch remains reasoned, not directly executed. No system-catalog mutation was performed.",
+  "rows": [
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "S",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "USAGE",
+    false
+   ]
+  ],
+  "variants": [
+   {
+    "null_rows": 0,
+    "variant": "grant_then_revoke_all"
+   },
+   {
+    "ok": true,
+    "variant": "revoke_all_noop"
+   },
+   {
+    "null_rows": 0,
+    "variant": "final_null_count"
+   }
+  ]
+ },
+ "remove_all_defaults": {
+  "cols": [
+   "owner_role",
+   "schema_name",
+   "object_type",
+   "grantee",
+   "grantor",
+   "privilege_type",
+   "is_grantable"
+  ],
+  "fail_triggered": true,
+  "missing": [
+   [
+    "S",
+    "USAGE"
+   ],
+   [
+    "r",
+    "DELETE"
+   ],
+   [
+    "r",
+    "INSERT"
+   ],
+   [
+    "r",
+    "SELECT"
+   ],
+   [
+    "r",
+    "UPDATE"
+   ]
+  ],
+  "precondition": "fixture created with defaults, then all five grants revoked",
+  "present": [],
+  "rowcount": 0,
+  "rows": []
+ },
+ "remove_seq_usage": {
+  "cols": [
+   "owner_role",
+   "schema_name",
+   "object_type",
+   "grantee",
+   "grantor",
+   "privilege_type",
+   "is_grantable"
+  ],
+  "fail_triggered": true,
+  "missing": [
+   [
+    "S",
+    "USAGE"
+   ]
+  ],
+  "present": [
+   [
+    "r",
+    "DELETE"
+   ],
+   [
+    "r",
+    "INSERT"
+   ],
+   [
+    "r",
+    "SELECT"
+   ],
+   [
+    "r",
+    "UPDATE"
+   ]
+  ],
+  "rowcount": 4,
+  "rows": [
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "r",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "DELETE",
+    false
+   ],
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "r",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "INSERT",
+    false
+   ],
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "r",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "SELECT",
+    false
+   ],
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "r",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "UPDATE",
+    false
+   ]
+  ]
+ },
+ "remove_table_delete": {
+  "cols": [
+   "owner_role",
+   "schema_name",
+   "object_type",
+   "grantee",
+   "grantor",
+   "privilege_type",
+   "is_grantable"
+  ],
+  "fail_triggered": true,
+  "missing": [
+   [
+    "r",
+    "DELETE"
+   ]
+  ],
+  "present": [
+   [
+    "S",
+    "USAGE"
+   ],
+   [
+    "r",
+    "INSERT"
+   ],
+   [
+    "r",
+    "SELECT"
+   ],
+   [
+    "r",
+    "UPDATE"
+   ]
+  ],
+  "rowcount": 4,
+  "rows": [
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "S",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "USAGE",
+    false
+   ],
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "r",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "INSERT",
+    false
+   ],
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "r",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "SELECT",
+    false
+   ],
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "r",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "UPDATE",
+    false
+   ]
+  ]
+ },
+ "remove_table_insert": {
+  "cols": [
+   "owner_role",
+   "schema_name",
+   "object_type",
+   "grantee",
+   "grantor",
+   "privilege_type",
+   "is_grantable"
+  ],
+  "fail_triggered": true,
+  "missing": [
+   [
+    "r",
+    "INSERT"
+   ]
+  ],
+  "present": [
+   [
+    "S",
+    "USAGE"
+   ],
+   [
+    "r",
+    "DELETE"
+   ],
+   [
+    "r",
+    "SELECT"
+   ],
+   [
+    "r",
+    "UPDATE"
+   ]
+  ],
+  "rowcount": 4,
+  "rows": [
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "S",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "USAGE",
+    false
+   ],
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "r",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "DELETE",
+    false
+   ],
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "r",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "SELECT",
+    false
+   ],
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "r",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "UPDATE",
+    false
+   ]
+  ]
+ },
+ "remove_table_select": {
+  "cols": [
+   "owner_role",
+   "schema_name",
+   "object_type",
+   "grantee",
+   "grantor",
+   "privilege_type",
+   "is_grantable"
+  ],
+  "fail_triggered": true,
+  "missing": [
+   [
+    "r",
+    "SELECT"
+   ]
+  ],
+  "present": [
+   [
+    "S",
+    "USAGE"
+   ],
+   [
+    "r",
+    "DELETE"
+   ],
+   [
+    "r",
+    "INSERT"
+   ],
+   [
+    "r",
+    "UPDATE"
+   ]
+  ],
+  "rowcount": 4,
+  "rows": [
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "S",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "USAGE",
+    false
+   ],
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "r",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "DELETE",
+    false
+   ],
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "r",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "INSERT",
+    false
+   ],
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "r",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "UPDATE",
+    false
+   ]
+  ]
+ },
+ "remove_table_update": {
+  "cols": [
+   "owner_role",
+   "schema_name",
+   "object_type",
+   "grantee",
+   "grantor",
+   "privilege_type",
+   "is_grantable"
+  ],
+  "fail_triggered": true,
+  "missing": [
+   [
+    "r",
+    "UPDATE"
+   ]
+  ],
+  "present": [
+   [
+    "S",
+    "USAGE"
+   ],
+   [
+    "r",
+    "DELETE"
+   ],
+   [
+    "r",
+    "INSERT"
+   ],
+   [
+    "r",
+    "SELECT"
+   ]
+  ],
+  "rowcount": 4,
+  "rows": [
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "S",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "USAGE",
+    false
+   ],
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "r",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "DELETE",
+    false
+   ],
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "r",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "INSERT",
+    false
+   ],
+   [
+    "strikenova_staging_migrator",
+    "public",
+    "r",
+    "strikenova_staging_app",
+    "strikenova_staging_migrator",
+    "SELECT",
+    false
+   ]
+  ]
+ }
+}
