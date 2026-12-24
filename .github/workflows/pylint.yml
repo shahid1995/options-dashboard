@@ -8,16 +8,18 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        # CONTEXT.md, TESTING.md and ARCHITECTURE.md define Python 3.13 as the backend runtime.
-        python-version: ["3.13"]
     steps:
+    # CONTEXT.md, TESTING.md and ARCHITECTURE.md define Python 3.13 as the backend runtime.
+    # Issue #172 approves the Option B Pylint contract, implemented separately in
+    # open PR #171: .pylintrc, pinned pylint in requirements-dev.txt, scoped lint
+    # command and backend findings remediation. Until PR #171 lands, this
+    # runtime-only repair still fails on the stock lint command below; that
+    # failure must remain visible and must not be suppressed or hidden.
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-    - name: Set up Python ${{ matrix.python-version }}
+    - name: Set up Python 3.13
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
-        python-version: ${{ matrix.python-version }}
+        python-version: "3.13"
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
