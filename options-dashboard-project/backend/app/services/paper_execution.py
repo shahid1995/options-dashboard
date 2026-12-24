@@ -631,7 +631,6 @@ def exit_position(
     position.average_entry_price = new_avg
     position.realized_pnl = round(position.realized_pnl + realized, 2)
     position.updated_at = now
-    was_open = True
     if new_net == 0:
         position.status = "closed"
         position.closed_at = now
@@ -1080,7 +1079,7 @@ def get_positions_enriched(
     strategy_execution_id: str | None = None,
     limit: int = 100,
     offset: int = 0,
-    include_closed: bool = False,
+    include_closed: bool = False,  # pylint: disable=unused-argument  # accepted for API compatibility; the status filter governs inclusion
 ) -> list[dict]:
     """Enriched positions with strategy leg exposures, orders, and derived fields.
 

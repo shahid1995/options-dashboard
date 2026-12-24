@@ -34,8 +34,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
-import sys
-from datetime import datetime, timezone
 
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
@@ -43,13 +41,9 @@ from sqlalchemy.orm import sessionmaker
 from app.config import settings
 from app.db import Base, _DEFAULT_DB_PATH
 from app.models import ContractSpec
-from app.services.contract_metadata import (
-    SOURCE_UPSTOX_EXPIRED,
-    upsert_contract_spec,
-)
+from app.services.contract_metadata import SOURCE_UPSTOX_EXPIRED
 from app.services.token_store import get_token
 from app.services.upstox import get_expired_expiries, get_expired_option_contracts
-from app.services.candle_retry import fetch_with_retry
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +94,7 @@ def report_status(session=None) -> None:
             .order_by(ContractSpec.expiry.asc())
         ).scalars().all()
 
-        print(f"Contract metadata registry status:")
+        print("Contract metadata registry status:")
         print(f"  Total contracts:    {total}")
         print(f"  NIFTY contracts:    {nifty_count}")
         print(f"  With lot_size:      {with_lot_size}")
@@ -142,12 +136,19 @@ async def run_backfill(
     dict
         Summary of what was done.
     """
+    from app.brokers.adapters.upstox.mapper import broker_key_for
+
     session = _get_session()
-    token = get_token()
+    # CLI tools run without an HTTP session, so no session_id is available here;
+    # get_token(None) keeps the tool fail-closed with an actionable message
+    # (same pattern as app/tools/candle_backfill.py).
+    token = get_token(None)
 
     if not token:
         print("ERROR: No active Upstox session. Visit /auth/login first.")
         return {"error": "no_session"}
+
+    instrument_key = broker_key_for(underlying)
 
     stats = {
         "expiries_discovered": 0,
@@ -163,7 +164,7 @@ async def run_backfill(
         # 1. Discover available expired expiries
         print(f"Fetching expired expiries for {underlying}...")
         raw_expiries = await get_expired_expiries(
-            token, underlying=underlying
+            token, instrument_key=instrument_key
         )
 
         expiries = _filter_expiries(raw_expiries, start_expiry, end_expiry)
@@ -188,7 +189,7 @@ async def run_backfill(
             try:
                 raw_contracts = await get_expired_option_contracts(
                     token,
-                    underlying=underlying,
+                    instrument_key=instrument_key,
                     expiry_date=expiry_date,
                 )
 
@@ -225,23 +226,23 @@ async def run_backfill(
                 idempotent = sum(1 for r in results if r.action == "idempotent")
                 print(f"  Stored: {inserted} new, {idempotent} idempotent.")
 
-            except Exception as e:
+            except Exception as e:  # pylint: disable=broad-exception-caught  # per-expiry isolation: one bad expiry must not abort the backfill
                 error_msg = str(e)
                 stats["expiries_failed"] += 1
 
                 # Detect Upstox plan/permission errors
                 if "401" in error_msg or "403" in error_msg:
-                    print(f"  SKIP: API access denied (401/403) — likely Upstox Plus plan required.")
+                    print("  SKIP: API access denied (401/403) — likely Upstox Plus plan required.")
                     print(f"  Error: {error_msg}")
                 elif "429" in error_msg:
                     print(f"  RATE LIMITED: {error_msg}")
-                    print(f"  Waiting 5s before retrying...")
+                    print("  Waiting 5s before retrying...")
                     await asyncio.sleep(5)
                     # Retry once
                     try:
                         raw_contracts = await get_expired_option_contracts(
                             token,
-                            underlying=underlying,
+                            instrument_key=instrument_key,
                             expiry_date=expiry_date,
                         )
                         if raw_contracts:
@@ -261,14 +262,14 @@ async def run_backfill(
                             stats["expiries_fetched"] += 1
                             stats["expiries_failed"] -= 1  # undo the failure count
                             print(f"  Retry succeeded: {len(raw_contracts)} contracts.")
-                    except Exception as retry_err:
+                    except Exception as retry_err:  # pylint: disable=broad-exception-caught  # best-effort retry: report and continue
                         print(f"  Retry also failed: {retry_err}")
                 else:
                     print(f"  ERROR: {error_msg}")
 
         # 4. Final summary
         print(f"\n{'='*60}")
-        print(f"Backfill complete.")
+        print("Backfill complete.")
         print(f"  Expiries discovered:  {stats['expiries_discovered']}")
         print(f"  Expiries fetched:     {stats['expiries_fetched']}")
         print(f"  Expiries failed:      {stats['expiries_failed']}")

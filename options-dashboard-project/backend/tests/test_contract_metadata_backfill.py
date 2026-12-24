@@ -279,11 +279,11 @@ class TestSuccessfulBackfill:
             trading_symbol=f"NIFTY {21000 + i*100} {'CE' if i%2==0 else 'PE'} 15 MAY 25",
         ) for i in range(3)]
 
-        async def mock_expiries(token, underlying="NIFTY"):
+        async def mock_expiries(token, instrument_key="NIFTY"):
             return ["2025-04-17", "2025-05-15"]
 
         call_count = 0
-        async def mock_contracts(token, underlying="NIFTY", expiry_date=""):
+        async def mock_contracts(token, instrument_key="NIFTY", expiry_date=""):
             nonlocal call_count
             call_count += 1
             if expiry_date == "2025-04-17":

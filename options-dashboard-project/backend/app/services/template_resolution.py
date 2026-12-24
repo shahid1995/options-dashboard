@@ -13,22 +13,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Any
 
 from app.brokers.domain.enums import BROKER_ID_UPSTOX
-from app.brokers.domain.errors import BrokerError
 from app.brokers.gateway import gateway
 from app.services.strategy_resolver import (
     ExpiryMode,
     LegFormula,
-    ResolverResult,
     StrikeMode,
     _resolve_expiry,
-    _resolve_strike,
-    chain_rows,
     resolve_leg,
-    sorted_strikes,
-    spot_price,
 )
 
 
@@ -99,14 +92,12 @@ async def fetch_chain_for_expiry(
 
     Returns the canonical chain dict or None on broker error.
     """
-    from app.brokers.adapters.upstox.mapper import transform_chain
-
     try:
         adapter = gateway.create(BROKER_ID_UPSTOX, access_token=access_token)
         raw = await adapter.get_option_chain(symbol, expiry_date)
         # get_option_chain returns the canonical transformed chain already
         return raw
-    except (BrokerError, Exception):
+    except Exception:  # pylint: disable=broad-exception-caught  # broker boundary: any fetch/parse failure means "no chain" for the resolver
         return None
 
 
@@ -115,15 +106,12 @@ async def fetch_available_expiries(
     symbol: str,
 ) -> list[str]:
     """Fetch the list of listed expiry dates for a symbol."""
-    from app.brokers.adapters.upstox.mapper import broker_key_for
-
     try:
         adapter = gateway.create(BROKER_ID_UPSTOX, access_token=access_token)
-        instrument_key = broker_key_for(symbol)
         result = await adapter.get_option_contracts(symbol)
         expiries = result.get("expiries", [])
         return sorted(expiries)
-    except (BrokerError, Exception):
+    except Exception:  # pylint: disable=broad-exception-caught  # broker boundary: any fetch/parse failure means "no expiries" for the resolver
         return []
 
 

@@ -13,10 +13,10 @@ Phase 7.24.4: All timestamps are stored as naive IST (Asia/Kolkata).
 
 from __future__ import annotations
 
-import json
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select, func
+from sqlalchemy import delete, func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from app.utils.db_dialect import dialect_insert
 
@@ -111,7 +111,7 @@ def record_candles(db: Session, candles: list[dict]) -> int:
                     )
                 )
                 stored += 1
-            except Exception:
+            except SQLAlchemyError:
                 # Fallback for non-SQLite: try insert, ignore duplicates
                 try:
                     existing = db.execute(
@@ -131,7 +131,7 @@ def record_candles(db: Session, candles: list[dict]) -> int:
                             )
                         )
                         stored += 1
-                except Exception:
+                except SQLAlchemyError:
                     pass
 
     if stored > 0:

@@ -44,10 +44,11 @@ from sqlalchemy.orm import Session
 
 from app.models import (
     ContractSpec,
-    IngestionCheckpoint,
+    HistoricalGexSnapshot,
     IngestionLog,
     NiftyCandle,
     OptionCandle,
+    OptionGreeks,
 )
 from app.services.upstox_client import (
     UpstoxClient,
@@ -153,7 +154,7 @@ def _is_after_market_close() -> bool:
 # NIFTY candle ingestion
 # ---------------------------------------------------------------------------
 
-async def _ingest_nifty_day(
+async def _ingest_nifty_day(  # pylint: disable=unused-argument  # run_id is part of the stage signature used by callers and tests
     db: Session,
     client: UpstoxClient,
     target_date: date,
@@ -208,7 +209,7 @@ async def _ingest_nifty_day(
         raise
     except UpstoxClientError as e:
         errors.append(f"NIFTY API error for {date_str}: {e.message}")
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught  # per-day isolation: one bad day must not abort the backfill
         errors.append(f"NIFTY error for {date_str}: {e}")
 
     return inserted, errors
@@ -218,7 +219,7 @@ async def _ingest_nifty_day(
 # Contract metadata refresh
 # ---------------------------------------------------------------------------
 
-async def _refresh_contracts(
+async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is part of the stage signature used by callers and tests
     db: Session,
     client: UpstoxClient,
     run_id: str,
@@ -238,7 +239,6 @@ async def _refresh_contracts(
             return 0, []
 
         expiries = sorted(raw_expiries)
-        today_str = _get_ist_date().isoformat()
 
         # Filter to recent expiries (within last 6 months to ~3 months ahead)
         # We focus on expiries that are likely to have active data
@@ -273,13 +273,13 @@ async def _refresh_contracts(
                 raise
             except UpstoxClientError as e:
                 errors.append(f"Contracts for {exp_date}: {e.message}")
-            except Exception as e:
+            except Exception as e:  # pylint: disable=broad-exception-caught  # per-expiry isolation: one bad expiry must not abort the refresh
                 errors.append(f"Contracts for {exp_date}: {e}")
 
     except UpstoxAuthenticationError as e:
         errors.append(f"Contract refresh auth failed: {e.message}")
         raise
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the pipeline
         errors.append(f"Contract refresh error: {e}")
 
     return inserted, errors
@@ -289,7 +289,7 @@ async def _refresh_contracts(
 # Option candle ingestion (incremental)
 # ---------------------------------------------------------------------------
 
-async def _ingest_option_candles(
+async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id is part of the stage signature used by callers and tests
     db: Session,
     client: UpstoxClient,
     target_date: date,
@@ -345,7 +345,7 @@ async def _ingest_option_candles(
         len(remaining), len(instruments_with_data),
     )
 
-    for i, spec in enumerate(remaining, 1):
+    for spec in remaining:
         ik = spec.instrument_key
         processed += 1
 
@@ -373,7 +373,7 @@ async def _ingest_option_candles(
             raise
         except UpstoxClientError as e:
             errors.append(f"Option {ik}: {e.message}")
-        except Exception as e:
+        except Exception as e:  # pylint: disable=broad-exception-caught  # per-instrument isolation: one bad instrument must not abort the stage
             errors.append(f"Option {ik}: {e}")
 
     return processed, inserted, errors
@@ -384,7 +384,7 @@ async def _ingest_option_candles(
 # ---------------------------------------------------------------------------
 
 
-def _calculate_greeks(
+def _calculate_greeks(  # pylint: disable=unused-argument  # run_id is part of the stage signature used by callers and tests
     db: Session,
     run_id: str,
 ) -> tuple[int, int, int, list[str]]:
@@ -413,7 +413,7 @@ def _calculate_greeks(
         )
         return instruments, calculated, skipped, errors
 
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the pipeline
         errors.append(f"Greek calculation error: {e}")
         logger.error("Greek calculation failed: %s", e, exc_info=True)
         return 0, 0, 0, errors
@@ -424,7 +424,7 @@ def _calculate_greeks(
 # ---------------------------------------------------------------------------
 
 
-def _calculate_gex(
+def _calculate_gex(  # pylint: disable=unused-argument  # run_id is part of the stage signature used by callers and tests
     db: Session,
     run_id: str,
 ) -> tuple[int, int, int, list[str]]:
@@ -452,7 +452,7 @@ def _calculate_gex(
         )
         return instruments, calculated, skipped, errors
 
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the pipeline
         errors.append(f"GEX calculation error: {e}")
         logger.error("GEX calculation failed: %s", e, exc_info=True)
         return 0, 0, 0, errors
@@ -465,8 +465,6 @@ def _calculate_gex(
 
 def _validate_pipeline(db: Session, target_date: date) -> dict:
     """Validate pipeline results and produce a coverage report."""
-    from sqlalchemy import func
-
     day_start = datetime.combine(target_date, datetime.min.time())
     day_end = datetime.combine(target_date + timedelta(days=1), datetime.min.time())
 
@@ -577,7 +575,7 @@ class DailyIngestionPipeline:
             return result
 
         # Check token validity before any API calls
-        token = self.client._token_provider.get_token()
+        token = self.client._token_provider.get_token()  # pylint: disable=protected-access  # the client exposes no public accessor; token validity is an internal pipeline concern
         if not token:
             result.status = "FAILED"
             result.errors.append("No valid access token. Please authenticate first.")
@@ -662,7 +660,7 @@ class DailyIngestionPipeline:
                 error_message=f"Auth failed: {e.message}",
             )
             self.db.commit()
-        except Exception as e:
+        except Exception as e:  # pylint: disable=broad-exception-caught  # pipeline boundary: fail closed and persist the run log
             result.status = "FAILED"
             result.errors.append(f"Unexpected error: {e}")
             _log_daily_ingestion(

@@ -56,7 +56,7 @@ def print_stats(name, vals):
     if not vals:
         print(f"  {name}: no data")
         return
-    m=mean(vals); med=median(vals); s=std(vals); se=sem(vals)
+    m=mean(vals); med=median(vals); s=std(vals)
     w=sum(1 for v in vals if v>0); wp=w/len(vals)*100
     t=tstat(vals); p=pval_approx(t, len(vals)-1)
     ci=ci95(vals)
@@ -108,7 +108,6 @@ def main():
     # Build arrays
     spots = [ts_data[ts]["spot"] for ts in timestamps]
     net_gex = [ts_data[ts]["call_gex"] + ts_data[ts]["put_gex"] for ts in timestamps]
-    call_gex = [ts_data[ts]["call_gex"] for ts in timestamps]
 
     # Load NIFTY candles for forward returns
     nifty_start = timestamps[0]
@@ -118,8 +117,6 @@ def main():
         WHERE interval='3min' AND open_time >= ? AND open_time <= ?
         ORDER BY open_time
     """, (str(nifty_start), str(nifty_end))).fetchall()
-    nifty_ts = [c["open_time"] for c in nifty_candles]
-    nifty_close = {c["open_time"]: c["close"] for c in nifty_candles}
     print(f"  NIFTY candles loaded: {len(nifty_candles)}")
 
     # Load OI data (bulk)
@@ -246,13 +243,13 @@ def main():
     bull_rets = [signal_ret(d) for d in all_div_data if d["direction"] == "BULLISH" and signal_ret(d) is not None]
     bear_rets = [signal_ret(d) for d in all_div_data if d["direction"] == "BEARISH" and signal_ret(d) is not None]
 
-    print(f"\n  --- 15m Returns ---")
+    print("\n  --- 15m Returns ---")
     print_stats("ALL DIVERGENCE", all_rets)
     print_stats("BULLISH", bull_rets)
     print_stats("BEARISH", bear_rets)
 
     # Multi-horizon
-    print(f"\n  --- Multi-Horizon ---")
+    print("\n  --- Multi-Horizon ---")
     for label, key in [("3m", "ret_3m"), ("6m", "ret_6m"), ("9m", "ret_9m"), ("15m", "ret_15m"), ("30m", "ret_30m"), ("60m", "ret_60m")]:
         hrets = []
         for d in all_div_data:
@@ -307,7 +304,7 @@ def main():
             print_stats(name, rets)
 
         # Rolling windows
-        print(f"\n  --- Rolling 3-Month Windows ---")
+        print("\n  --- Rolling 3-Month Windows ---")
         from datetime import datetime as dt, timedelta
         ts_list = [d["timestamp"] for d in all_div_data]
         def to_dt(v):
@@ -365,9 +362,6 @@ def main():
     # ==================================================================
     print("PHASE 6: MARKET CONDITION ANALYSIS")
 
-    # Classify by momentum regime (20-bar)
-    for min_idx in range(20, len(timestamps)):
-        pass  # Will use indices directly
 
     by_vol = {"HIGH_VOL": [], "LOW_VOL": []}
     by_mom = {"TRENDING_UP": [], "TRENDING_DOWN": [], "RANGING": []}
@@ -575,7 +569,7 @@ def main():
         t = tstat(all_rets)
         p = pval_approx(t, len(all_rets)-1)
         w = sum(1 for r in all_rets if r > 0) / len(all_rets) * 100
-        print(f"  GEX Divergence (full dataset):")
+        print("  GEX Divergence (full dataset):")
         print(f"    N = {len(all_rets)}")
         print(f"    Mean = {m:.4f}%")
         print(f"    Win% = {w:.1f}%")
@@ -585,7 +579,7 @@ def main():
         print(f"    Economically meaningful: {'YES' if abs(m) > 0.01 else 'NO'}")
 
     # Database safety check
-    print(f"\n  Database safety:")
+    print("\n  Database safety:")
     for t_name in ['option_candles', 'option_greeks', 'historical_gex', 'nifty_candles', 'contract_specs']:
         r = conn.execute(f"SELECT COUNT(*) FROM {t_name}").fetchone()
         print(f"    {t_name}: {r[0]}")

@@ -14,7 +14,9 @@ import os
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+from cryptography.fernet import InvalidToken
 from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.db import Base
@@ -51,7 +53,8 @@ def verify_password(password: str, stored_hash: str) -> bool:
         salt = bytes.fromhex(salt_hex)
         dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
         return _hmac.compare_digest(dk.hex(), expected_hex)
-    except Exception:
+    except (TypeError, ValueError):
+        # Malformed stored hashes must fail closed, not raise.
         return False
 
 
@@ -328,7 +331,7 @@ def resolve_platform_session(session_id: str | None) -> str | None:
             return us.user_id if us is not None else None
         finally:
             db.close()
-    except Exception:
+    except (ImportError, SQLAlchemyError):
         return None
 
 
@@ -373,7 +376,8 @@ def resolve_broker_token_by_session_hash(session_hash: str | None) -> str | None
             return None
         finally:
             db.close()
-    except Exception:
+    except (ImportError, InvalidToken, SQLAlchemyError):
+        # Undecryptable/absent credentials resolve to "no token", never an error.
         return None
 
 

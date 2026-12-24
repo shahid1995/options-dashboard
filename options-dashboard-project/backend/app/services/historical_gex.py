@@ -44,23 +44,20 @@ data.  This is the MODEL → ANALYTICS bridge for the historical data pipeline:
 
 from __future__ import annotations
 
-import json
 import logging
 import math
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional
 
-from sqlalchemy import select, func, text
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from app.utils.db_dialect import dialect_insert
 
 from app.models import (
     OptionGreeks,
     OptionCandle,
-    ContractSpec,
-    NiftyCandle,
     HistoricalGexSnapshot,
 )
 
@@ -411,7 +408,7 @@ class HistoricalGexService:
                     )
                 )
                 stored += 1
-            except Exception as e:
+            except Exception as e:  # pylint: disable=broad-exception-caught  # per-snapshot isolation: one bad row must not abort the batch
                 logger.warning("Failed to persist GEX for %s: %s", r.instrument_key, e)
 
         self.db.commit()

@@ -37,8 +37,6 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.brokers.domain.enums import Side as BrokerSide
-
 
 # ---------------------------------------------------------------------------
 # Execution mode
@@ -484,7 +482,7 @@ class ExecutionRouter:
         self,
         intent: ExecutionIntent,
         result: ExecutionResult,
-        access_token: str | None,
+        _access_token: str | None,
     ) -> ExecutionResult:
         """Execute targets through the existing paper engine.
 
@@ -591,7 +589,7 @@ class ExecutionRouter:
             except ExecutionError as exc:
                 failed += 1
                 errors.append(f"Target {i} (position {target.position_id}): {exc.code.value}: {exc.message}")
-            except Exception as exc:
+            except Exception as exc:  # pylint: disable=broad-exception-caught  # per-target isolation: one bad target must not abort the batch
                 failed += 1
                 errors.append(f"Target {i} (position {target.position_id}): unexpected error: {exc}")
 
