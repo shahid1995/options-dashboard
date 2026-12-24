@@ -7,9 +7,9 @@
 # and integrates the results with the
 # GitHub Advanced Security code scanning feature.  For more information on
 # the Codacy security scan action usage and parameters, see
-# https://github.com/codacy/codacy-analysis-cli-action.
+# https://github.com/codacy/analysis-cli-action.
 # For more information on Codacy Analysis CLI in general, see
-# https://github.com/codacy/codacy-analysis-cli.
+# https://github.com/codacy/analysis-cli.
 
 name: Codacy Security Scan
 
@@ -33,29 +33,64 @@ jobs:
       actions: read # only required for a private repository by github/codeql-action/upload-sarif to get the Action run status
     name: Codacy Security Scan
     runs-on: ubuntu-latest
+    # Bound the job so a stuck analyzer cannot run indefinitely.
+    timeout-minutes: 25
     steps:
       # Checkout the repository to the GitHub Actions runner
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Execute Codacy Analysis CLI and generate a SARIF output with the security issues identified during the analysis
+      # Run the Node-based Codacy Analysis CLI (no Docker daemon) and emit its
+      # structured JSON result. A SARIF report is generated from that JSON by
+      # the completion step below, which also checks per-analyzer errors that
+      # the CLI itself does not fail on. Missing project token is supported:
+      # config-source auto uses a committed config if present, otherwise
+      # remote Codacy config when a token exists, otherwise local stack
+      # discovery. Platform upload stays disabled; GitHub upload is handled by
+      # the gated step below.
       - name: Run Codacy Analysis CLI
-        uses: codacy/codacy-analysis-cli-action@d840f886c4bd4edc059706d09c6a1586111c540b
+        id: codacy_analysis
+        uses: codacy/analysis-cli-action@5232ed30dc14ee9c2ebce29ebf47b60836b878a8 # v1.0.0
         with:
-          # Check https://github.com/codacy/codacy-analysis-cli#project-token to get your project token from your Codacy repository
-          # You can also omit the token and run the tools that support default configurations
           project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
+          config-source: auto
+          format: json
+          output: results.json
+          # Pin the npm CLI; the action default is "latest".
+          cli-version: "0.37.0"
+          install-dependencies: true
+          tool-timeout: 300000
+          upload: false
           verbose: true
-          output: results.sarif
-          format: sarif
-          # Adjust severity of non-security issues
-          gh-code-scanning-compat: true
-          # Force 0 exit code to allow SARIF file generation
-          # This will handover control about PR rejection to the GitHub side
-          max-allowed-issues: 2147483647
 
-      # Upload the SARIF file generated in the previous step
+      # Check the structured result even if analysis failed. Malformed JSON or
+      # a missing file fails without producing SARIF. Valid JSON is converted
+      # to results.sarif first, so findings stay uploadable for visibility,
+      # then required-analyzer failures or incomplete analysis fail the step.
+      # A zero-finding run emits the empty codacy-analysis placeholder.
+      - name: Validate Codacy analysis result
+        id: validate_codacy_result
+        if: always()
+        env:
+          CODACY_ANALYSIS_OUTCOME: ${{ steps.codacy_analysis.outcome }}
+        run: python3 .github/scripts/validate_codacy_result.py results.json
+
+      # Inspect the generated report even if analysis failed. Missing, empty,
+      # malformed, structurally invalid or placeholder reports fail with a
+      # clear error. The placeholder is accepted only when the completion
+      # step succeeded, so a failed analysis can never pass as zero findings.
+      - name: Validate SARIF report
+        id: validate_sarif
+        if: always()
+        env:
+          ANALYSIS_STEP_OUTCOME: ${{ steps.validate_codacy_result.outcome }}
+        run: python3 .github/scripts/validate_sarif.py results.sarif
+
+      # Upload only a validated report. This step is not continue-on-error, so
+      # upload failures stay visible; a failed analysis keeps the job failed
+      # even when a valid partial report is uploaded for visibility.
       - name: Upload SARIF results file
-        uses: github/codeql-action/upload-sarif@v3
+        if: always() && steps.validate_sarif.outcome == 'success'
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: results.sarif
