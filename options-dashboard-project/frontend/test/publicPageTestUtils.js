@@ -1,6 +1,5 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { expect } from "vitest";
 
 /**
  * Shared helpers for the public landing-page test files.
@@ -53,20 +52,16 @@ export function renderPublic(Component, props) {
   return renderToStaticMarkup(React.createElement(Component, props));
 }
 
-/** Asserts that every expected string appears in the rendered markup. */
-export function expectContains(html, values, context) {
+/** Returns every expected string that is absent from the markup. */
+export function missingFrom(html, values) {
   const list = Array.isArray(values) ? values : [values];
-  for (const value of list) {
-    expect(html, context ? `${context}: ${value}` : undefined).toContain(value);
-  }
+  return list.filter((value) => !html.includes(value));
 }
 
-/** Asserts that none of the unexpected strings appear in the rendered markup. */
-export function expectMissing(html, values, context) {
+/** Returns every unexpected string that is present in the markup. */
+export function presentFrom(html, values) {
   const list = Array.isArray(values) ? values : [values];
-  for (const value of list) {
-    expect(html, context ? `${context}: ${value}` : undefined).not.toContain(value);
-  }
+  return list.filter((value) => html.includes(value));
 }
 
 /** Extracts a balanced `@media (query) { ... }` block from CSS text. */

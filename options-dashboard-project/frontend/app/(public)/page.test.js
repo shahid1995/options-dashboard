@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { expectContains, expectMissing, renderPublic } from "@/test/publicPageTestUtils";
+import { missingFrom, presentFrom, renderPublic } from "@/test/publicPageTestUtils";
 
 vi.mock("@/lib/ui", async () => (await import("@/test/publicPageTestUtils")).libUiMock());
 vi.mock("next/navigation", async () => (await import("@/test/publicPageTestUtils")).navigationMock());
@@ -24,53 +24,53 @@ describe("HomePage — Landing", () => {
   describe("Hero", () => {
     it("contains StrikeNova branding and a single H1", () => {
       const html = renderPage();
-      expectContains(html, "StrikeNova");
+      expect(missingFrom(html, "StrikeNova")).toEqual([]);
       expect((html.match(/<h1[^>]*>/g) || []).length).toBe(1);
     });
 
     it("contains the product promise and eyebrow", () => {
-      expectContains(renderPage(), [
+      expect(missingFrom(renderPage(), [
         "Market Intelligence Command Center",
         "See the market beneath the option chain.",
-      ]);
+      ])).toEqual([]);
     });
 
     it("renders the two hero CTAs with preserved destinations", () => {
-      expectContains(renderPage(), [
+      expect(missingFrom(renderPage(), [
         'href="/features"',
         "Explore the Platform",
         'href="/how-it-works"',
         "See How It Works",
-      ]);
+      ])).toEqual([]);
     });
 
     it("renders the workflow strip as an ordered list of five stages", () => {
       const html = renderPage();
-      expectContains(html, [
+      expect(missingFrom(html, [
         '<ol aria-label="Workflow stages"',
         "Market State",
         "Market Structure",
         "Paper Execution",
-      ]);
+      ])).toEqual([]);
       expect((html.match(/<li /g) || []).length).toBeGreaterThanOrEqual(5);
     });
 
     it("states the verified data transparency line (NSE/BSE symbols + Upstox)", () => {
       const html = renderPage();
-      expectContains(html, [
+      expect(missingFrom(html, [
         "Built for NSE and BSE index options",
         ...["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX", "BANKEX", "SENSEX50"],
         "sourced through Upstox",
         "depends on your broker connection and data availability",
-      ]);
+      ])).toEqual([]);
     });
 
     it("renders the hero scenario values", () => {
       const s = HERO_SCENARIO;
-      expectContains(renderPage(), [
+      expect(missingFrom(renderPage(), [
         s.spot, s.regime, s.callOi, s.putOi, s.gex, s.atmIv, s.gammaFlip, s.positioning,
         "GAMMA FLIP",
-      ]);
+      ])).toEqual([]);
     });
   });
 
@@ -81,13 +81,13 @@ describe("HomePage — Landing", () => {
     it("renders the bearish, elevated-volatility scenario instead of the old balanced copy", () => {
       const s = MARKET_STATE_SCENARIO;
       const html = renderPage();
-      expectContains(html, [
+      expect(missingFrom(html, [
         "Start with context, not isolated indicators.",
         s.regime, "BEARISH", "CALL-HEAVY", "ELEVATED",
         s.spot, s.callOi, s.putOi, s.pcr, s.oiImbalance, s.atmIv, s.indiaVix, s.gammaFlip,
         "● SPOT 24,850", "GAMMA FLIP 25,120", "Gamma &amp; Positioning",
-      ]);
-      expectMissing(html, "Balanced positioning with positive gamma and moderate implied volatility.");
+      ])).toEqual([]);
+      expect(presentFrom(html, "Balanced positioning with positive gamma and moderate implied volatility.")).toEqual([]);
     });
 
     it("labels every market-state metric explicitly", () => {
@@ -105,13 +105,13 @@ describe("HomePage — Landing", () => {
         expect(html, `missing market-state label: ${label}`).toContain(label);
       }
       // The gamma scale legend names both reference points.
-      expectContains(html, ["● SPOT 24,850", "GAMMA FLIP 25,120"]);
+      expect(missingFrom(html, ["● SPOT 24,850", "GAMMA FLIP 25,120"])).toEqual([]);
     });
 
     it("renders the market-state Greeks from the same scenario", () => {
       const html = renderPage();
       for (const g of MARKET_STATE_SCENARIO.greeks) {
-        expectContains(html, [g.name, g.value]);
+        expect(missingFrom(html, [g.name, g.value])).toEqual([]);
       }
     });
   });
@@ -121,24 +121,24 @@ describe("HomePage — Landing", () => {
   // ════════════════════════════════════════════════════════════════════════
   describe("Market Intelligence", () => {
     it("contains the four panels", () => {
-      expectContains(renderPage(), [
+      expect(missingFrom(renderPage(), [
         "See what is shaping the market.",
         "POSITIONING",
         "VOLATILITY",
         "GREEKS",
         "STRUCTURE",
-      ]);
+      ])).toEqual([]);
     });
 
     it("uses the bullish scenario structure levels and Greeks (no stale fourth snapshot)", () => {
       const { resistance, pivot, support } = STRATEGY_SCENARIO.structure;
-      expectContains(renderPage(), [
+      expect(missingFrom(renderPage(), [
         resistance,
         pivot,
         support,
         "Explore Market Intelligence",
         'href="/market-intelligence"',
-      ]);
+      ])).toEqual([]);
     });
   });
 
@@ -147,17 +147,17 @@ describe("HomePage — Landing", () => {
   // ════════════════════════════════════════════════════════════════════════
   describe("Evidence & Trust", () => {
     it("renders the section and all four trust points", () => {
-      expectContains(renderPage(), [
+      expect(missingFrom(renderPage(), [
         "EVIDENCE &amp; TRUST",
         "Built on evidence. Not guarantees.",
         "Paper Trading Only",
         "Decision-Support, Not Decision-Making",
         "Learn More About StrikeNova",
-      ]);
+      ])).toEqual([]);
     });
 
     it("describes the supported NSE and BSE index options", () => {
-      expectContains(renderPage(), "NSE and BSE index options");
+      expect(missingFrom(renderPage(), "NSE and BSE index options")).toEqual([]);
     });
 
     it("renders the full consolidated disclaimer once in Evidence & Trust", () => {
@@ -166,11 +166,11 @@ describe("HomePage — Landing", () => {
       // The footer lives in PublicLayout and renders the same shared string;
       // PublicFooter.test.js covers the second placement.
       expect(html.split(marker).length - 1).toBe(1);
-      expectContains(html, [
+      expect(missingFrom(html, [
         "illustrative or hypothetical",
         "does not provide investment advice",
-      ]);
-      expectMissing(html, "All simulations are hypothetical and may differ from actual market conditions.");
+      ])).toEqual([]);
+      expect(presentFrom(html, "All simulations are hypothetical and may differ from actual market conditions.")).toEqual([]);
     });
   });
 
@@ -179,7 +179,7 @@ describe("HomePage — Landing", () => {
   // ════════════════════════════════════════════════════════════════════════
   describe("Strategy workflow", () => {
     it("contains the four strategy tab labels and preserves tab semantics", () => {
-      expectContains(renderPage(), [
+      expect(missingFrom(renderPage(), [
         "FROM CONTEXT TO STRATEGY",
         "MARKET VIEW",
         "STRATEGY",
@@ -188,19 +188,19 @@ describe("HomePage — Landing", () => {
         'role="tablist"',
         'role="tab"',
         'role="tabpanel"',
-      ]);
+      ])).toEqual([]);
     });
 
     it("renders the default MARKET VIEW panel from the bullish scenario", () => {
       const s = STRATEGY_SCENARIO;
-      expectContains(renderPage(), [
+      expect(missingFrom(renderPage(), [
         "NIFTY SPOT",
         s.spot, s.regime, "BULLISH", s.pcr, s.atmIv, s.callOi, s.putOi, s.gex, s.gammaFlip, s.read,
-      ]);
+      ])).toEqual([]);
     });
 
     it("preserves the strategy CTA", () => {
-      expectContains(renderPage(), ['href="/strategy-lab"', "Open Strategy Lab"]);
+      expect(missingFrom(renderPage(), ['href="/strategy-lab"', "Open Strategy Lab"])).toEqual([]);
     });
   });
 
@@ -209,7 +209,7 @@ describe("HomePage — Landing", () => {
   // ════════════════════════════════════════════════════════════════════════
   describe("Risk First", () => {
     it("shows the defined-risk bull call spread math", () => {
-      expectContains(renderPage(), [
+      expect(missingFrom(renderPage(), [
         "RISK FIRST",
         "ILLUSTRATIVE EXPIRY PAYOFF · BULL CALL SPREAD",
         "MAX PROFIT",
@@ -219,16 +219,16 @@ describe("HomePage — Landing", () => {
         "25,495",
         "1.22 : 1",
         "MAX PROFIT · CAPPED",
-      ]);
+      ])).toEqual([]);
     });
 
     it("does not contain the stale iron-condor currency figures", () => {
-      expectMissing(renderPage(), [
+      expect(presentFrom(renderPage(), [
         "₹3,250",
         "-₹9,750",
         "25,250 / 25,750",
         "IRON CONDOR",
-      ]);
+      ])).toEqual([]);
     });
   });
 
@@ -237,34 +237,34 @@ describe("HomePage — Landing", () => {
   // ════════════════════════════════════════════════════════════════════════
   describe("Paper Trading", () => {
     it("contains the four paper tab labels", () => {
-      expectContains(renderPage(), [
+      expect(missingFrom(renderPage(), [
         "PAPER EXECUTION",
         "DECIDE",
         "EXECUTE",
         "MANAGE",
         "REVIEW",
-      ]);
+      ])).toEqual([]);
     });
 
     it("renders the default DECIDE panel consistently with the strategy", () => {
       const html = renderPage();
-      expectContains(html, [
+      expect(missingFrom(html, [
         "BULL CALL SPREAD",
         "Buy 25,450 CE · Sell 25,550 CE",
         "-45 pts",
         "1.22 : 1",
-      ]);
+      ])).toEqual([]);
       // EXECUTE-tab-only content is not in the default render.
-      expectMissing(html, "FILLED");
+      expect(presentFrom(html, "FILLED")).toEqual([]);
     });
 
     it("keeps paper-only guardrails and the paper-environment note", () => {
-      expectContains(renderPage(), [
+      expect(missingFrom(renderPage(), [
         "PAPER ENVIRONMENT",
         "Simulated capital. No real broker orders.",
         "Explore Paper Trading",
         'href="/paper-trading"',
-      ]);
+      ])).toEqual([]);
     });
   });
 
@@ -273,24 +273,24 @@ describe("HomePage — Landing", () => {
   // ════════════════════════════════════════════════════════════════════════
   describe("Final CTA", () => {
     it("renders the CTA with preserved destinations", () => {
-      expectContains(renderPage(), [
+      expect(missingFrom(renderPage(), [
         "Trade with context.",
         "Decide with structure.",
         "Explore the Platform",
         "See How It Works",
-      ]);
+      ])).toEqual([]);
     });
 
     it("renders verified signup microcopy without invented pricing or trial claims", () => {
       const html = renderPage();
-      expectContains(html, [
+      expect(missingFrom(html, [
         'data-testid="cta-note"',
         "Create an account with email and password or Google.",
         "Sign-up asks for no payment details",
         "paper-only",
         "no real broker orders are placed",
-      ]);
-      expectMissing(html.toLowerCase(), ["free trial", "start free", "pricing"]);
+      ])).toEqual([]);
+      expect(presentFrom(html.toLowerCase(), ["free trial", "start free", "pricing"])).toEqual([]);
     });
   });
 
@@ -300,8 +300,8 @@ describe("HomePage — Landing", () => {
   describe("Illustrative-data badges", () => {
     it("uses the single subtle 'Illustrative data' pill and retires the old badge copy", () => {
       const html = renderPage();
-      expectMissing(html, ["Demo Data", "Illustrative Values Only", "DEMO DATA"]);
-      expectContains(html, 'title="Illustrative data only — not live market data"');
+      expect(presentFrom(html, ["Demo Data", "Illustrative Values Only", "DEMO DATA"])).toEqual([]);
+      expect(missingFrom(html, 'title="Illustrative data only — not live market data"')).toEqual([]);
     });
 
     it("renders exactly one pill per preview (six in the default view)", () => {
@@ -333,7 +333,7 @@ describe("HomePage — Landing", () => {
         "/paper-trading",
         "/about",
       ];
-      expectContains(renderPage(), hrefs.map((href) => `href="${href}"`));
+      expect(missingFrom(renderPage(), hrefs.map((href) => `href="${href}"`))).toEqual([]);
     });
   });
 });

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { expectContains, expectMissing, mediaBlock, renderPublic } from "@/test/publicPageTestUtils";
+import { missingFrom, presentFrom, mediaBlock, renderPublic } from "@/test/publicPageTestUtils";
 
 vi.mock("@/lib/ui", async () => {
   const { libUiMock } = await import("@/test/publicPageTestUtils");
@@ -15,31 +15,31 @@ const renderHeader = () => renderPublic(PublicHeader);
 
 describe("PublicHeader — P6 Tests", () => {
   it("contains StrikeNova branding", () => {
-    expectContains(renderHeader(), "STRIKENOVA");
+    expect(missingFrom(renderHeader(), "STRIKENOVA")).toEqual([]);
   });
 
   it("does not contain Options Dashboard branding", () => {
-    expectMissing(renderHeader(), "Options Dashboard");
+    expect(presentFrom(renderHeader(), "Options Dashboard")).toEqual([]);
   });
 
   it("contains Product and Learn group buttons", () => {
-    expectContains(renderHeader(), ["Product", "Learn"]);
+    expect(missingFrom(renderHeader(), ["Product", "Learn"])).toEqual([]);
   });
 
   it("contains Get Started CTA", () => {
-    expectContains(renderHeader(), "Get Started");
+    expect(missingFrom(renderHeader(), "Get Started")).toEqual([]);
   });
 
   it("contains Login button", () => {
-    expectContains(renderHeader(), "Log in");
+    expect(missingFrom(renderHeader(), "Log in")).toEqual([]);
   });
 
   it("has mobile menu toggle button", () => {
-    expectContains(renderHeader(), ["Open navigation", "pub-nav-mobile-toggle"]);
+    expect(missingFrom(renderHeader(), ["Open navigation", "pub-nav-mobile-toggle"])).toEqual([]);
   });
 
   it("has desktop nav links container", () => {
-    expectContains(renderHeader(), "pub-nav-links");
+    expect(missingFrom(renderHeader(), "pub-nav-links")).toEqual([]);
   });
 
   // Regression test for mobile overflow fix
@@ -67,31 +67,31 @@ describe("PublicHeader — responsive navigation toggle", () => {
   });
 
   it("shows the toggle and hides the desktop links below 1024px", () => {
-    expectContains(mediaBlock(PUBLIC_CSS, "max-width: 1023px"), [
+    expect(missingFrom(mediaBlock(PUBLIC_CSS, "max-width: 1023px"), [
       ".pub-nav-links { display: none !important; }",
       ".pub-nav-mobile-toggle { display: flex !important; }",
-    ]);
+    ])).toEqual([]);
   });
 
   it("hides the mobile menu at 1024px and above", () => {
-    expectContains(mediaBlock(PUBLIC_CSS, "min-width: 1024px"), ".pub-mobile-menu { display: none !important; }");
+    expect(missingFrom(mediaBlock(PUBLIC_CSS, "min-width: 1024px"), ".pub-mobile-menu { display: none !important; }")).toEqual([]);
   });
 
   it("no longer switches navigation at the old 768px breakpoint", () => {
-    expectMissing(mediaBlock(PUBLIC_CSS, "max-width: 768px"), ["pub-nav-mobile-toggle", "pub-nav-links"]);
-    expectMissing(mediaBlock(PUBLIC_CSS, "min-width: 769px"), "pub-mobile-menu");
+    expect(presentFrom(mediaBlock(PUBLIC_CSS, "max-width: 768px"), ["pub-nav-mobile-toggle", "pub-nav-links"])).toEqual([]);
+    expect(presentFrom(mediaBlock(PUBLIC_CSS, "min-width: 769px"), "pub-mobile-menu")).toEqual([]);
   });
 
   it("renders the toggle with inline display:none and a test id", () => {
     const html = renderHeader();
     expect(html).toMatch(/data-testid="mobile-nav-toggle"[^>]*style="display:none;/);
-    expectContains(html, ['aria-controls="mobile-nav-menu"', 'aria-expanded="false"']);
+    expect(missingFrom(html, ['aria-controls="mobile-nav-menu"', 'aria-expanded="false"'])).toEqual([]);
   });
 
   it("keeps the toggle touch target at least 44px", () => {
     const button = renderHeader().match(/<button[^>]*data-testid="mobile-nav-toggle"[^>]*>/);
     expect(button).toBeTruthy();
-    expectContains(button[0], ["min-width:44px", "min-height:44px"]);
+    expect(missingFrom(button[0], ["min-width:44px", "min-height:44px"])).toEqual([]);
   });
 });
 
@@ -101,47 +101,47 @@ describe("PublicHeader — responsive navigation toggle", () => {
 // =============================================================================
 describe("PublicHeader — narrow-phone header fit", () => {
   it("tags the header inner, brand, actions and controls for narrow-phone rules", () => {
-    expectContains(renderHeader(), [
+    expect(missingFrom(renderHeader(), [
       "pub-nav-inner",
       "pub-nav-brand",
       "pub-nav-logo-sub",
       "pub-nav-actions",
       "pub-nav-login",
       "pub-nav-cta",
-    ]);
+    ])).toEqual([]);
   });
 
   it("tightens padding, gaps, brand and controls below 480px", () => {
-    expectContains(mediaBlock(PUBLIC_CSS, "max-width: 479px"), [
+    expect(missingFrom(mediaBlock(PUBLIC_CSS, "max-width: 479px"), [
       ".pub-nav-inner { padding-left: 12px !important; padding-right: 12px !important; gap: 8px !important; }",
       ".pub-nav-brand { font-size: 12.5px !important; letter-spacing: 0.5px !important; }",
       ".pub-nav-logo-sub { display: none !important; }",
       ".pub-nav-actions { gap: 2px !important; }",
       ".pub-nav-login { padding: 6px 4px !important; font-size: 12.5px !important; }",
       ".pub-nav-cta { padding: 8px 8px !important; font-size: 12.5px !important; }",
-    ]);
+    ])).toEqual([]);
   });
 
   it("hides only the header Log in button below 360px and lets long CTA labels wrap", () => {
-    expectContains(mediaBlock(PUBLIC_CSS, "max-width: 359px"), [
+    expect(missingFrom(mediaBlock(PUBLIC_CSS, "max-width: 359px"), [
       ".pub-nav-login { display: none !important; }",
       "main a { max-width: 100% !important; white-space: normal !important; }",
-    ]);
+    ])).toEqual([]);
     // The mobile-menu login control is not affected by the header rule.
-    expectContains(renderHeader(), 'data-testid="mobile-login-btn"');
+    expect(missingFrom(renderHeader(), 'data-testid="mobile-login-btn"')).toEqual([]);
   });
 
   it("collapses the strategy metric grid to two columns below 600px", () => {
-    expectContains(mediaBlock(PUBLIC_CSS, "max-width: 599px"), ".wf-metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }");
+    expect(missingFrom(mediaBlock(PUBLIC_CSS, "max-width: 599px"), ".wf-metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }")).toEqual([]);
     // It must not be scoped to a narrower block only.
-    expectMissing(mediaBlock(PUBLIC_CSS, "max-width: 359px"), "wf-metric-grid");
+    expect(presentFrom(mediaBlock(PUBLIC_CSS, "max-width: 359px"), "wf-metric-grid")).toEqual([]);
   });
 
   it("gives the desktop dropdown triggers at least a 24px tall target", () => {
     const buttons = renderHeader().match(/<button[^>]*aria-haspopup="true"[^>]*>/g) || [];
     expect(buttons.length).toBeGreaterThanOrEqual(2);
     for (const button of buttons) {
-      expectContains(button, "padding:6px 0");
+      expect(missingFrom(button, "padding:6px 0")).toEqual([]);
     }
   });
 });
