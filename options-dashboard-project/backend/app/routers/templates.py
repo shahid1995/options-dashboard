@@ -679,7 +679,6 @@ async def execute_template(
     CRITICAL: This NEVER resolves from client-supplied strike/expiry.
     Resolution is always fresh from the broker chain.
     """
-    from app.routers.paper import require_market_open
     from app.services.template_resolution import (
         build_execution_legs_from_resolution,
         compare_resolutions,
@@ -689,9 +688,21 @@ async def execute_template(
     )
     from app.services.paper_execution import execute_strategy
 
-    user_id, access_token = require_session(user)
+    user_id, _session_token = require_session(user)
     template = _get_user_template(db, user_id, template_id)
     legs = _template_to_legs(template)
+
+    # Resolve the READ-ONLY market-data credential through the canonical path
+    # (Analytics Token first, then OAuth, then legacy session) so template
+    # execution uses the same authoritative credential and fail-closed error
+    # policy as every other execution route.
+    from app.routers.paper import (
+        require_market_data_credential_async,
+        require_paper_market_open,
+    )
+
+    market_data = await require_market_data_credential_async(db, user)
+    access_token = market_data.token
 
     # Fresh resolution against live chain (read-only) gives the authoritative
     # per-contract expiry needed by the market-hours gate.
@@ -703,8 +714,8 @@ async def execute_template(
         template_name=template.name,
     )
     if fresh_result.status != "FAILED" and fresh_result.legs:
-        await require_market_open(
-            access_token,
+        await require_paper_market_open(
+            market_data,
             symbol=template.symbol,
             contracts=[
                 {"symbol": leg.symbol, "expiry": leg.expiration_date}
@@ -716,7 +727,7 @@ async def execute_template(
         # contract list and skip the gate. Run the ordinary symbol-level gate
         # so the market-hours rejection still applies; validation below then
         # returns the resolution failure with zero writes.
-        await require_market_open(access_token, symbol=template.symbol)
+        await require_paper_market_open(market_data, symbol=template.symbol)
 
     # Detect changes from preview
     preview_legs = [
@@ -760,7 +771,9 @@ async def execute_template(
     from app.services.paper_execution import PaperExecutionError
 
     try:
-        prices = await resolve_market_prices(access_token, template.symbol, price_legs)
+        prices = await resolve_market_prices(
+            access_token, template.symbol, price_legs, source=market_data.source
+        )
 
         # Build the execution request
         from app.schemas import ExecutionLegIn, ExecutionRequestIn

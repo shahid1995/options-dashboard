@@ -358,7 +358,7 @@ class TestV2ExecutionMetadata:
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _MockResult()
             mock_prices.return_value = {("NIFTY", EXPIRY, 25000.0, "call"): 100.0}
 
@@ -390,7 +390,7 @@ class TestV2ExecutionMetadata:
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _MockResult()
             mock_prices.return_value = {("NIFTY", EXPIRY, 25000.0, "call"): 100.0}
 
@@ -423,7 +423,7 @@ class TestV2ExecutionMetadata:
         tid = self._create_template(client, logged_in)
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             # 2-step strike change → blocked
             leg = _MockLeg(resolved_strike=25100.0)
             mock_resolve.return_value = _MockResult(legs=[leg])
@@ -449,7 +449,7 @@ class TestV2ExecutionMetadata:
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             leg = _MockLeg(resolved_strike=25050.0)
             mock_resolve.return_value = _MockResult(legs=[leg])
             mock_prices.return_value = {("NIFTY", EXPIRY, 25050.0, "call"): 115.0}
@@ -479,7 +479,7 @@ class TestV2ExecutionMetadata:
     def test_v1_execution_returns_null_metadata(self, client, logged_in, db_session):
         """V1 POST /paper/executions returns execution_metadata: null."""
         # Execute via V1 path (not through V2 template endpoint)
-        with patch("app.routers.paper.require_market_open", new_callable=AsyncMock), \
+        with patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock), \
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices:
             mock_prices.return_value = {("NIFTY", EXPIRY, 25000.0, "call"): 100.0}
 
@@ -516,7 +516,7 @@ class TestConcurrentExecution:
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _MockResult()
             mock_prices.return_value = {("NIFTY", EXPIRY, 25000.0, "call"): 100.0}
 
@@ -558,7 +558,7 @@ class TestMetadataPersistenceFailure:
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock), \
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock), \
              patch("app.routers.templates._persist_execution_metadata") as mock_persist:
             mock_resolve.return_value = _MockResult()
             mock_prices.return_value = {("NIFTY", EXPIRY, 25000.0, "call"): 100.0}

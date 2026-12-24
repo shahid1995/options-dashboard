@@ -350,13 +350,17 @@ async def test_holiday_special_session_with_fresh_upstream_open_is_open():
 
 
 async def test_sunday_without_upstream_source_is_closed():
-    st = await market_status.get_market_status(None, now=MUHURAT_2026)
+    st = await market_status.get_market_status(
+        None, now=MUHURAT_2026, allow_calendar_fallback=True
+    )
     assert st.status == "closed"
     assert st.source == "calendar"
 
 
 async def test_holiday_without_upstream_source_is_closed():
-    st = await market_status.get_market_status(None, now=MUHURAT_2025_HOLIDAY)
+    st = await market_status.get_market_status(
+        None, now=MUHURAT_2025_HOLIDAY, allow_calendar_fallback=True
+    )
     assert st.status == "closed"
     assert st.source == "calendar"
     assert "holiday" in st.message.lower()
@@ -439,11 +443,13 @@ async def test_special_session_expiring_index_after_cutoff_is_blocked_even_if_op
 # ---------------- Fail-closed and fallback policy -------------------------
 
 @respx.mock
-async def test_upstox_failure_falls_back_to_calendar_open():
+async def test_upstox_failure_does_not_authorize_open():
     _mock_status("NFO", "boom", http_status=500)
     st = await market_status.get_market_status("tok-123", now=ist(2026, 8, 14, 10, 0))
-    assert st.status == "open"
-    assert st.source == "calendar"
+    assert st.status == "unknown"
+    assert st.status != "open"
+    assert st.source == "none"
+    assert st.open is False
 
 
 @respx.mock
@@ -455,11 +461,37 @@ async def test_upstox_failure_falls_back_to_calendar_closed_on_weekend():
 
 
 @respx.mock
-async def test_upstox_network_error_falls_back_to_calendar():
+async def test_upstox_network_error_does_not_authorize_open():
     respx.get(f"{upstox.BASE_URL}/market/status/NFO").mock(
         side_effect=httpx.ConnectError("connection refused")
     )
     st = await market_status.get_market_status("tok-123", now=ist(2026, 8, 14, 10, 0))
+    assert st.status == "unknown"
+    assert st.status != "open"
+    assert st.source == "none"
+    assert st.open is False
+
+
+@respx.mock
+async def test_upstox_timeout_does_not_authorize_open():
+    respx.get(f"{upstox.BASE_URL}/market/status/NFO").mock(
+        side_effect=httpx.ReadTimeout("timed out")
+    )
+    st = await market_status.get_market_status("tok-123", now=ist(2026, 8, 14, 10, 0))
+    assert st.status == "unknown"
+    assert st.status != "open"
+    assert st.source == "none"
+    assert st.open is False
+
+
+@respx.mock
+async def test_informational_display_fallback_still_uses_calendar_on_failure():
+    _mock_status("NFO", "boom", http_status=500)
+    st = await market_status.get_market_status(
+        "tok-123",
+        now=ist(2026, 8, 14, 10, 0),
+        allow_calendar_fallback=True,
+    )
     assert st.status == "open"
     assert st.source == "calendar"
 
@@ -495,17 +527,13 @@ async def test_upstox_401_surface_policy_preserved():
             401, json={"status": "error", "errors": [{"message": "Invalid token"}]}
         )
     )
-    with pytest.raises(BrokerError) as exc:
-        await market_status.get_market_status(
-            "tok-123", now=ist(2026, 8, 14, 10, 0), surface_auth_rejection=True
-        )
-    assert exc.value.status_code == 401
-    assert exc.value.code == BrokerErrorCode.TOKEN_EXPIRED
-    # Default (non-pinned) behavior keeps the calendar fallback.
-    fallback = await market_status.get_market_status(
-        "tok-123", now=ist(2026, 8, 14, 10, 0), surface_auth_rejection=False
-    )
-    assert fallback.source == "calendar"
+    for surface in (True, False):
+        with pytest.raises(BrokerError) as exc:
+            await market_status.get_market_status(
+                "tok-123", now=ist(2026, 8, 14, 10, 0), surface_auth_rejection=surface
+            )
+        assert exc.value.status_code == 401
+        assert exc.value.code == BrokerErrorCode.TOKEN_EXPIRED
 
 
 @respx.mock
@@ -515,10 +543,11 @@ async def test_upstox_403_surface_policy_preserved():
             403, json={"status": "error", "errors": [{"message": "Forbidden"}]}
         )
     )
-    with pytest.raises(BrokerError):
-        await market_status.get_market_status(
-            "tok-123", now=ist(2026, 8, 14, 10, 0), surface_auth_rejection=True
-        )
+    for surface in (True, False):
+        with pytest.raises(BrokerError):
+            await market_status.get_market_status(
+                "tok-123", now=ist(2026, 8, 14, 10, 0), surface_auth_rejection=surface
+            )
 
 
 @respx.mock
@@ -602,8 +631,19 @@ async def test_unknown_upstream_status_fails_closed():
     assert st.open is False
 
 
-async def test_no_token_uses_calendar():
+async def test_no_token_fails_closed_for_strict_callers():
     st = await market_status.get_market_status(None, now=ist(2026, 8, 14, 10, 0))
+    assert st.status == "unknown"
+    assert st.source == "none"
+    assert st.open is False
+
+
+async def test_no_token_uses_calendar_only_for_explicit_display_caller():
+    st = await market_status.get_market_status(
+        None,
+        now=ist(2026, 8, 14, 10, 0),
+        allow_calendar_fallback=True,
+    )
     assert st.status == "open"
     assert st.source == "calendar"
 

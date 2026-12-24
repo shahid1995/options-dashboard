@@ -228,18 +228,30 @@ def _market_data_error(
 ) -> PaperExecutionError:
     """Map a broker market-data failure to a paper execution error.
 
-    An explicitly configured Analytics Token that Upstox rejects produces a
-    dedicated, actionable diagnostic: the failure is NOT concealed by silently
-    retrying with another credential. Neither branch includes token material —
-    only the credential's provenance is named.
+    Authentication rejections (401/403) are surfaced for every credential
+    source — Analytics Token, OAuth, and legacy — instead of being downgraded
+    to a generic failure or converted into calendar authorization. The failure
+    is NOT concealed by retrying with another credential. No branch includes
+    token material — only the credential's provenance is named.
     """
-    if exc.code in BrokerErrorCode.SESSION_CODES and source == ANALYTICS_SOURCE:
+    is_auth_rejection = (
+        exc.code in BrokerErrorCode.SESSION_CODES
+        or getattr(exc, "status_code", None) in (401, 403)
+    )
+    if is_auth_rejection:
+        if source == ANALYTICS_SOURCE:
+            return PaperExecutionError(
+                "MARKET_DATA_UNAUTHORIZED",
+                f"{context}: Upstox rejected your saved Analytics Token (it may be "
+                "revoked or expired, or not authorized for this data). Save a new "
+                "Analytics Token in the broker connection settings. No OAuth "
+                "credential was substituted.",
+            )
         return PaperExecutionError(
             "MARKET_DATA_UNAUTHORIZED",
-            f"{context}: Upstox rejected your saved Analytics Token (it may be "
-            "revoked or expired, or not authorized for this data). Save a new "
-            "Analytics Token in the broker connection settings. No OAuth "
-            "credential was substituted.",
+            f"{context}: Upstox rejected the market-data credential (it may be "
+            "revoked or expired, or not authorized for this data). Reconnect or "
+            "save a valid credential in the broker connection settings.",
         )
     return PaperExecutionError("EXECUTION_FAILED", f"{context}: {exc.message}")
 
@@ -265,10 +277,10 @@ async def require_market_open(
     15:30 IST expiry-day cutoff. A multi-leg group is rejected if any leg is
     ineligible.
 
-    ``surface_auth_rejection`` forwards to :func:`get_market_status` so a
-    caller that pinned an explicit Analytics Token reports the rejected token
-    instead of a calendar-derived "market closed". The gate stays fail-closed
-    either way.
+    The underlying :func:`get_market_status` call is strict: authentication
+    rejections are surfaced; network, timeout, 5xx, malformed, or missing-
+    credential conditions fail closed. The local calendar is never asked to
+    authorize an execution here.
     """
     resolved_segment = segment
     if resolved_segment is None:
@@ -278,7 +290,8 @@ async def require_market_open(
         segment=resolved_segment,
         expiries=expiries,
         contracts=contracts,
-        surface_auth_rejection=surface_auth_rejection,
+        surface_auth_rejection=True,
+        allow_calendar_fallback=False,
     )
     if status.status == "open":
         return
@@ -300,21 +313,18 @@ async def require_paper_market_open(
     through :func:`require_paper_market_data`; this gate delegates the
     market-hours decision to the centralized :func:`require_market_open`.
 
-    Only an explicitly pinned Analytics Token opts into authentication-rejection
-    propagation: if Upstox rejects that token (401/403), the local-calendar
-    fallback must not disguise the rejection as "market closed". The
-    propagated :class:`BrokerError` is mapped to ``MARKET_DATA_UNAUTHORIZED``
-    before anything can execute or mutate. OAuth and legacy credentials keep
-    the historical fallback, and a non-authentication failure (network,
-    timeout, maintenance) still falls back to the calendar. The gate stays
-    fail-closed: closed/unknown statuses raise 409 as before.
+    Authentication rejections (401/403) propagate for Analytics Token, OAuth,
+    and legacy credentials and map to ``MARKET_DATA_UNAUTHORIZED`` before any
+    execution or mutation. Network, timeout, 5xx, and other availability
+    failures return unknown and raise 409; the local calendar never authorizes
+    an execution. Closed/unknown statuses raise 409 as before.
 
     Never includes token material — only the credential's provenance.
     """
     try:
         await require_market_open(
             credential.token,
-            surface_auth_rejection=credential.source == ANALYTICS_SOURCE,
+            surface_auth_rejection=True,
             symbol=symbol,
             segment=segment,
             expiries=expiries,
@@ -360,16 +370,16 @@ async def market_status(
     Phase 5.2.1: the status is resolved for ONE segment (default
     INDEX_DERIVATIVES — the product's NIFTY index-options segment), so a
     cash-segment closing auction can never be mistaken for index-options
-    trading. The badge is informational; the execution gate re-resolves the
-    same segment at the exact moment of execution. The badge is informational,
-    so it does not require a credential: without one it resolves from the local
-    calendar, the same fallback ``get_market_status`` applies when Upstox is
-    unreachable.
+    trading.     The badge is informational; the execution gate re-resolves the
+    same segment at the exact moment of execution. Display-only calendar
+    fallback is explicit here and is never used by an execution-critical gate.
     """
     require_session(user)
     market_data = await optional_market_data_credential_async(db, user)
     status = await get_market_status(
-        market_data.token if market_data else None, segment=segment
+        market_data.token if market_data else None,
+        segment=segment,
+        allow_calendar_fallback=True,
     )
     return MarketStatusOut(
         status=status.status,
@@ -395,49 +405,32 @@ async def _require_journal_market_open(
 ) -> None:
     """Market-hours gate for the LEGACY journal routes (`/fills`, leg close).
 
-    These endpoints predate the server-authoritative execution flow: they
-    record journal entries from CLIENT-SUPPLIED prices and must keep that
-    journal semantics. What they must share with the execution path is only
-    the CREDENTIAL rule — a platform session identifier is never presented to
-    Upstox as a broker credential.
+    Strict fail-closed: these legacy journal mutations require an
+    authoritative Upstox market status exactly like the execution path. A
+    missing market-data credential, an authentication rejection, an
+    availability failure, or any non-open status rejects the request before
+    any journal write. The local calendar can never authorize these writes.
 
     Resolution (the canonical resolver; no second implementation):
 
-    * A saved Analytics Token / default OAuth / legacy session credential,
-      when present, verifies market status upstream.
-    * With NO market-data credential the gate is called with ``None``, so
-      :func:`get_market_status` never constructs an Upstox adapter and the
-      local exchange calendar decides — the long-standing legacy fallback,
-      unchanged.
-
-    Error policy: an explicitly saved Analytics Token that Upstox rejects is
-    reported as ``MARKET_DATA_UNAUTHORIZED`` and is never silently replaced by
-    another credential — the same rule the execution path enforces. Every
-    other failure (OAuth/legacy credential rejected, network, timeout,
-    maintenance) keeps the historical calendar fallback.
+    * :func:`require_market_data_credential_async` resolves the user-scoped
+      market-data credential and raises ``MARKET_DATA_NOT_CONNECTED`` (403)
+      when none is available — before any Upstox call or journal write.
+    * :func:`require_paper_market_open` delegates to the centralized strict
+      gate, surfacing authentication failures as ``MARKET_DATA_UNAUTHORIZED``
+      and staying fail-closed on availability, network, timeout and
+      malformed/unknown responses.
 
     The gate stays fail-closed: a closed or unknown status raises 409 before
     any journal write.
     """
-    credential = await optional_market_data_credential_async(db, user)
-    try:
-        await require_market_open(
-            credential.token if credential is not None else None,
-            surface_auth_rejection=(
-                credential is not None and credential.source == ANALYTICS_SOURCE
-            ),
-            symbol=symbol,
-            expiries=expiries,
-            contracts=contracts,
-        )
-    except BrokerError as exc:
-        raise _paper_error(
-            _market_data_error(
-                exc,
-                "Could not verify market status",
-                credential.source if credential is not None else None,
-            )
-        ) from exc
+    credential = await require_market_data_credential_async(db, user)
+    await require_paper_market_open(
+        credential,
+        symbol=symbol,
+        expiries=expiries,
+        contracts=contracts,
+    )
 
 
 @router.post("/fills", status_code=201, response_model=TradeOut)
@@ -455,10 +448,10 @@ async def submit_fill(
 
     Market hours are verified with the user's READ-ONLY market-data
     credential (the same canonical resolver the execution path uses), never
-    with the platform session identifier. With no credential at all the gate
-    falls back to the local exchange calendar without constructing an Upstox
-    adapter. The caller-supplied fill values are journal semantics and are
-    preserved: this route does not become a server-authoritative fill.
+    with the platform session identifier. A missing credential rejects the
+    request before any journal write; no local-calendar result authorizes it.
+    The caller-supplied fill values are journal semantics and are preserved:
+    this route does not become a server-authoritative fill.
     """
     user_id, _session_token = require_session(user)
     await _require_journal_market_open(
@@ -485,9 +478,10 @@ async def submit_leg_close(
     """LEGACY journal path: records a leg's exit; closes the trade once every
     leg has exited. Phase 5.0 positions exit via ``POST /paper/positions/{id}/exit``.
 
-    Uses the same read-only market-data credential resolution as
-    :func:`submit_fill`; the caller-supplied ``exit_price`` is journal data
-    and is preserved unchanged.
+    Uses the same strict market-data credential resolution as
+    :func:`submit_fill`; a missing or rejected credential rejects the request
+    before any journal write. The caller-supplied ``exit_price`` is journal
+    data and is preserved unchanged.
 
     This route finalizes an EXISTING journal record; it is not a new market
     execution. The stored leg's symbol selects the current exchange segment,

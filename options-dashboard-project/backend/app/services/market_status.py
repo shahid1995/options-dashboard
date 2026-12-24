@@ -22,11 +22,16 @@ The engine is SEGMENT-AWARE and CONTRACT-AWARE:
   weekend or holiday. Only ``NORMAL_OPEN`` authorizes orders, and contract
   specific restrictions (expired or expiring index contracts after their
   expiry-day cutoff) still apply.
-* The local NSE calendar is the fallback for non-authentication network or
-  availability failures. It models the segment window, the contract expiry
-  cutoff, weekends and the NSE trading holiday list. A malformed/unknown
-  contract expiry or an invalid exchange request fails closed instead of
-  falling back to an optimistic calendar result.
+* Execution-critical gates fail closed. An authentication rejection is always
+  surfaced. Network, timeout, HTTP 5xx, and missing-credential conditions never
+  produce an executable ``open`` result from the local calendar; they return an
+  explicit unknown state (or a calendar ``closed`` state when it independently
+  rejects the session). The local calendar remains available for informational
+  display callers that explicitly opt in via ``allow_calendar_fallback=True``.
+  It models the segment window, the contract expiry cutoff, weekends and the
+  NSE trading holiday list. A malformed/unknown contract expiry or an invalid
+  exchange request fails closed instead of falling back to an optimistic
+  calendar result.
 * Unknown is returned only if neither source can determine a safe status.
 """
 
@@ -617,23 +622,34 @@ async def get_market_status(
     expiries=None,
     contracts=None,
     surface_auth_rejection: bool = False,
+    allow_calendar_fallback: bool = False,
 ) -> MarketStatus:
     """Resolve the current market status for one segment and contract set.
 
     Upstox is authoritative (called with the documented market-status
     exchange identifier). A validated, current ``NORMAL_OPEN`` response
     authorizes the actual exchange session, including announced special
-    sessions on a weekend or holiday. The local calendar is only the fallback
-    for non-authentication network/availability failures and does not override
-    a valid upstream ``NORMAL_OPEN``. Contract-specific restrictions (expired
+    sessions on a weekend or holiday. Contract-specific restrictions (expired
     contracts and the expiring-index 15:30 cutoff on its expiry day) still
     apply to upstream opens. Non-open, malformed, stale, mismatched, invalid-
     exchange, and unrecognized responses fail closed.
 
-    ``surface_auth_rejection`` keeps the explicit-Analytics-Token policy:
-    a 401/403 rejection is re-raised so the caller reports the rejected token
-    instead of a misleading "market closed".
+    Fail-closed is the default for execution-critical callers:
+
+    * Authentication rejections (401/403) are always surfaced as
+      :class:`BrokerError` for Analytics Token, OAuth, and legacy credentials.
+    * Network, timeout, HTTP 5xx, or other upstream availability failures return
+      ``unknown`` (never calendar ``open``). The calendar may still return
+      ``closed`` when it independently proves the session is closed.
+    * No credential returns ``unknown`` unless the caller explicitly opts into
+      informational display fallback.
+
+    ``allow_calendar_fallback=True`` is ONLY for read-only informational
+    surfaces such as the market-status badge. Execution gates never set it.
+    ``surface_auth_rejection`` is retained for compatibility; authentication
+    rejections are surfaced regardless of its value.
     """
+    _ = surface_auth_rejection
     when = now or ist_now()
     now_ist = when.astimezone(IST)
     checked_at = when.isoformat()
@@ -732,9 +748,19 @@ async def get_market_status(
                 cas_status=cas_status,
             )
         except Exception as exc:  # canonical BrokerError, network timeouts, ...
-            if surface_auth_rejection and _is_auth_rejection(exc):
-                raise
-            if getattr(exc, "code", None) == BrokerErrorCode.INVALID_MARKET_DATA:
+            # Authentication failures are ALWAYS surfaced for strict callers,
+            # regardless of credential source or the legacy flag. Only an
+            # explicit informational/display caller may use the calendar.
+            if _is_auth_rejection(exc):
+                if allow_calendar_fallback:
+                    logger.warning(
+                        "Upstox market status rejected the credential for exchange=%s; "
+                        "using informational calendar fallback",
+                        exchange,
+                    )
+                else:
+                    raise
+            elif getattr(exc, "code", None) == BrokerErrorCode.INVALID_MARKET_DATA:
                 logger.warning(
                     "Upstox market status response malformed/unreadable for "
                     "exchange=%s; failing closed",
@@ -747,7 +773,7 @@ async def get_market_status(
                     error="Upstox market-status response was malformed or unreadable",
                     segment=segment, session_state="UNKNOWN",
                 )
-            if _is_invalid_exchange_error(exc):
+            elif _is_invalid_exchange_error(exc):
                 logger.error(
                     "Upstox market-status exchange identifier rejected for exchange=%s "
                     "(HTTP 400); failing closed",
@@ -760,11 +786,43 @@ async def get_market_status(
                     error=f"Upstox market status HTTP 400 for exchange '{exchange}'",
                     segment=segment, session_state="UNKNOWN",
                 )
-            logger.warning(
-                "Upstox market status unavailable for exchange=%s (%s); "
-                "falling back to local calendar",
-                exchange, type(exc).__name__,
-            )
+            elif allow_calendar_fallback:
+                logger.warning(
+                    "Upstox market status unavailable for exchange=%s (%s); "
+                    "using informational calendar fallback",
+                    exchange, type(exc).__name__,
+                )
+            else:
+                # Upstox is unavailable (5xx, network, timeout, maintenance,
+                # ...). Fail closed: the local calendar may independently
+                # prove the session closed, but it must never authorize open.
+                logger.warning(
+                    "Upstox market status unavailable for exchange=%s (%s); "
+                    "failing closed (calendar used only if it reports closed)",
+                    exchange, type(exc).__name__,
+                )
+                if local.status == "closed":
+                    return local
+                return MarketStatus(
+                    "unknown", "none", local.trade_date, checked_at,
+                    "Upstox market status is unavailable — orders are blocked.",
+                    error=(
+                        f"Upstox market status unavailable for exchange '{exchange}' "
+                        f"({type(exc).__name__})"
+                    ),
+                    segment=segment, session_state="UNKNOWN",
+                )
+    elif not allow_calendar_fallback:
+        # Defense in depth: execution-critical callers should already resolve a
+        # credential and fail with MARKET_DATA_NOT_CONNECTED. Direct service
+        # callers without a credential get an explicit unknown status, never a
+        # calendar-derived open authorization.
+        return MarketStatus(
+            "unknown", "none", local.trade_date, checked_at,
+            "Market data is not connected — orders are blocked.",
+            error="No market-data credential is available for authoritative market status.",
+            segment=segment, session_state="UNKNOWN",
+        )
 
     if local.status == "unknown":
         return MarketStatus(
