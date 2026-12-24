@@ -6,7 +6,8 @@ import contextlib
 import io
 import json
 import os
-import subprocess
+# Bandit B404: subprocess is used only by the fixed-path CLI tests below.
+import subprocess  # nosec B404
 import sys
 import tempfile
 import unittest
@@ -50,6 +51,26 @@ def run_cli(argv: list[str]) -> tuple[int, str, str]:
     with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
         code = validate_sarif.cli(argv)
     return code, output.getvalue(), errors.getvalue()
+
+
+def run_validator_script(
+    directory: str, report_arg: str, outcome: str
+) -> subprocess.CompletedProcess[str]:
+    script = Path(__file__).resolve().parent / "validate_sarif.py"
+    if script.resolve() != script or not script.is_file():
+        raise RuntimeError("validator script path must resolve beside this test module")
+    env = dict(os.environ, ANALYSIS_STEP_OUTCOME=outcome)
+    # Bandit B603: interpreter and script are fixed by the test module path;
+    # no shell is used and report_arg is rejected unless it is results.sarif.
+    return subprocess.run(  # nosec B603
+        [sys.executable, str(script), report_arg],
+        cwd=directory,
+        env=env,
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+    )
 
 
 class ValidateSarifFileTests(unittest.TestCase):
@@ -251,34 +272,23 @@ class ValidateSarifCliTests(unittest.TestCase):
         self.assertIn("valid: 1 run(s), 1 result(s).", output.getvalue())
 
     def test_subprocess_entrypoint_honors_outcome_environment(self) -> None:
-        script = Path(__file__).resolve().parent / "validate_sarif.py"
         with tempfile.TemporaryDirectory() as directory:
             write_report(
                 directory,
                 make_report(runs=[make_run(validate_sarif.PLACEHOLDER_DRIVER, [])]),
             )
-            env = dict(os.environ, ANALYSIS_STEP_OUTCOME=" failure ")
-            failed = subprocess.run(
-                [sys.executable, str(script), "results.sarif"],
-                cwd=directory,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            env["ANALYSIS_STEP_OUTCOME"] = " success "
-            passed = subprocess.run(
-                [sys.executable, str(script), "results.sarif"],
-                cwd=directory,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            failed = run_validator_script(directory, "results.sarif", " failure ")
+            passed = run_validator_script(directory, "results.sarif", " success ")
         self.assertEqual(failed.returncode, 1)
         self.assertIn("placeholder for a non-successful analysis.", failed.stdout)
         self.assertEqual(passed.returncode, 0)
         self.assertIn("0 findings from the completed codacy-analysis", passed.stdout)
+
+    def test_subprocess_entrypoint_rejects_untrusted_report_argument(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            rejected = run_validator_script(directory, "../results.sarif", " success ")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("is not allowed; expected results.sarif.", rejected.stdout)
 
 
 if __name__ == "__main__":

@@ -218,6 +218,86 @@ class CompletionContractTests(unittest.TestCase):
         )
         self.assertEqual(report["runs"], [helper.placeholder_run()])
 
+    def test_pmd7_error_level_failure_fails_even_with_success_tool_result(self) -> None:
+        payload = make_result(
+            capability=make_capability(
+                ready=[{"toolId": "PMD7", "version": "7.27.0", "runner": "local"}]
+            ),
+            errors=[
+                make_error(
+                    toolId="PMD7",
+                    phase="toolInvoke",
+                    kind="FileError",
+                    level="error",
+                    message="PMD runtime failure",
+                )
+            ],
+            toolResults=[
+                make_tool_result(toolId="PMD7", status="success", filesAnalyzed=198)
+            ],
+        )
+        self.assert_failure(
+            payload,
+            "1 error error(s) from PMD7 (FileError): PMD runtime failure",
+        )
+
+    def test_pmd7_positive_error_count_fails_without_error_entries(self) -> None:
+        payload = make_result(
+            toolResults=[
+                make_tool_result(
+                    toolId="PMD7",
+                    status="success",
+                    issueCount=0,
+                    errorCount=1358,
+                    filesAnalyzed=198,
+                )
+            ]
+        )
+        self.assert_failure(
+            payload,
+            "analyzer PMD7 reported 1358 error(s) across 198 file(s) (incomplete analysis).",
+        )
+
+    def test_pmd7_success_with_zero_findings_and_no_routed_files_is_accepted(self) -> None:
+        payload = make_result(
+            capability=make_capability(
+                ready=[
+                    {
+                        "toolId": "PMD7",
+                        "version": "7.27.0",
+                        "runner": "local",
+                        "filesRouted": 0,
+                    },
+                    {
+                        "toolId": "ESLint9",
+                        "version": "9.39.5",
+                        "runner": "local",
+                        "filesRouted": 198,
+                    },
+                ]
+            ),
+            toolResults=[
+                make_tool_result(
+                    toolId="PMD7",
+                    status="success",
+                    issueCount=0,
+                    errorCount=0,
+                    filesAnalyzed=0,
+                ),
+                make_tool_result(
+                    toolId="ESLint9",
+                    status="success",
+                    issueCount=0,
+                    errorCount=0,
+                    filesAnalyzed=198,
+                ),
+            ],
+        )
+        code, output, report, _ = run_validate(payload)
+        self.assertEqual(code, 0)
+        self.assertIn("is complete: 0 issue(s) from 2 analyzer(s).", output)
+        self.assertEqual(report["runs"], [helper.placeholder_run()])
+
     def test_error_level_error_fails_even_with_success_tool_results(self) -> None:
         payload = make_result(
             errors=[make_error(toolId="runner", kind="FileDiscoveryFailed", level="error")]
@@ -280,6 +360,89 @@ class CompletionContractTests(unittest.TestCase):
                 sarif_code = validate_sarif.validate_file(report_path)
         self.assertEqual(sarif_code, 1)
         self.assertIn("placeholder for a non-successful analysis.", validation.getvalue())
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+EXPECTED_TOOL_PATTERN_COUNTS = {
+    "jackson": 2,
+    "shellcheck": 15,
+    "Ruff": 91,
+    "Trivy": 6,
+    "Semgrep": 110,
+    "spectral": 54,
+    "ESLint9": 130,
+    "Bandit": 0,
+    "PyLintPython3": 78,
+    "Checkov": 74,
+    "Lizard": 1,
+    "PMD7": 1,
+    "Prospector": 2,
+}
+EXPECTED_LIZARD_EXCLUDES = [
+    "options-dashboard-project/backend/tests/**",
+    "options-dashboard-project/docs/superpowers/specs/**",
+    "*.test.js",
+    "test_*.py",
+]
+
+
+class CodacyConfigTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        path = REPO_ROOT / ".codacy" / "codacy.config.json"
+        cls.config = json.loads(path.read_text(encoding="utf-8"))
+        cls.tools = {tool["toolId"]: tool for tool in cls.config["tools"]}
+
+    def test_config_preserves_auto_discovered_tools_and_patterns(self) -> None:
+        counts = {
+            tool_id: len(tool["patterns"]) for tool_id, tool in self.tools.items()
+        }
+        self.assertEqual(counts, EXPECTED_TOOL_PATTERN_COUNTS)
+        self.assertEqual(sum(counts.values()), 564)
+        self.assertEqual(self.config.get("version"), 1)
+        self.assertEqual(self.config.get("exclude", []), [])
+        self.assertEqual(self.tools["Lizard"].get("exclude"), EXPECTED_LIZARD_EXCLUDES)
+
+    def test_pmd7_stays_enabled_with_javascript_only_exclusion(self) -> None:
+        pmd7 = self.tools["PMD7"]
+        self.assertEqual(
+            [pattern["patternId"] for pattern in pmd7["patterns"]],
+            ["PMD7_category_ecmascript_errorprone_EqualComparison"],
+        )
+        self.assertEqual(pmd7.get("exclude"), ["**/*.js"])
+        self.assertEqual(self.config.get("exclude", []), [])
+        for tool_id, tool in self.tools.items():
+            if tool_id != "PMD7":
+                self.assertNotIn("**/*.js", tool.get("exclude", []))
+
+    def test_pmd7_keeps_non_javascript_eligibility(self) -> None:
+        pmd7 = self.tools["PMD7"]
+        self.assertEqual(pmd7.get("exclude"), ["**/*.js"])
+        for language_glob in ("**/*.java", "**/*.apex", "**/*.cls", "**/*.py"):
+            self.assertNotIn(language_glob, pmd7.get("exclude", []))
+        self.assertTrue(pmd7["patterns"])
+
+    def test_eslint9_eqeqeq_replaces_pmd7_javascript_equality_coverage(self) -> None:
+        eslint9 = self.tools["ESLint9"]
+        pattern_ids = [pattern["patternId"] for pattern in eslint9["patterns"]]
+        self.assertIn("ESLint9_eqeqeq", pattern_ids)
+        self.assertEqual(pattern_ids.count("ESLint9_eqeqeq"), 1)
+        self.assertEqual(len(pattern_ids), 130)
+        self.assertFalse(eslint9.get("exclude"))
+
+    def test_representative_previously_failing_file_is_routed_to_eslint9(self) -> None:
+        source = (
+            REPO_ROOT
+            / "options-dashboard-project/frontend/app/(app)/activity/page.js"
+        )
+        text = source.read_text(encoding="utf-8")
+        self.assertIn('import { C } from "@/lib/ui";', text)
+        self.assertIn("export default function ActivityPage()", text)
+        self.assertIn("**/*.js", self.tools["PMD7"]["exclude"])
+        self.assertIn(
+            "ESLint9_eqeqeq",
+            [pattern["patternId"] for pattern in self.tools["ESLint9"]["patterns"]],
+        )
 
 
 class StructuredResultValidationTests(unittest.TestCase):
