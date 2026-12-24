@@ -321,9 +321,13 @@ def consume_oauth_state(state: str | None) -> dict | None:
     # They must NOT silently downgrade to the legacy unsigned path.
     if "." in state:
         b64, sig = state.rsplit(".", 1)
+        # Resolve configuration before decoding: a missing/empty
+        # TOKEN_ENCRYPTION_KEY is an operational misconfiguration, not a
+        # malformed state, so it must surface instead of failing closed as None.
+        state_hmac_key = _get_state_hmac_key()
         try:
             expected_sig = hmac.new(
-                _get_state_hmac_key(), b64.encode(), hashlib.sha256
+                state_hmac_key, b64.encode(), hashlib.sha256
             ).hexdigest()[:32]
             if not hmac.compare_digest(sig, expected_sig):
                 return None  # Tampered — reject, do NOT fall through
@@ -379,9 +383,11 @@ def peek_google_oauth_nonce(state: str) -> str | None:
     if not state or "." not in state:
         return None
     b64, sig = state.rsplit(".", 1)
+    # Configuration errors must stay visible (never masquerade as bad state).
+    state_hmac_key = _get_state_hmac_key()
     try:
         expected_sig = hmac.new(
-            _get_state_hmac_key(), b64.encode(), hashlib.sha256
+            state_hmac_key, b64.encode(), hashlib.sha256
         ).hexdigest()[:32]
         if not hmac.compare_digest(sig, expected_sig):
             return None
@@ -422,9 +428,11 @@ def consume_google_oauth_state(state: str | None) -> str | None:
     if not state or "." not in state:
         return None
     b64, sig = state.rsplit(".", 1)
+    # Configuration errors must stay visible (never masquerade as bad state).
+    state_hmac_key = _get_state_hmac_key()
     try:
         expected_sig = hmac.new(
-            _get_state_hmac_key(), b64.encode(), hashlib.sha256
+            state_hmac_key, b64.encode(), hashlib.sha256
         ).hexdigest()[:32]
         if not hmac.compare_digest(sig, expected_sig):
             return None
@@ -479,7 +487,7 @@ def _load_token_from_db(session_id: str) -> str | None:
     from datetime import datetime, timezone
     from app.db import SessionLocal
     from app.identity import BrokerToken, UserSession, hash_session_id
-    from app.crypto import decrypt
+    from app.crypto import decrypt, get_fernet
 
     session_hash = hash_session_id(session_id)
     db = SessionLocal()
@@ -503,14 +511,48 @@ def _load_token_from_db(session_id: str) -> str | None:
         )
         if row is not None:
             bt, _us = row
-            return decrypt(bt.broker_token_encrypted)
+            # Separate configuration failures from token corruption. Missing or
+            # invalid encryption config is logged as an actionable error and
+            # still fails closed (no token returned), never exposing key/token.
+            try:
+                get_fernet()
+            except ValueError:
+                logger.error(
+                    "Broker token decryption is misconfigured: "
+                    "TOKEN_ENCRYPTION_KEY is missing or invalid",
+                    extra={
+                        "event": "auth.token.decrypt_config_error",
+                        "session_prefix": session_id[:8],
+                    },
+                )
+                return None
+            try:
+                return decrypt(bt.broker_token_encrypted)
+            except InvalidToken:
+                logger.warning(
+                    "Stored broker token could not be decrypted (invalid token)",
+                    extra={
+                        "event": "auth.token.decrypt_invalid",
+                        "session_prefix": session_id[:8],
+                    },
+                )
+                return None
+            except (AttributeError, UnicodeError):
+                logger.warning(
+                    "Stored broker token has an invalid encrypted format",
+                    extra={
+                        "event": "auth.token.decrypt_malformed",
+                        "session_prefix": session_id[:8],
+                    },
+                )
+                return None
 
         # Path 2: Platform-only session (UserSession exists, no BrokerToken)
         # get_token() is for BROKER tokens only — return None.
         # Use has_platform_session() for platform identity checks.
 
         return None
-    except (InvalidToken, SQLAlchemyError):
+    except SQLAlchemyError:
         return None
     finally:
         db.close()

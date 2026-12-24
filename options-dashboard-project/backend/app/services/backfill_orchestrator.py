@@ -1033,9 +1033,6 @@ class BackfillOrchestrator:
         """Legacy concurrent path — delegates to rate-limited path."""
         await self._run_options_rate_limited(result, remaining)
 
-    async def _maybe_reduce_concurrency(self) -> None:
-        """Legacy adapter — delegates to the global rate limiter."""
-
 
 # ---------------------------------------------------------------------------
 # Date chunk generation

@@ -134,8 +134,11 @@ DEFAULT_EXPIRY_DATE = "2025-04-17"
 # Small backfill: just 3 calendar days to test the pipeline.
 BACKFILL_DAYS = 3
 
-# Report path
+# Report path.  CLI input is restricted to this fixed, repo-contained target;
+# the actual filesystem sink is always derived from the module location.
 REPORT_PATH = "docs/PHASE_7_9_LIVE_VERIFICATION.md"
+_BACKEND_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REPORT_FILE = os.path.join(_BACKEND_ROOT, REPORT_PATH)
 
 # Sanitization: patterns that should never appear in output
 _SENSITIVE_PATTERNS = [
@@ -1374,6 +1377,13 @@ async def verify_option_candle_api(
     return result
 
 
+def _write_report(report_path: str, report: str) -> None:
+    """Write the verification report synchronously (run via asyncio.to_thread)."""
+    os.makedirs(os.path.dirname(report_path), exist_ok=True)
+    with open(report_path, "w", encoding="utf-8") as report_file:
+        report_file.write(report)
+
+
 def generate_report(results: list[dict]) -> str:
     """Generate the Phase 7.9 verification report in markdown."""
     lines = [
@@ -1473,7 +1483,12 @@ Examples:
     parser.add_argument("--expiry-date", default=DEFAULT_EXPIRY_DATE, help=f"Contract expiry date (default: {DEFAULT_EXPIRY_DATE})")
     parser.add_argument("--dry-run", action="store_true", help="Check authentication only, don't call API")
     parser.add_argument("--report", action="store_true", help="Generate verification report file")
-    parser.add_argument("--report-path", default=REPORT_PATH, help=f"Report output path (default: {REPORT_PATH})")
+    parser.add_argument(
+        "--report-path",
+        default=REPORT_PATH,
+        choices=(REPORT_PATH,),
+        help=f"Report output path (only the repository report target {REPORT_PATH} is supported)",
+    )
 
     args = parser.parse_args()
 
@@ -1532,13 +1547,11 @@ Examples:
     # Generate report
     if results and (args.report or args.all):
         report = generate_report(results)
-        report_path = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-            args.report_path,
-        )
-        os.makedirs(os.path.dirname(report_path), exist_ok=True)
-        with open(report_path, "w", encoding="utf-8") as f:
-            f.write(report)
+        # argparse choices restrict CLI input to REPORT_PATH, and the sink is
+        # always the constant repo-local REPORT_FILE (never the CLI string).
+        if args.report_path != REPORT_PATH:
+            raise ValueError(f"--report-path must be {REPORT_PATH}")
+        await asyncio.to_thread(_write_report, REPORT_FILE, report)
         print(f"\n[OK] Report saved to: {args.report_path}")
 
     # Final summary
