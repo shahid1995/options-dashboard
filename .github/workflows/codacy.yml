@@ -38,21 +38,24 @@ jobs:
     steps:
       # Checkout the repository to the GitHub Actions runner
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Run the Node-based Codacy Analysis CLI (no Docker daemon) and generate
-      # a real SARIF report. Missing project token is supported: config-source
-      # auto uses a committed config if present, otherwise remote Codacy config
-      # when a token exists, otherwise local stack discovery. Platform upload
-      # stays disabled; GitHub upload is handled by the gated step below.
+      # Run the Node-based Codacy Analysis CLI (no Docker daemon) and emit its
+      # structured JSON result. A SARIF report is generated from that JSON by
+      # the completion step below, which also checks per-analyzer errors that
+      # the CLI itself does not fail on. Missing project token is supported:
+      # config-source auto uses a committed config if present, otherwise
+      # remote Codacy config when a token exists, otherwise local stack
+      # discovery. Platform upload stays disabled; GitHub upload is handled by
+      # the gated step below.
       - name: Run Codacy Analysis CLI
         id: codacy_analysis
         uses: codacy/analysis-cli-action@5232ed30dc14ee9c2ebce29ebf47b60836b878a8 # v1.0.0
         with:
           project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
           config-source: auto
-          format: sarif
-          output: results.sarif
+          format: json
+          output: results.json
           # Pin the npm CLI; the action default is "latest".
           cli-version: "0.37.0"
           install-dependencies: true
@@ -60,15 +63,27 @@ jobs:
           upload: false
           verbose: true
 
-      # Inspect the report even if analysis failed. Missing, empty, malformed,
-      # structurally invalid or placeholder reports fail with a clear error.
+      # Check the structured result even if analysis failed. Malformed JSON or
+      # a missing file fails without producing SARIF. Valid JSON is converted
+      # to results.sarif first, so findings stay uploadable for visibility,
+      # then required-analyzer failures or incomplete analysis fail the step.
+      # A zero-finding run emits the empty codacy-analysis placeholder.
+      - name: Validate Codacy analysis result
+        id: validate_codacy_result
+        if: always()
+        env:
+          CODACY_ANALYSIS_OUTCOME: ${{ steps.codacy_analysis.outcome }}
+        run: python3 .github/scripts/validate_codacy_result.py results.json
+
+      # Inspect the generated report even if analysis failed. Missing, empty,
+      # malformed, structurally invalid or placeholder reports fail with a
+      # clear error. The placeholder is accepted only when the completion
+      # step succeeded, so a failed analysis can never pass as zero findings.
       - name: Validate SARIF report
         id: validate_sarif
         if: always()
         env:
-          # The CLI emits the same empty placeholder for zero findings and for
-          # failed analyses, so pass the analysis outcome to disambiguate it.
-          ANALYSIS_STEP_OUTCOME: ${{ steps.codacy_analysis.outcome }}
+          ANALYSIS_STEP_OUTCOME: ${{ steps.validate_codacy_result.outcome }}
         run: python3 .github/scripts/validate_sarif.py results.sarif
 
       # Upload only a validated report. This step is not continue-on-error, so
