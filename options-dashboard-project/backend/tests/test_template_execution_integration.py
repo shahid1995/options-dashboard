@@ -246,7 +246,7 @@ def _db_counts(db_session):
 
 
 # ---------------------------------------------------------------------------
-# Helper: async no-op for require_market_open
+# Helper: async no-op for require_paper_market_open
 # ---------------------------------------------------------------------------
 
 async def _noop_market_open(access_token):
@@ -318,9 +318,9 @@ class TestExecuteEndpoint:
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_unchanged(tid, "Unchanged Strat")
-            mock_prices.return_value = {(EXPIRY, 25000.0, "call"): 100.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 25000.0, "call"): 100.0}
 
             resp = client.post(
                 f"/paper/templates/{tid}/execute",
@@ -359,9 +359,9 @@ class TestExecuteEndpoint:
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_strike_changed(tid, "One Step", 25050.0)
-            mock_prices.return_value = {(EXPIRY, 25050.0, "call"): 110.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 25050.0, "call"): 110.0}
 
             resp = client.post(
                 f"/paper/templates/{tid}/execute",
@@ -390,7 +390,7 @@ class TestExecuteEndpoint:
         before = _db_counts(db_session)
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_strike_changed(tid, "Two Steps", 25100.0)
 
             resp = client.post(
@@ -413,7 +413,7 @@ class TestExecuteEndpoint:
         before = _db_counts(db_session)
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_expiry_changed(tid, "Expiry Change")
 
             resp = client.post(
@@ -437,9 +437,9 @@ class TestExecuteEndpoint:
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_strike_changed(tid, "Confirmed Fresh", 25050.0)
-            mock_prices.return_value = {(EXPIRY, 25050.0, "call"): 110.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 25050.0, "call"): 110.0}
 
             resp = client.post(
                 f"/paper/templates/{tid}/execute",
@@ -478,7 +478,7 @@ class TestExecuteEndpoint:
         ]
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _MockResult(
                 legs=multi_legs, template_id=tid, template_name="Multi Leg",
             )
@@ -505,7 +505,7 @@ class TestExecuteEndpoint:
 
         # Attempt 1: blocked (material strike change)
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_strike_changed(tid, "Block Then Pass", 25100.0)
 
             resp1 = client.post(
@@ -524,9 +524,9 @@ class TestExecuteEndpoint:
         # Attempt 2: same client_order_id, resolution now matches
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_unchanged(tid, "Block Then Pass")
-            mock_prices.return_value = {(EXPIRY, 25000.0, "call"): 100.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 25000.0, "call"): 100.0}
 
             resp2 = client.post(
                 f"/paper/templates/{tid}/execute",
@@ -550,7 +550,7 @@ class TestExecuteEndpoint:
         # Switch to user B
         from tests.test_helpers import create_test_identity
         other_sid, _ = create_test_identity(db_session, "tok-exec-other-user")
-        with patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+        with patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             resp = client.post(
                 f"/paper/templates/{tid}/execute",
                 headers=headers(other_sid),
@@ -569,7 +569,7 @@ class TestExecuteEndpoint:
         before = _db_counts(db_session)
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_stale(tid, "Stale Quote")
 
             resp = client.post(
@@ -593,7 +593,7 @@ class TestExecuteEndpoint:
         before = _db_counts(db_session)
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_unavailable(tid, "Unavailable")
 
             resp = client.post(
@@ -616,7 +616,7 @@ class TestExecuteEndpoint:
         before = _db_counts(db_session)
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock) as gate:
             mock_resolve.return_value = _resolve_failed(tid, "Failed Resolution")
 
             resp = client.post(
@@ -632,6 +632,11 @@ class TestExecuteEndpoint:
 
         assert resp.status_code == 409
         assert _db_counts(db_session) == before
+        # A failed resolution must not pass an empty contract list and skip
+        # the gate; it falls back to the symbol-level market-hours gate.
+        gate.assert_awaited_once()
+        assert "contracts" not in gate.await_args.kwargs
+        assert gate.await_args.kwargs["symbol"] == "NIFTY"
 
     def test_execute_requires_auth(self, client):
         resp = client.post(
@@ -641,7 +646,7 @@ class TestExecuteEndpoint:
         assert resp.status_code == 401
 
     def test_execute_nonexistent_template(self, client, logged_in):
-        with patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+        with patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             resp = client.post(
                 "/paper/templates/99999/execute",
                 headers=headers(logged_in),
@@ -659,7 +664,7 @@ class TestExecuteEndpoint:
         before = _db_counts(db_session)
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_strike_changed(tid, "No Confirm", 25050.0)
 
             resp = client.post(
@@ -683,9 +688,9 @@ class TestExecuteEndpoint:
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_unchanged(tid, "Idempotent")
-            mock_prices.return_value = {(EXPIRY, 25000.0, "call"): 100.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 25000.0, "call"): 100.0}
 
             resp1 = client.post(
                 f"/paper/templates/{tid}/execute",
@@ -726,10 +731,10 @@ class TestExecuteEndpoint:
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             # Server resolves to 25050 / EXPIRY / price 125.0
             mock_resolve.return_value = _resolve_strike_changed(tid, "Server Values", 25050.0)
-            mock_prices.return_value = {(EXPIRY, 25050.0, "call"): 125.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 25050.0, "call"): 125.0}
 
             resp = client.post(
                 f"/paper/templates/{tid}/execute",
@@ -769,7 +774,7 @@ class TestExecuteEndpointPaperExecutionError:
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_unchanged(tid, "Price Fail")
             mock_prices.side_effect = PaperExecutionError(
                 "CHAIN_DATA_MISSING",
@@ -806,9 +811,9 @@ class TestExecuteEndpointPaperExecutionError:
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
              patch("app.services.paper_execution.execute_strategy") as mock_exec, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_unchanged(tid, "Strategy Fail")
-            mock_prices.return_value = {(EXPIRY, 25000.0, "call"): 100.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 25000.0, "call"): 100.0}
             mock_exec.side_effect = PaperExecutionError(
                 "CHAIN_DATA_MISSING",
                 "Leg CALL 25000: market data unavailable for expiry 2026-08-27. Paper order was not executed.",
@@ -840,9 +845,9 @@ class TestExecuteEndpointPaperExecutionError:
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
              patch("app.services.paper_execution.execute_strategy") as mock_exec, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_unchanged(tid, "Broker Fail")
-            mock_prices.return_value = {(EXPIRY, 25000.0, "call"): 100.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 25000.0, "call"): 100.0}
             mock_exec.side_effect = PaperExecutionError(
                 "EXECUTION_FAILED",
                 "Could not load market data for NIFTY: Connection refused",
@@ -873,7 +878,7 @@ class TestExecuteEndpointPaperExecutionError:
 
         with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
              patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
-             patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
+             patch("app.routers.paper.require_paper_market_open", new_callable=AsyncMock):
             mock_resolve.return_value = _resolve_unchanged(tid, "Partial Check")
             mock_prices.side_effect = PaperExecutionError(
                 "CHAIN_DATA_MISSING",
@@ -896,3 +901,127 @@ class TestExecuteEndpointPaperExecutionError:
         assert after["executions"] == before["executions"]
         assert after["orders"] == before["orders"]
         assert after["positions"] == before["positions"]
+
+    def test_execute_unauthorized_market_status_blocks_without_writes(
+        self, client, logged_in, db_session
+    ):
+        """Template execution surfaces a rejected credential and writes nothing."""
+        from app.brokers.adapters.upstox.adapter import UpstoxAdapter
+        from app.brokers.domain.errors import BrokerError, BrokerErrorCode
+
+        tid = _create_template(client, logged_in, name="Unauthorized Status")
+        before = _db_counts(db_session)
+
+        with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
+             patch.object(
+                 UpstoxAdapter,
+                 "get_market_status",
+                 new=AsyncMock(
+                     side_effect=BrokerError(
+                         BrokerErrorCode.TOKEN_EXPIRED, "expired", status_code=401
+                     )
+                 ),
+             ):
+            mock_resolve.return_value = _resolve_unchanged(tid, "Unauthorized Status")
+            resp = client.post(
+                f"/paper/templates/{tid}/execute",
+                headers=headers(logged_in),
+                json={
+                    "client_order_id": "exec-test-unauth-market-001",
+                    "starting_capital": 500000,
+                    "confirmed_strikes": {0: 25000.0},
+                    "confirmed_expiries": {0: EXPIRY},
+                },
+            )
+
+        assert resp.status_code == 502, resp.text
+        assert "MARKET_DATA_UNAUTHORIZED" in resp.text
+        assert _db_counts(db_session) == before
+
+    def test_execute_unavailable_market_status_blocks_without_writes(
+        self, client, logged_in, db_session, monkeypatch
+    ):
+        """Template execution fails closed when Upstox market status is unavailable."""
+        from app.brokers.adapters.upstox.adapter import UpstoxAdapter
+        from app.brokers.domain.errors import BrokerError, BrokerErrorCode
+        from app.routers.paper import MARKET_UNKNOWN_MSG
+        from app.services import market_status as _ms
+        from datetime import datetime
+
+        # Freeze the clock to a market-hours moment so the local calendar
+        # reports open; the unavailable upstream must still yield unknown.
+        frozen_now = datetime(2026, 8, 14, 10, 0, tzinfo=_ms.IST)
+        monkeypatch.setattr(_ms, "ist_now", lambda: frozen_now)
+
+        tid = _create_template(client, logged_in, name="Unavailable Status")
+        before = _db_counts(db_session)
+
+        with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve, \
+             patch.object(
+                 UpstoxAdapter,
+                 "get_market_status",
+                 new=AsyncMock(
+                     side_effect=BrokerError(
+                         BrokerErrorCode.NETWORK_ERROR, "unavailable", status_code=503
+                     )
+                 ),
+             ):
+            mock_resolve.return_value = _resolve_unchanged(tid, "Unavailable Status")
+            resp = client.post(
+                f"/paper/templates/{tid}/execute",
+                headers=headers(logged_in),
+                json={
+                    "client_order_id": "exec-test-unavailable-market-001",
+                    "starting_capital": 500000,
+                    "confirmed_strikes": {0: 25000.0},
+                    "confirmed_expiries": {0: EXPIRY},
+                },
+            )
+
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["detail"] == MARKET_UNKNOWN_MSG
+        assert _db_counts(db_session) == before
+
+    def test_execute_missing_market_data_credential_blocks_without_writes(
+        self, client, db_session
+    ):
+        """Template execution rejects a platform-only session with no credential."""
+        from uuid import uuid4
+
+        from app.identity import User, create_session_record
+
+        user_id = str(uuid4())
+        db_session.add(
+            User(
+                id=user_id,
+                status="active",
+                identity_source="email",
+                broker_provider=None,
+            )
+        )
+        db_session.flush()
+        platform_token = f"email:template-no-cred-{uuid4().hex}:000000"
+        session_id = token_store.set_token(
+            platform_token, persist_to_db=False, kind="platform"
+        )
+        create_session_record(db_session, user_id, session_id)
+        db_session.commit()
+        tid = _create_template(client, session_id, name="No Credential")
+        before = _db_counts(db_session)
+
+        with patch("app.services.template_resolution.resolve_legs", new_callable=AsyncMock) as mock_resolve:
+            mock_resolve.return_value = _resolve_unchanged(tid, "No Credential")
+            resp = client.post(
+                f"/paper/templates/{tid}/execute",
+                headers=headers(session_id),
+                json={
+                    "client_order_id": "exec-test-no-credential-001",
+                    "starting_capital": 500000,
+                    "confirmed_strikes": {0: 25000.0},
+                    "confirmed_expiries": {0: EXPIRY},
+                },
+            )
+
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["detail"].startswith("MARKET_DATA_NOT_CONNECTED: ")
+        assert _db_counts(db_session) == before

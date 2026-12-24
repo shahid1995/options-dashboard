@@ -1046,3 +1046,877 @@ def test_open_positions_are_user_isolated(client, logged_in, db_session):
     assert all(p["strategy_execution_id"] is not None for p in active)
     assert all(p["strike"] != 24600 for p in active)
     assert len(active) == 2
+
+
+# ---- Journal parent locking and lost-update protection ----------------------
+
+
+def test_journal_trade_locks_are_acquired_in_ascending_order():
+    """Parent journal rows lock one at a time in ascending primary-key order."""
+    from types import SimpleNamespace
+
+    from app.services import paper_execution as pe
+
+    class RecordingSession:
+        def __init__(self):
+            self.locked_ids = []
+
+        def scalar(self, statement):
+            params = statement.compile().params
+            id_values = [
+                value for key, value in params.items() if key.startswith("id_")
+            ]
+            assert len(id_values) == 1
+            assert statement._for_update_arg is not None
+            assert "FOR UPDATE" in str(statement)
+            self.locked_ids.append(id_values[0])
+            return SimpleNamespace(id=id_values[0], user_id="user-1")
+
+    session = RecordingSession()
+    locked = pe._lock_journal_trades("user-1", [7, 2, 5, 2], session)
+
+    assert locked == {2, 5, 7}
+    assert session.locked_ids == [2, 5, 7]
+
+
+def test_bulk_exit_prelocks_all_touched_journal_parents_before_loop(
+    client, logged_in, db_session, monkeypatch
+):
+    """Bulk exit locks the union of touched parents before any position exit."""
+    from sqlalchemy import select
+
+    from app.models import Trade
+    from app.services import paper_execution as pe
+
+    execute(client, logged_in, single_leg_payload(client_order_id="bulk-lock-1"))
+    second = single_leg_payload(client_order_id="bulk-lock-2")
+    second["legs"] = [
+        {
+            "symbol": "NIFTY",
+            "expiration_date": EXPIRY,
+            "strike_price": 25000,
+            "option_type": "put",
+            "action": "buy",
+            "quantity": 1,
+            "lot_size": LOT,
+        }
+    ]
+    execute(client, logged_in, second)
+    expected_trade_ids = tuple(
+        sorted(db_session.scalars(select(Trade.id)).all())
+    )
+    assert len(expected_trade_ids) == 2
+
+    events = []
+    real_lock = pe._lock_journal_trades
+    real_exit = pe.exit_position
+
+    def recording_lock(user_id, trade_ids, db):
+        events.append(("lock", tuple(sorted({int(t) for t in trade_ids}))))
+        return real_lock(user_id, trade_ids, db)
+
+    def recording_exit(*args, **kwargs):
+        events.append(("exit", None))
+        return real_exit(*args, **kwargs)
+
+    monkeypatch.setattr(pe, "_lock_journal_trades", recording_lock)
+    monkeypatch.setattr(pe, "exit_position", recording_exit)
+
+    resp = client.post(
+        "/paper/positions/exit-all",
+        headers=headers(logged_in),
+        json={"client_order_id": "bulk-lock-exit"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "SUCCESS"
+    assert events[0] == ("lock", expected_trade_ids)
+    assert events[1][0] == "exit"
+
+
+def test_exit_position_preserves_previously_closed_journal_leg(tmp_path):
+    """A stale position-exit session cannot overwrite a committed leg close."""
+    from datetime import datetime, timezone
+
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models import (
+        Leg,
+        PaperOrder,
+        PaperTransaction,
+        Position,
+        Trade,
+    )
+    from app.schemas import ExitRequestIn
+    from app.services.journal import close_leg as close_leg_service
+    from app.services.paper_execution import exit_position as exit_position_service
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'position-journal-race.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+    now = datetime.now(timezone.utc)
+    setup = Session()
+    try:
+        trade = Trade(
+            user_id="race-user",
+            symbol="NIFTY",
+            strategy_tag="Race",
+            status="open",
+            entry_net=100.0 * LOT,
+            entry_at=now,
+        )
+        setup.add(trade)
+        setup.flush()
+        leg = Leg(
+            trade_id=trade.id,
+            symbol="NIFTY",
+            expiration_date=EXPIRY,
+            strike_price=25000,
+            option_type="call",
+            action="buy",
+            premium=100.0,
+            quantity=1,
+            lot_size=LOT,
+        )
+        setup.add(leg)
+        setup.flush()
+        position = Position(
+            user_id="race-user",
+            symbol="NIFTY",
+            expiry=EXPIRY,
+            strike=25000,
+            option_type="call",
+            net_quantity=1,
+            average_entry_price=100.0,
+            lot_size=LOT,
+            realized_pnl=0.0,
+            status="open",
+            strategy_execution_id=None,
+            opened_at=now,
+            updated_at=now,
+        )
+        setup.add(position)
+        setup.flush()
+        setup.add(
+            PaperOrder(
+                user_id="race-user",
+                client_order_id="position-journal-entry",
+                execution_id=None,
+                position_id=position.id,
+                kind="entry",
+                symbol="NIFTY",
+                expiry=EXPIRY,
+                strike=25000,
+                option_type="call",
+                action="buy",
+                quantity=1,
+                lot_size=LOT,
+                status="FILLED",
+                filled_quantity=1,
+                fill_price=100.0,
+                price_source="market",
+                journal_leg_id=leg.id,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        setup.commit()
+        trade_id = trade.id
+        leg_id = leg.id
+        position_id = position.id
+    finally:
+        setup.close()
+
+    stale = Session(expire_on_commit=False)
+    winner = Session()
+    try:
+        stale_trade = stale.scalar(
+            select(Trade).where(Trade.id == trade_id)
+        )
+        assert stale_trade is not None
+        assert stale_trade.legs[0].exit_at is None
+        stale.commit()
+
+        close_leg_service("race-user", trade_id, leg_id, 50.0, winner)
+        winner_leg = winner.get(Leg, leg_id)
+        original_exit_at = winner_leg.exit_at
+        original_realized = winner_leg.realized_pnl
+        assert original_exit_at is not None
+
+        # The stale session still holds the pre-close open leg in its
+        # identity map, yet the exit must leave the winner's journal values.
+        stale_leg = stale.get(Leg, leg_id)
+        assert stale_leg.exit_at is None
+        exit_position_service(
+            "race-user",
+            position_id,
+            ExitRequestIn(
+                client_order_id="position-journal-exit", quantity=1
+            ),
+            stale,
+            70.0,
+        )
+
+        stale.expire_all()
+        stored_leg = stale.get(Leg, leg_id)
+        assert stored_leg.exit_price == pytest.approx(50.0)
+        assert stored_leg.exit_at == original_exit_at
+        assert stored_leg.realized_pnl == pytest.approx(original_realized)
+
+        stored_trade = stale.get(Trade, trade_id)
+        assert stored_trade.status == "closed"
+        assert stored_trade.exit_at == original_exit_at
+        assert stored_trade.realized_pnl == pytest.approx(original_realized)
+        assert stored_trade.realized_pnl == pytest.approx(
+            stored_leg.realized_pnl or 0.0
+        )
+
+        stored_position = stale.get(Position, position_id)
+        assert stored_position.status == "closed"
+        assert stored_position.net_quantity == 0
+        assert stored_position.realized_pnl == pytest.approx(
+            (70.0 - 100.0) * LOT
+        )
+
+        orders = stale.scalars(
+            select(PaperOrder)
+            .where(PaperOrder.user_id == "race-user")
+            .order_by(PaperOrder.id)
+        ).all()
+        assert [order.kind for order in orders] == ["entry", "exit"]
+        assert orders[1].fill_price == pytest.approx(70.0)
+
+        txns = stale.scalars(
+            select(PaperTransaction).where(
+                PaperTransaction.user_id == "race-user"
+            )
+        ).all()
+        assert len(txns) == 1
+        assert txns[0].order_id == orders[1].id
+    finally:
+        stale.close()
+        winner.close()
+        engine.dispose()
+
+
+def _seed_journal_entry(
+    session,
+    *,
+    user_id,
+    position_id,
+    client_order_id,
+    symbol,
+    expiry,
+    strike,
+    option_type,
+    quantity,
+    premium,
+    lot_size,
+    now,
+    owned=True,
+):
+    """Seed one open parent trade, journal leg, and linked FILLED entry order."""
+    from app.models import Leg, PaperOrder, Trade
+
+    trade = Trade(
+        user_id=user_id,
+        symbol=symbol,
+        strategy_tag=f"Standalone {client_order_id}",
+        status="open",
+        entry_net=premium * quantity * lot_size,
+        entry_at=now,
+    )
+    session.add(trade)
+    session.flush()
+    leg = Leg(
+        trade_id=trade.id,
+        symbol=symbol,
+        expiration_date=expiry,
+        strike_price=strike,
+        option_type=option_type,
+        action="buy",
+        premium=premium,
+        quantity=quantity,
+        lot_size=lot_size,
+    )
+    session.add(leg)
+    session.flush()
+    order = PaperOrder(
+        user_id=user_id,
+        client_order_id=client_order_id,
+        execution_id=None,
+        position_id=position_id if owned else None,
+        kind="entry",
+        symbol=symbol,
+        expiry=expiry,
+        strike=strike,
+        option_type=option_type,
+        action="buy",
+        quantity=quantity,
+        lot_size=lot_size,
+        status="FILLED",
+        filled_quantity=quantity,
+        fill_price=premium,
+        price_source="market",
+        journal_leg_id=leg.id,
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(order)
+    session.flush()
+    return trade, leg, order
+
+
+@pytest.mark.parametrize("exit_target", ["upper", "lower"])
+def test_standalone_position_exit_closes_only_own_journal_leg(
+    tmp_path, exit_target
+):
+    """Case-variant standalone positions cannot close each other's journal leg."""
+    from datetime import datetime, timezone
+
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models import Leg, PaperOrder, PaperTransaction, Position, Trade
+    from app.schemas import ExitRequestIn
+    from app.services.paper_execution import exit_position as exit_position_service
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'standalone-ownership.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    now = datetime.now(timezone.utc)
+    user_id = "standalone-owner"
+    expiry = EXPIRY
+    strike = 25000
+    option_type = "call"
+
+    setup = Session()
+    try:
+        upper_position = Position(
+            user_id=user_id,
+            symbol="FINNIFTY",
+            expiry=expiry,
+            strike=strike,
+            option_type=option_type,
+            net_quantity=1,
+            average_entry_price=100.0,
+            lot_size=LOT,
+            realized_pnl=0.0,
+            status="open",
+            strategy_execution_id=None,
+            opened_at=now,
+            updated_at=now,
+        )
+        lower_position = Position(
+            user_id=user_id,
+            symbol="finnifty",
+            expiry=expiry,
+            strike=strike,
+            option_type=option_type,
+            net_quantity=1,
+            average_entry_price=200.0,
+            lot_size=LOT,
+            realized_pnl=0.0,
+            status="open",
+            strategy_execution_id=None,
+            opened_at=now,
+            updated_at=now,
+        )
+        setup.add_all([upper_position, lower_position])
+        setup.flush()
+        upper_entry = _seed_journal_entry(
+            setup,
+            user_id=user_id,
+            position_id=upper_position.id,
+            client_order_id="legacy-upper-entry",
+            symbol="FINNIFTY",
+            expiry=expiry,
+            strike=strike,
+            option_type=option_type,
+            quantity=1,
+            premium=100.0,
+            lot_size=LOT,
+            now=now,
+        )
+        lower_entry = _seed_journal_entry(
+            setup,
+            user_id=user_id,
+            position_id=lower_position.id,
+            client_order_id="legacy-lower-entry",
+            symbol="FINNIFTY",
+            expiry=expiry,
+            strike=strike,
+            option_type=option_type,
+            quantity=1,
+            premium=200.0,
+            lot_size=LOT,
+            now=now,
+        )
+        setup.commit()
+        position_ids = {
+            "upper": upper_position.id,
+            "lower": lower_position.id,
+        }
+        journal_ids = {
+            "upper": (upper_entry[0].id, upper_entry[1].id),
+            "lower": (lower_entry[0].id, lower_entry[1].id),
+        }
+        snapshots = {
+            "upper": {
+                "position": (
+                    upper_position.status,
+                    upper_position.net_quantity,
+                    upper_position.realized_pnl,
+                ),
+                "leg": (
+                    upper_entry[1].exit_at,
+                    upper_entry[1].exit_price,
+                    upper_entry[1].realized_pnl,
+                ),
+                "trade": (
+                    upper_entry[0].status,
+                    upper_entry[0].exit_at,
+                    upper_entry[0].realized_pnl,
+                ),
+            },
+            "lower": {
+                "position": (
+                    lower_position.status,
+                    lower_position.net_quantity,
+                    lower_position.realized_pnl,
+                ),
+                "leg": (
+                    lower_entry[1].exit_at,
+                    lower_entry[1].exit_price,
+                    lower_entry[1].realized_pnl,
+                ),
+                "trade": (
+                    lower_entry[0].status,
+                    lower_entry[0].exit_at,
+                    lower_entry[0].realized_pnl,
+                ),
+            },
+        }
+    finally:
+        setup.close()
+
+    other_key = "lower" if exit_target == "upper" else "upper"
+    other_before = snapshots[other_key]
+    expected_entry_price = 100.0 if exit_target == "upper" else 200.0
+
+    session = Session()
+    try:
+        exit_position_service(
+            user_id,
+            position_ids[exit_target],
+            ExitRequestIn(
+                client_order_id=f"exit-{exit_target}-standalone", quantity=1
+            ),
+            session,
+            250.0,
+        )
+        session.expire_all()
+
+        exited_position = session.get(Position, position_ids[exit_target])
+        assert exited_position.status == "closed"
+        assert exited_position.net_quantity == 0
+        assert exited_position.realized_pnl == pytest.approx(
+            (250.0 - expected_entry_price) * LOT
+        )
+
+        exited_trade_id, exited_leg_id = journal_ids[exit_target]
+        exited_leg = session.get(Leg, exited_leg_id)
+        exited_trade = session.get(Trade, exited_trade_id)
+        assert exited_leg.exit_at is not None
+        assert exited_leg.exit_price == pytest.approx(250.0)
+        assert exited_leg.realized_pnl == pytest.approx(
+            (250.0 - expected_entry_price) * LOT
+        )
+        assert exited_trade.status == "closed"
+        assert exited_trade.exit_at == exited_leg.exit_at
+        assert exited_trade.realized_pnl == pytest.approx(
+            exited_leg.realized_pnl
+        )
+
+        other_position = session.get(Position, position_ids[other_key])
+        other_trade_id, other_leg_id = journal_ids[other_key]
+        other_leg = session.get(Leg, other_leg_id)
+        other_trade = session.get(Trade, other_trade_id)
+        assert (
+            other_position.status,
+            other_position.net_quantity,
+            other_position.realized_pnl,
+        ) == other_before["position"]
+        assert (
+            other_leg.exit_at,
+            other_leg.exit_price,
+            other_leg.realized_pnl,
+        ) == other_before["leg"]
+        assert (
+            other_trade.status,
+            other_trade.exit_at,
+            other_trade.realized_pnl,
+        ) == other_before["trade"]
+
+        orders = session.scalars(
+            select(PaperOrder)
+            .where(PaperOrder.user_id == user_id)
+            .order_by(PaperOrder.id)
+        ).all()
+        exit_orders = [order for order in orders if order.kind == "exit"]
+        assert len(exit_orders) == 1
+        assert exit_orders[0].position_id == position_ids[exit_target]
+        txns = session.scalars(
+            select(PaperTransaction).where(
+                PaperTransaction.user_id == user_id
+            )
+        ).all()
+        assert len(txns) == 1
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_standalone_position_fifo_uses_only_own_multiple_entries(tmp_path):
+    """Multiple owned entry orders keep FIFO across partial and final exits."""
+    from datetime import datetime, timezone
+
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models import Leg, PaperOrder, PaperTransaction, Position, Trade
+    from app.schemas import ExitRequestIn
+    from app.services.paper_execution import exit_position as exit_position_service
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'standalone-fifo.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    now = datetime.now(timezone.utc)
+    user_id = "standalone-fifo-user"
+
+    setup = Session()
+    try:
+        position = Position(
+            user_id=user_id,
+            symbol="FINNIFTY",
+            expiry=EXPIRY,
+            strike=25000,
+            option_type="call",
+            net_quantity=3,
+            average_entry_price=150.0,
+            lot_size=LOT,
+            realized_pnl=0.0,
+            status="open",
+            strategy_execution_id=None,
+            opened_at=now,
+            updated_at=now,
+        )
+        setup.add(position)
+        setup.flush()
+        first_entry = _seed_journal_entry(
+            setup,
+            user_id=user_id,
+            position_id=position.id,
+            client_order_id="fifo-owned-entry-one",
+            symbol="FINNIFTY",
+            expiry=EXPIRY,
+            strike=25000,
+            option_type="call",
+            quantity=1,
+            premium=100.0,
+            lot_size=LOT,
+            now=now,
+        )
+        second_entry = _seed_journal_entry(
+            setup,
+            user_id=user_id,
+            position_id=position.id,
+            client_order_id="fifo-owned-entry-two",
+            symbol="FINNIFTY",
+            expiry=EXPIRY,
+            strike=25000,
+            option_type="call",
+            quantity=2,
+            premium=200.0,
+            lot_size=LOT,
+            now=now,
+        )
+        unrelated_trade = Trade(
+            user_id=user_id,
+            symbol="BANKNIFTY",
+            strategy_tag="Unrelated",
+            status="open",
+            entry_net=100.0 * LOT,
+            entry_at=now,
+        )
+        setup.add(unrelated_trade)
+        setup.flush()
+        unrelated_leg = Leg(
+            trade_id=unrelated_trade.id,
+            symbol="BANKNIFTY",
+            expiration_date=EXPIRY,
+            strike_price=25000,
+            option_type="call",
+            action="buy",
+            premium=100.0,
+            quantity=1,
+            lot_size=LOT,
+        )
+        setup.add(unrelated_leg)
+        setup.commit()
+        position_id = position.id
+        first_trade_id, first_leg_id = first_entry[0].id, first_entry[1].id
+        second_trade_id, second_leg_id = second_entry[0].id, second_entry[1].id
+        unrelated_trade_id, unrelated_leg_id = (
+            unrelated_trade.id,
+            unrelated_leg.id,
+        )
+    finally:
+        setup.close()
+
+    session = Session()
+    try:
+        exit_position_service(
+            user_id,
+            position_id,
+            ExitRequestIn(client_order_id="fifo-partial-exit", quantity=1),
+            session,
+            250.0,
+        )
+        session.expire_all()
+
+        position = session.get(Position, position_id)
+        first_leg = session.get(Leg, first_leg_id)
+        second_leg = session.get(Leg, second_leg_id)
+        first_trade = session.get(Trade, first_trade_id)
+        second_trade = session.get(Trade, second_trade_id)
+        assert position.status == "open"
+        assert position.net_quantity == 2
+        assert position.realized_pnl == pytest.approx(
+            (250.0 - 150.0) * LOT
+        )
+        assert first_leg.exit_at is not None
+        assert first_leg.exit_price == pytest.approx(250.0)
+        assert first_leg.realized_pnl == pytest.approx(
+            (250.0 - 100.0) * LOT
+        )
+        assert first_trade.status == "closed"
+        assert first_trade.realized_pnl == pytest.approx(
+            first_leg.realized_pnl
+        )
+        assert second_leg.exit_at is None
+        assert second_leg.exit_price is None
+        assert second_trade.status == "open"
+        assert session.get(Trade, unrelated_trade_id).status == "open"
+        assert session.get(Leg, unrelated_leg_id).exit_at is None
+
+        exit_position_service(
+            user_id,
+            position_id,
+            ExitRequestIn(client_order_id="fifo-final-exit", quantity=2),
+            session,
+            260.0,
+        )
+        session.expire_all()
+
+        position = session.get(Position, position_id)
+        first_leg = session.get(Leg, first_leg_id)
+        second_leg = session.get(Leg, second_leg_id)
+        first_trade = session.get(Trade, first_trade_id)
+        second_trade = session.get(Trade, second_trade_id)
+        assert position.status == "closed"
+        assert position.net_quantity == 0
+        assert position.realized_pnl == pytest.approx(
+            (250.0 - 150.0) * LOT + (260.0 - 150.0) * 2 * LOT
+        )
+        assert first_leg.exit_price == pytest.approx(250.0)
+        assert first_leg.realized_pnl == pytest.approx(
+            (250.0 - 100.0) * LOT
+        )
+        assert first_trade.status == "closed"
+        assert second_leg.exit_at is not None
+        assert second_leg.exit_price == pytest.approx(260.0)
+        # FIFO consumes the first order's quantity again before covering the
+        # second order, so this 2-lot leg closes with one covered lot realized.
+        assert second_leg.realized_pnl == pytest.approx(
+            (260.0 - 200.0) * LOT
+        )
+        assert second_trade.status == "closed"
+        assert second_trade.realized_pnl == pytest.approx(
+            second_leg.realized_pnl
+        )
+        assert session.get(Trade, unrelated_trade_id).status == "open"
+        assert session.get(Leg, unrelated_leg_id).exit_at is None
+
+        orders = session.scalars(
+            select(PaperOrder).where(PaperOrder.user_id == user_id)
+        ).all()
+        assert len([order for order in orders if order.kind == "exit"]) == 2
+        txns = session.scalars(
+            select(PaperTransaction).where(
+                PaperTransaction.user_id == user_id
+            )
+        ).all()
+        assert len(txns) == 2
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_standalone_position_exit_fails_closed_for_null_position_owner(
+    tmp_path,
+):
+    """Legacy entry orders without position_id are never guessed or reassigned."""
+    from datetime import datetime, timezone
+
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models import Leg, PaperOrder, PaperTransaction, Position, Trade
+    from app.schemas import ExitRequestIn
+    from app.services.paper_execution import exit_position as exit_position_service
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'standalone-null-owner.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    now = datetime.now(timezone.utc)
+    user_id = "standalone-null-owner"
+
+    setup = Session()
+    try:
+        position = Position(
+            user_id=user_id,
+            symbol="NIFTY",
+            expiry=EXPIRY,
+            strike=25000,
+            option_type="call",
+            net_quantity=1,
+            average_entry_price=100.0,
+            lot_size=LOT,
+            realized_pnl=0.0,
+            status="open",
+            strategy_execution_id=None,
+            opened_at=now,
+            updated_at=now,
+        )
+        setup.add(position)
+        setup.flush()
+        unowned_entry = _seed_journal_entry(
+            setup,
+            user_id=user_id,
+            position_id=None,
+            client_order_id="unowned-legacy-entry",
+            symbol="NIFTY",
+            expiry=EXPIRY,
+            strike=25000,
+            option_type="call",
+            quantity=1,
+            premium=100.0,
+            lot_size=LOT,
+            now=now,
+            owned=False,
+        )
+        unrelated_trade = Trade(
+            user_id=user_id,
+            symbol="BANKNIFTY",
+            strategy_tag="Unrelated",
+            status="open",
+            entry_net=100.0 * LOT,
+            entry_at=now,
+        )
+        setup.add(unrelated_trade)
+        setup.flush()
+        unrelated_leg = Leg(
+            trade_id=unrelated_trade.id,
+            symbol="BANKNIFTY",
+            expiration_date=EXPIRY,
+            strike_price=25000,
+            option_type="call",
+            action="buy",
+            premium=100.0,
+            quantity=1,
+            lot_size=LOT,
+        )
+        setup.add(unrelated_leg)
+        setup.commit()
+        position_id = position.id
+        unowned_trade_id, unowned_leg_id = (
+            unowned_entry[0].id,
+            unowned_entry[1].id,
+        )
+        unowned_order_id = unowned_entry[2].id
+        unrelated_trade_id, unrelated_leg_id = (
+            unrelated_trade.id,
+            unrelated_leg.id,
+        )
+    finally:
+        setup.close()
+
+    session = Session()
+    try:
+        exit_position_service(
+            user_id,
+            position_id,
+            ExitRequestIn(client_order_id="null-owner-exit", quantity=1),
+            session,
+            70.0,
+        )
+        session.expire_all()
+
+        position = session.get(Position, position_id)
+        assert position.status == "closed"
+        assert position.net_quantity == 0
+        assert position.realized_pnl == pytest.approx((70.0 - 100.0) * LOT)
+
+        unowned_trade = session.get(Trade, unowned_trade_id)
+        unowned_leg = session.get(Leg, unowned_leg_id)
+        unowned_order = session.get(PaperOrder, unowned_order_id)
+        assert unowned_leg.exit_at is None
+        assert unowned_leg.exit_price is None
+        assert unowned_leg.realized_pnl is None
+        assert unowned_trade.status == "open"
+        assert unowned_trade.exit_at is None
+        assert unowned_trade.realized_pnl is None
+        assert unowned_order.position_id is None
+        assert unowned_order.journal_leg_id == unowned_leg_id
+
+        unrelated_trade = session.get(Trade, unrelated_trade_id)
+        unrelated_leg = session.get(Leg, unrelated_leg_id)
+        assert unrelated_trade.status == "open"
+        assert unrelated_trade.exit_at is None
+        assert unrelated_trade.realized_pnl is None
+        assert unrelated_leg.exit_at is None
+        assert unrelated_leg.exit_price is None
+        assert unrelated_leg.realized_pnl is None
+
+        orders = session.scalars(
+            select(PaperOrder)
+            .where(PaperOrder.user_id == user_id)
+            .order_by(PaperOrder.id)
+        ).all()
+        assert [order.kind for order in orders] == ["entry", "exit"]
+        assert orders[1].fill_price == pytest.approx(70.0)
+        txns = session.scalars(
+            select(PaperTransaction).where(
+                PaperTransaction.user_id == user_id
+            )
+        ).all()
+        assert len(txns) == 1
+        assert len(session.scalars(select(Trade)).all()) == 2
+        assert len(session.scalars(select(Leg)).all()) == 2
+    finally:
+        session.close()
+        engine.dispose()

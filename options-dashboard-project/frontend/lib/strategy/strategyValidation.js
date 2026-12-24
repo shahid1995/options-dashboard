@@ -11,6 +11,25 @@
 // surface warnings without throwing. Issue messages are leg-indexed and
 // actionable ("Leg 2: Quantity must be at least 1."), never vague.
 
+import {
+  MARKET_CLOSED_MSG,
+  MARKET_UNKNOWN_MSG,
+  contractEligibility,
+  segmentForSymbol,
+  INDEX_DERIVATIVES,
+} from "../marketStatus";
+
+const DYNAMIC_RESOLUTION_PENDING = "Resolving dynamic template contracts…";
+const DYNAMIC_RESOLUTION_REQUIRED = "Resolve the dynamic template before executing.";
+const DYNAMIC_POSITION_ISSUE = "Dynamic template leg positions are missing or duplicated; re-resolve the template before executing.";
+
+function contractIssueMessage(contract) {
+  if (contract?.reason) return `${contract.reason} Paper order was not executed.`;
+  return contract?.status === "unknown"
+    ? "Unable to verify contract eligibility. Paper order was not executed."
+    : "Contract is outside its permitted trading window. Paper order was not executed.";
+}
+
 // Structural check for one leg. Expiry is required (every leg the builder
 // creates carries one) and the premium must be a finite, non-negative number.
 export function validateLeg(leg) {
@@ -65,23 +84,50 @@ function chainIssuesForLeg(leg, i, chains, expiries) {
 //                   when status cannot be determined (treated as blocked)
 //   chains        - { [expiry]: [strike, ...] } of currently loaded chains
 //   expiries      - list of available expiry dates (optional)
+//   now           - injectable clock (Date/number/string) for deterministic
+//                   contract-cutoff validation; defaults to the current time
+//   symbol        - underlying symbol (selects index vs stock derivatives)
+//   segment       - explicit segment override (optional)
 //
 // Market rules: only a verified "open" status passes; closed, unknown or
 // missing status all block with the same user-facing messages the execution
-// gate uses. The UI uses this to disable the review's Execute button; the
-// server-side gate still re-validates at the moment of execution.
-export function validateExecution(legs, { marketStatus, chains, expiries } = {}) {
+// gate uses. The server's verified open status is authoritative for the
+// actual session (including announced weekend/holiday special sessions); the
+// frontend never overrides it with a generic weekday/holiday/normal-hours
+// calendar. Each leg's authoritative expiry is still checked: an expired leg
+// or malformed expiry blocks, and an expiring index contract is blocked
+// at/after 15:30 IST on its expiry day. The UI uses this to disable the
+// review's Execute button; the server-side gate still re-validates at the
+// moment of execution.
+export function validateExecution(
+  legs,
+  { marketStatus, chains, expiries, now, symbol, segment } = {}
+) {
   const issues = [];
   const structural = validateStrategy(legs);
   issues.push(...structural.issues);
 
   const status = marketStatus?.status;
   if (status === "open") {
-    // OK — proceed with chain checks below.
+    let clock = new Date();
+    if (now instanceof Date) clock = now;
+    else if (now !== undefined && now !== null) {
+      const parsed = new Date(now);
+      if (!Number.isNaN(parsed.getTime())) clock = parsed;
+    }
+    if (Array.isArray(legs) && legs.length > 0) {
+      const resolvedSegment = segment ?? (symbol ? segmentForSymbol(symbol) : INDEX_DERIVATIVES);
+      const contract = contractEligibility(clock, {
+        symbol,
+        segment: resolvedSegment,
+        expiries: legs.map((l) => l?.expiry),
+      });
+      if (!contract.eligible) issues.push(contractIssueMessage(contract));
+    }
   } else if (status === "closed") {
-    issues.push("Market is closed. Paper order was not executed.");
+    issues.push(MARKET_CLOSED_MSG);
   } else {
-    issues.push("Unable to verify market status. Order was not executed.");
+    issues.push(MARKET_UNKNOWN_MSG);
   }
 
   if (chains && Array.isArray(legs)) {
@@ -89,4 +135,82 @@ export function validateExecution(legs, { marketStatus, chains, expiries } = {})
   }
 
   return { valid: issues.length === 0, issues };
+}
+
+/**
+ * Bind dynamic-template resolution results to builder legs by stable
+ * `position`. Index-based pairing is intentionally rejected: a missing,
+ * duplicated, or inconsistent position must fail closed rather than attach
+ * one contract's expiry/strike to another leg.
+ */
+export function buildDynamicExecutionLegs(legs, resolution) {
+  const resolvedLegs = Array.isArray(resolution?.legs) ? resolution.legs : [];
+  if (
+    !Array.isArray(legs) ||
+    legs.length === 0 ||
+    resolvedLegs.length === 0 ||
+    resolvedLegs.length !== legs.length
+  ) {
+    return { valid: false, issues: [DYNAMIC_RESOLUTION_REQUIRED] };
+  }
+
+  const builderByPosition = new Map();
+  for (const leg of legs) {
+    const position = leg?.position;
+    if (!Number.isInteger(position) || builderByPosition.has(position)) {
+      return { valid: false, issues: [DYNAMIC_POSITION_ISSUE] };
+    }
+    builderByPosition.set(position, leg);
+  }
+
+  const resolvedByPosition = new Map();
+  for (const resolved of resolvedLegs) {
+    const position = resolved?.position;
+    if (!Number.isInteger(position) || resolvedByPosition.has(position)) {
+      return { valid: false, issues: [DYNAMIC_POSITION_ISSUE] };
+    }
+    resolvedByPosition.set(position, resolved);
+  }
+
+  if (
+    builderByPosition.size !== resolvedByPosition.size ||
+    [...builderByPosition.keys()].some((position) => !resolvedByPosition.has(position))
+  ) {
+    return { valid: false, issues: [DYNAMIC_POSITION_ISSUE] };
+  }
+
+  return {
+    valid: true,
+    issues: [],
+    legs: legs.map((leg) => {
+      const resolved = resolvedByPosition.get(leg.position);
+      return {
+        ...leg,
+        expiry: resolved.resolved_expiry,
+        strike: resolved.resolved_strike,
+        price: resolved.current_price != null ? resolved.current_price : leg?.price,
+      };
+    }),
+  };
+}
+
+/**
+ * Dynamic-template execution validation. Fresh resolved contracts replace the
+ * builder's saved contract fields; the stale builder chain cache is not used
+ * to reject a newly resolved expiry. Missing or inconsistent resolution data
+ * fails closed, and the normal execution validation still checks market and
+ * contract eligibility at the resolved expiry.
+ */
+export function validateDynamicTemplateExecution(
+  legs,
+  { loading, error, resolution, marketStatus, now, symbol, segment } = {}
+) {
+  if (loading) return { valid: false, issues: [DYNAMIC_RESOLUTION_PENDING] };
+  if (error) return { valid: false, issues: [error] };
+  if (!["RESOLVED", "RESOLVED_WITH_WARNINGS"].includes(resolution?.status)) {
+    return { valid: false, issues: [DYNAMIC_RESOLUTION_REQUIRED] };
+  }
+  const built = buildDynamicExecutionLegs(legs, resolution);
+  if (!built.valid) return built;
+  return validateExecution(built.legs, { marketStatus, now, symbol, segment });
 }

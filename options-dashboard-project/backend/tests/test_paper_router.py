@@ -83,6 +83,20 @@ def headers(session_id):
     return {"X-Session-Id": session_id}
 
 
+def test_legacy_fill_gate_passes_each_leg_symbol_and_expiry(client, logged_in):
+    payload = spread_order(symbol="RELIANCE")
+    payload["legs"][0]["symbol"] = "RELIANCE"
+    payload["legs"][1]["symbol"] = "NIFTY"
+    with patch("app.routers.paper.require_market_open", new=AsyncMock()) as gate:
+        resp = client.post("/paper/fills", headers=headers(logged_in), json=payload)
+    assert resp.status_code == 201, resp.text
+    assert gate.await_args.kwargs["contracts"] == [
+        {"symbol": "RELIANCE", "expiry": "2026-08-27"},
+        {"symbol": "NIFTY", "expiry": "2026-08-27"},
+    ]
+    assert gate.await_args.kwargs["expiries"] is None
+
+
 # Bear call spread: sell 25000 CE @ 200, buy 25100 CE @ 80 (NIFTY, lot 65).
 # Net credit received at entry = (200 - 80) * 65 = 7,800 -> entry_net = -7800.
 def spread_order(**overrides):
@@ -305,6 +319,172 @@ def test_close_trade_twice_returns_400(client, logged_in):
     resp = close_leg(client, logged_in, trade["id"], leg_id, 40.0)
     assert resp.status_code == 400
     assert "already closed" in resp.json()["detail"]
+
+
+def test_close_already_closed_leg_in_open_multi_leg_trade_is_rejected(
+    client, logged_in, db_session
+):
+    """Closing the same leg twice must never overwrite its exit data."""
+    from app.models import Leg, PaperOrder, PaperTransaction, Position, StrategyExecution, Trade
+    from app.services.journal import LegClosedError, close_leg as close_leg_service
+
+    trade = fill(client, logged_in, spread_order()).json()
+    trade_id = trade["id"]
+    leg_a, leg_b = trade["legs"][0]["id"], trade["legs"][1]["id"]
+
+    first = close_leg(client, logged_in, trade_id, leg_a, 50.0)
+    assert first.status_code == 200, first.text
+    stored = db_session.get(Leg, leg_a)
+    original_exit_price = stored.exit_price
+    original_exit_at = stored.exit_at
+    original_realized = stored.realized_pnl
+    assert original_exit_price == 50.0
+    assert original_exit_at is not None
+    assert original_realized == 9750.0
+
+    second = close_leg(client, logged_in, trade_id, leg_a, 40.0)
+
+    assert second.status_code == 409, second.text
+    assert "Leg already closed" in second.json()["detail"]
+    db_session.expire_all()
+    stored = db_session.get(Leg, leg_a)
+    assert stored.exit_price == original_exit_price
+    assert stored.exit_at == original_exit_at
+    assert stored.realized_pnl == original_realized
+    other = db_session.get(Leg, leg_b)
+    assert other.exit_at is None
+    assert other.exit_price is None
+    parent = db_session.get(Trade, trade_id)
+    assert parent.status == "open"
+    # Journal-only: no authoritative execution/order/position/ledger records.
+    assert db_session.query(StrategyExecution).count() == 0
+    assert db_session.query(PaperOrder).count() == 0
+    assert db_session.query(Position).count() == 0
+    assert db_session.query(PaperTransaction).count() == 0
+
+    # The service layer itself enforces the invariant (not only the route).
+    with pytest.raises(LegClosedError):
+        close_leg_service(parent.user_id, trade_id, leg_a, 40.0, db_session)
+
+
+def test_close_leg_lost_concurrent_race_does_not_overwrite_winner(tmp_path):
+    """A stale close loses the conditional UPDATE and cannot overwrite data."""
+    from sqlalchemy import select
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models import Leg, Trade
+    from app.services.journal import LegClosedError, close_leg as close_leg_service
+    from app.services.journal import handlePaperOrderFill
+    from app.schemas import OrderFillIn
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'close-race.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+    setup = Session()
+    try:
+        trade = handlePaperOrderFill(
+            "race-user",
+            OrderFillIn(
+                symbol="NIFTY",
+                legs=[
+                    {
+                        "symbol": "NIFTY",
+                        "expiration_date": "2026-08-27",
+                        "strike_price": 25000,
+                        "option_type": "call",
+                        "action": "sell",
+                        "premium": 200.0,
+                        "quantity": 1,
+                        "lot_size": 65,
+                    },
+                    {
+                        "symbol": "NIFTY",
+                        "expiration_date": "2026-08-27",
+                        "strike_price": 25100,
+                        "option_type": "call",
+                        "action": "buy",
+                        "premium": 80.0,
+                        "quantity": 1,
+                        "lot_size": 65,
+                    },
+                ],
+            ),
+            setup,
+        )
+        trade_id = trade.id
+        leg_a, leg_b = trade.legs[0].id, trade.legs[1].id
+    finally:
+        setup.close()
+
+    # Sessions A and A2 see the trade/legs open, then release their read
+    # transactions without expiring the cached (now-stale) ORM state.
+    stale = Session(expire_on_commit=False)
+    stale_other = Session(expire_on_commit=False)
+    winner = Session()
+    try:
+        stale_trade = stale.scalar(
+            select(Trade).where(Trade.id == trade_id)
+        )
+        assert stale_trade is not None
+        assert stale_trade.legs[0].exit_at is None
+        stale.commit()
+
+        stale_other_trade = stale_other.scalar(
+            select(Trade).where(Trade.id == trade_id)
+        )
+        assert stale_other_trade is not None
+        assert all(leg.exit_at is None for leg in stale_other_trade.legs)
+        stale_other.commit()
+
+        # Concurrent winner closes leg A first and commits.
+        close_leg_service("race-user", trade_id, leg_a, 50.0, winner)
+        winner_leg = winner.get(Leg, leg_a)
+        original_exit_price = winner_leg.exit_price
+        original_exit_at = winner_leg.exit_at
+        original_realized = winner_leg.realized_pnl
+
+        # Stale session passes its in-memory pre-check but the conditional
+        # UPDATE matches 0 rows because the DB row is now closed.
+        with pytest.raises(LegClosedError):
+            close_leg_service("race-user", trade_id, leg_a, 40.0, stale)
+
+        winner.expire_all()
+        stored_a = winner.get(Leg, leg_a)
+        assert stored_a.exit_price == original_exit_price == 50.0
+        assert stored_a.exit_at == original_exit_at
+        assert stored_a.realized_pnl == original_realized
+        assert winner.get(Leg, leg_b).exit_at is None
+        assert winner.get(Trade, trade_id).status == "open"
+
+        # A second stale session now closes the OTHER leg.  Even though its
+        # identity map still shows leg A open, fresh sibling state must let the
+        # parent trade finalize with both realized leg results.
+        close_leg_service("race-user", trade_id, leg_b, 30.0, stale_other)
+
+        winner.expire_all()
+        stored_a = winner.get(Leg, leg_a)
+        stored_b = winner.get(Leg, leg_b)
+        assert stored_a.exit_price == original_exit_price == 50.0
+        assert stored_a.exit_at == original_exit_at
+        assert stored_a.realized_pnl == original_realized
+        assert stored_b.exit_price == 30.0
+        assert stored_b.exit_at is not None
+        assert stored_b.realized_pnl is not None
+        parent = winner.get(Trade, trade_id)
+        assert parent.status == "closed"
+        assert parent.exit_at is not None
+        assert parent.realized_pnl == pytest.approx(
+            (stored_a.realized_pnl or 0.0) + (stored_b.realized_pnl or 0.0)
+        )
+    finally:
+        stale.close()
+        stale_other.close()
+        winner.close()
+        engine.dispose()
 
 
 def test_close_unknown_trade_returns_404(client, logged_in):

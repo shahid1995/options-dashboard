@@ -4,6 +4,7 @@ import { getPaperPositionsFiltered, previewExitIntent, confirmExitIntent, getPos
 import { C, fmtIN, SessionExpired, useIsMobile } from "@/lib/ui";
 import { isAuthError } from "@/lib/api";
 import { getStatus } from "@/lib/api";
+import { useExecutionInFlight, withExecutionLock } from "@/lib/paperExecutionGuard";
 
 // ---- Constants ----
 
@@ -509,7 +510,8 @@ export function ExitFlow({ position, onClose, onExited }) {
   const [preview, setPreview] = useState(null);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
-  const [loading, setLoading] = useState(false);
+  // Application-wide busy state for preview/confirm operations.
+  const loading = useExecutionInFlight();
 
   // Derive unique strategy executions from the position's exposures.
   // A position can contain exposures from multiple strategies; the UI
@@ -536,66 +538,65 @@ export function ExitFlow({ position, onClose, onExited }) {
     (selector.quantity_mode === "QUANTITY" && Number(selector.quantity) > 0);
 
   const handlePreview = async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const payload = {
-        client_order_id: clientOrderId,
-        scope: selector.scope,
-        quantity_mode: selector.quantity_mode,
-      };
-      if (selector.scope === "POSITION") payload.position_id = position.id;
-      if (selector.scope === "STRATEGY") {
-        payload.strategy_execution_id = selector.strategy_execution_id ||
-          (strategyOptions.length === 1 ? strategyOptions[0].execution_id : "");
-      }
-      if (selector.option_type) payload.option_type = selector.option_type;
-      if (selector.action) payload.action = selector.action;
-      if (selector.quantity_mode === "QUANTITY") payload.quantity = Number(selector.quantity);
+    if (!canPreview) return;
+    await withExecutionLock(async () => {
+      setError(null);
+      try {
+        const payload = {
+          client_order_id: clientOrderId,
+          scope: selector.scope,
+          quantity_mode: selector.quantity_mode,
+        };
+        if (selector.scope === "POSITION") payload.position_id = position.id;
+        if (selector.scope === "STRATEGY") {
+          payload.strategy_execution_id = selector.strategy_execution_id ||
+            (strategyOptions.length === 1 ? strategyOptions[0].execution_id : "");
+        }
+        if (selector.option_type) payload.option_type = selector.option_type;
+        if (selector.action) payload.action = selector.action;
+        if (selector.quantity_mode === "QUANTITY") payload.quantity = Number(selector.quantity);
 
-      const data = await previewExitIntent(payload);
-      if (data.status === "PREVIEW" && data.targets.length > 0) {
-        setPreview(data);
-        setStep("preview");
-      } else {
-        setError(data.errors?.[0] || "No matching exposure found.");
+        const data = await previewExitIntent(payload);
+        if (data.status === "PREVIEW" && data.targets.length > 0) {
+          setPreview(data);
+          setStep("preview");
+        } else {
+          setError(data.errors?.[0] || "No matching exposure found.");
+        }
+      } catch (e) {
+        setError(e.message || "Preview failed.");
       }
-    } catch (e) {
-      setError(e.message || "Preview failed.");
-    } finally {
-      setLoading(false);
-    }
+    });
   };
 
   const handleConfirm = async () => {
-    setLoading(true);
-    setError(null);
-    setStep("confirming");
-    try {
-      const payload = {
-        client_order_id: clientOrderId,
-        scope: selector.scope,
-        quantity_mode: selector.quantity_mode,
-      };
-      if (selector.scope === "POSITION") payload.position_id = position.id;
-      if (selector.scope === "STRATEGY") {
-        payload.strategy_execution_id = selector.strategy_execution_id ||
-          (strategyOptions.length === 1 ? strategyOptions[0].execution_id : "");
-      }
-      if (selector.option_type) payload.option_type = selector.option_type;
-      if (selector.action) payload.action = selector.action;
-      if (selector.quantity_mode === "QUANTITY") payload.quantity = Number(selector.quantity);
+    await withExecutionLock(async () => {
+      setError(null);
+      setStep("confirming");
+      try {
+        const payload = {
+          client_order_id: clientOrderId,
+          scope: selector.scope,
+          quantity_mode: selector.quantity_mode,
+        };
+        if (selector.scope === "POSITION") payload.position_id = position.id;
+        if (selector.scope === "STRATEGY") {
+          payload.strategy_execution_id = selector.strategy_execution_id ||
+            (strategyOptions.length === 1 ? strategyOptions[0].execution_id : "");
+        }
+        if (selector.option_type) payload.option_type = selector.option_type;
+        if (selector.action) payload.action = selector.action;
+        if (selector.quantity_mode === "QUANTITY") payload.quantity = Number(selector.quantity);
 
-      const data = await confirmExitIntent(payload);
-      setResult(data);
-      setStep("result");
-      if (data.status === "SUCCESS") onExited?.();
-    } catch (e) {
-      setError(e.message || "Exit failed.");
-      setStep("preview");
-    } finally {
-      setLoading(false);
-    }
+        const data = await confirmExitIntent(payload);
+        setResult(data);
+        setStep("result");
+        if (data.status === "SUCCESS") onExited?.();
+      } catch (e) {
+        setError(e.message || "Exit failed.");
+        setStep("preview");
+      }
+    });
   };
 
   const badge = (text, color, bg) => (

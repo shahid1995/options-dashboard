@@ -122,6 +122,8 @@ class UpstoxProbe:
         self.status_response: dict | None = None
         self.chain_error: BrokerError | None = None
         self.chain_override: dict | None = None
+        self.chain_calls: list[tuple[str, str]] = []
+        self.chain_overrides: dict[tuple[str, str], dict] = {}
 
 
 @pytest.fixture()
@@ -136,23 +138,44 @@ def upstox(monkeypatch):
     """
     probe = UpstoxProbe()
 
+    # Deterministic wall clock: these integration tests use fixed 2026-08-14
+    # trade dates and 2026-08-27 expiries. The real clock would make them
+    # historical/stale once the calendar advances.
+    from app.services import market_status as _market_status_service
+
+    frozen_now = datetime(2026, 8, 14, 10, 0, tzinfo=_market_status_service.IST)
+    monkeypatch.setattr(_market_status_service, "ist_now", lambda: frozen_now)
+
     class RecordingAdapter:
         def __init__(self, access_token=None, **kwargs):
             self._access_token = access_token
 
-        async def get_market_status(self, exchange="NSE_FO"):
+        async def get_market_status(self, exchange="NFO"):
             probe.status_token.append(self._access_token)
             if probe.status_error is not None:
                 raise probe.status_error
             if probe.status_response is not None:
                 return probe.status_response
-            return {"data": {"status": "NORMAL_OPEN", "trade_date": "2026-08-14"}}
+            return {
+                "status": "success",
+                "data": {
+                    "exchange": exchange,
+                    "status": "NORMAL_OPEN",
+                    # Documented millisecond timestamp, current for the frozen
+                    # exchange clock used by this test module.
+                    "last_updated": int(
+                        _market_status_service.ist_now().timestamp() * 1000
+                    ),
+                },
+            }
 
         async def get_option_chain(self, symbol, expiry_date):
             probe.chain_token.append(self._access_token)
+            probe.chain_calls.append((symbol, expiry_date))
             if probe.chain_error is not None:
                 raise probe.chain_error
-            return {"chain": self._to_chain(probe.chain_override or chain_payload(expiry_date))}
+            override = probe.chain_overrides.get((symbol, expiry_date))
+            return {"chain": self._to_chain(override or probe.chain_override or chain_payload(expiry_date))}
 
         @staticmethod
         def _to_chain(payload):
@@ -602,19 +625,190 @@ def test_closed_or_unknown_market_blocks_execution(
     assert financial_records(db_session) == before
 
 
-def test_non_auth_market_status_failure_keeps_the_calendar_fallback(
+@pytest.mark.parametrize("status_value", ["closed", "unknown"])
+def test_acknowledgement_token_cannot_bypass_market_hours(
+    client, db_session, upstox, status_value
+):
+    """PR #195 consent authorizes advisory risk warnings, not closed trading."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    payload = exec_payload(f"exec-ack-market-{status_value}-1")
+    headers = {"X-Session-Id": session_id}
+    assessed = client.post("/paper/executions/assess", headers=headers, json=payload)
+    assert assessed.status_code == 200, assessed.text
+    acknowledged = client.post(
+        "/paper/executions/acknowledge",
+        headers=headers,
+        json={
+            **payload,
+            "assessment_token": assessed.json()["assessment_token"],
+            "acknowledged": True,
+        },
+    )
+    assert acknowledged.status_code == 200, acknowledged.text
+    token = acknowledged.json()["acknowledgement_token"]
+
+    before = financial_records(db_session)
+    with patch(
+        "app.routers.paper.get_market_status",
+        new=AsyncMock(return_value=market_status_obj(status_value)),
+    ):
+        resp = execute(
+            client, session_id, {**payload, "acknowledgement_token": token}
+        )
+
+    assert resp.status_code == 409, resp.text
+    assert upstox.chain_token == []
+    assert financial_records(db_session) == before
+
+
+def test_expiring_index_contract_after_1530_is_blocked_without_mutation(
+    client, db_session, upstox, monkeypatch
+):
+    """The execution route passes the leg expiry to the contract-aware gate."""
+    from app.services import market_status as market_status_service
+
+    late = datetime(2026, 8, 27, 15, 30, 0, tzinfo=market_status_service.IST)
+    monkeypatch.setattr(market_status_service, "ist_now", lambda: late)
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    before = financial_records(db_session)
+
+    # EXPIRY == 2026-08-27 == trade date; index contract at its 15:30 cutoff.
+    resp = execute(client, session_id, exec_payload("exec-expiry-cutoff-1"))
+
+    assert resp.status_code == 409, resp.text
+    assert upstox.status_token, "the market-hours gate must have run"
+    assert upstox.chain_token == []
+    assert financial_records(db_session) == before
+
+
+@pytest.mark.parametrize(
+    "probe_state",
+    ["missing_timestamp", "wrong_exchange", "stale", "invalid_exchange_400", "normal_close"],
+)
+def test_unverifiable_or_invalid_market_status_blocks_without_mutation(
+    client, db_session, upstox, probe_state
+):
+    """Malformed, stale, wrong-exchange, HTTP 400 and closed statuses never write."""
+    from app.services import market_status as market_status_service
+
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    now = market_status_service.ist_now()
+    if probe_state == "missing_timestamp":
+        upstox.status_response = {
+            "status": "success",
+            "data": {"exchange": "NFO", "status": "NORMAL_OPEN"},
+        }
+    elif probe_state == "wrong_exchange":
+        upstox.status_response = {
+            "status": "success",
+            "data": {
+                "exchange": "NSE",
+                "status": "NORMAL_OPEN",
+                "last_updated": int(now.timestamp() * 1000),
+            },
+        }
+    elif probe_state == "stale":
+        upstox.status_response = {
+            "status": "success",
+            "data": {
+                "exchange": "NFO",
+                "status": "NORMAL_OPEN",
+                "last_updated": int((now - timedelta(days=1)).timestamp() * 1000),
+            },
+        }
+    elif probe_state == "invalid_exchange_400":
+        upstox.status_error = BrokerError(
+            BrokerErrorCode.UPSTREAM_ERROR, "Invalid exchange", status_code=400
+        )
+    else:
+        upstox.status_response = {
+            "status": "success",
+            "data": {
+                "exchange": "NFO",
+                "status": "NORMAL_CLOSE",
+                "last_updated": int(now.timestamp() * 1000),
+            },
+        }
+    before = financial_records(db_session)
+
+    resp = execute(client, session_id, exec_payload(f"exec-bad-status-{probe_state}-1"))
+
+    assert resp.status_code == 409, resp.text
+    assert upstox.status_token, "the market-hours gate must have run"
+    assert upstox.chain_token == []
+    assert financial_records(db_session) == before
+
+
+def test_acknowledgement_token_cannot_bypass_invalid_exchange_gate(
     client, db_session, upstox
 ):
-    """Network/timeout failures must keep the historical fallback policy."""
+    """An acknowledgement token never bypasses an invalid-exchange fail-closed gate."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    payload = exec_payload("exec-ack-invalid-exchange-1")
+    headers = {"X-Session-Id": session_id}
+    assessed = client.post("/paper/executions/assess", headers=headers, json=payload)
+    assert assessed.status_code == 200, assessed.text
+    acknowledged = client.post(
+        "/paper/executions/acknowledge",
+        headers=headers,
+        json={
+            **payload,
+            "assessment_token": assessed.json()["assessment_token"],
+            "acknowledged": True,
+        },
+    )
+    assert acknowledged.status_code == 200, acknowledged.text
+    token = acknowledged.json()["acknowledgement_token"]
+    upstox.status_error = BrokerError(
+        BrokerErrorCode.UPSTREAM_ERROR, "Invalid exchange", status_code=400
+    )
+    before = financial_records(db_session)
+
+    resp = execute(
+        client, session_id, {**payload, "acknowledgement_token": token}
+    )
+
+    assert resp.status_code == 409, resp.text
+    assert upstox.chain_token == []
+    assert financial_records(db_session) == before
+
+
+def test_nonexpiring_index_contract_after_1530_can_execute(
+    client, db_session, upstox, monkeypatch
+):
+    """A later-expiry index contract stays eligible at 15:30 on another expiry day."""
+    from app.services import market_status as market_status_service
+
+    late = datetime(2026, 8, 27, 15, 30, 0, tzinfo=market_status_service.IST)
+    monkeypatch.setattr(market_status_service, "ist_now", lambda: late)
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    payload = exec_payload("exec-nonexpiring-1530-1")
+    payload["legs"][0]["expiration_date"] = OTHER_EXPIRY
+    before = financial_records(db_session)
+
+    resp = execute(client, session_id, payload)
+
+    assert resp.status_code == 200, resp.text
+    assert financial_records(db_session)["executions"] == before["executions"] + 1
+
+
+def test_non_auth_market_status_failure_does_not_authorize_execution(
+    client, db_session, upstox
+):
+    """Network/timeout failures no longer authorize calendar-open execution."""
     session_id, _uid = seed_user(db_session, platform_session=True)
     upstox.status_error = BrokerError(
         BrokerErrorCode.NETWORK_ERROR, "timeout", status_code=503
     )
+    before = financial_records(db_session)
 
     resp = execute(client, session_id)
 
-    # No MARKET_DATA_UNAUTHORIZED: the calendar decided instead.
-    assert resp.status_code != 502 or "MARKET_DATA_UNAUTHORIZED" not in resp.text
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == paper_router.MARKET_UNKNOWN_MSG
+    assert upstox.status_token == [ANALYTICS_TOKEN]
+    assert upstox.chain_token == []
+    assert financial_records(db_session) == before
 
 
 def test_missing_strike_blocks_execution(client, db_session, upstox):
@@ -806,22 +1000,21 @@ def test_auth_rejection_classification_is_credential_agnostic():
     assert not _is_auth_rejection(RuntimeError("boom"))
 
 
-async def test_market_status_default_call_keeps_the_calendar_fallback():
-    """The badge's existing callers are unaffected by the opt-in flag."""
+async def test_market_status_default_call_surfaces_auth_rejection():
+    """Auth rejections are surfaced regardless of the legacy opt-in flag."""
     from app.services.market_status import get_market_status
 
-    async def rejected(self, exchange="NSE_FO"):
+    async def rejected(self, exchange="NFO"):
         raise BrokerError(BrokerErrorCode.TOKEN_EXPIRED, "expired", status_code=401)
-
 
     from app.brokers.adapters.upstox.adapter import UpstoxAdapter
 
     with patch.object(UpstoxAdapter, "get_market_status", new=rejected):
-        status = await get_market_status(ANALYTICS_TOKEN)
-        assert status.status in {"open", "closed", "unknown"}
-
-        with pytest.raises(BrokerError):
-            await get_market_status(ANALYTICS_TOKEN, surface_auth_rejection=True)
+        for surface in (False, True):
+            with pytest.raises(BrokerError):
+                await get_market_status(
+                    ANALYTICS_TOKEN, surface_auth_rejection=surface
+                )
 
 
 # ---- valuation with and without a credential -----------------------------
@@ -1025,33 +1218,27 @@ def open_calendar():
     return market_status_obj("open")
 
 
-def test_legacy_fill_without_any_credential_uses_the_local_calendar(
+def test_legacy_fill_without_any_credential_fails_closed(
     client, db_session, upstox
 ):
-    """Platform session, no Analytics Token, no OAuth: the calendar decides.
+    """Platform session, no Analytics Token, no OAuth: reject before writes.
 
     The adapter must never be constructed, so no platform session identifier
-    can reach Upstox.
+    can reach Upstox, and no calendar result authorizes the fill.
     """
     session_id, _uid = seed_user(
         db_session, platform_session=True, analytics_token=None
     )
+    before = journal_records(db_session)
 
-    with patch(
-        "app.services.market_status.calendar_status", return_value=open_calendar()
-    ):
-        resp = post_fill(client, session_id)
+    resp = post_fill(client, session_id)
 
-    assert resp.status_code == 201, resp.text
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["detail"].startswith("MARKET_DATA_NOT_CONNECTED: ")
     assert upstox.status_token == [], "no credential must mean no adapter call"
     assert upstox.chain_token == []
-    counts = journal_records(db_session)
-    assert counts["trades"] == 1
-    assert counts["legs"] == 1
-    # Journal-only: the authoritative tables stay untouched.
-    assert counts["orders"] == 0
-    assert counts["positions"] == 0
-    assert counts["transactions"] == 0
+    assert journal_records(db_session) == before
+    assert upstox.chain_token == []
 
 
 def test_legacy_fill_uses_the_resolved_analytics_token(client, db_session, upstox):
@@ -1098,7 +1285,7 @@ def test_legacy_fill_rejected_analytics_token_is_not_disguised_as_closed(
     assert journal_records(db_session) == before
 
 
-def test_legacy_fill_fails_closed_when_the_calendar_is_closed(
+def test_legacy_fill_missing_credential_does_not_consult_calendar(
     client, db_session, upstox
 ):
     session_id, _uid = seed_user(
@@ -1106,36 +1293,35 @@ def test_legacy_fill_fails_closed_when_the_calendar_is_closed(
     )
     before = journal_records(db_session)
 
-    with patch(
-        "app.services.market_status.calendar_status",
-        return_value=market_status_obj("closed"),
-    ):
+    with patch("app.services.market_status.calendar_status") as calendar:
         resp = post_fill(client, session_id)
 
-    assert resp.status_code == 409, resp.text
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["detail"].startswith("MARKET_DATA_NOT_CONNECTED: ")
     assert journal_records(db_session) == before
     assert upstox.status_token == []
+    calendar.assert_not_called()
 
 
-def test_legacy_fill_calendar_fallback_on_non_auth_failure(
+def test_legacy_fill_upstream_unavailable_does_not_authorize_execution(
     client, db_session, upstox
 ):
-    """A network failure keeps the historical calendar fallback."""
+    """A network failure no longer authorizes a calendar-open journal fill."""
     session_id, _uid = seed_user(db_session, platform_session=True)
     upstox.status_error = BrokerError(
         BrokerErrorCode.NETWORK_ERROR, "timeout", status_code=503
     )
+    before = journal_records(db_session)
 
-    with patch(
-        "app.services.market_status.calendar_status", return_value=open_calendar()
-    ):
-        resp = post_fill(client, session_id)
+    resp = post_fill(client, session_id)
 
-    assert resp.status_code == 201, resp.text
-    assert journal_records(db_session)["trades"] == 1
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == paper_router.MARKET_UNKNOWN_MSG
+    assert upstox.status_token == [ANALYTICS_TOKEN]
+    assert journal_records(db_session) == before
 
 
-def test_legacy_leg_close_without_credential_uses_the_local_calendar(
+def test_legacy_leg_close_without_credential_fails_closed(
     client, db_session, upstox
 ):
     session_id, _uid = seed_user(db_session, platform_session=True)
@@ -1150,16 +1336,19 @@ def test_legacy_leg_close_without_credential_uses_the_local_calendar(
         conn.data_status = "inactive"
     db_session.commit()
     upstox.status_token.clear()
+    before = financial_records(db_session)
 
-    with patch(
-        "app.services.market_status.calendar_status", return_value=open_calendar()
-    ):
-        resp = post_leg_close(client, session_id, trade_id, leg_id, exit_price=150.0)
+    resp = post_leg_close(client, session_id, trade_id, leg_id, exit_price=150.0)
 
-    assert resp.status_code == 200, resp.text
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["detail"].startswith("MARKET_DATA_NOT_CONNECTED: ")
     assert upstox.status_token == [], "platform session must not reach Upstox"
+    assert financial_records(db_session) == before
+    db_session.expire_all()
     leg = db_session.get(Leg, leg_id)
-    assert leg.exit_price == pytest.approx(150.0)
+    assert leg.exit_price is None
+    assert leg.exit_at is None
+    assert leg.realized_pnl is None
 
 
 def test_legacy_leg_close_uses_the_resolved_analytics_token(
@@ -1196,6 +1385,411 @@ def test_legacy_journal_ownership_is_enforced(client, db_session, upstox):
     assert resp.status_code == 404, resp.text
     leg = db_session.get(Leg, leg_id)
     assert leg.exit_price is None
+
+
+EXPIRED_EXPIRY = "2026-08-13"
+
+
+def seed_historical_journal_trade(db, user_id: str, legs: list[dict]):
+    """Seed an existing journal trade directly (legs may already be expired)."""
+    now = datetime(2026, 8, 14, 4, 30, tzinfo=timezone.utc)
+    trade = Trade(
+        user_id=user_id,
+        symbol=legs[0]["symbol"],
+        strategy_tag="Historical",
+        status="open",
+        entry_net=0.0,
+        entry_at=now,
+    )
+    db.add(trade)
+    db.flush()
+    for spec in legs:
+        action = spec.get("action", "buy")
+        db.add(
+            Leg(
+                trade_id=trade.id,
+                symbol=spec["symbol"],
+                expiration_date=spec["expiration_date"],
+                strike_price=spec.get("strike_price", STRIKE),
+                option_type=spec.get("option_type", "call"),
+                action=action,
+                premium=spec["premium"],
+                quantity=1,
+                lot_size=LOT,
+                entry_at=now,
+            )
+        )
+    db.flush()
+    trade.entry_net = round(
+        sum(((-1 if spec.get("action", "buy") == "sell" else 1) * spec["premium"] * LOT) for spec in legs),
+        2,
+    )
+    db.commit()
+    return trade
+
+
+def test_expired_journal_leg_can_be_finalized_during_open_session(
+    client, db_session, upstox
+):
+    """An expired historical journal leg can close; no execution side effects."""
+    session_id, user_id = seed_user(db_session, platform_session=True)
+    trade = seed_historical_journal_trade(
+        db_session,
+        user_id,
+        [
+            {
+                "symbol": "NIFTY",
+                "expiration_date": EXPIRED_EXPIRY,
+                "action": "buy",
+                "premium": 100.0,
+            }
+        ],
+    )
+    leg_id = trade.legs[0].id
+    # An unrelated journal trade must remain untouched by this close.
+    other_trade = seed_historical_journal_trade(
+        db_session,
+        user_id,
+        [
+            {
+                "symbol": "NIFTY",
+                "expiration_date": EXPIRED_EXPIRY,
+                "action": "buy",
+                "premium": 80.0,
+            }
+        ],
+    )
+    other_leg_id = other_trade.legs[0].id
+    before = financial_records(db_session)
+
+    resp = post_leg_close(client, session_id, trade.id, leg_id, exit_price=150.0)
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "closed"
+    assert body["realized_pnl"] == pytest.approx(3250.0)  # (150 - 100) * 65
+    assert body["exit_at"] is not None
+
+    db_session.expire_all()
+    leg = db_session.get(Leg, leg_id)
+    assert leg.exit_price == pytest.approx(150.0)
+    assert leg.exit_at is not None
+    assert leg.realized_pnl == pytest.approx(3250.0)  # (150 - 100) * 65
+    closed = db_session.get(Trade, trade.id)
+    assert closed.status == "closed"
+    assert closed.realized_pnl == pytest.approx(3250.0)
+    assert closed.exit_at is not None
+
+    untouched_trade = db_session.get(Trade, other_trade.id)
+    untouched_leg = db_session.get(Leg, other_leg_id)
+    assert untouched_trade.status == "open"
+    assert untouched_trade.realized_pnl is None
+    assert untouched_trade.exit_at is None
+    assert untouched_leg.exit_price is None
+    assert untouched_leg.exit_at is None
+    assert untouched_leg.realized_pnl is None
+
+    after = financial_records(db_session)
+    assert after["journal_trades"] == before["journal_trades"]
+    assert after["journal_legs"] == before["journal_legs"]
+    assert after["accounts"] == before["accounts"]
+    # No authoritative execution, order, position or ledger side effect.
+    assert after["executions"] == before["executions"]
+    assert after["orders"] == before["orders"]
+    assert after["positions"] == before["positions"]
+    assert after["transactions"] == before["transactions"]
+    assert upstox.status_token == [ANALYTICS_TOKEN]
+    assert upstox.chain_token == []
+
+
+@pytest.mark.parametrize("status_value", ["closed", "unknown"])
+def test_expired_journal_leg_close_fails_closed_when_market_not_open(
+    client, db_session, upstox, status_value
+):
+    from app.services import market_status as market_status_service
+
+    session_id, user_id = seed_user(db_session, platform_session=True)
+    trade = seed_historical_journal_trade(
+        db_session,
+        user_id,
+        [
+            {
+                "symbol": "NIFTY",
+                "expiration_date": EXPIRED_EXPIRY,
+                "action": "buy",
+                "premium": 100.0,
+            }
+        ],
+    )
+    leg_id = trade.legs[0].id
+    before = financial_records(db_session)
+
+    from contextlib import nullcontext
+
+    if status_value == "closed":
+        now = market_status_service.ist_now()
+        upstox.status_response = {
+            "status": "success",
+            "data": {
+                "exchange": "NFO",
+                "status": "NORMAL_CLOSE",
+                "last_updated": int(now.timestamp() * 1000),
+            },
+        }
+        expected_msg = paper_router.MARKET_CLOSED_MSG
+        gate = nullcontext()
+    else:
+        expected_msg = paper_router.MARKET_UNKNOWN_MSG
+        gate = patch(
+            "app.routers.paper.get_market_status",
+            new=AsyncMock(return_value=market_status_obj("unknown")),
+        )
+    with gate:
+        resp = post_leg_close(client, session_id, trade.id, leg_id, exit_price=150.0)
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == expected_msg
+    assert financial_records(db_session) == before
+    db_session.expire_all()
+    leg = db_session.get(Leg, leg_id)
+    assert leg.exit_price is None
+    assert leg.exit_at is None
+    assert leg.realized_pnl is None
+    assert db_session.get(Trade, trade.id).status == "open"
+
+
+def test_expired_journal_leg_close_surfaces_rejected_analytics_token(
+    client, db_session, upstox
+):
+    session_id, user_id = seed_user(db_session, platform_session=True)
+    trade = seed_historical_journal_trade(
+        db_session,
+        user_id,
+        [
+            {
+                "symbol": "NIFTY",
+                "expiration_date": EXPIRED_EXPIRY,
+                "action": "buy",
+                "premium": 100.0,
+            }
+        ],
+    )
+    leg_id = trade.legs[0].id
+    upstox.status_error = BrokerError(
+        BrokerErrorCode.TOKEN_EXPIRED, "expired", status_code=401
+    )
+    before = financial_records(db_session)
+
+    resp = post_leg_close(client, session_id, trade.id, leg_id, exit_price=150.0)
+
+    assert resp.status_code == 502, resp.text
+    assert "MARKET_DATA_UNAUTHORIZED" in resp.text
+    assert upstox.status_token == [ANALYTICS_TOKEN]
+    assert financial_records(db_session) == before
+    db_session.expire_all()
+    assert db_session.get(Leg, leg_id).exit_price is None
+
+
+def test_journal_close_missing_or_foreign_resources_are_not_found_without_writes(
+    client, db_session, upstox
+):
+    owner_session, owner_id = seed_user(db_session, platform_session=True)
+    other_session, other_id = seed_user(db_session, platform_session=True)
+    spec = [
+        {
+            "symbol": "NIFTY",
+            "expiration_date": EXPIRED_EXPIRY,
+            "action": "buy",
+            "premium": 100.0,
+        }
+    ]
+    trade_a = seed_historical_journal_trade(db_session, owner_id, spec)
+    trade_b = seed_historical_journal_trade(db_session, owner_id, spec)
+    foreign_trade = seed_historical_journal_trade(db_session, other_id, spec)
+    before = financial_records(db_session)
+
+    cases = [
+        (owner_session, 999999, trade_a.legs[0].id),  # missing trade
+        (owner_session, trade_a.id, 999999),  # missing leg
+        (owner_session, trade_a.id, trade_b.legs[0].id),  # leg of another trade
+        (other_session, foreign_trade.id, trade_a.legs[0].id),  # mixed ownership
+        (other_session, trade_a.id, trade_a.legs[0].id),  # another user's trade
+    ]
+    for session_id, trade_id, leg_id in cases:
+        resp = post_leg_close(client, session_id, trade_id, leg_id, exit_price=150.0)
+        assert resp.status_code == 404, (trade_id, leg_id, resp.text)
+        assert financial_records(db_session) == before
+
+    db_session.expire_all()
+    for leg_id in (trade_a.legs[0].id, trade_b.legs[0].id, foreign_trade.legs[0].id):
+        leg = db_session.get(Leg, leg_id)
+        assert leg.exit_price is None
+        assert leg.exit_at is None
+        assert leg.realized_pnl is None
+
+
+def test_closing_expired_multi_leg_trade_finalizes_only_on_last_leg(
+    client, db_session, upstox
+):
+    session_id, user_id = seed_user(db_session, platform_session=True)
+    trade = seed_historical_journal_trade(
+        db_session,
+        user_id,
+        [
+            {
+                "symbol": "NIFTY",
+                "expiration_date": EXPIRED_EXPIRY,
+                "action": "sell",
+                "premium": 200.0,
+            },
+            {
+                "symbol": "NIFTY",
+                "expiration_date": EXPIRED_EXPIRY,
+                "action": "buy",
+                "premium": 80.0,
+            },
+        ],
+    )
+    sell_leg_id, buy_leg_id = (leg.id for leg in trade.legs)
+    before = financial_records(db_session)
+
+    first = post_leg_close(client, session_id, trade.id, sell_leg_id, exit_price=50.0)
+    assert first.status_code == 200, first.text
+    assert first.json()["status"] == "open"
+    assert first.json()["realized_pnl"] is None
+    assert first.json()["exit_at"] is None
+    assert first.json()["legs"][0]["realized_pnl"] == pytest.approx(9750.0)  # (200-50)*65
+    assert first.json()["legs"][1]["exit_price"] is None
+
+    db_session.expire_all()
+    still_open = db_session.get(Trade, trade.id)
+    assert still_open.status == "open"
+    assert still_open.realized_pnl is None
+    assert still_open.exit_at is None
+    closed_leg = db_session.get(Leg, sell_leg_id)
+    open_leg = db_session.get(Leg, buy_leg_id)
+    assert closed_leg.exit_price == pytest.approx(50.0)
+    assert closed_leg.exit_at is not None
+    assert closed_leg.realized_pnl == pytest.approx(9750.0)
+    assert open_leg.exit_price is None
+    assert open_leg.exit_at is None
+    assert open_leg.realized_pnl is None
+    assert financial_records(db_session) == before
+
+    second = post_leg_close(client, session_id, trade.id, buy_leg_id, exit_price=30.0)
+    assert second.status_code == 200, second.text
+    assert second.json()["status"] == "closed"
+    assert second.json()["realized_pnl"] == pytest.approx(6500.0)  # 9750 - 3250
+    assert second.json()["exit_at"] is not None
+
+    db_session.expire_all()
+    closed = db_session.get(Trade, trade.id)
+    assert closed.status == "closed"
+    assert closed.realized_pnl == pytest.approx(6500.0)
+    assert closed.exit_at is not None
+    final_leg = db_session.get(Leg, buy_leg_id)
+    assert final_leg.exit_price == pytest.approx(30.0)
+    assert final_leg.realized_pnl == pytest.approx(-3250.0)  # (30-80)*65
+    assert financial_records(db_session) == before
+
+
+def test_legacy_fill_expiring_index_leg_is_blocked_at_cutoff(
+    client, db_session, upstox, monkeypatch
+):
+    from app.services import market_status as market_status_service
+
+    late = datetime(2026, 8, 27, 15, 30, 0, tzinfo=market_status_service.IST)
+    monkeypatch.setattr(market_status_service, "ist_now", lambda: late)
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    payload = fill_payload()
+    payload["legs"][0]["expiration_date"] = EXPIRY  # index expiry == trade date
+    before = financial_records(db_session)
+
+    resp = post_fill(client, session_id, payload)
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == paper_router.MARKET_CLOSED_MSG
+    assert upstox.status_token == [ANALYTICS_TOKEN]
+    assert financial_records(db_session) == before
+
+
+def test_legacy_fill_mixed_symbols_use_each_legs_own_symbol_and_expiry(
+    client, db_session, upstox, monkeypatch
+):
+    from app.services import market_status as market_status_service
+
+    late = datetime(2026, 8, 27, 15, 30, 0, tzinfo=market_status_service.IST)
+    monkeypatch.setattr(market_status_service, "ist_now", lambda: late)
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    base_leg = fill_payload()["legs"][0]
+    payload = {
+        "symbol": "RELIANCE",
+        "strategy_tag": "Mixed roots",
+        "starting_capital": 500000,
+        "legs": [
+            {**base_leg, "symbol": "RELIANCE", "expiration_date": EXPIRY},
+            {**base_leg, "symbol": "NIFTY", "expiration_date": EXPIRY},
+        ],
+    }
+    before = financial_records(db_session)
+
+    resp = post_fill(client, session_id, payload)
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == paper_router.MARKET_CLOSED_MSG
+    assert financial_records(db_session) == before
+
+
+def test_legacy_fill_stock_derivative_stays_eligible_after_index_cutoff(
+    client, db_session, upstox, monkeypatch
+):
+    from app.services import market_status as market_status_service
+
+    late = datetime(2026, 8, 27, 15, 30, 0, tzinfo=market_status_service.IST)
+    monkeypatch.setattr(market_status_service, "ist_now", lambda: late)
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    payload = fill_payload()
+    payload["symbol"] = "RELIANCE"
+    payload["legs"][0]["symbol"] = "RELIANCE"
+    payload["legs"][0]["expiration_date"] = EXPIRY
+
+    resp = post_fill(client, session_id, payload)
+
+    assert resp.status_code == 201, resp.text
+    assert financial_records(db_session)["journal_trades"] == 1
+
+
+def test_expired_contract_cannot_be_newly_executed_even_with_acknowledgement(
+    client, db_session, upstox
+):
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    payload = exec_payload("exec-expired-ack-1")
+    payload["legs"][0]["expiration_date"] = EXPIRED_EXPIRY
+    headers = {"X-Session-Id": session_id}
+    assessed = client.post("/paper/executions/assess", headers=headers, json=payload)
+    assert assessed.status_code == 200, assessed.text
+    acknowledged = client.post(
+        "/paper/executions/acknowledge",
+        headers=headers,
+        json={
+            **payload,
+            "assessment_token": assessed.json()["assessment_token"],
+            "acknowledged": True,
+        },
+    )
+    assert acknowledged.status_code == 200, acknowledged.text
+    token = acknowledged.json()["acknowledgement_token"]
+    before = financial_records(db_session)
+
+    resp = execute(
+        client, session_id, {**payload, "acknowledgement_token": token}
+    )
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == paper_router.MARKET_CLOSED_MSG
+    assert upstox.status_token == [ANALYTICS_TOKEN]
+    assert upstox.chain_token == []
+    assert financial_records(db_session) == before
 
 
 def test_rejected_analytics_token_is_not_replaced_by_an_active_oauth_authorization(
@@ -1593,16 +2187,29 @@ def test_new_bulk_exit_still_requires_market_data(client, db_session, upstox):
 
 def test_new_bulk_exit_is_refused_when_the_market_is_shut(client, db_session, upstox):
     """A NEW bulk exit is still refused while the market is closed."""
+    from app.services import market_status as market_status_service
+
     session_id, _user_id = seed_user(db_session, platform_session=True)
     assert execute(client, session_id, exec_payload("exec-bulk-shut-1")).status_code == 200
 
     # The saved Analytics Token IS accepted; Upstox simply reports the market
-    # as shut, so the fail-closed gate must refuse the new bulk exit.
-    upstox.status_response = {"data": {"status": "NORMAL_CLOSED", "trade_date": "2026-08-14"}}
+    # as shut, so the fail-closed gate must refuse the new bulk exit.  Supply a
+    # valid last_updated from the frozen exchange clock so the parser verifies
+    # the closed status instead of rejecting a malformed response.
+    now = market_status_service.ist_now()
+    upstox.status_response = {
+        "status": "success",
+        "data": {
+            "exchange": "NFO",
+            "status": "NORMAL_CLOSE",
+            "last_updated": int(now.timestamp() * 1000),
+        },
+    }
 
     resp = exit_all(client, session_id, "bulk-shut-new-1")
 
     assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == paper_router.MARKET_CLOSED_MSG
     assert "duplicated" not in resp.text
     # The position is untouched by the refused request.
     assert financial_records(db_session)["positions"] == 1
@@ -1675,7 +2282,12 @@ def test_execution_replay_survives_a_closed_market(
     assert first.status_code == 200, first.text
 
     upstox.status_response = {
-        "data": {"status": status_value, "trade_date": "2026-12-06"}
+        "status": "success",
+        "data": {
+            "exchange": "NFO",
+            "status": "NORMAL_CLOSE" if status_value == "closed" else "SOME_NEW_STATUS",
+            "trade_date": "2026-08-14",
+        },
     }
     before = financial_records(db_session)
 
@@ -1758,7 +2370,10 @@ def test_bulk_scope_conflict_is_reported_while_the_market_is_closed(
     first = exit_strategy(client, session_id, execution_id, "bulk-conflict-mkt-1")
     assert first.status_code == 200, first.text
 
-    upstox.status_response = {"data": {"status": "closed", "trade_date": "2026-12-06"}}
+    upstox.status_response = {
+        "status": "success",
+        "data": {"exchange": "NFO", "status": "NORMAL_CLOSE", "trade_date": "2026-08-14"},
+    }
 
     resp = exit_all(client, session_id, "bulk-conflict-mkt-1")
 
@@ -1890,3 +2505,481 @@ def test_valuation_chain_errors_are_empty_when_every_chain_prices(
 
     assert resp.status_code == 200, resp.text
     assert resp.json()["summary"]["chain_errors"] == []
+
+
+# ---- F1 regression: symbol-aware pricing for mixed-symbol executions ------
+
+
+def _manual_ack_token(client, session_id, payload):
+    """Obtain a real acknowledged token for a manual execution payload."""
+    assessed = client.post(
+        "/paper/executions/assess",
+        headers={"X-Session-Id": session_id},
+        json=payload,
+    )
+    assert assessed.status_code == 200, assessed.text
+    acked = client.post(
+        "/paper/executions/acknowledge",
+        headers={"X-Session-Id": session_id},
+        json={
+            **payload,
+            "assessment_token": assessed.json()["assessment_token"],
+            "acknowledged": True,
+        },
+    )
+    assert acked.status_code == 200, acked.text
+    return acked.json()["acknowledgement_token"]
+
+
+def _mixed_symbol_payload(client_order_id: str) -> dict:
+    return {
+        "client_order_id": client_order_id,
+        "symbol": "NIFTY",
+        "strategy_tag": "Mixed Symbol",
+        "starting_capital": 500000,
+        "legs": [
+            {
+                "symbol": "NIFTY",
+                "expiration_date": EXPIRY,
+                "strike_price": STRIKE,
+                "option_type": "call",
+                "action": "buy",
+                "quantity": 1,
+                "lot_size": LOT,
+            },
+            {
+                "symbol": "FINNIFTY",
+                "expiration_date": EXPIRY,
+                "strike_price": STRIKE,
+                "option_type": "call",
+                "action": "sell",
+                "quantity": 1,
+                "lot_size": 40,
+            },
+        ],
+    }
+
+
+def test_mixed_symbol_execution_prices_each_leg_from_its_own_chain(
+    client, db_session, upstox
+):
+    """A parent NIFTY request cannot price its FINNIFTY leg from NIFTY data."""
+    session_id, user_id = seed_user(db_session, platform_session=True)
+    upstox.chain_overrides = {
+        ("NIFTY", EXPIRY): chain_payload(
+            EXPIRY, {STRIKE: {"call": 125.25, "put": 90.0}}
+        ),
+        ("FINNIFTY", EXPIRY): chain_payload(
+            EXPIRY, {STRIKE: {"call": 210.50, "put": 180.0}}
+        ),
+    }
+    payload = _mixed_symbol_payload("exec-mixed-symbol-1")
+    payload["acknowledgement_token"] = _manual_ack_token(client, session_id, payload)
+
+    resp = execute(client, session_id, payload)
+
+    assert resp.status_code == 200, resp.text
+    execution_id = resp.json()["execution_id"]
+
+    # The chain for EACH leg symbol was fetched (both share expiry and strike).
+    assert ("NIFTY", EXPIRY) in upstox.chain_calls
+    assert ("FINNIFTY", EXPIRY) in upstox.chain_calls
+
+    orders = db_session.scalars(
+        select(PaperOrder).where(PaperOrder.execution_id == execution_id)
+    ).all()
+    by_symbol = {order.symbol: order for order in orders}
+    assert set(by_symbol) == {"NIFTY", "FINNIFTY"}
+    assert by_symbol["NIFTY"].fill_price == pytest.approx(125.25)
+    assert by_symbol["FINNIFTY"].fill_price == pytest.approx(210.50)
+
+    positions = db_session.scalars(
+        select(Position).where(Position.strategy_execution_id == execution_id)
+    ).all()
+    by_position_symbol = {p.symbol: p for p in positions}
+    assert by_position_symbol["NIFTY"].average_entry_price == pytest.approx(125.25)
+    assert by_position_symbol["FINNIFTY"].average_entry_price == pytest.approx(210.50)
+
+    trade = db_session.scalar(
+        select(Trade).where(
+            Trade.user_id == user_id, Trade.strategy_execution_id == execution_id
+        )
+    )
+    assert trade is not None
+    trade_legs = {leg.symbol: leg for leg in trade.legs}
+    assert set(trade_legs) == {"NIFTY", "FINNIFTY"}
+    assert trade_legs["NIFTY"].premium == pytest.approx(125.25)
+    assert trade_legs["FINNIFTY"].premium == pytest.approx(210.50)
+
+
+def test_mixed_symbol_missing_quote_fails_closed_without_cross_symbol_fill(
+    client, db_session, upstox
+):
+    """A NIFTY quote cannot satisfy a FINNIFTY leg missing its own strike."""
+    session_id, _uid = seed_user(db_session, platform_session=True)
+    upstox.chain_overrides = {
+        ("NIFTY", EXPIRY): chain_payload(
+            EXPIRY, {STRIKE: {"call": 125.25, "put": 90.0}}
+        ),
+        # FINNIFTY chain lacks the requested strike entirely.
+        ("FINNIFTY", EXPIRY): chain_payload(
+            EXPIRY, {OTHER_STRIKE: {"call": 210.50, "put": 180.0}}
+        ),
+    }
+    payload = _mixed_symbol_payload("exec-mixed-missing-1")
+    payload["acknowledgement_token"] = _manual_ack_token(client, session_id, payload)
+    before = financial_records(db_session)
+
+    resp = execute(client, session_id, payload)
+
+    assert resp.status_code == 409, resp.text
+    assert "CHAIN_DATA_MISSING" in resp.text
+    assert "FINNIFTY" in resp.text
+    assert ("NIFTY", EXPIRY) in upstox.chain_calls
+    assert ("FINNIFTY", EXPIRY) in upstox.chain_calls
+    # Fail closed: zero partial execution/order/position/journal writes.
+    assert financial_records(db_session) == before
+
+
+# ---- fail-closed market status across every credential and route ----------
+
+
+def seed_credential_user(db, kind: str):
+    """Seed one user for a specific market-data credential source.
+
+    Returns ``(session_id, user_id, expected_token)``. ``missing`` creates a
+    platform-only user with no market-data credential.
+    """
+    if kind == "analytics":
+        session_id, user_id = seed_user(db, platform_session=True)
+        return session_id, user_id, ANALYTICS_TOKEN
+    if kind == "oauth":
+        session_id, user_id = create_test_identity(db, SESSION_TOKEN)
+        make_connection(db, user_id, oauth_token=OAUTH_BROKER_TOKEN)
+        db.commit()
+        return session_id, user_id, OAUTH_BROKER_TOKEN
+    if kind == "legacy":
+        session_id, user_id = create_test_identity(db, SESSION_TOKEN)
+        return session_id, user_id, SESSION_TOKEN
+    if kind == "missing":
+        session_id, user_id = seed_user(
+            db, platform_session=True, analytics_token=None
+        )
+        return session_id, user_id, None
+    raise AssertionError(f"unknown credential kind: {kind}")
+
+
+@pytest.mark.parametrize("credential_kind", ["analytics", "oauth", "legacy"])
+@pytest.mark.parametrize(
+    "http_status,error_code",
+    [(401, BrokerErrorCode.TOKEN_EXPIRED), (403, BrokerErrorCode.AUTH_REQUIRED)],
+)
+def test_execution_auth_rejection_fails_closed_for_every_credential(
+    client, db_session, upstox, credential_kind, http_status, error_code
+):
+    """401/403 never falls back to calendar-open for any credential source."""
+    session_id, _uid, expected_token = seed_credential_user(
+        db_session, credential_kind
+    )
+    upstox.status_error = BrokerError(
+        error_code, "credential rejected", status_code=http_status
+    )
+    before = financial_records(db_session)
+
+    resp = execute(
+        client,
+        session_id,
+        exec_payload(f"exec-auth-{credential_kind}-{http_status}-1"),
+    )
+
+    assert resp.status_code == 502, resp.text
+    assert "MARKET_DATA_UNAUTHORIZED" in resp.text
+    assert expected_token not in resp.text
+    assert upstox.status_token == [expected_token]
+    assert upstox.chain_token == []
+    assert financial_records(db_session) == before
+
+
+@pytest.mark.parametrize("failure_kind", ["http_500", "network", "timeout"])
+def test_execution_upstream_unavailability_does_not_authorize_calendar_open(
+    client, db_session, upstox, failure_kind
+):
+    """HTTP 500, connection failure, and timeout block before writes.
+
+    The frozen test clock is Friday 10:00 IST, so the local calendar would be
+    open. Reaching 409 here proves the calendar cannot authorize execution.
+    """
+    session_id, _uid, _expected = seed_credential_user(db_session, "analytics")
+    if failure_kind == "http_500":
+        upstox.status_error = BrokerError(
+            BrokerErrorCode.UPSTREAM_ERROR, "upstream failure", status_code=500
+        )
+    elif failure_kind == "network":
+        upstox.status_error = BrokerError(
+            BrokerErrorCode.NETWORK_ERROR, "connection refused"
+        )
+    else:
+        upstox.status_error = BrokerError(
+            BrokerErrorCode.NETWORK_ERROR, "request timed out"
+        )
+    before = financial_records(db_session)
+
+    resp = execute(
+        client, session_id, exec_payload(f"exec-unavailable-{failure_kind}-1")
+    )
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == paper_router.MARKET_UNKNOWN_MSG
+    assert upstox.status_token == [ANALYTICS_TOKEN]
+    assert upstox.chain_token == []
+    assert financial_records(db_session) == before
+
+
+def test_execution_without_market_data_credential_fails_closed(
+    client, db_session, upstox
+):
+    session_id, _uid, _expected = seed_credential_user(db_session, "missing")
+    before = financial_records(db_session)
+
+    resp = execute(client, session_id, exec_payload("exec-missing-cred-1"))
+
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["detail"].startswith("MARKET_DATA_NOT_CONNECTED: ")
+    assert upstox.status_token == []
+    assert upstox.chain_token == []
+    assert financial_records(db_session) == before
+
+
+def test_valid_normal_open_authorizes_eligible_paper_execution(
+    client, db_session, upstox
+):
+    session_id, _uid, _expected = seed_credential_user(db_session, "analytics")
+    before = financial_records(db_session)
+
+    resp = execute(client, session_id, exec_payload("exec-valid-normal-open-1"))
+
+    assert resp.status_code == 200, resp.text
+    assert upstox.status_token == [ANALYTICS_TOKEN]
+    after = financial_records(db_session)
+    assert after["executions"] == before["executions"] + 1
+    assert after["orders"] == before["orders"] + 1
+    assert after["positions"] == before["positions"] + 1
+
+
+def test_special_session_normal_open_authorizes_execution_on_weekend(
+    client, db_session, upstox, monkeypatch
+):
+    """Validated Upstox NORMAL_OPEN stays authoritative on a weekend."""
+    from app.services import market_status as market_status_service
+
+    weekend = datetime(2026, 8, 15, 10, 0, tzinfo=market_status_service.IST)
+    monkeypatch.setattr(market_status_service, "ist_now", lambda: weekend)
+    session_id, _uid, _expected = seed_credential_user(db_session, "analytics")
+    before = financial_records(db_session)
+
+    resp = execute(client, session_id, exec_payload("exec-special-session-1"))
+
+    assert resp.status_code == 200, resp.text
+    assert upstox.status_token == [ANALYTICS_TOKEN]
+    after = financial_records(db_session)
+    assert after["executions"] == before["executions"] + 1
+    assert after["positions"] == before["positions"] + 1
+
+
+def test_valid_credentials_closed_market_is_rejected(
+    client, db_session, upstox
+):
+    from app.services import market_status as market_status_service
+
+    session_id, _uid, _expected = seed_credential_user(db_session, "analytics")
+    now = market_status_service.ist_now()
+    upstox.status_response = {
+        "status": "success",
+        "data": {
+            "exchange": "NFO",
+            "status": "NORMAL_CLOSE",
+            "last_updated": int(now.timestamp() * 1000),
+        },
+    }
+    before = financial_records(db_session)
+
+    resp = execute(client, session_id, exec_payload("exec-valid-closed-1"))
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == paper_router.MARKET_CLOSED_MSG
+    assert upstox.status_token == [ANALYTICS_TOKEN]
+    assert upstox.chain_token == []
+    assert financial_records(db_session) == before
+
+
+@pytest.mark.parametrize("credential_kind", ["analytics", "oauth", "legacy"])
+def test_legacy_fill_rejects_auth_failure_for_every_credential(
+    client, db_session, upstox, credential_kind
+):
+    session_id, _uid, expected_token = seed_credential_user(
+        db_session, credential_kind
+    )
+    upstox.status_error = BrokerError(
+        BrokerErrorCode.TOKEN_EXPIRED, "credential rejected", status_code=401
+    )
+    before = journal_records(db_session)
+
+    resp = post_fill(client, session_id)
+
+    assert resp.status_code == 502, resp.text
+    assert "MARKET_DATA_UNAUTHORIZED" in resp.text
+    assert expected_token not in resp.text
+    assert upstox.status_token == [expected_token]
+    assert journal_records(db_session) == before
+
+
+@pytest.mark.parametrize("credential_kind", ["oauth", "legacy"])
+def test_journal_leg_close_rejects_auth_failure_for_every_credential(
+    client, db_session, upstox, credential_kind
+):
+    session_id, user_id, expected_token = seed_credential_user(
+        db_session, credential_kind
+    )
+    trade = seed_historical_journal_trade(
+        db_session,
+        user_id,
+        [
+            {
+                "symbol": "NIFTY",
+                "expiration_date": EXPIRED_EXPIRY,
+                "action": "buy",
+                "premium": 100.0,
+            }
+        ],
+    )
+    leg_id = trade.legs[0].id
+    upstox.status_error = BrokerError(
+        BrokerErrorCode.TOKEN_EXPIRED, "credential rejected", status_code=401
+    )
+    before = financial_records(db_session)
+
+    resp = post_leg_close(client, session_id, trade.id, leg_id, exit_price=150.0)
+
+    assert resp.status_code == 502, resp.text
+    assert "MARKET_DATA_UNAUTHORIZED" in resp.text
+    assert expected_token not in resp.text
+    assert upstox.status_token == [expected_token]
+    assert financial_records(db_session) == before
+    db_session.expire_all()
+    leg = db_session.get(Leg, leg_id)
+    assert leg.exit_price is None
+    assert leg.exit_at is None
+    assert leg.realized_pnl is None
+    assert db_session.get(Trade, trade.id).status == "open"
+
+
+def test_journal_leg_close_missing_credential_fails_before_write(
+    client, db_session, upstox
+):
+    session_id, user_id, _expected = seed_credential_user(db_session, "missing")
+    trade = seed_historical_journal_trade(
+        db_session,
+        user_id,
+        [
+            {
+                "symbol": "NIFTY",
+                "expiration_date": EXPIRED_EXPIRY,
+                "action": "buy",
+                "premium": 100.0,
+            }
+        ],
+    )
+    leg_id = trade.legs[0].id
+    before = financial_records(db_session)
+
+    resp = post_leg_close(client, session_id, trade.id, leg_id, exit_price=150.0)
+
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["detail"].startswith("MARKET_DATA_NOT_CONNECTED: ")
+    assert upstox.status_token == []
+    assert financial_records(db_session) == before
+    db_session.expire_all()
+    leg = db_session.get(Leg, leg_id)
+    assert leg.exit_price is None
+    assert leg.exit_at is None
+    assert leg.realized_pnl is None
+
+
+@pytest.mark.parametrize(
+    "rejection_kind",
+    ["closed", "unknown", "auth", "unavailable", "missing"],
+)
+def test_legacy_fill_market_rejection_does_not_write_journal(
+    client, db_session, upstox, rejection_kind, monkeypatch
+):
+    """POST /paper/fills rejects before any journal write on market rejection.
+
+    This is endpoint-level coverage: the real /paper/fills route runs its
+    strict market-status guard and only then handlePaperOrderFill. Every
+    rejection case below must leave trades, legs, accounts, orders,
+    positions, transactions and executions unchanged.
+    """
+    from app.services import market_status as market_status_service
+    from unittest.mock import AsyncMock, patch
+
+    if rejection_kind == "missing":
+        session_id, _uid, _expected = seed_credential_user(db_session, "missing")
+    else:
+        session_id, _uid, expected_token = seed_credential_user(db_session, "analytics")
+
+    before_journal = journal_records(db_session)
+    before_financial = financial_records(db_session)
+
+    if rejection_kind == "closed":
+        now = market_status_service.ist_now()
+        upstox.status_response = {
+            "status": "success",
+            "data": {
+                "exchange": "NFO",
+                "status": "NORMAL_CLOSE",
+                "last_updated": int(now.timestamp() * 1000),
+            },
+        }
+    elif rejection_kind == "unknown":
+        guard = AsyncMock(return_value=market_status_obj("unknown"))
+        monkeypatch.setattr("app.routers.paper.get_market_status", guard)
+    elif rejection_kind == "auth":
+        upstox.status_error = BrokerError(
+            BrokerErrorCode.TOKEN_EXPIRED, "credential rejected", status_code=401
+        )
+    elif rejection_kind == "unavailable":
+        upstox.status_error = BrokerError(
+            BrokerErrorCode.NETWORK_ERROR, "timeout", status_code=503
+        )
+
+    if rejection_kind == "unknown":
+        with patch("app.routers.paper.get_market_status", new=guard):
+            resp = post_fill(client, session_id)
+        assert guard.await_count == 1
+    else:
+        resp = post_fill(client, session_id)
+
+    if rejection_kind == "missing":
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["detail"].startswith("MARKET_DATA_NOT_CONNECTED: ")
+        assert upstox.status_token == []
+    elif rejection_kind == "auth":
+        assert resp.status_code == 502, resp.text
+        assert "MARKET_DATA_UNAUTHORIZED" in resp.text
+        assert upstox.status_token == [ANALYTICS_TOKEN]
+    else:
+        assert resp.status_code == 409, resp.text
+        if rejection_kind == "unknown":
+            assert resp.json()["detail"] == paper_router.MARKET_UNKNOWN_MSG
+        elif rejection_kind == "closed":
+            assert resp.json()["detail"] == paper_router.MARKET_CLOSED_MSG
+        elif rejection_kind == "unavailable":
+            assert resp.json()["detail"] == paper_router.MARKET_UNKNOWN_MSG
+        if rejection_kind in {"closed", "unavailable"}:
+            assert upstox.status_token == [ANALYTICS_TOKEN]
+
+    assert upstox.chain_token == []
+    assert journal_records(db_session) == before_journal
+    assert financial_records(db_session) == before_financial
+    assert db_session.scalars(select(Trade)).all() == []
+    assert db_session.scalars(select(Leg)).all() == []

@@ -55,7 +55,7 @@ import {
   priceForLeg,
 } from "@/lib/strategy/strategy";
 import { buildStrategyContext, buildChainContext, requiredExpiries, missingChainExpiries } from "@/lib/strategy/strategyUtils";
-import { validateLeg, validateStrategy, validateExecution } from "@/lib/strategy/strategyValidation";
+import { validateLeg, validateStrategy, validateExecution, validateDynamicTemplateExecution } from "@/lib/strategy/strategyValidation";
 import { newStrategyId, deriveStrategy, strategySourceLabel } from "@/lib/strategy/strategyIdentity";
 import { historyToCsv, strategyStats, recordEquityPoint, isWithinMarketHours, sanitizeEquityHistory } from "@/lib/paperUtils";
 import {
@@ -72,6 +72,16 @@ import {
   unrealizedPnl as markUnrealizedPnl,
   validateExitQuantity,
 } from "@/lib/portfolio";
+import {
+  acknowledgementErrorCode,
+  buildConsentSnapshot,
+  canReassess,
+  consentSnapshotsEqual,
+  isExecutionInFlight,
+  isManualAcknowledgementRequired,
+  useExecutionInFlight,
+  withExecutionLock,
+} from "@/lib/paperExecutionGuard";
 import { nseCalendarStatus, priceModeLabel, sessionStateLabel, MARKET_STATUS_LABELS, MARKET_CLOSED_MSG, MARKET_UNKNOWN_MSG } from "@/lib/marketStatus";
 import { formatOptionPrice, NIFTY_OPTION_TICK_SIZE, roundOptionPrice } from "@/lib/pricing";
 import { loadJSON, saveJSON } from "@/lib/storage";
@@ -136,6 +146,7 @@ export default function PaperTradingPage() {
   const [strategyCreatedAt, setStrategyCreatedAt] = useState(() => new Date().toISOString());
   const [strategySource, setStrategySource] = useState("custom");
   const [reviewOpen, setReviewOpen] = useState(false);
+  const [validationClock, setValidationClock] = useState(() => new Date());
   const [multiplier, setMultiplier] = useState(1);
   const [lotSize, setLotSize] = useState(LOT_SIZES.NIFTY);
   const [category, setCategory] = useState("Bullish");
@@ -168,6 +179,7 @@ export default function PaperTradingPage() {
   const [executeConfirmLoading, setExecuteConfirmLoading] = useState(false);
   // Phase 6.10: retry-safe execution identity
   const currentClientOrderIdRef = useRef(null);
+  const reassessAttemptsRef = useRef(0);
   const [lastFailedExecution, setLastFailedExecution] = useState(null);
 
 
@@ -207,16 +219,16 @@ export default function PaperTradingPage() {
   // Phase 5.2: bulk exit (EXIT STRATEGY / EXIT ALL) — modal + result mirror.
   // The backend owns the operation; these are display state only.
   const [bulkExitModal, setBulkExitModal] = useState(null); // { kind: "STRATEGY" | "ACCOUNT", target }
-  const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkError, setBulkError] = useState(null);
   const [bulkResult, setBulkResult] = useState(null);
-  const bulkInFlightRef = useRef(false);
 
   // ---- Market-hours execution gate ----
   const [marketStatus, setMarketStatus] = useState(null); // { status, source, message, checkedAt, tradeDate }
   const [marketStatusError, setMarketStatusError] = useState(false);
-  const [orderInFlight, setOrderInFlight] = useState(false);
-  const orderInFlightRef = useRef(false);
+  // Application-wide synchronous execution lock: shared with the Positions page.
+  const executionInFlight = useExecutionInFlight();
+  const orderInFlight = executionInFlight;
+  const bulkBusy = executionInFlight;
 
   const refreshMarketStatus = useCallback(async () => {
     try {
@@ -617,15 +629,42 @@ export default function PaperTradingPage() {
     });
     return out;
   }, [chainCache]);
-  const executionValidation = useMemo(
-    () => validateExecution(legs, { marketStatus, chains: chainStrikesByExpiry, expiries }),
-    [legs, marketStatus, chainStrikesByExpiry, expiries]
-  );
+  const executionValidation = useMemo(() => {
+    if (dynamicTemplateId) {
+      return validateDynamicTemplateExecution(legs, {
+        loading: dynamicResolutionLoading,
+        error: dynamicResolutionError,
+        resolution: dynamicResolution,
+        marketStatus,
+        now: validationClock,
+        symbol,
+      });
+    }
+    return validateExecution(legs, {
+      marketStatus,
+      chains: chainStrikesByExpiry,
+      expiries,
+      now: validationClock,
+      symbol,
+    });
+  }, [
+    legs, marketStatus, chainStrikesByExpiry, expiries, symbol, validationClock,
+    dynamicTemplateId, dynamicResolution, dynamicResolutionLoading, dynamicResolutionError,
+  ]);
 
   // The review flow never survives an emptied builder.
   useEffect(() => {
     if (legs.length === 0) setReviewOpen(false);
   }, [legs]);
+
+  // Refresh the contract-cutoff validation while the review panel is open so
+  // an expiry cutoff reached during review disables Execute without a state change.
+  useEffect(() => {
+    if (!reviewOpen) return undefined;
+    setValidationClock(new Date());
+    const timer = setInterval(() => setValidationClock(new Date()), 1000);
+    return () => clearInterval(timer);
+  }, [reviewOpen]);
 
   // Display price grid for the payoff chart: strategy strikes + visible
   // chain + spot + padded tails (never below 0). Visualization only — the
@@ -741,10 +780,8 @@ export default function PaperTradingPage() {
   };
 
   const executeTradeAll = async () => {
-    if (legs.length === 0 || orderInFlightRef.current) return; // no double execution
-    orderInFlightRef.current = true;
-    setOrderInFlight(true);
-    try {
+    if (legs.length === 0) return; // no double execution
+    await withExecutionLock(async () => {
       // Frontend fast-fail pre-checks (the BACKEND is the final authority and
       // re-validates everything at the exact moment of execution).
       const gateMsg = await assertMarketOpen();
@@ -785,6 +822,11 @@ export default function PaperTradingPage() {
       const assessmentToken = assessment?.assessment_token || null;
       // Server-authoritative: never infer consent from an empty warning list.
       const needsAcknowledgement = assessment?.acknowledgement_required !== false;
+      const consentSnapshot = buildConsentSnapshot(assessment);
+      if (!consentSnapshot) {
+        alert("Could not verify the assessment consent details. Paper order was not executed.");
+        return;
+      }
       let executionToken = null;
       if (needsAcknowledgement || warnings.length > 0) {
         const accepted = window.confirm(
@@ -807,18 +849,52 @@ export default function PaperTradingPage() {
           return;
         }
       }
-      const executionOrder = executionToken
+      let execOrder = executionToken
         ? { ...order, acknowledgement_token: executionToken }
         : order;
-      try {
-        await submitPaperExecution(executionOrder);
-      } catch (e) {
-        if (isAuthError(e)) {
-          setSessionExpired(true);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await submitPaperExecution(execOrder);
+          break;
+        } catch (e) {
+          if (isAuthError(e)) { setSessionExpired(true); return; }
+          if (attempt === 0 && isManualAcknowledgementRequired(e)) {
+            // Re-assess and re-acknowledge (fresh token) for the same request.
+            // Compare the complete server-exposed consent context; any changed
+            // or unverifiable value requires fresh explicit user confirmation.
+            try {
+              const a2 = await assessPaperExecution(order);
+              const nextSnapshot = buildConsentSnapshot(a2);
+              if (!nextSnapshot) {
+                alert("Could not verify the updated assessment consent details. Paper order was not executed.");
+                return;
+              }
+              if (!consentSnapshotsEqual(consentSnapshot, nextSnapshot)) {
+                const warnings2 = Array.isArray(a2?.warnings) ? a2.warnings : [];
+                const accepted2 = window.confirm(
+                  "Paper trade assessment changed:\n\n" +
+                    (warnings2.length ? warnings2.join("\n") : "Confirm this paper trade.") +
+                    "\n\nProceed with the paper trade?"
+                );
+                if (!accepted2) return;
+              }
+              const ack2 = await acknowledgePaperExecution(a2?.assessment_token, order);
+              const tok2 = ack2?.acknowledgement_token || null;
+              if (!tok2) {
+                alert("Could not obtain a fresh acknowledgement token. Paper order was not executed.");
+                return;
+              }
+              execOrder = { ...order, acknowledgement_token: tok2 };
+              continue;
+            } catch (e2) {
+              if (isAuthError(e2)) { setSessionExpired(true); return; }
+              alert(paperErrorMessage(e2));
+              return;
+            }
+          }
+          alert(paperErrorMessage(e));
           return;
         }
-        alert(paperErrorMessage(e));
-        return;
       }
       // Success: reload the authoritative state and reset the builder.
       await Promise.all([loadPortfolio(), loadJournal()]);
@@ -832,10 +908,7 @@ export default function PaperTradingPage() {
       setWidth(0);
       setHedge(0);
       setShowAddLeg(false);
-    } finally {
-      orderInFlightRef.current = false;
-      setOrderInFlight(false);
-    }
+    });
   };
 
   // ---- Review-before-execution (Phase 1) ----
@@ -844,9 +917,10 @@ export default function PaperTradingPage() {
   // re-checks the market at the exact moment of execution, and the backend
   // gate can still reject (with rollback) if the market closes in between.
   const openReview = () => {
-    if (legs.length === 0 || orderInFlightRef.current) return;
+    if (legs.length === 0 || isExecutionInFlight()) return;
     if (!validation.valid) return; // issues are already shown under the legs table
     setShowAddLeg(false);
+    setValidationClock(new Date());
     setReviewOpen(true);
   };
 
@@ -866,14 +940,18 @@ export default function PaperTradingPage() {
     return { strikes, expiries };
   };
 
-  const executeWithPreview = async () => {
-    if (!dynamicTemplateId || orderInFlightRef.current) return;
+  // Gate-free preview step. Callers hold the execution lock; a bounded
+  // acknowledgement retry can therefore refresh the preview without
+  // deadlocking against its own lock. Returns the flow outcome so callers can
+  // keep or clear the retry counter.
+  const runPreviewFlow = async () => {
+    if (!dynamicTemplateId) return "noop";
     setExecuteConfirmLoading(true);
     try {
       const preview = await executeTemplatePreview(dynamicTemplateId);
       if (preview.status === "FAILED") {
         alert(preview.errors?.join("\n") || "Resolution failed.");
-        return;
+        return "failed";
       }
       // Always build confirmation from preview legs — even UNCHANGED
       const previewConfirmation = buildPreviewConfirmation(preview.legs);
@@ -881,14 +959,16 @@ export default function PaperTradingPage() {
       if (preview.status === "UNCHANGED") {
         // No changes detected — execute with preview values as confirmation baseline
         await doExecuteV2(preview, previewConfirmation);
-        return;
+        return "executed";
       }
       // Changes detected — show confirmation dialog
       setExecutePreviewResult(preview);
       setExecuteConfirmOpen(true);
+      return "confirm";
     } catch (e) {
-      if (isAuthError(e)) { setSessionExpired(true); return; }
+      if (isAuthError(e)) { setSessionExpired(true); return "auth"; }
       alert(paperErrorMessage(e));
+      return "failed";
     } finally {
       setExecuteConfirmLoading(false);
     }
@@ -922,6 +1002,7 @@ export default function PaperTradingPage() {
     try {
       assessment = await assessPaperExecution(assessOrder);
     } catch (e) {
+      reassessAttemptsRef.current = 0;
       if (isAuthError(e)) { setSessionExpired(true); return; }
       alert(paperErrorMessage(e));
       return;
@@ -930,6 +1011,11 @@ export default function PaperTradingPage() {
     const assessmentToken = assessment?.assessment_token || null;
     // Server-authoritative: never infer consent from an empty warning list.
     const needsAcknowledgement = assessment?.acknowledgement_required !== false;
+    if (!buildConsentSnapshot(assessment)) {
+      reassessAttemptsRef.current = 0;
+      alert("Could not verify the assessment consent details. Paper order was not executed.");
+      return;
+    }
     let executionToken = null;
     if (needsAcknowledgement || warnings.length > 0) {
       const accepted = window.confirm(
@@ -937,11 +1023,12 @@ export default function PaperTradingPage() {
           (warnings.length ? warnings.join("\n") : "Confirm this paper trade.") +
           "\n\nProceed with the paper trade?"
       );
-      if (!accepted) return;
+      if (!accepted) { reassessAttemptsRef.current = 0; return; }
       try {
         const ack = await acknowledgePaperExecution(assessmentToken, assessOrder);
         executionToken = ack?.acknowledgement_token || null;
       } catch (e) {
+        reassessAttemptsRef.current = 0;
         if (isAuthError(e)) { setSessionExpired(true); return; }
         alert(paperErrorMessage(e));
         return;
@@ -956,14 +1043,31 @@ export default function PaperTradingPage() {
         ...(executionToken ? { acknowledgement_token: executionToken } : {}),
       });
     } catch (e) {
-      if (isAuthError(e)) { setSessionExpired(true); return; }
+      if (isAuthError(e)) { reassessAttemptsRef.current = 0; setSessionExpired(true); return; }
+      const code = acknowledgementErrorCode(e);
+      // The acknowledgement token no longer authorizes the (possibly drifted)
+      // execution request: re-preview and re-assess instead of failing.
+      if (canReassess(code, reassessAttemptsRef.current)) {
+        reassessAttemptsRef.current += 1;
+        setExecuteConfirmOpen(false);
+        setExecutePreviewResult(null);
+        const outcome = await runPreviewFlow();
+        // Keep the counter only while a refreshed preview waits for the user's
+        // confirmation. Terminal preview failure ends this logical attempt.
+        if (outcome === "failed" || outcome === "auth" || outcome === "noop") {
+          reassessAttemptsRef.current = 0;
+        }
+        return;
+      }
       // Phase 6.10: preserve execution context for retry, close stale dialog
+      reassessAttemptsRef.current = 0;
       setLastFailedExecution({ preview, confirmed, clientOrderId });
       setExecuteConfirmOpen(false);
       setExecutePreviewResult(null);
       alert(paperErrorMessage(e));
       return;
     }
+    reassessAttemptsRef.current = 0;
     await Promise.all([loadPortfolio(), loadJournal()]);
     setLastFailedExecution(null);
     resetBuilderState();
@@ -971,40 +1075,50 @@ export default function PaperTradingPage() {
     setExecutePreviewResult(null);
   };
 
+  // Confirm a changed V2 preview. Uses the same synchronous execution lock as
+  // the initial preview so the dialog button cannot start an unlocked or
+  // concurrent execution. The retry counter from the active attempt is kept.
+  const confirmExecuteV2 = async () => {
+    if (!executePreviewResult) return;
+    const preview = executePreviewResult;
+    const confirmed = buildPreviewConfirmation(preview.legs);
+    await withExecutionLock(async () => {
+      setExecuteConfirmLoading(true);
+      try {
+        await doExecuteV2(preview, confirmed);
+      } finally {
+        setExecuteConfirmLoading(false);
+      }
+    });
+  };
+
   // Phase 6.10: retry failed V2 execution with the SAME clientOrderId
   const retryExecuteV2 = async () => {
-    if (!lastFailedExecution || orderInFlightRef.current) return;
+    if (!lastFailedExecution) return;
     const { preview, confirmed, clientOrderId } = lastFailedExecution;
-    currentClientOrderIdRef.current = clientOrderId;
-    setLastFailedExecution(null);
-    orderInFlightRef.current = true;
-    setOrderInFlight(true);
-    try {
+    await withExecutionLock(async () => {
+      currentClientOrderIdRef.current = clientOrderId;
+      setLastFailedExecution(null);
+      // A retry banner starts a fresh logical retry: never inherit a stale
+      // retry counter from the earlier attempt.
+      reassessAttemptsRef.current = 0;
       await doExecuteV2(preview, confirmed);
-    } finally {
-      orderInFlightRef.current = false;
-      setOrderInFlight(false);
-    }
+    });
   };
 
   const confirmExecute = async () => {
-    if (orderInFlightRef.current) return;
     // V2 dynamic templates go through the preview → confirm → execute path
     if (dynamicTemplateId) {
-      // Phase 6.10: generate clientOrderId ONCE per logical execution attempt.
-      // Retries within the same attempt reuse this ID for idempotency.
-      currentClientOrderIdRef.current = `exec-${dynamicTemplateId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      setLastFailedExecution(null);
-      orderInFlightRef.current = true;
-      setOrderInFlight(true);
-      try {
+      await withExecutionLock(async () => {
+        // Phase 6.10: generate clientOrderId ONCE per logical execution attempt.
+        // Retries within the same attempt reuse this ID for idempotency.
+        currentClientOrderIdRef.current = `exec-${dynamicTemplateId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        setLastFailedExecution(null);
+        reassessAttemptsRef.current = 0;
         const gateMsg = await assertMarketOpen();
         if (gateMsg) { alert(gateMsg); return; }
-        await executeWithPreview();
-      } finally {
-        orderInFlightRef.current = false;
-        setOrderInFlight(false);
-      }
+        await runPreviewFlow();
+      });
       return;
     }
     // V1 and custom legs go through the existing path
@@ -1030,10 +1144,8 @@ export default function PaperTradingPage() {
 
   const closePosition = async (id, qty) => {
     const position = paperPositions.find((p) => p.positionId === id || p.id === id);
-    if (!position || orderInFlightRef.current) return; // no double execution
-    orderInFlightRef.current = true;
-    setOrderInFlight(true);
-    try {
+    if (!position) return; // no double execution
+    await withExecutionLock(async () => {
       const requestedQty = qty ?? exitQtyMap[position.positionId] ?? position.qty;
       const check = validateExitQuantity(position, requestedQty);
       if (!check.ok) {
@@ -1059,10 +1171,7 @@ export default function PaperTradingPage() {
       }
       // Success: reload the authoritative portfolio + journal.
       await Promise.all([loadPortfolio(), loadJournal()]);
-    } finally {
-      orderInFlightRef.current = false;
-      setOrderInFlight(false);
-    }
+    });
   };
 
   // ---- Phase 5.2: bulk exit (EXIT STRATEGY / EXIT ALL) ----
@@ -1070,14 +1179,14 @@ export default function PaperTradingPage() {
   // transaction, idempotent per key). The UI only opens a confirmation
   // dialog, shows the EXITING… state, and mirrors the server result.
   const openExitStrategy = (group) => {
-    if (bulkInFlightRef.current || orderInFlightRef.current) return;
+    if (isExecutionInFlight()) return;
     setBulkResult(null);
     setBulkError(null);
     setBulkExitModal({ kind: "STRATEGY", target: group });
   };
 
   const openExitAll = () => {
-    if (bulkInFlightRef.current || orderInFlightRef.current) return;
+    if (isExecutionInFlight()) return;
     if (positionsWithLtp.length === 0) return; // empty state: no API call
     setBulkResult(null);
     setBulkError(null);
@@ -1085,28 +1194,27 @@ export default function PaperTradingPage() {
   };
 
   const cancelBulkExit = () => {
-    if (bulkBusy) return; // never cancel mid-execution
+    if (isExecutionInFlight()) return; // never cancel mid-execution
     setBulkExitModal(null);
     setBulkError(null);
   };
 
   const confirmBulkExit = async () => {
-    if (!bulkExitModal || bulkInFlightRef.current || orderInFlightRef.current) return;
-    bulkInFlightRef.current = true;
-    setBulkBusy(true);
-    setBulkError(null);
-    try {
+    const modal = bulkExitModal;
+    if (!modal || isExecutionInFlight()) return;
+    await withExecutionLock(async () => {
+      setBulkError(null);
       const gateMsg = await assertMarketOpen(); // re-checked at execution time
       if (gateMsg) {
         setBulkError(gateMsg);
         return;
       }
-      const kind = bulkExitModal.kind;
+      const kind = modal.kind;
       const request = buildBulkExitRequest(kind === "STRATEGY" ? "exit-strat" : "exit-all");
       try {
         const result =
           kind === "STRATEGY"
-            ? await exitPaperStrategy(bulkExitModal.target.executionId, request)
+            ? await exitPaperStrategy(modal.target.executionId, request)
             : await exitAllPaperPositions(request);
         setBulkResult(bulkExitDisplay(result));
       } catch (e) {
@@ -1121,10 +1229,7 @@ export default function PaperTradingPage() {
       // Refresh the authoritative state: portfolio, positions, analytics,
       // capital, journal — all from the existing server endpoints.
       await Promise.all([loadPortfolio(), loadJournal()]);
-    } finally {
-      bulkInFlightRef.current = false;
-      setBulkBusy(false);
-    }
+    });
   };
 
   const resetPaperPortfolio = async () => {
@@ -1368,7 +1473,7 @@ export default function PaperTradingPage() {
 
   // Phase 6.8E: resolve a dynamic template against live broker data
   const reEvaluateDynamicTemplate = useCallback(async (templateId) => {
-    if (!templateId) return;
+    if (!templateId || isExecutionInFlight()) return;
     setDynamicResolutionLoading(true);
     setDynamicResolutionError(null);
     try {
@@ -2504,18 +2609,14 @@ export default function PaperTradingPage() {
                 ))}
                 <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
                   <button
-                    onClick={() => {
-                      // Send ALL legs' resolved values as confirmation baseline
-                      const confirmed = buildPreviewConfirmation(executePreviewResult.legs);
-                      doExecuteV2(executePreviewResult, confirmed);
-                    }}
+                    onClick={confirmExecuteV2}
                     disabled={executeConfirmLoading}
                     style={{ fontSize: 10.5, fontWeight: 700, color: "#0B0E14", background: C.gold, border: "none", borderRadius: 6, padding: "5px 12px", cursor: executeConfirmLoading ? "not-allowed" : "pointer" }}
                   >
                     {executeConfirmLoading ? "Executing…" : "Confirm & Execute"}
                   </button>
                   <button
-                    onClick={() => { setExecuteConfirmOpen(false); setExecutePreviewResult(null); }}
+                    onClick={() => { setExecuteConfirmOpen(false); setExecutePreviewResult(null); reassessAttemptsRef.current = 0; }}
                     disabled={executeConfirmLoading}
                     style={{ fontSize: 10.5, fontWeight: 700, color: C.muted, background: C.surface, border: `1px solid ${C.border}`, borderRadius: 6, padding: "5px 12px", cursor: "pointer" }}
                   >
@@ -2540,7 +2641,7 @@ export default function PaperTradingPage() {
                     Retry
                   </button>
                   <button
-                    onClick={() => { setLastFailedExecution(null); }}
+                    onClick={() => { setLastFailedExecution(null); reassessAttemptsRef.current = 0; }}
                     style={{ fontSize: 10.5, fontWeight: 700, color: C.muted, background: C.surface, border: `1px solid ${C.border}`, borderRadius: 6, padding: "5px 12px", cursor: "pointer" }}
                   >
                     Dismiss
@@ -2852,7 +2953,7 @@ export default function PaperTradingPage() {
               </div>
               {equityHistory.length <= 1 ? (
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: 220, fontSize: 12, color: C.faint, textAlign: "center", padding: "0 20px" }}>
-                  The equity curve builds while you trade during market hours (09:15–15:30 IST). Trade a few paper positions and it will draw here.
+                  The equity curve builds while you trade during market hours (09:15–15:45 IST; expiring index contracts until 15:30 IST on expiry day). Trade a few paper positions and it will draw here.
                 </div>
               ) : (
                 <div style={{ height: 220 }}>
@@ -3063,10 +3164,10 @@ export default function PaperTradingPage() {
 
 /* ---------- Review-before-execution panel (Phase 1) ---------- */
 
-function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssues, marketStatus, orderInFlight, onCancel, onExecute }) {
+export function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssues, marketStatus, orderInFlight, onCancel, onExecute }) {
   const marketOpen = marketStatus?.status === "open";
   const marketClosed = marketStatus?.status === "closed";
-  const canExecute = structural.valid && !orderInFlight;
+  const canExecute = structural.valid && execIssues.length === 0 && !orderInFlight;
   // Phase 6.2: analytical capital recomputes on every strategy change (strike,
   // action, quantity, option type, expiry, leg add/remove) — a pure client
   // recompute, no market-data polling and no broker call per edit (§17).
@@ -3238,6 +3339,9 @@ function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssu
         </span>
         <span style={{ fontSize: 10.5, color: C.faint }}>final market check happens at execution time</span>
       </div>
+      <div style={{ fontSize: 9.5, color: C.faint, marginBottom: 8 }}>
+        Index &amp; stock derivatives trade until 15:45 IST; expiring index contracts stop at 15:30 IST on their expiry day.
+      </div>
 
       {!structural.valid && (
         <div style={{ marginBottom: 8 }}>
@@ -3268,17 +3372,19 @@ function ReviewPanel({ strategy, calc, lotSize, multiplier, structural, execIssu
         </button>
         <button
           onClick={onExecute}
-          disabled={!canExecute}
+          disabled={!canExecute || !marketOpen}
           title={
             !structural.valid
               ? "Fix the strategy issues above before executing"
-              : orderInFlight
-                ? "Processing order…"
-                : marketOpen
-                  ? "Execute as a paper trade (market re-checked at execution time)"
-                  : "Execution is blocked while the market is closed / unverified — the final check happens at execution time"
+              : execIssues.length > 0
+                ? "Resolve the execution issues above before executing"
+                : orderInFlight
+                  ? "Processing order…"
+                  : marketOpen
+                    ? "Execute as a paper trade (market re-checked at execution time)"
+                    : "Execution is blocked while the market is closed / unverified — the final check happens at execution time"
           }
-          style={{ fontSize: 11.5, fontWeight: 800, color: "#0B0E14", background: C.gold, border: "none", borderRadius: 8, padding: "8px 16px", cursor: canExecute ? "pointer" : "default", opacity: canExecute && marketOpen ? 1 : 0.6 }}
+          style={{ fontSize: 11.5, fontWeight: 800, color: "#0B0E14", background: C.gold, border: "none", borderRadius: 8, padding: "8px 16px", cursor: canExecute && marketOpen ? "pointer" : "not-allowed", opacity: canExecute && marketOpen ? 1 : 0.6 }}
         >
           {orderInFlight ? "Placing…" : "Execute Paper Trade"}
         </button>

@@ -181,13 +181,13 @@ async def test_resolve_instrument_keys_missing_side_is_none():
 
 
 async def test_market_status_passes_exchange_to_raw_client():
-    body = {"data": {"exchange": "NSE_FO", "status": "NORMAL_OPEN"}}
+    body = {"status": "success", "data": {"exchange": "NFO", "status": "NORMAL_OPEN"}}
     with patch(
         "app.services.upstox.get_market_status", new=AsyncMock(return_value=body)
     ) as m:
         adapter = UpstoxAdapter("tok")
-        result = await adapter.get_market_status(exchange="NSE_FO")
-    m.assert_awaited_once_with("tok", exchange="NSE_FO")
+        result = await adapter.get_market_status(exchange="NFO")
+    m.assert_awaited_once_with("tok", exchange="NFO")
     assert result == body
 
 

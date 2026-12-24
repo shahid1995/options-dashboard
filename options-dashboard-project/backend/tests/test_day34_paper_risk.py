@@ -191,7 +191,7 @@ def _request_legs(evaluation, *, lot_size: int = LOT):
 
 
 def _prices_for(legs, *, ltp: float = FILL_LTP):
-    return {(leg.expiration_date, leg.strike_price, leg.option_type): ltp
+    return {(leg.symbol.upper(), leg.expiration_date, leg.strike_price, leg.option_type): ltp
             for leg in legs}
 
 
@@ -424,7 +424,7 @@ class TestCandidateRequiredRejections:
         # Strategy Candidate is rejected pre-write.
         with patch("app.routers.paper.resolve_market_prices",
                    new_callable=AsyncMock) as mock_prices:
-            mock_prices.return_value = {(EXPIRY, 20000.0, "call"): 100.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 20000.0, "call"): 100.0}
             resp = client.post("/paper/executions",
                                headers=_headers(logged_in), json=payload)
         assert resp.status_code == 409
@@ -471,7 +471,7 @@ class TestCandidateRequiredRejections:
                 template_name="Day34 Template", legs=[resolved_leg],
                 errors=[], warnings=[], chain_strike_step=50.0,
             )
-            mock_prices.return_value = {(EXPIRY, 20000.0, "call"): 100.0}
+            mock_prices.return_value = {("NIFTY", EXPIRY, 20000.0, "call"): 100.0}
             resp = client.post(
                 f"/paper/templates/{tid}/execute",
                 headers=_headers(logged_in),

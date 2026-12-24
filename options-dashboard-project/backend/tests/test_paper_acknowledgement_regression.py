@@ -220,7 +220,7 @@ class TestAcknowledgementContract:
              patch("app.routers.paper.require_market_open", new_callable=AsyncMock), \
              patch("app.routers.paper.require_market_data_credential_async",
                    side_effect=_fake_market_data):
-            mp.return_value = {(EXPIRY, 20100.0, "call"): 100.0}
+            mp.return_value = {("NIFTY", EXPIRY, 20100.0, "call"): 100.0}
             r = client.post("/paper/executions", headers=headers, json=changed)
         assert r.status_code == 409
         assert "MANUAL_ACKNOWLEDGEMENT_REQUIRED" in r.json()["detail"]
@@ -233,7 +233,7 @@ class TestAcknowledgementContract:
              patch("app.routers.paper.require_market_open", new_callable=AsyncMock), \
              patch("app.routers.paper.require_market_data_credential_async",
                    side_effect=_fake_market_data):
-            mp.return_value = {(EXPIRY, 20000.0, "call"): 100.0}
+            mp.return_value = {("NIFTY", EXPIRY, 20000.0, "call"): 100.0}
             r = client.post("/paper/executions", headers=headers, json=changed_id)
         assert r.status_code == 409
         assert _counts(db_session) == before
@@ -250,7 +250,7 @@ class TestAcknowledgementContract:
              patch("app.routers.paper.require_market_open", new_callable=AsyncMock), \
              patch("app.routers.paper.require_market_data_credential_async",
                    side_effect=_fake_market_data):
-            mp.return_value = {(EXPIRY, 20000.0, "call"): 100.0}
+            mp.return_value = {("NIFTY", EXPIRY, 20000.0, "call"): 100.0}
             r = client.post("/paper/executions", headers=headers, json=body)
         assert r.status_code == 409
         assert "MANUAL_ACKNOWLEDGEMENT_REQUIRED" in r.json()["detail"]
@@ -287,7 +287,7 @@ class TestAcknowledgementContract:
              patch("app.routers.paper.require_market_open", new_callable=AsyncMock), \
              patch("app.routers.paper.require_market_data_credential_async",
                    side_effect=_fake_market_data):
-            mp.return_value = {(EXPIRY, 20000.0, "call"): 100.0}
+            mp.return_value = {("NIFTY", EXPIRY, 20000.0, "call"): 100.0}
             r = client.post("/paper/executions", headers=headers, json=body)
         assert r.status_code == 503
         assert "ACKNOWLEDGEMENT_SIGNING_UNAVAILABLE" in r.json()["detail"]
@@ -383,7 +383,7 @@ def _execute_template(client, session_id, tid, client_order_id, *,
          patch("app.routers.paper.resolve_market_prices", new_callable=AsyncMock) as mock_prices, \
          patch("app.routers.paper.require_market_open", new_callable=AsyncMock):
         mock_resolve.return_value = _mock_resolution(tid, name, strike=strike, expiry=expiry)
-        mock_prices.return_value = {(expiry, strike, "call"): price}
+        mock_prices.return_value = {("NIFTY", expiry, strike, "call"): price}
         return client.post(
             f"/paper/templates/{tid}/execute",
             headers=_headers(session_id),
@@ -619,7 +619,7 @@ class TestCanonicalWarnings:
         d32 = {"status": "INELIGIBLE", "eligible": False,
                "findings": ["finding one", "finding two"]}
         req = ExecutionRequestIn(**_manual_payload("service-d32-0001"))
-        prices = {(EXPIRY, 20000.0, "call"): 100.0}
+        prices = {("NIFTY", EXPIRY, 20000.0, "call"): 100.0}
 
         # No token -> rejected with zero rows.
         before = _counts(db_session)
@@ -694,7 +694,7 @@ class TestAuditAndRiskPolicy:
              patch("app.routers.paper.require_market_open", new_callable=AsyncMock), \
              patch("app.routers.paper.require_market_data_credential_async",
                    side_effect=_fake_market_data):
-            mp.return_value = {(EXPIRY, 20000.0, "call"): 100.0}
+            mp.return_value = {("NIFTY", EXPIRY, 20000.0, "call"): 100.0}
             r = client.post("/paper/executions", headers=headers, json=body)
         assert r.status_code == 200, r.text
         meta = json.loads(db_session.query(StrategyExecution).one().execution_metadata)
@@ -708,7 +708,7 @@ class TestAuditAndRiskPolicy:
     def test_automated_manual_bypass_not_mislabeled_acknowledged(self, db_session):
         req = ExecutionRequestIn(**_manual_payload("manual-auto-0001"))
         out = execute_strategy("user-auto", req, db_session,
-                               {(EXPIRY, 20000.0, "call"): 100.0}, automated=True)
+                               {("NIFTY", EXPIRY, 20000.0, "call"): 100.0}, automated=True)
         assert out.status == "FILLED"
         meta = json.loads(db_session.query(StrategyExecution).one().execution_metadata)
         assert meta["automated"] is True
@@ -722,7 +722,7 @@ class TestAuditAndRiskPolicy:
         ranked = _ranked(opportunity=opp)
         req = _candidate_request("cand-pass-0001", ev,
                                  _candidate_from_evaluation(ev))
-        prices = {(leg.expiration_date, leg.strike_price, leg.option_type): 100.0
+        prices = {(leg.symbol.upper(), leg.expiration_date, leg.strike_price, leg.option_type): 100.0
                   for leg in req.legs}
         # Even if an unacknowledged assessment token is supplied, PASS does not
         # treat token presence as consent.
@@ -757,7 +757,7 @@ class TestAuditAndRiskPolicy:
             origin="candidate", candidate_risk_status=decision.status.value,
             candidate_risk_detail=detail)
         req = _candidate_request("cand-block-0001", ev, candidate)
-        prices = {(leg.expiration_date, leg.strike_price, leg.option_type): 100.0
+        prices = {(leg.symbol.upper(), leg.expiration_date, leg.strike_price, leg.option_type): 100.0
                   for leg in req.legs}
 
         # Without acknowledgement -> rejected pre-write.
@@ -811,7 +811,7 @@ class TestAuditAndRiskPolicy:
                 acknowledged=True)
             for r in (req, bad_req)
         ]
-        prices = {(leg.expiration_date, leg.strike_price, leg.option_type): 100.0
+        prices = {(leg.symbol.upper(), leg.expiration_date, leg.strike_price, leg.option_type): 100.0
                   for leg in bad_req.legs}
         before = _counts(db_session)
         for token in tokens:
@@ -932,7 +932,7 @@ class TestRiskInvalidHardRejection:
             candidate, policy, reference_timestamp=REF)
         assert decision.status is CentralRiskStatus.INVALID
         token = _valid_checked_ack_token(user_id, req, candidate, decision)
-        prices = {(leg.expiration_date, leg.strike_price, leg.option_type): 100.0
+        prices = {(leg.symbol.upper(), leg.expiration_date, leg.strike_price, leg.option_type): 100.0
                   for leg in req.legs}
         before = _counts(db_session)
         with pytest.raises(PaperExecutionError) as exc:
@@ -1010,7 +1010,7 @@ class TestRiskInvalidHardRejection:
             user_id="user-inv-gated", request=req, origin="manual",
             candidate_id=None, risk_status="MISSING", warnings=warnings,
             acknowledged=True)
-        prices = {(leg.expiration_date, leg.strike_price, leg.option_type): 100.0
+        prices = {(leg.symbol.upper(), leg.expiration_date, leg.strike_price, leg.option_type): 100.0
                   for leg in legs}
         before = _counts(db_session)
         with pytest.raises(PaperExecutionError) as exc:
@@ -1037,7 +1037,7 @@ class TestRiskInvalidHardRejection:
         assert decision.status.value == "PARTIAL"
         token = _valid_checked_ack_token(
             "user-ack-partial", req, candidate, decision)
-        prices = {(leg.expiration_date, leg.strike_price, leg.option_type): 100.0
+        prices = {(leg.symbol.upper(), leg.expiration_date, leg.strike_price, leg.option_type): 100.0
                   for leg in req.legs}
         out = execute_strategy(
             "user-ack-partial", req, db_session, prices,
@@ -1061,7 +1061,7 @@ class TestRiskInvalidHardRejection:
         assert decision.status.value == "UNAVAILABLE"
         token = _valid_checked_ack_token(
             "user-ack-unav", req, candidate, decision)
-        prices = {(leg.expiration_date, leg.strike_price, leg.option_type): 100.0
+        prices = {(leg.symbol.upper(), leg.expiration_date, leg.strike_price, leg.option_type): 100.0
                   for leg in req.legs}
         out = execute_strategy(
             "user-ack-unav", req, db_session, prices,

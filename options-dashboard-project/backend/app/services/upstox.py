@@ -20,6 +20,10 @@ class UpstoxError(Exception):
         self.message = message
 
 
+class UpstoxMalformedResponseError(UpstoxError):
+    """Upstox returned HTTP 200 with a body that is not valid JSON."""
+
+
 def _error_message(resp: httpx.Response) -> str:
     try:
         body = resp.json()
@@ -50,7 +54,9 @@ async def _request(method: str, path: str, base_url: str = BASE_URL, **kwargs) -
         return resp.json()
     except ValueError as e:
         logger.error("Upstox %s %s returned non-JSON response", method, path)
-        raise UpstoxError(502, "Upstox returned an unreadable (non-JSON) response") from e
+        raise UpstoxMalformedResponseError(
+            502, "Upstox returned an unreadable (non-JSON) response"
+        ) from e
 
 
 def get_login_url(
@@ -180,20 +186,34 @@ async def get_option_contracts(access_token: str, instrument_key: str) -> dict:
     )
 
 
-async def get_market_status(access_token: str, exchange: str = "NSE_FO") -> dict:
+# Documented exchange identifiers accepted by GET /market/status/{exchange},
+# per the current Upstox Exchange Appendix:
+# NSE, NFO, BSE, BFO, CDS, BCD, MCX, NSCOM.
+# These are NOT instrument-key segments: NSE_FO remains valid elsewhere.
+MARKET_STATUS_EXCHANGES = frozenset({
+    "NSE", "NFO", "BSE", "BFO", "CDS", "BCD", "MCX", "NSCOM",
+})
+
+
+async def get_market_status(access_token: str, exchange: str = "NFO") -> dict:
     """Market status for one exchange from Upstox's authoritative feed.
 
-    ``exchange`` is the segment's feed (NSE_FO for index/stock derivatives,
-    NSE_CASH for the equity cash segment, NSE_CD for currency, MCX_COMM for
-    commodities). Returns the full response body; the ``data`` object
-    carries ``exchange``, ``status`` (e.g. ``NORMAL_OPEN`` /
-    ``NORMAL_CLOSE`` / ``CLOSING``) and ``last_updated``. Raises
-    :class:`UpstoxError` when the exchange is unreachable or the request
-    fails.
+    ``exchange`` must be a documented market-status exchange identifier:
+    ``NFO`` for NSE F&O, ``NSE`` for NSE equity cash, ``CDS`` for currency,
+    ``MCX`` for MCX commodities, ``NSCOM`` for NSE commodity derivatives.
+    ``NSE_FO`` is an instrument-key segment and is rejected here before an
+    invalid HTTP request can be emitted. Returns the full response body; the
+    ``data`` object carries ``exchange``, ``status`` (e.g. ``NORMAL_OPEN`` /
+    ``NORMAL_CLOSE``) and ``last_updated``. Raises :class:`UpstoxError` when
+    the exchange is unreachable, invalid, or the request fails.
     """
+    normalized = (exchange or "").strip().upper()
+    if normalized not in MARKET_STATUS_EXCHANGES:
+        logger.error("Invalid Upstox market-status exchange: %r", exchange)
+        raise UpstoxError(400, f"Invalid exchange: {exchange}")
     return await _request(
         "GET",
-        f"/market/status/{exchange}",
+        f"/market/status/{normalized}",
         headers={
             "Accept": "application/json",
             "Authorization": f"Bearer {access_token}",

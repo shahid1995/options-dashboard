@@ -33,7 +33,7 @@ import json
 import secrets
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -340,10 +340,12 @@ def execute_strategy(
 ) -> ExecutionOut:
     """Create one strategy execution atomically.
 
-    ``prices`` maps ``(expiry, strike, option_type) -> fill price`` and is
-    resolved by the router from the authoritative chain data BEFORE any
-    writes happen. Every leg must resolve; otherwise ``CHAIN_DATA_MISSING``
-    is raised and nothing is written (never a misleading partial success).
+    ``prices`` maps ``(symbol, expiry, strike, option_type) -> fill price``
+    and is resolved by the router from the authoritative chain data BEFORE
+    any writes happen. The key includes each leg's own upper-cased symbol,
+    so a quote from one underlying can never price another symbol's leg.
+    Every leg must resolve; otherwise ``CHAIN_DATA_MISSING`` is raised and
+    nothing is written (never a misleading partial success).
 
     Idempotency: a retried ``client_order_id`` returns the ORIGINAL
     execution untouched — no second execution, no second orders, no
@@ -546,12 +548,12 @@ def execute_strategy(
     # Pre-validate every leg resolves to a market price before writing.
     missing = []
     for leg in request.legs:
-        key = (leg.expiration_date, leg.strike_price, leg.option_type)
+        key = (leg.symbol.upper(), leg.expiration_date, leg.strike_price, leg.option_type)
         price = prices.get(key)
         if price is None or price <= 0:
             missing.append(
                 f"Leg {leg.option_type.upper()} {leg.strike_price:g}: market data "
-                f"unavailable for expiry {leg.expiration_date}."
+                f"unavailable for {leg.symbol.upper()} expiry {leg.expiration_date}."
             )
     if missing:
         raise PaperExecutionError(
@@ -598,8 +600,10 @@ def execute_strategy(
         # Phase 5.2.1: the authoritative fill price is already tick-aligned
         # by the router; the belt-and-braces normalization below guarantees
         # no legacy caller can write an off-tick fill.
-        fill_price = round_option_price(prices[(leg.expiration_date, leg.strike_price, leg.option_type)])
         leg_symbol = leg.symbol.upper()
+        fill_price = round_option_price(
+            prices[(leg_symbol, leg.expiration_date, leg.strike_price, leg.option_type)]
+        )
 
         order = PaperOrder(
             user_id=user_id,
@@ -759,6 +763,94 @@ def find_execution_replay(user_id: str, client_order_id: str, db: Session) -> Ex
     return _execution_out(existing, db, duplicated=True)
 
 
+def _journal_entry_orders_for_position(
+    user_id: str, position: Position, db: Session
+) -> list[PaperOrder]:
+    """Return the FILLED entry orders backing a position exit, oldest first.
+
+    Symbols are matched case-insensitively so a legacy mixed-case position
+    still finds its canonical upper-case entry order and journal leg. The
+    instrument identity is still exact: expiry, strike and option type must
+    all match, so a different contract never closes this journal leg.
+
+    When the position belongs to a strategy execution, entry orders are
+    scoped to that execution so an exit of a netted position shared by
+    multiple executions can never close journal legs belonging to a different
+    execution. Standalone positions (no execution id) are scoped to entry
+    orders owned by that position, preserving FIFO across its own multiple
+    entries. Entry orders without ``position_id`` ownership are not inferred
+    or reassigned.
+    """
+    position_symbol = (position.symbol or "").upper()
+    filters = [
+        PaperOrder.user_id == user_id,
+        PaperOrder.kind == "entry",
+        func.upper(PaperOrder.symbol) == position_symbol,
+        PaperOrder.expiry == position.expiry,
+        PaperOrder.strike == position.strike,
+        PaperOrder.option_type == position.option_type,
+        PaperOrder.status == "FILLED",
+    ]
+    if position.strategy_execution_id:
+        filters.append(PaperOrder.execution_id == position.strategy_execution_id)
+    else:
+        filters.append(PaperOrder.position_id == position.id)
+    return list(
+        db.scalars(
+            select(PaperOrder).where(*filters).order_by(PaperOrder.id.asc())
+        ).all()
+    )
+
+
+def _journal_trade_ids_for_positions(
+    user_id: str, positions: list[Position], db: Session
+) -> list[int]:
+    """Return the sorted parent trade ids touched by the given positions."""
+    leg_ids: set[int] = set()
+    for position in positions:
+        for order in _journal_entry_orders_for_position(user_id, position, db):
+            if order.journal_leg_id is not None:
+                leg_ids.add(order.journal_leg_id)
+    if not leg_ids:
+        return []
+    trade_ids = db.scalars(
+        select(Leg.trade_id).where(Leg.id.in_(leg_ids)).distinct()
+    ).all()
+    return sorted({int(trade_id) for trade_id in trade_ids})
+
+
+def _lock_journal_trades(
+    user_id: str, trade_ids, db: Session
+) -> set[int]:
+    """Lock the user's parent journal trades in ascending primary-key order.
+
+    Uses the same parent-row lock as ``journal.close_leg`` so the position
+    exit path and the legacy journal close path serialize on one boundary.
+    The lock is taken one row at a time in ascending id order so multi-trade
+    operations can never acquire the same parents in opposite orders. Locked
+    ORM state is refreshed rather than trusted from the identity map.
+    """
+    locked: set[int] = set()
+    for trade_id in sorted({int(tid) for tid in trade_ids}):
+        trade = db.scalar(
+            select(Trade)
+            .where(Trade.id == trade_id, Trade.user_id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if trade is not None:
+            locked.add(trade.id)
+    return locked
+
+
+def _prelock_journal_trades_for_positions(
+    user_id: str, positions: list[Position], db: Session
+) -> set[int]:
+    """Lock every parent trade touched by these positions before mutation."""
+    trade_ids = _journal_trade_ids_for_positions(user_id, positions, db)
+    return _lock_journal_trades(user_id, trade_ids, db)
+
+
 def exit_position(
     user_id: str, position_id: int, request, db: Session, fill_price: float,
     *, commit: bool = True, exit_side: str | None = None,
@@ -789,7 +881,14 @@ def exit_position(
     """
     now = _now()
 
-    position = db.get(Position, position_id)
+    # Lock the Position row first (deterministic, before journal parents) so
+    # concurrent exits serialize on the position itself, not only on journals.
+    position = db.scalar(
+        select(Position)
+        .where(Position.id == position_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if position is None or position.user_id != user_id:
         raise PaperExecutionError("POSITION_NOT_FOUND", "Position not found.")
 
@@ -811,6 +910,11 @@ def exit_position(
             "INSUFFICIENT_POSITION",
             f"Only {abs(position.net_quantity)} lot(s) available to exit.",
         )
+
+    # Lock the linked journal parents before any position or order mutation so
+    # this exit serializes with legacy close_leg and every exit path acquires
+    # parent locks in the same deterministic ascending order.
+    _prelock_journal_trades_for_positions(user_id, [position], db)
 
     # Phase 6.5.0.1: the pre-exit net determines which exposure side an exit
     # reduces (the dominant side of the position that actually shrinks).
@@ -927,29 +1031,30 @@ def _close_journal_legs(user_id: str, position: Position, exit_qty: int, exit_pr
     history). This is a journal-view approximation for exotic partial
     netting; documented in PROJECT_STATUS.
 
-    Phase 6.5.0.1: entry orders are scoped to the position's own strategy
-    execution when it has one, so an exit of a netted position shared by
-    multiple executions can NEVER close journal legs belonging to a
-    DIFFERENT execution. Positions without an execution id (legacy
-    standalone) keep the historical instrument-wide FIFO behaviour.
+    Parent journal trades are locked in ascending id order before any leg is
+    updated, using the same row lock as ``journal.close_leg``. Each leg write
+    is a conditional UPDATE that succeeds only while the leg is still open,
+    so a concurrent journal close is never overwritten. Parent finalization
+    re-reads persisted sibling legs and only closes an open parent whose legs
+    are all closed.
     """
-    filters = [
-        PaperOrder.user_id == user_id,
-        PaperOrder.kind == "entry",
-        PaperOrder.symbol == position.symbol,
-        PaperOrder.expiry == position.expiry,
-        PaperOrder.strike == position.strike,
-        PaperOrder.option_type == position.option_type,
-        PaperOrder.status == "FILLED",
-    ]
-    if position.strategy_execution_id:
-        filters.append(PaperOrder.execution_id == position.strategy_execution_id)
-    entry_orders = db.scalars(
-        select(PaperOrder).where(*filters).order_by(PaperOrder.id.asc())
+    entry_orders = _journal_entry_orders_for_position(user_id, position, db)
+    journal_leg_ids = {
+        order.journal_leg_id
+        for order in entry_orders
+        if order.journal_leg_id is not None
+    }
+    if not journal_leg_ids:
+        return
+    trade_ids = db.scalars(
+        select(Leg.trade_id).where(Leg.id.in_(journal_leg_ids)).distinct()
     ).all()
+    locked_trade_ids = _lock_journal_trades(user_id, trade_ids, db)
+    if not locked_trade_ids:
+        return
 
     remaining = exit_qty
-    touched_trades: set[int] = set()
+    newly_closed_trades: set[int] = set()
     for order in entry_orders:
         if remaining <= 0:
             break
@@ -957,23 +1062,74 @@ def _close_journal_legs(user_id: str, position: Position, exit_qty: int, exit_pr
         remaining -= cover
         if order.journal_leg_id is None:
             continue
-        leg = db.get(Leg, order.journal_leg_id)
-        if leg is None or leg.exit_at is not None:
+        leg = db.scalar(
+            select(Leg)
+            .where(Leg.id == order.journal_leg_id)
+            .execution_options(populate_existing=True)
+        )
+        if leg is None or leg.trade_id not in locked_trade_ids:
             continue
-        leg.exit_price = exit_price
-        leg.exit_at = now
+        if leg.exit_at is not None or leg.exit_price is not None:
+            continue
         full_realized = _journal_dir(leg.action) * (exit_price - leg.premium) * leg.quantity * leg.lot_size
-        leg.realized_pnl = round(full_realized * (cover / leg.quantity), 2) if leg.quantity else 0.0
-        touched_trades.add(leg.trade_id)
+        realized = round(full_realized * (cover / leg.quantity), 2) if leg.quantity else 0.0
+        result = db.execute(
+            update(Leg)
+            .where(
+                Leg.id == leg.id,
+                Leg.trade_id == leg.trade_id,
+                Leg.exit_at.is_(None),
+                Leg.exit_price.is_(None),
+            )
+            .values(exit_price=exit_price, exit_at=now, realized_pnl=realized)
+            .execution_options(synchronize_session=False)
+        )
+        if (result.rowcount or 0) != 1:
+            # A concurrent writer closed this leg first: keep its values.
+            continue
+        leg_trade_id = leg.trade_id
+        db.expire(leg)
+        newly_closed_trades.add(leg_trade_id)
 
-    if touched_trades:
-        trades = db.scalars(select(Trade).where(Trade.id.in_(touched_trades))).all()
-        for t in trades:
-            if t.status == "open" and all(l.exit_at is not None for l in t.legs):
-                t.status = "closed"
-                t.exit_at = now
-                t.realized_pnl = round(sum(l.realized_pnl or 0.0 for l in t.legs), 2)
-                t.updated_at = now
+    if not newly_closed_trades:
+        return
+
+    for trade_id in sorted(newly_closed_trades):
+        trade = db.scalar(
+            select(Trade)
+            .where(Trade.id == trade_id, Trade.user_id == user_id)
+            .execution_options(populate_existing=True)
+        )
+        if trade is None or trade.status != "open":
+            continue
+        legs = list(
+            db.scalars(
+                select(Leg)
+                .where(Leg.trade_id == trade.id)
+                .order_by(Leg.id)
+                .execution_options(populate_existing=True)
+            ).all()
+        )
+        if not legs or not all(l.exit_at is not None for l in legs):
+            continue
+        parent_realized = round(sum(l.realized_pnl or 0.0 for l in legs), 2)
+        result = db.execute(
+            update(Trade)
+            .where(
+                Trade.id == trade.id,
+                Trade.user_id == user_id,
+                Trade.status == "open",
+            )
+            .values(
+                status="closed",
+                exit_at=now,
+                realized_pnl=parent_realized,
+                updated_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if (result.rowcount or 0) == 1:
+            db.expire(trade)
 
 
 # ---- Bulk exit (Phase 5.2) ---------------------------------------------------
@@ -1067,11 +1223,24 @@ def bulk_exit(
         _record_bulk_exit(user_id, scope, strategy_execution_id, key, result, db)
         return result
 
+    # 2b. Lock every target Position row in deterministic ascending ID order
+    #     BEFORE any validation/mutation, so concurrent exits (individual or
+    #     account-wide) serialize on the position rows themselves. Refresh ORM
+    #     state from the locked rows.
+    locked_positions = db.scalars(
+        select(Position)
+        .where(Position.id.in_([pp.id for pp in positions]))
+        .order_by(Position.id.asc())
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+    positions = list(locked_positions) if locked_positions else positions
+
     # 3. Pre-validation BEFORE any mutation: every position must be open and
     #    resolve to an authoritative market price. Any gap rejects the whole
     #    bulk request — no partial closure from a validation failure.
     missing = [
-        p for p in positions if prices.get((p.symbol, p.expiry, p.strike, p.option_type)) is None
+        p for p in positions if prices.get((p.symbol.upper(), p.expiry, p.strike, p.option_type)) is None
     ]
     if missing:
         bad = ", ".join(
@@ -1100,6 +1269,12 @@ def bulk_exit(
         ).all()
         tags = {r[0]: r[1] or "Custom" for r in rows}
 
+    # Lock the union of every journal parent touched by this bulk request in
+    # ascending primary-key order BEFORE any position is mutated, so a
+    # concurrent bulk exit can never deadlock by encountering the same
+    # parents in the opposite order.
+    _prelock_journal_trades_for_positions(user_id, positions, db)
+
     # 4. Execution phase — ONE transaction for the whole operation. A position
     #    that loses a genuine execution-time race (already closed by another
     #    request) is reported ALREADY_CLOSED; nothing is re-closed.
@@ -1111,8 +1286,15 @@ def bulk_exit(
     cash_change = 0.0
     for p in positions:
         if p.status != "open" or p.net_quantity == 0:
-            # Lost a genuine execution-time race (a concurrent individual
-            # exit closed it after pre-validation) — reported, never re-closed.
+            # Lost a genuine execution-time race. For ACCOUNT (Exit All) the
+            # owner-approved policy is all-or-nothing: abort the whole
+            # operation instead of reporting a partial result.
+            if scope == "ACCOUNT":
+                raise PaperExecutionError(
+                    "INSUFFICIENT_POSITION",
+                    f"Position {p.id} is already closed — nothing to exit.",
+                )
+            # STRATEGY scope retains per-position ALREADY_CLOSED reporting.
             failed += 1
             errors.append(
                 f"Position {p.id} ({p.symbol} {p.strike:g} {p.option_type.upper()}): "
@@ -1132,7 +1314,7 @@ def bulk_exit(
                 )
             )
             continue
-        fill_price = prices[(p.symbol, p.expiry, p.strike, p.option_type)]
+        fill_price = prices[(p.symbol.upper(), p.expiry, p.strike, p.option_type)]
         per_position = ExitRequestIn(
             client_order_id=f"{key}:pos-{p.id}", quantity=abs(p.net_quantity)
         )
@@ -1141,6 +1323,9 @@ def bulk_exit(
                 user_id, p.id, per_position, db, fill_price, commit=False
             )
         except PaperExecutionError as exc:
+            if scope == "ACCOUNT":
+                # All-or-nothing: propagate so the whole transaction rolls back.
+                raise
             failed += 1
             errors.append(f"Position {p.id} ({p.symbol} {p.strike:g} {p.option_type.upper()}): {exc.message}")
             status = "ALREADY_CLOSED" if exc.code == "INSUFFICIENT_POSITION" else "FAILED"

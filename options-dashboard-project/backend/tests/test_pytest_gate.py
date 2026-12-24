@@ -395,6 +395,8 @@ REQUIRED_SUITES = {
     "support",
     "restart",
     "compatibility",
+    "journalclose",
+    "closeregressions",
     "tokenrotation",
     "round8pg",
 }

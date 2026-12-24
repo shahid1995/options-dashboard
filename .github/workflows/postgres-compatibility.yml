@@ -126,6 +126,45 @@ jobs:
               raise SystemExit(f"expected PostgreSQL 16.16 (160016), got {num}")
           PY
 
+      - name: Provision dedicated journal-close PostgreSQL database and role
+        id: provision-journal-close-postgres
+        # The concurrency test gets its own login role and database inside the
+        # disposable service container; the shared ``strikenova_test`` database
+        # and its schemas are never used by it. The password uses the same
+        # run-scoped derivation as the service password, is masked before use
+        # and never printed, and the resulting URL is written only to
+        # the provisioning step output for the integration step.
+        env:
+          JOURNAL_CLOSE_DB_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-journalclose
+        run: |
+          echo "::add-mask::$JOURNAL_CLOSE_DB_PASSWORD"
+          python - <<'PY'
+          import os
+          from urllib.parse import quote
+
+          import psycopg
+          from psycopg import sql
+
+          password = os.environ["JOURNAL_CLOSE_DB_PASSWORD"]
+          with psycopg.connect(os.environ["ISSUE145_PG_ADMIN_URL"], autocommit=True) as conn:
+              conn.execute(
+                  sql.SQL("CREATE ROLE journal_close_test LOGIN PASSWORD {}").format(
+                      sql.Literal(password)
+                  )
+              )
+              conn.execute(
+                  sql.SQL("CREATE DATABASE test_journal_close_test OWNER journal_close_test")
+              )
+          # Explicit psycopg 3 dialect: the backend lock installs psycopg,
+          # not psycopg2, and the test engine uses this URL directly.
+          url = (
+              "postgresql+psycopg://journal_close_test:"
+              f"{quote(password, safe='')}@127.0.0.1:5432/test_journal_close_test"
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"test_database_url={url}\n")
+          PY
+
       # The suites below build their schemas through
       # ``python -m app.migrate upgrade head`` against disposable, uniquely
       # named databases/roles provisioned from ISSUE145_PG_ADMIN_URL. The
@@ -186,6 +225,59 @@ jobs:
           echo "$rc" > postgres-compatibility.rc
           exit 0
 
+      - name: Run PostgreSQL journal-close concurrency integration test
+        # Real PostgreSQL row-lock contention proof against the dedicated
+        # database provisioned above. The opt-in and the URL are both set, so
+        # the test cannot skip; the gate below fails the job if it does. The
+        # test creates and drops one uniquely named schema per run and never
+        # drops the database or touches ``public``.
+        env:
+          STRIKENOVA_ENV: ""
+          STRIKENOVA_ENABLE_LOCAL_POSTGRES_CONCURRENCY_TEST: "1"
+          TEST_DATABASE_URL: ${{ steps.provision-journal-close-postgres.outputs.test_database_url }}
+        run: |
+          set +e
+          python -m pytest -q -rs \
+              tests/test_journal_close_postgres.py \
+              tests/test_exit_all_pg_concurrency.py \
+              --junitxml=journal-close-postgres.xml > journal-close-postgres.log 2>&1
+          rc=$?
+          echo "$rc" > journal-close-postgres.rc
+          exit 0
+
+      - name: Run journal-close and paper regression tests
+        # These suites need no server; the database variables are cleared so
+        # the target guard tests exercise the absent-URL skip and no test can
+        # reach the service database by accident.
+        env:
+          STRIKENOVA_ENV: ""
+          TEST_DATABASE_URL: ""
+          STRIKENOVA_ENABLE_LOCAL_POSTGRES_CONCURRENCY_TEST: ""
+        run: |
+          set +e
+          python -m pytest -q -rs \
+              tests/test_journal_close_postgres_guard.py \
+              tests/test_workflow_postgres_compatibility_isolation.py \
+              tests/test_paper_router.py::test_fill_rejected_when_market_closed \
+              tests/test_paper_router.py::test_close_rejected_when_market_closed \
+              tests/test_paper_router.py::test_close_partial_then_full_spread \
+              tests/test_paper_router.py::test_close_trade_twice_returns_400 \
+              tests/test_paper_router.py::test_close_already_closed_leg_in_open_multi_leg_trade_is_rejected \
+              tests/test_paper_router.py::test_close_leg_lost_concurrent_race_does_not_overwrite_winner \
+              tests/test_paper_router.py::test_close_unknown_trade_returns_404 \
+              tests/test_paper_router.py::test_close_leg_of_another_session_returns_404 \
+              tests/test_bulk_exit.py::test_exit_strategy_mixed_symbol_prices_each_position \
+              tests/test_bulk_exit.py::test_exit_all_mixed_symbol_prices_each_position \
+              tests/test_bulk_exit.py::test_exit_all_mixed_symbol_missing_quote_fails_closed \
+              tests/test_bulk_exit.py::test_exit_all_mixed_case_legacy_symbol_resolves \
+              tests/test_market_status.py \
+              tests/test_paper_execution.py \
+              tests/test_exit_leg_aware.py \
+              --junitxml=journal-close-regressions.xml > journal-close-regressions.log 2>&1
+          rc=$?
+          echo "$rc" > journal-close-regressions.rc
+          exit 0
+
       # A suite that skipped everything would also exit 0. This gate fails the
       # job on a non-zero pytest status, a missing/malformed/inconsistent JUnit
       # report, on any failure/error/skip, or when the passing count is lower
@@ -209,8 +301,12 @@ jobs:
           # the short summary at the end of the run, and a gate that fails only
           # because of skips must be diagnosable from the log the artifact keeps.
           tail -n 200 postgres-compatibility.log 2>/dev/null || echo "no log produced"
+          tail -n 120 journal-close-postgres.log 2>/dev/null || echo "no log produced"
+          tail -n 60 journal-close-regressions.log 2>/dev/null || echo "no log produced"
           python scripts/pytest_gate.py \
-            --suite "compatibility|postgres-compatibility.xml|postgres-compatibility.rc"
+            --suite "compatibility|postgres-compatibility.xml|postgres-compatibility.rc" \
+            --suite "journalclose|journal-close-postgres.xml|journal-close-postgres.rc" \
+            --suite "closeregressions|journal-close-regressions.xml|journal-close-regressions.rc"
 
       - name: Upload sanitized evidence
         if: always()
@@ -221,6 +317,12 @@ jobs:
             options-dashboard-project/backend/postgres-compatibility.log
             options-dashboard-project/backend/postgres-compatibility.xml
             options-dashboard-project/backend/postgres-compatibility.rc
+            options-dashboard-project/backend/journal-close-postgres.log
+            options-dashboard-project/backend/journal-close-postgres.xml
+            options-dashboard-project/backend/journal-close-postgres.rc
+            options-dashboard-project/backend/journal-close-regressions.log
+            options-dashboard-project/backend/journal-close-regressions.xml
+            options-dashboard-project/backend/journal-close-regressions.rc
           # ``error``, not ``warn``: if the suite fails before writing its log,
           # XML or .rc, the missing evidence must be visible. The gate step runs
           # first and prints the diagnostics, so the original failure is not

@@ -541,17 +541,11 @@ def test_concurrent_race_reports_partial_with_already_closed(
     with mock_patch.object(pe, "exit_position", new=racing_exit):
         resp = exit_all(client, logged_in, {"client_order_id": "bulk-exit-race"})
 
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["status"] == "PARTIAL"
-    assert body["exited_count"] + body["failed_count"] == body["requested_count"]
-    assert body["exited_count"] >= 1
-    statuses = {p["status"] for p in body["positions"]}
-    assert "ALREADY_CLOSED" in statuses
-    assert len(body["errors"]) == body["failed_count"]
-    assert all("already closed" in e.lower() for e in body["errors"])
-    # Nothing open remains (bulk exited the rest; the raced one was closed).
-    assert len(open_positions(db_session)) == 0
+    # Account-wide Exit All is all-or-nothing: the race aborts the whole
+    # operation and rolls back earlier mutations.
+    assert resp.status_code != 200
+    # Rollback leaves every position open.
+    assert len(open_positions(db_session)) == 3
 
 
 # ---- 14. Cash ledger correctness ----------------------------------------------
@@ -725,18 +719,11 @@ def test_partial_result_reports_each_failed_position(client, logged_in, db_sessi
     with mock_patch.object(pe, "exit_position", new=flaky_exit):
         resp = exit_all(client, logged_in, {"client_order_id": "bulk-exit-partial"})
 
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["status"] == "PARTIAL"
-    assert body["exited_count"] == 1
-    assert body["failed_count"] == 1
-    statuses = {p["status"] for p in body["positions"]}
-    assert statuses == {"EXITED", "FAILED"}
-    failed = [p for p in body["positions"] if p["status"] == "FAILED"][0]
-    assert "simulated" in failed["error"]
-    assert len(body["errors"]) == 1
-    # The failed position remains OPEN and queryable (nothing fabricated).
-    assert len(open_positions(db_session)) == 1
+    # Account-wide Exit All is all-or-nothing: a mid-flight failure aborts
+    # the whole operation and rolls back earlier mutations.
+    assert resp.status_code != 200
+    # Nothing remains partially committed: both positions stay open.
+    assert len(open_positions(db_session)) == 2
 
 
 # ---- 20. Refresh / reconciliation consistency -----------------------------------
@@ -758,3 +745,314 @@ def test_reconcile_and_portfolio_consistent_after_exit_all(client, logged_in, db
 
     positions = client.get("/paper/positions", headers=headers(logged_in)).json()
     assert positions == []
+
+
+# ---- Mixed-symbol / mixed-case bulk-exit regression coverage ----------------
+
+def _mixed_bulk_payload(client_order_id: str) -> dict:
+    return {
+        "client_order_id": client_order_id,
+        "symbol": "NIFTY",
+        "strategy_tag": "Mixed Bulk",
+        "starting_capital": 500000,
+        "legs": [
+            {
+                "symbol": "NIFTY",
+                "expiration_date": EXPIRY,
+                "strike_price": 25000,
+                "option_type": "call",
+                "action": "buy",
+                "quantity": 1,
+                "lot_size": LOT,
+            },
+            {
+                "symbol": "FINNIFTY",
+                "expiration_date": EXPIRY,
+                "strike_price": 25000,
+                "option_type": "call",
+                "action": "sell",
+                "quantity": 1,
+                "lot_size": 40,
+            },
+        ],
+    }
+
+
+def test_exit_strategy_mixed_symbol_prices_each_position(client, logged_in, db_session):
+    from sqlalchemy import select
+
+    from app.models import PaperOrder, Position
+
+    session_id = logged_in
+
+    async def fake(token, instrument_key, expiry):
+        if "Fin Service" in instrument_key:
+            return chain_payload(expiry, {25000: {"call": 210.50, "put": 180.0}})
+        return chain_payload(expiry, {25000: {"call": 125.25, "put": 90.0}})
+
+    from unittest.mock import AsyncMock, patch
+
+    chain_mock = AsyncMock(side_effect=fake)
+    with patch("app.services.upstox.get_option_chain", new=chain_mock):
+        exec_resp = execute(client, session_id, _mixed_bulk_payload("mixed-bulk-exec-1"))
+        assert exec_resp.status_code == 200, exec_resp.text
+        execution_id = exec_resp.json()["execution_id"]
+
+        exit_resp = exit_strategy(
+            client, session_id, execution_id,
+            {"client_order_id": "mixed-bulk-exec-exit-1"},
+        )
+        assert exit_resp.status_code == 200, exit_resp.text
+
+    assert any("Nifty 50" in c.args[1] for c in chain_mock.call_args_list)
+    assert any("Fin Service" in c.args[1] for c in chain_mock.call_args_list)
+
+    exit_orders = db_session.scalars(
+        select(PaperOrder).where(PaperOrder.kind == "exit")
+    ).all()
+    by_symbol = {order.symbol: order for order in exit_orders}
+    assert set(by_symbol) >= {"NIFTY", "FINNIFTY"}
+    assert by_symbol["NIFTY"].fill_price == pytest.approx(125.25)
+    assert by_symbol["FINNIFTY"].fill_price == pytest.approx(210.50)
+
+    positions = db_session.scalars(
+        select(Position).where(Position.strategy_execution_id == execution_id)
+    ).all()
+    assert len(positions) == 2
+    assert all(p.status == "closed" for p in positions)
+
+
+def test_exit_all_mixed_symbol_prices_each_position(client, logged_in, db_session):
+    from sqlalchemy import select
+
+    from app.models import PaperOrder, Position
+
+    session_id = logged_in
+
+    async def fake(token, instrument_key, expiry):
+        if "Fin Service" in instrument_key:
+            return chain_payload(expiry, {25000: {"call": 210.50, "put": 180.0}})
+        return chain_payload(expiry, {25000: {"call": 125.25, "put": 90.0}})
+
+    from unittest.mock import AsyncMock, patch
+
+    chain_mock = AsyncMock(side_effect=fake)
+    with patch("app.services.upstox.get_option_chain", new=chain_mock):
+        exec_resp = execute(client, session_id, _mixed_bulk_payload("mixed-bulk-all-1"))
+        assert exec_resp.status_code == 200, exec_resp.text
+
+        exit_resp = exit_all(
+            client, session_id, {"client_order_id": "mixed-bulk-all-exit-1"}
+        )
+        assert exit_resp.status_code == 200, exit_resp.text
+
+    assert any("Nifty 50" in c.args[1] for c in chain_mock.call_args_list)
+    assert any("Fin Service" in c.args[1] for c in chain_mock.call_args_list)
+
+    exit_orders = db_session.scalars(
+        select(PaperOrder).where(PaperOrder.kind == "exit")
+    ).all()
+    by_symbol = {order.symbol: order for order in exit_orders}
+    assert set(by_symbol) >= {"NIFTY", "FINNIFTY"}
+    assert by_symbol["NIFTY"].fill_price == pytest.approx(125.25)
+    assert by_symbol["FINNIFTY"].fill_price == pytest.approx(210.50)
+
+    assert db_session.query(Position).filter(Position.status == "open").count() == 0
+
+
+def test_exit_all_mixed_symbol_missing_quote_fails_closed(client, logged_in, db_session):
+    from sqlalchemy import select
+
+    from app.models import PaperOrder, Position
+
+    session_id = logged_in
+
+    # Seed positions with valid quotes first.
+    async def valid_fake(token, instrument_key, expiry):
+        if "Fin Service" in instrument_key:
+            return chain_payload(expiry, {25000: {"call": 210.50, "put": 180.0}})
+        return chain_payload(expiry, {25000: {"call": 125.25, "put": 90.0}})
+
+    from unittest.mock import AsyncMock, patch
+
+    with patch("app.services.upstox.get_option_chain", new=AsyncMock(side_effect=valid_fake)):
+        exec_resp = execute(client, session_id, _mixed_bulk_payload("mixed-bulk-missing-1"))
+        assert exec_resp.status_code == 200, exec_resp.text
+
+    before_exit_orders = db_session.query(PaperOrder).filter(
+        PaperOrder.kind == "exit"
+    ).count()
+    before_open_positions = db_session.query(Position).filter(
+        Position.status == "open"
+    ).count()
+
+    async def missing_fake(token, instrument_key, expiry):
+        if "Fin Service" in instrument_key:
+            # Missing the required strike entirely.
+            return chain_payload(expiry, {24400: {"call": 210.50, "put": 180.0}})
+        return chain_payload(expiry, {25000: {"call": 125.25, "put": 90.0}})
+
+    missing_mock = AsyncMock(side_effect=missing_fake)
+    from app.models import Leg, Trade
+
+    journal_legs_before = [
+        (leg.id, leg.exit_at, leg.exit_price, leg.realized_pnl)
+        for leg in db_session.scalars(select(Leg).order_by(Leg.id)).all()
+    ]
+    journal_trades_before = [
+        (trade.id, trade.status, trade.exit_at, trade.realized_pnl)
+        for trade in db_session.scalars(select(Trade).order_by(Trade.id)).all()
+    ]
+
+    with patch("app.services.upstox.get_option_chain", new=missing_mock):
+        exit_resp = exit_all(
+            client, session_id, {"client_order_id": "mixed-bulk-missing-exit-1"}
+        )
+
+    assert exit_resp.status_code == 409, exit_resp.text
+    assert "BULK_EXIT_CHAIN_DATA_MISSING" in exit_resp.text
+    assert "FINNIFTY" in exit_resp.text
+    assert db_session.query(PaperOrder).filter(PaperOrder.kind == "exit").count() == before_exit_orders
+    assert db_session.query(Position).filter(Position.status == "open").count() == before_open_positions
+    db_session.expire_all()
+    assert [
+        (leg.id, leg.exit_at, leg.exit_price, leg.realized_pnl)
+        for leg in db_session.scalars(select(Leg).order_by(Leg.id)).all()
+    ] == journal_legs_before
+    assert [
+        (trade.id, trade.status, trade.exit_at, trade.realized_pnl)
+        for trade in db_session.scalars(select(Trade).order_by(Trade.id)).all()
+    ] == journal_trades_before
+
+
+def test_exit_all_mixed_case_legacy_symbol_resolves(client, logged_in, db_session):
+    from datetime import datetime, timezone
+
+    from sqlalchemy import select
+
+    from app.models import Leg, PaperOrder, Position, Trade
+
+    session_id = logged_in
+    exit_phase = {"active": False}
+
+    async def fake(token, instrument_key, expiry):
+        if "Fin Service" in instrument_key:
+            ltp = 200.50 if exit_phase["active"] else 210.50
+            return chain_payload(expiry, {25000: {"call": ltp, "put": 180.0}})
+        ltp = 130.25 if exit_phase["active"] else 125.25
+        return chain_payload(expiry, {25000: {"call": ltp, "put": 90.0}})
+
+    from unittest.mock import AsyncMock, patch
+
+    chain_mock = AsyncMock(side_effect=fake)
+    with patch("app.services.upstox.get_option_chain", new=chain_mock):
+        exec_resp = execute(client, session_id, _mixed_bulk_payload("mixed-bulk-case-1"))
+        assert exec_resp.status_code == 200, exec_resp.text
+        execution_id = exec_resp.json()["execution_id"]
+
+        # Simulate a legacy mixed-case row while keeping the chain producer
+        # on the canonical upper-case identity.
+        finnifty_position = db_session.scalars(
+            select(Position).where(Position.symbol == "FINNIFTY")
+        ).first()
+        assert finnifty_position is not None
+        finnifty_position.symbol = "finnifty"
+        db_session.commit()
+
+        # Unrelated journal-only trades must not be touched by the exit: one is
+        # another symbol, the other is another contract of a shared symbol.
+        user_id = finnifty_position.user_id
+        now = datetime.now(timezone.utc)
+        unrelated_symbol_trade = Trade(
+            user_id=user_id,
+            symbol="BANKNIFTY",
+            strategy_tag="Unrelated Symbol",
+            status="open",
+            entry_net=0.0,
+            entry_at=now,
+        )
+        unrelated_contract_trade = Trade(
+            user_id=user_id,
+            symbol="NIFTY",
+            strategy_tag="Unrelated Contract",
+            status="open",
+            entry_net=0.0,
+            entry_at=now,
+        )
+        db_session.add_all([unrelated_symbol_trade, unrelated_contract_trade])
+        db_session.flush()
+        unrelated_symbol_leg = Leg(
+            trade_id=unrelated_symbol_trade.id,
+            symbol="BANKNIFTY",
+            expiration_date=EXPIRY,
+            strike_price=25000,
+            option_type="call",
+            action="buy",
+            premium=100.0,
+            quantity=1,
+            lot_size=15,
+        )
+        unrelated_contract_leg = Leg(
+            trade_id=unrelated_contract_trade.id,
+            symbol="NIFTY",
+            expiration_date=EXPIRY2,
+            strike_price=25000,
+            option_type="call",
+            action="buy",
+            premium=100.0,
+            quantity=1,
+            lot_size=LOT,
+        )
+        db_session.add_all([unrelated_symbol_leg, unrelated_contract_leg])
+        db_session.commit()
+        unrelated_symbol_trade_id = unrelated_symbol_trade.id
+        unrelated_symbol_leg_id = unrelated_symbol_leg.id
+        unrelated_contract_trade_id = unrelated_contract_trade.id
+        unrelated_contract_leg_id = unrelated_contract_leg.id
+
+        exit_phase["active"] = True
+        exit_resp = exit_all(
+            client, session_id, {"client_order_id": "mixed-bulk-case-exit-1"}
+        )
+        assert exit_resp.status_code == 200, exit_resp.text
+
+    exit_orders = db_session.scalars(
+        select(PaperOrder).where(PaperOrder.kind == "exit")
+    ).all()
+    by_symbol = {order.symbol: order for order in exit_orders}
+    assert "finnifty" in by_symbol
+    assert by_symbol["finnifty"].fill_price == pytest.approx(200.50)
+
+    # The mixed-case position's own journal leg and parent trade must close too.
+    db_session.expire_all()
+    trade = db_session.scalars(
+        select(Trade).where(Trade.strategy_execution_id == execution_id)
+    ).one()
+    assert trade.status == "closed"
+    assert trade.exit_at is not None
+    journal_legs = db_session.scalars(
+        select(Leg).where(Leg.trade_id == trade.id).order_by(Leg.id)
+    ).all()
+    assert len(journal_legs) == 2
+    journal_by_symbol = {leg.symbol: leg for leg in journal_legs}
+    assert journal_by_symbol["FINNIFTY"].exit_price == pytest.approx(200.50)
+    assert journal_by_symbol["FINNIFTY"].exit_at is not None
+    assert journal_by_symbol["FINNIFTY"].realized_pnl == pytest.approx(400.0)
+    assert journal_by_symbol["NIFTY"].exit_price == pytest.approx(130.25)
+    assert journal_by_symbol["NIFTY"].exit_at is not None
+    assert journal_by_symbol["NIFTY"].realized_pnl == pytest.approx(325.0)
+    assert trade.realized_pnl == pytest.approx(725.0)
+    assert trade.realized_pnl == pytest.approx(
+        sum(leg.realized_pnl or 0.0 for leg in journal_legs)
+    )
+
+    positions = db_session.scalars(
+        select(Position).where(Position.strategy_execution_id == execution_id)
+    ).all()
+    assert all(position.status == "closed" for position in positions)
+
+    # The unrelated journal trades stay untouched.
+    assert db_session.get(Trade, unrelated_symbol_trade_id).status == "open"
+    assert db_session.get(Leg, unrelated_symbol_leg_id).exit_at is None
+    assert db_session.get(Trade, unrelated_contract_trade_id).status == "open"
+    assert db_session.get(Leg, unrelated_contract_leg_id).exit_at is None
