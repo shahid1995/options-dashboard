@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional
 
-from sqlalchemy import select, func
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.utils.db_dialect import dialect_insert
 
@@ -326,7 +326,7 @@ class GreeksResult:
     delta: Optional[float]
     gamma: Optional[float]
     vega: Optional[float]
-    theta: Option[float]
+    theta: Optional[float]
     calc_version: str
     status: str
     error_code: Optional[str]
@@ -716,7 +716,7 @@ class HistoricalGreeksEngine:
                     )
                 )
                 stored += 1
-            except Exception as e:
+            except Exception as e:  # pylint: disable=broad-exception-caught  # per-record isolation: one unstorable record must not abort the batch
                 logger.warning("Failed to persist greeks for %s: %s", r.instrument_key, e)
 
         self.db.commit()

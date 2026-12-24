@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Optional
 
-from sqlalchemy import select, func, and_, text
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import HistoricalGexSnapshot, NiftyCandle
@@ -646,7 +646,6 @@ class GexAnalyticsEngine:
                 prices = [c.close for c in future_candles[:interval]]
                 prices.insert(0, spot)
                 max_up = max(prices)
-                max_down = min(prices)
                 mf = (max_up - spot) / spot * 100
                 ma = (min(prices) - spot) / spot * 100
 

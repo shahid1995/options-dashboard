@@ -12,7 +12,6 @@ Pure functions only: no HTTP, no side effects, deterministic.
 from __future__ import annotations
 
 from app.brokers.domain.enums import (
-    ExecutionPolicy,
     InstrumentType,
     OptionType,
     OrderStatus,
@@ -310,6 +309,31 @@ def map_margin_payload(data: dict | None) -> dict:
 # ---- Option chain canonicalization (moved from the chains router) -------------
 
 
+def _chain_leg(item: dict, side_key: str) -> dict:
+    """Map one side of an Upstox chain row to the canonical leg shape."""
+    side = item.get(side_key) or {}
+    market = side.get("market_data") or {}
+    greeks = side.get("option_greeks") or {}
+
+    oi = market.get("oi")
+    prev_oi = market.get("prev_oi")
+    chg_oi = (oi - prev_oi) if (oi is not None and prev_oi is not None) else None
+
+    return {
+        "ltp": market.get("ltp"),
+        "oi": oi,
+        "chg_oi": chg_oi,
+        "volume": market.get("volume"),
+        "quote_timestamp": market.get("last_trade_time") or market.get("last_update_time"),
+        "iv": greeks.get("iv"),
+        "delta": greeks.get("delta"),
+        "theta": greeks.get("theta"),
+        "gamma": greeks.get("gamma"),
+        "vega": greeks.get("vega"),
+        "pop": greeks.get("pop"),
+    }
+
+
 def transform_chain(symbol: str, expiry_date: str, raw: dict) -> dict:
     """Canonicalize a raw Upstox chain payload into platform chain rows.
 
@@ -327,33 +351,10 @@ def transform_chain(symbol: str, expiry_date: str, raw: dict) -> dict:
         if underlying_spot is None:
             underlying_spot = item.get("underlying_spot_price")
 
-        def leg(side_key):
-            side = item.get(side_key) or {}
-            market = side.get("market_data") or {}
-            greeks = side.get("option_greeks") or {}
-
-            oi = market.get("oi")
-            prev_oi = market.get("prev_oi")
-            chg_oi = (oi - prev_oi) if (oi is not None and prev_oi is not None) else None
-
-            return {
-                "ltp": market.get("ltp"),
-                "oi": oi,
-                "chg_oi": chg_oi,
-                "volume": market.get("volume"),
-                "quote_timestamp": market.get("last_trade_time") or market.get("last_update_time"),
-                "iv": greeks.get("iv"),
-                "delta": greeks.get("delta"),
-                "theta": greeks.get("theta"),
-                "gamma": greeks.get("gamma"),
-                "vega": greeks.get("vega"),
-                "pop": greeks.get("pop"),
-            }
-
         rows.append({
             "strike": strike,
-            "call": leg("call_options"),
-            "put": leg("put_options"),
+            "call": _chain_leg(item, "call_options"),
+            "put": _chain_leg(item, "put_options"),
         })
 
     rows.sort(key=lambda r: r["strike"])

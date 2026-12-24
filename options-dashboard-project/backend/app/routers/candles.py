@@ -18,7 +18,6 @@ Lot-size rule:
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
@@ -28,11 +27,7 @@ from app.db import get_db
 from app.routers.deps import get_session_id
 from app.services import token_store
 from app.services.candle_coverage import generate_coverage_report
-from app.services.nifty_candles import (
-    count_candles,
-    get_candles,
-    get_candle_at_or_before,
-)
+from app.services.nifty_candles import count_candles, get_candles
 
 router = APIRouter()
 
@@ -166,5 +161,5 @@ def _parse_timestamp(value: str | None, name: str) -> datetime | None:
         dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
         # Strip timezone for SQLite comparison (SQLite stores naive UTC)
         return dt.replace(tzinfo=None)
-    except (ValueError, TypeError):
-        raise HTTPException(status_code=400, detail=f"Invalid '{name}' timestamp")
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid '{name}' timestamp") from exc

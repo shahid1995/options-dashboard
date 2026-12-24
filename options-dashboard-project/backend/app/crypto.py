@@ -28,10 +28,9 @@ Security properties:
 from __future__ import annotations
 
 import base64
-import hashlib
 import logging
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
@@ -58,7 +57,7 @@ def get_fernet() -> Fernet:
     ValueError
         If TOKEN_ENCRYPTION_KEY is empty or not set.
     """
-    global _fernet_instance
+    global _fernet_instance  # pylint: disable=global-statement  # process-wide Fernet cache (derivation is expensive); reset by tests
     if _fernet_instance is not None:
         return _fernet_instance
 

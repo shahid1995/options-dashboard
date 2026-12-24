@@ -1164,8 +1164,6 @@ class TemplateResolutionRequestIn(BaseModel):
     parameter overrides (e.g. symbol override, market-price overrides).
     """
 
-    pass
-
 
 class ResolutionLegOut(BaseModel):
     """One resolved leg in the resolution response."""

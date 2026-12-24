@@ -184,6 +184,10 @@ class TestOrchestratorArchitecture:
         orch = BackfillOrchestrator(db_inst, client)
         assert orch.client is client
 
+    def test_dead_noop_concurrency_adapter_removed(self):
+        """The unused no-op compatibility adapter must not return as dead code."""
+        assert not hasattr(BackfillOrchestrator, "_maybe_reduce_concurrency")
+
     def test_token_bridge_protocol(self):
         """TokenBridge satisfies TokenProvider protocol."""
         bridge = TokenBridge()

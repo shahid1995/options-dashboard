@@ -7,7 +7,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSock
 from app.brokers.adapters.upstox.mapper import (
     UPSTOX_INSTRUMENT_KEYS as INSTRUMENT_KEYS,  # compat re-export (adapter mapping)
 )
-from app.brokers.adapters.upstox.mapper import transform_chain  # compat re-export
 from app.brokers.domain.enums import BROKER_ID_UPSTOX
 from app.brokers.domain.errors import BrokerError, BrokerErrorCode
 from app.brokers.gateway import gateway
@@ -77,8 +76,8 @@ def resolve_symbol(symbol: str) -> str:
 def validate_expiry_date(expiry_date: str) -> str:
     try:
         date.fromisoformat(expiry_date)
-    except ValueError:
-        raise HTTPException(status_code=422, detail="expiry_date must be YYYY-MM-DD")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="expiry_date must be YYYY-MM-DD") from exc
     return expiry_date
 
 
@@ -181,22 +180,15 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
             )
             use_websocket_feed = False
         else:
-            # Get the chain to discover instrument keys
-            chain_data = await adapter.get_option_chain(symbol, expiry_date)
+            # Fetch the chain once so the expiry/token pair is proven reachable
+            # before subscribing; the payload itself is not needed yet.
+            _chain_data = await adapter.get_option_chain(symbol, expiry_date)
 
-            # Build contract_specs mapping from the chain
+            # contract_specs stays empty until instrument keys are extracted from
+            # the RAW chain: transform_chain() strips instrument_key, so there is
+            # nothing to map here yet. The WebSocket feed updates the snapshot
+            # incrementally from the HTTP chain fetched above.
             contract_specs = {}
-            underlying_spot = chain_data.get("underlying_spot_price")
-            for row in chain_data.get("chain", []):
-                strike = row.get("strike")
-                call = row.get("call", {})
-                put = row.get("put", {})
-
-                # Extract instrument keys from the chain response
-                # The Upstox chain response includes instrument_key in market_data
-                # but our transform_chain() strips it. We need to get raw data.
-                # For now, we'll use the HTTP chain as the initial snapshot
-                # and let the WebSocket feed update it incrementally.
 
             # Connect to the WebSocket feed
             # Use a background task to keep the feed running
@@ -207,7 +199,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                 contract_specs=contract_specs,
             )
 
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught  # WebSocket is an optimization; ANY init failure must fall back to HTTP
         logger.warning(
             "WebSocket feed initialization failed, falling back to HTTP",
             extra={"symbol": symbol, "error": str(e)},
@@ -216,7 +208,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
         if feed:
             try:
                 await feed.disconnect()
-            except Exception:
+            except Exception:  # pylint: disable=broad-exception-caught  # best-effort teardown must not mask the original failure
                 pass
             feed = None
 
@@ -234,7 +226,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                 try:
                     # Send a ping to check connection
                     await asyncio.wait_for(websocket.send_text(""), timeout=0.1)
-                except Exception:
+                except Exception:  # pylint: disable=broad-exception-caught  # client-liveness probe: any failure means the socket is gone
                     break
 
                 # Check token validity periodically
@@ -251,7 +243,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                         if chain.get("chain"):  # Only push if we have data
                             await websocket.send_json(chain)
                             last_push = now
-                    except Exception as e:
+                    except Exception as e:  # pylint: disable=broad-exception-caught  # one push failing must not tear down the live stream
                         logger.debug(
                             "Error getting chain from feed",
                             extra={"error": str(e)},
@@ -308,5 +300,5 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
         if feed:
             try:
                 await feed.disconnect()
-            except Exception:
+            except Exception:  # pylint: disable=broad-exception-caught  # best-effort teardown of the live feed
                 pass

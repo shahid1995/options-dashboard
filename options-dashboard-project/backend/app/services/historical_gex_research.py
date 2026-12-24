@@ -51,11 +51,11 @@ from __future__ import annotations
 import logging
 import math
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Optional
 
-from sqlalchemy import select, func, and_, distinct
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -63,7 +63,6 @@ from app.models import (
     OptionGreeks,
     OptionCandle,
     NiftyCandle,
-    ContractSpec,
 )
 
 logger = logging.getLogger(__name__)
@@ -269,7 +268,7 @@ class GexResearchEngine:
         if not timestamps:
             return []
 
-        logger.info(f"Building research dataset for {len(timestamps)} timestamps")
+        logger.info("Building research dataset for %s timestamps", len(timestamps))
 
         # Pre-fetch NIFTY candles for forward returns (only future candles used)
         nifty_end = timestamps[-1] + timedelta(hours=12)
@@ -392,7 +391,7 @@ class GexResearchEngine:
             )
             dataset.append(research)
 
-        logger.info(f"Research dataset built: {len(dataset)} timestamps")
+        logger.info("Research dataset built: %s timestamps", len(dataset))
         return dataset
 
     # ==================================================================
@@ -833,7 +832,6 @@ class GexResearchEngine:
                 # Max favorable/adverse excursion
                 prices = [spot] + [c.close for c in future[:interval]]
                 max_up = max(prices)
-                max_down = min(prices)
                 mf = (max_up - spot) / spot * 100
                 ma = (min(prices) - spot) / spot * 100
 
@@ -1455,7 +1453,6 @@ class GexResearchEngine:
         entries = []
         for i in range(1, len(dataset)):
             point = dataset[i]
-            prev = dataset[i - 1]
             if (point.total_net_gex < 0 and
                 point.oi_change is not None and point.oi_change > 0 and
                 point.nifty_return_15m is not None):
@@ -1736,8 +1733,10 @@ class GexResearchEngine:
         if not dataset:
             return {"error": "No data available"}
 
-        logger.info(f"Dataset: {len(dataset)} timestamps, "
-                     f"{dataset[0].timestamp.date()} → {dataset[-1].timestamp.date()}")
+        logger.info(
+            "Dataset: %s timestamps, %s → %s",
+            len(dataset), dataset[0].timestamp.date(), dataset[-1].timestamp.date(),
+        )
 
         # Phase 4: Flip reactions
         flip_analysis = self.analyze_flip_reactions(dataset)

@@ -821,12 +821,6 @@ def get_strategy_detail(user_id: str, strategy_name: str, db: Session) -> dict |
             select(Position).where(Position.user_id == user_id)
         ).all()
     )
-    all_orders = list(
-        db.scalars(
-            select(PaperOrder).where(PaperOrder.user_id == user_id)
-        ).all()
-    )
-
     # Build completed trades list (reuse get_analytics logic)
     completed = []
     trade_list = []
@@ -841,7 +835,6 @@ def get_strategy_detail(user_id: str, strategy_name: str, db: Session) -> dict |
         )
 
         if not is_open and exit_at is not None:
-            dur = holding_duration_seconds(ex.entry_at, exit_at)
             completed.append({
                 "execution_id": ex.execution_id,
                 "exit_date": _as_utc(exit_at).date().isoformat(),
