@@ -347,10 +347,6 @@ export function normalizeMarketStatus(data) {
     return "closed";
   }
   if (status === "unknown") return "unknown";
-  if (data.status === undefined || data.status === null || data.status === "") {
-    if (data.open === true) return "open";
-    if (data.open === false) return "closed";
-  }
   return "unknown";
 }
 
