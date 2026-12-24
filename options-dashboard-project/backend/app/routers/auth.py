@@ -65,6 +65,9 @@ router = APIRouter()
 
 SESSION_COOKIE_NAME = "strikenova_session"
 SESSION_COOKIE_TTL = 60 * 60 * 24
+# Dummy PBKDF2 verification for unknown/credential-less accounts keeps the
+# public login failure path closer to the bad-password path (timing residual).
+_DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(24))
 
 # ---------------------------------------------------------------------------
 # Popup OAuth kickoff — one-time pre-authorized kick token for the seamless
@@ -705,7 +708,88 @@ def connect_broker(
 
 
 # ---------------------------------------------------------------------------
-# POST /auth/register — Email/password registration (minimal)
+# Local account registration (shared contract)
+# ---------------------------------------------------------------------------
+
+REGISTRATION_GENERIC_MESSAGE = (
+    "If this address needs verification, check your inbox for a verification link. "
+    "You can request a new link if it does not arrive."
+)
+RESEND_VERIFICATION_GENERIC_MESSAGE = REGISTRATION_GENERIC_MESSAGE
+
+
+def _register_local_account(
+    db: Session,
+    *,
+    email: str,
+    password: str,
+    display_name: str | None,
+) -> dict:
+    """Create an unverified local account, or fail closed for any existing email.
+
+    Shared by the legacy ``POST /auth/register`` and the account-security
+    ``POST /auth/account/register`` so both endpoints enforce one contract
+    (auth design spec §6):
+
+    * A brand-new address creates a ``pending_verification`` account, a
+      single-use hashed verification token, and a verification email. No
+      session or login credential is issued before verification.
+    * ANY pre-existing address — local pending/active or Google/Upstox-linked
+      — returns the identical generic response and is never modified: no
+      password is attached or replaced, no profile field is overwritten, no
+      token is issued, no email is sent, and no account identifier is
+      returned. This keeps registration enumeration-resistant and blocks
+      anonymous credential linking onto OAuth-created accounts.
+    """
+    email = account_security.normalize_email(email)
+    detail = account_security.validate_registration(email, password)
+    if detail:
+        raise HTTPException(status_code=422, detail=detail)
+
+    existing = db.query(User).filter(User.email == email).one_or_none()
+    if existing is not None:
+        logger.info(
+            "Registration attempted for existing email",
+            extra={
+                "event": "auth.register.existing_email",
+                "email_domain": email.split("@")[-1],
+            },
+        )
+        return {"ok": True, "message": REGISTRATION_GENERIC_MESSAGE}
+
+    user = User(
+        id=str(uuid4()),
+        email=email,
+        password_hash=hash_password(password),
+        display_name=display_name or email.split("@")[0],
+        status="pending_verification",
+        identity_source="email",
+    )
+    db.add(user)
+    db.flush()
+
+    raw_token, _record = account_security.create_verification_token(db, user.id)
+    account_security.record_security_event(
+        db,
+        user_id=user.id,
+        event_type="registration_completed",
+        metadata={"identity_source": "email"},
+    )
+    db.commit()
+
+    account_security.deliver_verification_email(
+        db,
+        user_id=user.id,
+        email=email,
+        raw_token=raw_token,
+        flow="registration",
+    )
+
+    return {"ok": True, "message": REGISTRATION_GENERIC_MESSAGE}
+
+
+# ---------------------------------------------------------------------------
+# POST /auth/register — Email/password registration (legacy path)
 # ---------------------------------------------------------------------------
 
 @router.post("/register")
@@ -717,57 +801,17 @@ def register(
 ):
     """Register a new StrikeNova account with email/password.
 
-    This is a minimal registration endpoint for manual verification.
-    The primary auth flow remains Upstox OAuth.
+    Creates an unverified account and sends a verification email; no session
+    is issued. Shares the account-security registration contract with
+    ``POST /auth/account/register``.
     """
     # Rate limit: use a constant key for register (per-endpoint bucket)
     # Register uses the same key for all clients to prevent mass account
     # creation; login uses per-email to prevent brute-force on a specific account.
     rate_limiter.check(None, "/auth/register", client_id="unauth:register")
-
-    email = email.strip().lower()
-    if not email or "@" not in email:
-        raise HTTPException(status_code=422, detail="A valid email address is required")
-    if len(email) > 320:
-        raise HTTPException(status_code=422, detail="Email must be 320 characters or fewer")
-    if not password:
-        raise HTTPException(status_code=422, detail="Password must not be empty")
-    if len(password) < 8:
-        raise HTTPException(status_code=422, detail="Password must be at least 8 characters")
-    if len(password) > 128:
-        raise HTTPException(status_code=422, detail="Password must be 128 characters or fewer")
-
-    # Check if email already exists
-    existing = db.query(User).filter(User.email == email).one_or_none()
-    if existing is not None:
-        if existing.identity_source == "email" and existing.password_hash:
-            # Account enumeration protection: return 200 with generic message
-            # instead of 409 which would leak that the email is registered
-            logger.info(
-                "Registration attempted for existing email",
-                extra={"event": "auth.register.existing_email", "email_domain": email.split("@")[-1]},
-            )
-            return {"ok": True, "message": "If this email is not already registered, your account has been created."}
-        # OAuth-created account with same email — link the password
-        existing.password_hash = hash_password(password)
-        if display_name:
-            existing.display_name = display_name
-        db.commit()
-        return {"ok": True, "message": "Password set for existing account", "user_id": existing.id}
-
-    user = User(
-        id=str(uuid4()),
-        email=email,
-        password_hash=hash_password(password),
-        display_name=display_name or email.split("@")[0],
-        status="active",
-        identity_source="email",
+    return _register_local_account(
+        db, email=email, password=password, display_name=display_name
     )
-    db.add(user)
-    db.commit()
-    db.refresh(user)
-
-    return {"ok": True, "message": "Account created", "user_id": user.id}
 
 
 # ---------------------------------------------------------------------------
@@ -794,10 +838,15 @@ def login_email(
 
     user = db.query(User).filter(User.email == email).one_or_none()
     if user is None or not user.password_hash:
+        # Perform the same PBKDF2 work as a real password check so unknown
+        # addresses do not return materially faster than wrong passwords.
+        verify_password(password, _DUMMY_PASSWORD_HASH)
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    if not verify_password(password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     if user.status != "active":
-        raise HTTPException(status_code=403, detail="StrikeNova account is not active")
-    if not verify_password(password, user.password_hash):
+        # Only reached after proving the password; still use the same public
+        # 401 contract so account state is not an unauthenticated oracle.
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
     # Create session — generate a unique session-bound token (not a broker
@@ -1402,11 +1451,21 @@ def account_login(
 
     user = db.query(User).filter(User.email == email).one_or_none()
     if user is None or not user.password_hash:
+        verify_password(password, _DUMMY_PASSWORD_HASH)
         account_security.record_security_event(
             db,
             user_id=None,
             event_type="login_failed",
             metadata={"reason": "unknown_email_or_no_local_password"},
+        )
+        db.commit()
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    if not verify_password(password, user.password_hash):
+        account_security.record_security_event(
+            db,
+            user_id=user.id,
+            event_type="login_failed",
+            metadata={"reason": "bad_password"},
         )
         db.commit()
         raise HTTPException(status_code=401, detail="Invalid email or password")
@@ -1416,15 +1475,6 @@ def account_login(
             user_id=user.id,
             event_type="login_failed",
             metadata={"reason": "account_not_active"},
-        )
-        db.commit()
-        raise HTTPException(status_code=403, detail="StrikeNova account is not active")
-    if not verify_password(password, user.password_hash):
-        account_security.record_security_event(
-            db,
-            user_id=user.id,
-            event_type="login_failed",
-            metadata={"reason": "bad_password"},
         )
         db.commit()
         raise HTTPException(status_code=401, detail="Invalid email or password")
@@ -1560,8 +1610,6 @@ def account_register(
     display_name: str | None = Body(default=None, embed=True),
     db: Session = Depends(get_db),
 ):
-    rate_limiter.check(None, "/auth/account/register", client_id="unauth:register")
-
     """Register a StrikeNova local (email/password) account.
 
     Per design spec §6: the account is created UNVERIFIED, a single-use
@@ -1569,53 +1617,14 @@ def account_register(
     through the provider-neutral transport. No session is created — the user
     must verify their email before logging in.
 
-    Enumeration protection: a duplicate local registration returns the same
-    200 shape as a fresh one without creating accounts or tokens.
+    Enumeration protection: any pre-existing email (local or OAuth-linked)
+    returns the same 200 shape as a fresh registration without mutating
+    state — see ``_register_local_account``.
     """
-    email = account_security.normalize_email(email)
-    detail = account_security.validate_registration(email, password)
-    if detail:
-        raise HTTPException(status_code=422, detail=detail)
-
-    existing = db.query(User).filter(User.email == email).one_or_none()
-    if existing is not None:
-        if existing.identity_source == "email" and existing.password_hash:
-            # Enumeration-resistant generic response; no state change.
-            return {
-                "ok": True,
-                "message": "Check your email to verify your account.",
-            }
-        # OAuth-linked account (google/upstox) without a local password:
-        # setting a password follows the legacy /auth/register contract.
-        existing.password_hash = hash_password(password)
-        if display_name:
-            existing.display_name = display_name
-        db.commit()
-        return {"ok": True, "message": "Check your email to verify your account."}
-
-    user = User(
-        id=str(uuid4()),
-        email=email,
-        password_hash=hash_password(password),
-        display_name=display_name or email.split("@")[0],
-        status="pending_verification",
-        identity_source="email",
+    rate_limiter.check(None, "/auth/account/register", client_id="unauth:register")
+    return _register_local_account(
+        db, email=email, password=password, display_name=display_name
     )
-    db.add(user)
-    db.flush()
-
-    raw_token, _record = account_security.create_verification_token(db, user.id)
-    account_security.record_security_event(
-        db,
-        user_id=user.id,
-        event_type="registration_completed",
-        metadata={"identity_source": "email"},
-    )
-    db.commit()
-
-    account_security.send_verification_email(email, raw_token)
-
-    return {"ok": True, "message": "Check your email to verify your account."}
 
 
 @router.post("/account/verify-email")
@@ -1628,14 +1637,37 @@ def account_verify_email(
     Expired/used/unknown tokens fail closed with 400. No session is created;
     the user logs in normally afterwards. Emits a security event.
     """
+    invalid = HTTPException(
+        status_code=400, detail="Invalid or expired verification token"
+    )
+    # Lock order: resolve the token's owner without locking the token row,
+    # then take the user row lock before claiming the token. Resend also
+    # locks the user row first, so concurrent verification/resend requests
+    # for one account serialize on the user row instead of deadlocking on
+    # crossed token-row and user-row locks.
+    token_user_id = account_security.lookup_verification_token_user_id(db, token)
+    if token_user_id is None:
+        raise invalid
+
+    user = (
+        db.query(User)
+        .filter(User.id == token_user_id)
+        .with_for_update()
+        .one_or_none()
+    )
+    if user is None or user.status != "pending_verification":
+        # Release the user row lock without changing token state.
+        db.rollback()
+        raise invalid
+
     record = account_security.consume_verification_token(db, token)
     if record is None:
-        raise HTTPException(status_code=400, detail="Invalid or expired verification token")
+        db.rollback()
+        raise invalid
 
-    user = db.query(User).filter(User.id == record.user_id).one_or_none()
-    if user is None:
-        raise HTTPException(status_code=400, detail="Invalid or expired verification token")
-
+    # Successful verification retires every other still-usable link for this
+    # user; replay of this token already fails via used_at.
+    account_security.invalidate_remaining_verification_tokens(db, user.id)
     user.status = "active"
     account_security.record_security_event(
         db,
@@ -1657,15 +1689,23 @@ def account_resend_verification(
         client_id=f"acct-resend:{(email or '').strip().lower()}",
     )
 
-    """Re-issue the verification email, invalidating prior active tokens.
+    """Send a fresh verification link while preserving prior usable links.
 
-    Enumeration-resistant: unknown addresses and already-active accounts get
-    the identical generic response and no email.
+    The new hash is committed with the user row lock, so a concurrent
+    verification either retires it or is observed as active. Delivery failure
+    is caught and recorded without destroying the previous token. Enumeration-
+    resistant: unknown/active addresses get the identical generic response and
+    no email.
     """
     email = account_security.normalize_email(email)
-    generic = {"ok": True, "message": "If your email needs verification, we sent a link."}
+    generic = {"ok": True, "message": RESEND_VERIFICATION_GENERIC_MESSAGE}
 
-    user = db.query(User).filter(User.email == email).one_or_none()
+    user = (
+        db.query(User)
+        .filter(User.email == email)
+        .with_for_update()
+        .one_or_none()
+    )
     if (
         user is None
         or user.identity_source != "email"
@@ -1674,7 +1714,9 @@ def account_resend_verification(
     ):
         return generic
 
-    raw_token, _record = account_security.create_verification_token(db, user.id)
+    raw_token, _record = account_security.create_verification_token(
+        db, user.id, invalidate_prior=False
+    )
     account_security.record_security_event(
         db,
         user_id=user.id,
@@ -1683,7 +1725,13 @@ def account_resend_verification(
     )
     db.commit()
 
-    account_security.send_verification_email(email, raw_token)
+    account_security.deliver_verification_email(
+        db,
+        user_id=user.id,
+        email=email,
+        raw_token=raw_token,
+        flow="resend",
+    )
     return generic
 
 

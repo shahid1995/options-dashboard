@@ -216,6 +216,7 @@ jobs:
               tests/test_day34_paper_risk.py \
               tests/test_paper_manual_acknowledgement.py \
               tests/test_paper_acknowledgement_regression.py \
+              tests/test_verification_concurrency_pg.py \
               --junitxml=postgres-compatibility.xml > postgres-compatibility.log 2>&1
           # Capture the status in a variable first, so the recorded value is
           # pytest's exit status and never the status of a command run between

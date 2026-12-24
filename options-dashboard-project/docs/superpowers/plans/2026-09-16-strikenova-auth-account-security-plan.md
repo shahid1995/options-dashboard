@@ -298,7 +298,7 @@ Normalize email consistently, create the account, create the verification record
 
 - [ ] **Step 4: Implement verification/resend**
 
-Consume the opaque token atomically. Mark the account verified only after successful token validation. Resend invalidates prior active verification tokens.
+Consume the opaque token atomically. Mark the account verified only after successful token validation. Resend adds a new expiring verification token while preserving earlier unused, unexpired tokens; successful verification retires all remaining unused verification tokens. (Updated by the PR #203 delivery-reliability remediation: failed replacement delivery must not invalidate a usable link.)
 
 - [ ] **Step 5: Run focused tests**
 
@@ -589,7 +589,7 @@ git add backend frontend docs
 
 - [ ] Registration creates a properly governed StrikeNova account.
 - [ ] Email verification is durable, expiring, single-use, and replay-safe.
-- [ ] Verification resend invalidates prior active tokens.
+- [ ] Verification resend preserves earlier usable tokens and successful verification retires all remaining unused verification tokens.
 - [ ] Forgot-password response does not reveal account existence.
 - [ ] Password reset token is durable, hashed, expiring, and single-use.
 - [ ] Successful password reset revokes active sessions.

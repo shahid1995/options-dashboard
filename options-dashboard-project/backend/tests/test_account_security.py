@@ -245,6 +245,81 @@ class TestTokenConsumption:
         assert account_security.consume_verification_token(db_session, raw1) is None
         assert account_security.consume_verification_token(db_session, raw2) is not None
 
+    def test_verification_resend_can_preserve_prior_hashes_until_verified(self, db_session):
+        """Resend keeps earlier expiring hashes usable; success retires all."""
+        from app.services.account_security import EmailVerificationToken
+
+        user = _user(db_session)
+        raw1, _ = account_security.create_verification_token(db_session, user.id)
+        raw2, _ = account_security.create_verification_token(
+            db_session, user.id, invalidate_prior=False
+        )
+        raw3, _ = account_security.create_verification_token(
+            db_session, user.id, invalidate_prior=False
+        )
+        db_session.commit()
+
+        stored = (
+            db_session.query(EmailVerificationToken)
+            .filter(EmailVerificationToken.user_id == user.id)
+            .all()
+        )
+        assert len(stored) == 3
+        assert all(record.used_at is None for record in stored)
+
+        consumed = account_security.consume_verification_token(db_session, raw2)
+        assert consumed is not None
+        retired = account_security.invalidate_remaining_verification_tokens(
+            db_session, user.id
+        )
+        assert retired == 2
+        db_session.commit()
+        assert account_security.consume_verification_token(db_session, raw1) is None
+        assert account_security.consume_verification_token(db_session, raw2) is None
+        assert account_security.consume_verification_token(db_session, raw3) is None
+
+    def test_deliver_verification_email_catches_provider_failure_safely(
+        self, db_session, caplog
+    ):
+        from app.services.account_security import SecurityEvent
+
+        user = _user(db_session)
+        raw, _ = account_security.create_verification_token(db_session, user.id)
+        db_session.commit()
+        caplog.clear()
+
+        with patch.object(
+            account_security,
+            "send_verification_email",
+            side_effect=RuntimeError("provider rejected the request"),
+        ):
+            delivered = account_security.deliver_verification_email(
+                db_session,
+                user_id=user.id,
+                email=user.email,
+                raw_token=raw,
+                flow="resend",
+            )
+
+        assert delivered is False
+        event = (
+            db_session.query(SecurityEvent)
+            .filter(
+                SecurityEvent.user_id == user.id,
+                SecurityEvent.event_type == "verification_email_delivery_failed",
+            )
+            .one()
+        )
+        assert event.metadata_json == {
+            "flow": "resend",
+            "delivery_status": "failed",
+            "error_type": "RuntimeError",
+        }
+        assert raw not in str(event.metadata_json)
+        assert raw not in caplog.text
+        assert "provider rejected the request" not in caplog.text
+
+
 
 # ---------------------------------------------------------------------------
 # SecurityEvent hygiene

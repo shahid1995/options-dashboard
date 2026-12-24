@@ -34,7 +34,7 @@ from app.identity import (
 )
 from app.main import app
 from app.config import settings
-from app.routers.auth import SESSION_COOKIE_NAME
+from app.routers.auth import REGISTRATION_GENERIC_MESSAGE, SESSION_COOKIE_NAME
 from app.services import token_store
 
 
@@ -526,6 +526,77 @@ class TestAccountRegistration:
         assert after == before  # no new token for the duplicate attempt
 
 
+    def test_register_oauth_linked_account_is_not_modified(self, client, db_session):
+        """An anonymous caller cannot attach a password to a Google/Upstox account.
+
+        Every pre-existing email must fail closed: identical generic response,
+        no password/display-name mutation, no token or email, no identifier.
+        """
+        oauth_user = User(
+            id=str(uuid4()),
+            email="oauth-linked@example.com",
+            password_hash=None,
+            display_name="OAuth Trader",
+            status="active",
+            identity_source="google",
+        )
+        db_session.add(oauth_user)
+        db_session.commit()
+
+        from app.identity import EmailVerificationToken
+        from app.services.email import get_sent_messages
+
+        tokens_before = db_session.query(EmailVerificationToken).count()
+        resp = client.post(
+            f"{ACCOUNT}/register",
+            json={
+                "email": "oauth-linked@example.com",
+                "password": "AttackerPass1!",
+                "display_name": "Attacker",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "ok": True,
+            "message": REGISTRATION_GENERIC_MESSAGE,
+        }
+        assert "user_id" not in resp.json()
+        assert SESSION_COOKIE_NAME not in resp.cookies
+
+        db_session.expire_all()
+        stored = db_session.query(User).filter(User.id == oauth_user.id).one()
+        assert stored.password_hash is None, "password must not be linked onto OAuth account"
+        assert stored.display_name == "OAuth Trader"
+        assert stored.identity_source == "google"
+        assert stored.status == "active"
+        assert db_session.query(EmailVerificationToken).count() == tokens_before
+        assert get_sent_messages() == []
+
+        login = client.post(
+            f"{ACCOUNT}/login",
+            json={"email": "oauth-linked@example.com", "password": "AttackerPass1!"},
+        )
+        assert login.status_code == 401
+        assert "session_id" not in login.json()
+
+    def test_register_response_is_identical_for_new_and_existing_email(self, client, db_session):
+        """New vs existing registrations are indistinguishable in the body."""
+        _local_user(db_session, email="already@example.com")
+        new_resp = client.post(
+            f"{ACCOUNT}/register",
+            json={"email": "brand-new@example.com", "password": "Sup3rSecret!"},
+        )
+        existing_resp = client.post(
+            f"{ACCOUNT}/register",
+            json={"email": "already@example.com", "password": "Sup3rSecret!"},
+        )
+        assert new_resp.status_code == existing_resp.status_code == 200
+        assert new_resp.json() == existing_resp.json() == {
+            "ok": True,
+            "message": REGISTRATION_GENERIC_MESSAGE,
+        }
+
+
 class TestEmailVerification:
     def _register(self, client, email="verify@example.com"):
         from app.services.email import clear_sent_messages, get_sent_messages
@@ -586,11 +657,12 @@ class TestEmailVerification:
         db_session.expire_all()
         assert user.status == "pending_verification"
 
-    def test_resend_verification_invalidates_prior_token(
-        self, client, db_session
+    @pytest.mark.parametrize("winner_index", [0, 1])
+    def test_resend_preserves_prior_token_until_successful_verification(
+        self, client, db_session, winner_index
     ):
-        """Resend must invalidate the previous active token; the old token
-        then fails and only the newest one verifies."""
+        """Resend keeps both expiring hashes valid; successful verification
+        consumes the winning token and retires every remaining hash."""
         first_token = self._register(client)
         user = db_session.query(User).filter(User.email == "verify@example.com").one()
 
@@ -598,20 +670,141 @@ class TestEmailVerification:
             f"{ACCOUNT}/resend-verification", json={"email": "verify@example.com"}
         )
         assert resend.status_code == 200, resend.text
-        assert resend.json().get("ok") is True
+        assert resend.json() == {
+            "ok": True,
+            "message": REGISTRATION_GENERIC_MESSAGE,
+        }
 
+        from app.identity import EmailVerificationToken
         from app.services.email import get_sent_messages
 
         assert len(get_sent_messages()) == 2
         second_token = get_sent_messages()[-1].raw_token
         assert second_token != first_token
 
-        old = client.post(f"{ACCOUNT}/verify-email", json={"token": first_token})
-        assert old.status_code == 400
-        new = client.post(f"{ACCOUNT}/verify-email", json={"token": second_token})
-        assert new.status_code == 200
+        db_session.expire_all()
+        hashes = (
+            db_session.query(EmailVerificationToken)
+            .filter(EmailVerificationToken.user_id == user.id)
+            .all()
+        )
+        assert len(hashes) == 2
+        assert all(record.used_at is None for record in hashes)
+
+        tokens = [first_token, second_token]
+        winner = tokens[winner_index]
+        loser = tokens[1 - winner_index]
+
+        verified = client.post(f"{ACCOUNT}/verify-email", json={"token": winner})
+        assert verified.status_code == 200, verified.text
         db_session.expire_all()
         assert user.status == "active"
+
+        stale = client.post(f"{ACCOUNT}/verify-email", json={"token": loser})
+        assert stale.status_code == 400
+        replay = client.post(f"{ACCOUNT}/verify-email", json={"token": winner})
+        assert replay.status_code == 400
+        db_session.expire_all()
+        hashes = (
+            db_session.query(EmailVerificationToken)
+            .filter(EmailVerificationToken.user_id == user.id)
+            .all()
+        )
+        assert all(record.used_at is not None for record in hashes)
+
+    def test_resend_delivery_failure_preserves_tokens_records_safe_event_and_recovers(
+        self, client, db_session, monkeypatch, caplog
+    ):
+        """Provider timeout on resend is generic, records no secret material,
+        preserves the previous link, and a later retry still verifies."""
+        first_token = self._register(client)
+        user = db_session.query(User).filter(User.email == "verify@example.com").one()
+
+        from app.identity import EmailVerificationToken, SecurityEvent
+        from app.services import account_security
+        from app.services.email import get_sent_messages
+
+        original_send = account_security.send_verification_email
+        attempted_tokens = []
+
+        def flaky_send(to, raw_token):
+            attempted_tokens.append(raw_token)
+            if len(attempted_tokens) == 1:
+                raise TimeoutError("provider timeout")
+            original_send(to, raw_token)
+
+        monkeypatch.setattr(account_security, "send_verification_email", flaky_send)
+        caplog.clear()
+
+        failed = client.post(
+            f"{ACCOUNT}/resend-verification", json={"email": "verify@example.com"}
+        )
+        assert failed.status_code == 200, failed.text
+        assert failed.json() == {
+            "ok": True,
+            "message": REGISTRATION_GENERIC_MESSAGE,
+        }
+        assert len(attempted_tokens) == 1
+        assert len(get_sent_messages()) == 1, "failed resend must not report a delivery"
+
+        db_session.expire_all()
+        hashes = (
+            db_session.query(EmailVerificationToken)
+            .filter(EmailVerificationToken.user_id == user.id)
+            .all()
+        )
+        assert len(hashes) == 2
+        assert all(record.used_at is None for record in hashes)
+
+        events = (
+            db_session.query(SecurityEvent)
+            .filter(
+                SecurityEvent.user_id == user.id,
+                SecurityEvent.event_type == "verification_email_delivery_failed",
+            )
+            .all()
+        )
+        assert len(events) == 1
+        assert events[0].metadata_json == {
+            "flow": "resend",
+            "delivery_status": "failed",
+            "error_type": "TimeoutError",
+        }
+        assert attempted_tokens[0] not in str(events[0].metadata_json)
+        assert first_token not in str(events[0].metadata_json)
+        assert attempted_tokens[0] not in caplog.text
+        assert first_token not in caplog.text
+
+        retry = client.post(
+            f"{ACCOUNT}/resend-verification", json={"email": "verify@example.com"}
+        )
+        assert retry.status_code == 200, retry.text
+        assert len(attempted_tokens) == 2
+        assert len(get_sent_messages()) == 2
+        assert get_sent_messages()[-1].raw_token == attempted_tokens[1]
+
+        db_session.expire_all()
+        hashes = (
+            db_session.query(EmailVerificationToken)
+            .filter(EmailVerificationToken.user_id == user.id)
+            .all()
+        )
+        assert len(hashes) == 3
+        assert all(record.used_at is None for record in hashes)
+
+        # The pre-failure link still works and retires all later retry hashes.
+        verified = client.post(f"{ACCOUNT}/verify-email", json={"token": first_token})
+        assert verified.status_code == 200, verified.text
+        for token in attempted_tokens:
+            replay = client.post(f"{ACCOUNT}/verify-email", json={"token": token})
+            assert replay.status_code == 400
+        db_session.expire_all()
+        hashes = (
+            db_session.query(EmailVerificationToken)
+            .filter(EmailVerificationToken.user_id == user.id)
+            .all()
+        )
+        assert all(record.used_at is not None for record in hashes)
 
     def test_resend_for_unknown_email_is_generic(self, client, db_session):
         """Enumeration resistance: unknown email gets the same public
@@ -632,12 +825,90 @@ class TestEmailVerification:
             f"{ACCOUNT}/login",
             json={"email": "pending@example.com", "password": "Sup3rSecret!"},
         )
-        assert resp.status_code == 403
+        assert resp.status_code == 401
+        assert resp.json() == {"detail": "Invalid email or password"}
+        assert SESSION_COOKIE_NAME not in resp.cookies
+        assert "set-cookie" not in resp.headers
         db_session.expire_all()
         user = (
             db_session.query(User).filter(User.email == "pending@example.com").one()
         )
         assert user.status == "pending_verification"
+        assert (
+            db_session.query(UserSession)
+            .filter(UserSession.user_id == user.id)
+            .count()
+            == 0
+        )
+
+    def test_pending_login_response_matches_unknown_and_wrong_password(
+        self, client, db_session
+    ):
+        """Pending accounts share the exact public 401 contract and mint no session."""
+        from app.identity import SecurityEvent
+
+        self._register(client, email="pending-contract@example.com")
+        _local_user(db_session, email="active-contract@example.com")
+
+        responses = {
+            "pending_correct": client.post(
+                f"{ACCOUNT}/login",
+                json={
+                    "email": "pending-contract@example.com",
+                    "password": "Sup3rSecret!",
+                },
+            ),
+            "pending_wrong": client.post(
+                f"{ACCOUNT}/login",
+                json={
+                    "email": "pending-contract@example.com",
+                    "password": "wrong-password",
+                },
+            ),
+            "unknown": client.post(
+                f"{ACCOUNT}/login",
+                json={
+                    "email": "unknown-contract@example.com",
+                    "password": "Sup3rSecret!",
+                },
+            ),
+            "active_wrong": client.post(
+                f"{ACCOUNT}/login",
+                json={
+                    "email": "active-contract@example.com",
+                    "password": "wrong-password",
+                },
+            ),
+        }
+        for label, resp in responses.items():
+            assert resp.status_code == 401, label
+            assert resp.json() == {"detail": "Invalid email or password"}, label
+            assert SESSION_COOKIE_NAME not in resp.cookies, label
+            assert "set-cookie" not in resp.headers, label
+            assert resp.headers.get("content-type") == "application/json", label
+            assert resp.content == b'{"detail":"Invalid email or password"}', label
+
+        db_session.expire_all()
+        pending = (
+            db_session.query(User)
+            .filter(User.email == "pending-contract@example.com")
+            .one()
+        )
+        assert pending.status == "pending_verification"
+        assert db_session.query(UserSession).count() == 0
+
+        failures = (
+            db_session.query(SecurityEvent)
+            .filter(
+                SecurityEvent.user_id == pending.id,
+                SecurityEvent.event_type == "login_failed",
+            )
+            .all()
+        )
+        assert {event.metadata_json.get("reason") for event in failures} == {
+            "account_not_active",
+            "bad_password",
+        }
 
     def test_login_after_verification_succeeds(self, client, db_session):
         raw_token = self._register(client, email="verified-login@example.com")

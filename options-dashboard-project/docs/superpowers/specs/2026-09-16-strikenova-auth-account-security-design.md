@@ -125,7 +125,7 @@ Registration responses must not expose unnecessary account-existence information
 - Backend hashes the presented token and looks up the active record.
 - Expired/used tokens fail closed.
 - Successful verification marks the account verified and emits a security event.
-- Resend invalidates prior active verification tokens.
+- Resend creates a new expiring verification token without invalidating earlier unused, unexpired verification tokens, so a failed replacement delivery cannot destroy the only usable link. Successful verification retires every remaining unused verification token for the user. (Revised by the PR #203 delivery-reliability remediation.)
 
 ### Forgot password
 

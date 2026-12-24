@@ -1,6 +1,6 @@
 # StrikeNova — Security
 
-**Status:** Canonical · **Owner:** Founder · **Last reviewed:** 2026-09-18
+**Status:** Canonical · **Owner:** Founder · **Last reviewed:** 2026-12-23
 
 ---
 
@@ -83,6 +83,99 @@ release/security gate PASSED on the merged feature tip `798c6c2` — full-suite,
 migration, browser-matrix, email-link and broker-regression evidence recorded
 in ADR-013. Phase 10.2 account security is complete on this branch. Brevo
 credential handling above is unchanged.)*
+
+### 5.1 Registration contract (local email/password)
+
+Added 2026-12-23 (follow-up to PR #202 auth acceptance observations). Both
+local registration endpoints — `POST /auth/register` (legacy path) and
+`POST /auth/account/register` — enforce one shared contract
+(`app/routers/auth.py::_register_local_account`):
+
+- A brand-new address creates a **`pending_verification`** account, a
+  single-use **hashed** verification token, and requests verification email
+  delivery through the provider-neutral `EmailSender`. **No session is issued**
+  and login is rejected with the same generic `401
+  {"detail":"Invalid email or password"}` as an unknown address or a wrong
+  password (no `Set-Cookie`) until the emailed link is verified.
+- **Every pre-existing address** — local pending/active or Google/Upstox
+  linked — receives the **identical generic response**
+  (`{"ok": true, "message": "If this address needs verification, check your
+  inbox for a verification link. You can request a new link if it does not
+  arrive."}`)
+  with no state change: no password is attached or overwritten, no profile
+  field is changed, no token is created, no email is sent, and no account
+  identifier is returned. An anonymous caller can never link a password onto
+  an OAuth-created account through registration.
+- **Delivery failure after commit is not an oracle.** Registration and resend
+  route provider exceptions through `deliver_verification_email()`, which
+  catches them, logs only the flow and error class (never the token, email
+  body, or exception text), and records a secret-free
+  `verification_email_delivery_failed` `SecurityEvent`. Recording that event
+  is best effort: if event persistence itself fails, the failure is logged and
+  rolled back and the public response still stays the same generic `200`; no
+  unhandled `500` escapes after commit.
+- **Resend preserves recovery.** `/auth/account/resend-verification` creates a
+  new expiring hash with `invalidate_prior=False`, so a failed or undelivered
+  replacement never destroys an earlier usable link. Any still-unexpired,
+  unused hash remains valid until one token is consumed; successful
+  verification atomically consumes the winning hash (compare-and-set on
+  `used_at IS NULL`) and retires every other still-usable verification hash
+  for the user. Replay and post-verification use fail closed. Concurrent
+  verification and resend transactions lock the user row before any token row,
+  so requests for one account serialize on the user row: a concurrent
+  verification that loses the race receives a clean `400` (no deadlock or
+  `500`), a resend arriving after activation creates no new token, and a
+  resend that committed first has its new hash retired by the winning
+  verification. The rollback branch for an account that is no longer
+  `pending_verification` leaves token state unchanged (benign today because no
+  path returns an account to `pending_verification`). Reset/email-change
+  replacement behavior is unchanged (a replacement invalidates prior hashes)
+  and their post-commit send handling is tracked as an out-of-scope follow-up
+  in `acceptance/PR203_OUT_OF_SCOPE_EMAIL_DELIVERY_FOLLOWUPS.md`.
+- **Pending-account login is non-enumerating.** Both local login routes verify
+  the password first; unknown accounts run a dummy PBKDF2 verification so
+  pending, unknown, and wrong-password failures share the same status, body,
+  content type, headers, and no-session contract. Auditing keeps the internal
+  reason (`account_not_active` vs `bad_password`). The per-account and
+  `acct-resend:<email>` limits remain in place.
+- **Frontend resend recovery.** `AuthModal` keeps the pending-verification
+  panel and email across close/reopen, keeps the resend control mounted and
+  disabled while a request is in flight, guards against repeated clicks,
+  shows neutral conditional success copy (never claiming delivery), and
+  returns to a retryable generic control after network, provider, or `429`
+  failures. The in-flight guard is keyed by unique request identity rather
+  than email, so a late response from a superseded request (including after a
+  same-email re-registration) cannot overwrite a newer request's state or
+  release its guard.
+- **Concurrency controls.** Verification/resend lock ordering is user row →
+  token rows (PostgreSQL `FOR UPDATE`). `SessionRateLimiter.check` serializes
+  its read-filter-check-append sequence with a process-local lock so
+  concurrent requests for one key cannot exceed the configured limit. The
+  limiter remains process-local (not shared across multiple workers or
+  hosts); a multi-process deployment needs a shared store, which is a
+  pre-existing limitation.
+- The frontend registration flow uses `/auth/account/register`
+  (`registerAccount`); the legacy `registerEmail` export and endpoint remain
+  only as compatibility paths sharing the same contract.
+- Residual (documented, not fixed here): timing of new-vs-existing
+  registration still differs because a new account computes a password hash
+  and sends an email while an existing one returns immediately. Login timing
+  is narrowed (dummy PBKDF2 for unknown accounts) but not proven constant:
+  database lookup, account-status branching, session/audit persistence, and
+  `pending_verification` vs `active` code paths can still produce small
+  timing differences; no timing-equality acceptance is claimed.
+
+Regression coverage: `backend/tests/test_auth_router.py`,
+`backend/tests/test_auth_account_flows.py`,
+`backend/tests/test_account_security.py`,
+`backend/tests/test_platform_session_no_broker.py`,
+`backend/tests/test_rate_limiter_concurrency.py`,
+`backend/tests/test_verification_concurrency_pg.py` (PostgreSQL-only; runs in
+the PostgreSQL compatibility workflow against a disposable PostgreSQL 16.16
+database, or locally with `TEST_DATABASE_URL` pointing at a disposable
+PostgreSQL database),
+`frontend/lib/useAuth.behavior.test.js`,
+`frontend/components/public/AuthModal.resend.test.js`.
 
 ## 6. Credential handling
 
