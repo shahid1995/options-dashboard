@@ -139,7 +139,7 @@ Backend:
 - import/startup verification
 - targeted domain/security/migration tests
 
-CI is defined under `options-dashboard-project/.github/workflows/`.
+GitHub Actions workflows are defined under the repository-root `.github/workflows/` directory.
 
 Browser/runtime verification is required when the change affects rendered behavior, routing, interaction, authentication handoff, or runtime integration.
 

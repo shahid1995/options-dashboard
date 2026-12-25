@@ -110,7 +110,9 @@ GitHub Actions currently verifies:
 - full frontend Vitest suite;
 - frontend Next.js production build.
 
-The workflow is defined in options-dashboard-project/.github/workflows/ci.yml.
+The workflow is defined in `.github/workflows/ci.yml`.
+
+Backend CI installs the hash-locked `options-dashboard-project/backend/requirements-dev.txt` set, which includes the test runner and its plugins.
 
 ---
 
@@ -310,7 +312,7 @@ GitHub Actions is the repository's automated verification layer.
 ### Backend CI
 
 - Python 3.13 setup;
-- dependency installation;
+- hash-locked dependency installation from `requirements-dev.txt` (including pytest and its plugins);
 - application import verification;
 - selected GEX tests;
 - selected candle tests.
@@ -511,3 +513,48 @@ StrikeNova verification should remain:
 **Focused first → broad enough for the risk → independent where correctness matters → fresh → evidence-based.**
 
 The objective is not to maximize the number of tests. The objective is to make it difficult for an implementation, especially an AI-generated implementation, to claim correctness without actually demonstrating it.
+
+---
+
+## 23. Release promotion and tested/deployed SHA recording
+
+A staging-verified release is identified by the full 40-character commit SHA (`T`) tested on the staging website. Promotion to production uses a separate `develop` → `main` release pull request. Record `T` and the staging verification evidence in the release PR, and freeze `develop` and `main` during acceptance.
+
+GitHub's standard pull-request merge methods create new commit SHAs on `main`:
+
+- **Merge commit** preserves the branch commits and adds a merge commit (created with `--no-ff`); the new head of `main` is the merge commit SHA.
+- **Squash and merge** creates one new commit containing the squashed changes.
+- **Rebase and merge** replays commits onto the base branch with new committer information and always creates new commit SHAs.
+
+Vercel creates a production deployment when a commit is pushed to the production branch and builds that pushed commit (`VERCEL_GIT_COMMIT_SHA`). Therefore, after a normal release-PR merge, production builds the new `main` head `D`, not necessarily `T`.
+
+### Normal promotion procedure (default)
+
+1. Confirm the founder accepted the release PR and authorized the production deployment.
+2. Merge the release PR with the normal GitHub merge button (merge commit recommended) so review and branch gates remain in force.
+3. Fetch and record the deployed `main` SHA `D`:
+
+       git fetch origin
+       git rev-parse origin/main
+
+4. Verify source-tree equivalence between `T` and `D`:
+
+       git diff --exit-code T D
+       git rev-parse "T^{tree}" "D^{tree}"
+
+   An empty diff (exit code 0) and identical tree IDs mean the source content is equivalent. This is not commit-SHA identity; commit metadata, parents, or committer differ.
+5. Confirm the Vercel production deployment for `D` and record its deployment ID/URL and `VERCEL_GIT_COMMIT_SHA` (`D`).
+6. If the diff is non-empty, or the deployment built a different SHA, stop: do not treat the release as accepted, repeat staging verification for the resulting candidate, and follow the emergency/rollback process if production was already affected.
+
+Record in the release PR: tested SHA `T`, staging verification evidence, merge method, deployed `main` SHA `D`, source-tree equivalence command/result, Vercel production deployment ID/URL, and founder acceptance/deployment authorization.
+
+### Exact-SHA promotion (exception)
+
+Exact-SHA promotion puts `T` itself at the head of `main` and requires explicit founder authorization. It is possible only when:
+
+- `main` is an ancestor of `T` (`git merge-base --is-ancestor origin/main T` succeeds); and
+- both branches are frozen during acceptance.
+
+GitHub's pull-request merge button does not offer a fast-forward merge. Exact-SHA promotion requires a fast-forward update/direct push of `main` to `T`. If `main` is protected, this requires an approved bypass; GitHub may mark the release PR merged indirectly even though the PR merge button was not used. Record the bypass and founder authorization, then record the Vercel deployment ID and confirm `VERCEL_GIT_COMMIT_SHA` equals `T`. Do not use this exception by default.
+
+References: GitHub Docs, "Pull request merges" (https://docs.github.com/en/pull-requests/reference/pull-request-merges); Vercel Docs, "Deploying Git Repositories with Vercel" (https://vercel.com/docs/git).
