@@ -46,6 +46,9 @@ from app.services.live_gex import (
 )
 
 
+TEST_OWNER = "test-owner"
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -138,7 +141,7 @@ class TestCaptureOnce:
 
     def test_successful_capture(self, db, service):
         chain = _make_chain()
-        result = service.capture_once(db, chain, expiry="2026-08-28")
+        result = service.capture_once(db, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
         assert result["status"] == "captured"
         assert result["symbol"] == "NIFTY"
         assert result["net_gex"] is not None
@@ -146,36 +149,39 @@ class TestCaptureOnce:
 
     def test_capture_persists_to_db(self, db, service):
         chain = _make_chain()
-        service.capture_once(db, chain, expiry="2026-08-28")
-        count = count_gex_snapshots(db, symbol="NIFTY")
+        service.capture_once(db, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
+        count = count_gex_snapshots(db, symbol="NIFTY", owner_id=TEST_OWNER)
         assert count == 1
+        rows = get_gex_snapshots(db, "NIFTY", owner_id=TEST_OWNER)
+        assert len(rows) == 1
+        assert rows[0]["owner_id"] == TEST_OWNER
 
     def test_missing_chain(self, db, service):
-        result = service.capture_once(db, None)
+        result = service.capture_once(db, None, owner_id=TEST_OWNER)
         assert result["status"] == "skipped"
         assert result["reason"] == "missing_chain"
 
     def test_empty_chain(self, db, service):
         chain = _make_chain(strikes=[])
-        result = service.capture_once(db, chain, expiry="2026-08-28")
+        result = service.capture_once(db, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
         assert result["status"] == "skipped"
         assert result["reason"] == "empty_chain"
 
     def test_invalid_spot_skipped(self, db, service):
         """Invalid spot cannot be persisted to DB — capture is skipped."""
         chain = _make_chain(spot=-100)
-        result = service.capture_once(db, chain, expiry="2026-08-28")
+        result = service.capture_once(db, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
         assert result["status"] == "skipped"
         assert result["reason"] == "invalid_spot"
 
     def test_zero_spot_skipped(self, db, service):
         chain = _make_chain(spot=0)
-        result = service.capture_once(db, chain, expiry="2026-08-28")
+        result = service.capture_once(db, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
         assert result["status"] == "skipped"
 
     def test_nan_spot_skipped(self, db, service):
         chain = _make_chain(spot=float("nan"))
-        result = service.capture_once(db, chain, expiry="2026-08-28")
+        result = service.capture_once(db, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
         assert result["status"] == "skipped"
 
     def test_partial_chain(self, db, service):
@@ -184,7 +190,7 @@ class TestCaptureOnce:
             {"strike": 24300, "call": {"gamma": None, "oi": None}, "put": {"gamma": None, "oi": None}},
         ]
         chain = _make_chain(strikes=strikes)
-        result = service.capture_once(db, chain, expiry="2026-08-28")
+        result = service.capture_once(db, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
         assert result["status"] == "captured"
         assert result["data_quality"] == "partial"
 
@@ -194,19 +200,73 @@ class TestCaptureOnce:
         mock_gex.calculate.side_effect = RuntimeError("boom")
         service = GexCaptureService(gex_service=mock_gex)
         chain = _make_chain()
-        result = service.capture_once(db, chain, expiry="2026-08-28")
+        result = service.capture_once(db, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
         assert result["status"] == "error"
         assert result["reason"] == "calculation_error"
 
     def test_symbol_override(self, db, service):
         chain = _make_chain(symbol="BANKNIFTY")
-        result = service.capture_once(db, chain, expiry="2026-08-28", symbol="NIFTY")
+        result = service.capture_once(db, chain, expiry="2026-08-28", symbol="NIFTY", owner_id=TEST_OWNER)
         assert result["symbol"] == "NIFTY"
 
     def test_expiry_from_chain(self, db, service):
         chain = _make_chain(expiry="2026-09-04")
-        result = service.capture_once(db, chain)
+        result = service.capture_once(db, chain, owner_id=TEST_OWNER)
         assert result["expiry"] == "2026-09-04"
+
+    @pytest.mark.parametrize("owner", [None, "", "   "])
+    def test_ownerless_capture_rejected_before_calculation_dedup_or_db(self, owner):
+        mock_db = MagicMock()
+        mock_gex = MagicMock()
+        service = GexCaptureService(gex_service=mock_gex)
+        chain = _make_chain()
+        with patch("app.services.gex_capture._is_duplicate") as dedup, \
+                patch("app.services.gex_capture.record_gex_snapshot") as record:
+            with pytest.raises(ValueError, match="owner_id is required"):
+                service.capture_once(
+                    mock_db, chain, expiry="2026-08-28", owner_id=owner,
+                    connection_id="conn-1", data_source="analytics_token",
+                )
+            with pytest.raises(ValueError, match="owner_id is required"):
+                service.capture_once(
+                    mock_db, chain, expiry="2026-08-28", owner_id=owner,
+                    data_source="api_upload",
+                )
+            dedup.assert_not_called()
+            record.assert_not_called()
+
+        mock_gex.calculate.assert_not_called()
+        assert mock_db.mock_calls == []
+
+    @pytest.mark.parametrize("owner", [None, "", "   "])
+    def test_ownerless_capture_persists_no_rows(self, db, service, owner):
+        chain = _make_chain()
+        with patch.object(service._gex_service, "calculate") as calculate:
+            with pytest.raises(ValueError, match="owner_id is required"):
+                service.capture_once(
+                    db, chain, expiry="2026-08-28", owner_id=owner,
+                )
+            calculate.assert_not_called()
+        assert db.query(GexSnapshot).count() == 0
+
+    def test_capture_requires_owner_argument(self):
+        mock_db = MagicMock()
+        mock_gex = MagicMock()
+        service = GexCaptureService(gex_service=mock_gex)
+        with pytest.raises(TypeError):
+            service.capture_once(mock_db, _make_chain(), expiry="2026-08-28")
+        mock_gex.calculate.assert_not_called()
+        assert mock_db.mock_calls == []
+
+    def test_valid_owner_capture_persists_owner(self, db, service):
+        result = service.capture_once(
+            db, _make_chain(), expiry="2026-08-28", owner_id="owner-valid",
+        )
+        assert result["status"] == "captured"
+        rows = get_gex_snapshots(db, "NIFTY", owner_id="owner-valid")
+        assert len(rows) == 1
+        assert rows[0]["owner_id"] == "owner-valid"
+        assert count_gex_snapshots(db, owner_id=TEST_OWNER) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -259,7 +319,17 @@ class TestDeduplication:
 
     def test_first_capture_not_duplicate(self, db):
         now = datetime.now(timezone.utc)
-        assert _is_duplicate(db, "NIFTY", "2026-08-28", now) is None
+        assert _is_duplicate(db, "NIFTY", "2026-08-28", now, owner_id=TEST_OWNER) is None
+
+    @pytest.mark.parametrize("owner", [None, "", "   "])
+    def test_duplicate_check_rejects_ownerless_before_query(self, owner):
+        mock_db = MagicMock()
+        with pytest.raises(ValueError, match="owner_id is required"):
+            _is_duplicate(
+                mock_db, "NIFTY", "2026-08-28",
+                datetime.now(timezone.utc), owner_id=owner,
+            )
+        assert mock_db.mock_calls == []
 
     def test_duplicate_within_tolerance(self, db):
         now = datetime.now(timezone.utc)
@@ -281,10 +351,10 @@ class TestDeduplication:
             "expiryData": "[]",
             "methodologyMetadata": "{}",
         }
-        record_gex_snapshot(db, snap)
+        record_gex_snapshot(db, snap, owner_id=TEST_OWNER)
 
         # Check duplicate within 60s
-        dup_id = _is_duplicate(db, "NIFTY", "2026-08-28", now + timedelta(seconds=30))
+        dup_id = _is_duplicate(db, "NIFTY", "2026-08-28", now + timedelta(seconds=30), owner_id=TEST_OWNER)
         assert dup_id is not None
 
     def test_not_duplicate_outside_tolerance(self, db):
@@ -306,10 +376,10 @@ class TestDeduplication:
             "expiryData": "[]",
             "methodologyMetadata": "{}",
         }
-        record_gex_snapshot(db, snap)
+        record_gex_snapshot(db, snap, owner_id=TEST_OWNER)
 
         # Check not duplicate after 60s
-        dup_id = _is_duplicate(db, "NIFTY", "2026-08-28", now + timedelta(seconds=61))
+        dup_id = _is_duplicate(db, "NIFTY", "2026-08-28", now + timedelta(seconds=61), owner_id=TEST_OWNER)
         assert dup_id is None
 
     def test_different_symbol_not_duplicate(self, db):
@@ -331,27 +401,27 @@ class TestDeduplication:
             "expiryData": "[]",
             "methodologyMetadata": "{}",
         }
-        record_gex_snapshot(db, snap)
+        record_gex_snapshot(db, snap, owner_id=TEST_OWNER)
 
-        dup_id = _is_duplicate(db, "BANKNIFTY", "2026-08-28", now)
+        dup_id = _is_duplicate(db, "BANKNIFTY", "2026-08-28", now, owner_id=TEST_OWNER)
         assert dup_id is None
 
     def test_capture_returns_duplicate_status(self, db, service):
         chain = _make_chain()
         # First capture
-        r1 = service.capture_once(db, chain, expiry="2026-08-28")
+        r1 = service.capture_once(db, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
         assert r1["status"] == "captured"
 
         # Second capture immediately → duplicate
-        r2 = service.capture_once(db, chain, expiry="2026-08-28")
+        r2 = service.capture_once(db, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
         assert r2["status"] == "duplicate"
         assert r2["snapshot_id"] == r1["snapshot_id"]
 
     def test_db_has_only_one_snapshot(self, db, service):
         chain = _make_chain()
-        service.capture_once(db, chain, expiry="2026-08-28")
-        service.capture_once(db, chain, expiry="2026-08-28")
-        count = count_gex_snapshots(db, symbol="NIFTY")
+        service.capture_once(db, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
+        service.capture_once(db, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
+        count = count_gex_snapshots(db, symbol="NIFTY", owner_id=TEST_OWNER)
         assert count == 1
 
 
@@ -381,12 +451,12 @@ class TestRetention:
             "expiryData": "[]",
             "methodologyMetadata": "{}",
         }
-        record_gex_snapshot(db, snap)
-        assert count_gex_snapshots(db) == 1
+        record_gex_snapshot(db, snap, owner_id=TEST_OWNER)
+        assert count_gex_snapshots(db, owner_id=TEST_OWNER) == 1
 
         deleted = run_retention_cleanup(db)
         assert deleted == 1
-        assert count_gex_snapshots(db) == 0
+        assert count_gex_snapshots(db, owner_id=TEST_OWNER) == 0
 
     def test_prune_preserves_recent(self, db):
         recent_time = datetime.now(timezone.utc) - timedelta(days=10)
@@ -407,11 +477,11 @@ class TestRetention:
             "expiryData": "[]",
             "methodologyMetadata": "{}",
         }
-        record_gex_snapshot(db, snap)
+        record_gex_snapshot(db, snap, owner_id=TEST_OWNER)
 
         deleted = run_retention_cleanup(db)
         assert deleted == 0
-        assert count_gex_snapshots(db) == 1
+        assert count_gex_snapshots(db, owner_id=TEST_OWNER) == 1
 
     def test_prune_idempotent(self, db):
         deleted1 = run_retention_cleanup(db)
@@ -449,11 +519,11 @@ class TestNumericalIntegrity:
         expiry = "2026-08-28"
 
         # Capture
-        result = service.capture_once(db, chain, expiry=expiry)
+        result = service.capture_once(db, chain, expiry=expiry, owner_id=TEST_OWNER)
         assert result["status"] == "captured"
 
         # Retrieve from DB
-        snapshots = get_gex_snapshots(db, symbol="NIFTY", expiry=expiry, limit=1)
+        snapshots = get_gex_snapshots(db, symbol="NIFTY", expiry=expiry, limit=1, owner_id=TEST_OWNER)
         assert len(snapshots) == 1
         snap = snapshots[0]
 
@@ -482,9 +552,9 @@ class TestNumericalIntegrity:
     def test_no_lot_size_in_persisted_gex(self, db, service):
         """Lot size must not affect persisted GEX values."""
         chain = _make_chain(spot=24230.5)
-        result = service.capture_once(db, chain, expiry="2026-08-28")
+        result = service.capture_once(db, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
 
-        snapshots = get_gex_snapshots(db, symbol="NIFTY", limit=1)
+        snapshots = get_gex_snapshots(db, symbol="NIFTY", limit=1, owner_id=TEST_OWNER)
         snap = snapshots[0]
 
         # Verify methodology metadata confirms no lot-size factor
@@ -493,9 +563,9 @@ class TestNumericalIntegrity:
 
     def test_sign_convention_preserved(self, db, service):
         chain = _make_chain()
-        service.capture_once(db, chain, expiry="2026-08-28")
+        service.capture_once(db, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
 
-        snapshots = get_gex_snapshots(db, symbol="NIFTY", limit=1)
+        snapshots = get_gex_snapshots(db, symbol="NIFTY", limit=1, owner_id=TEST_OWNER)
         snap = snapshots[0]
         assert snap["signConvention"] == "NAIVE_DEALER_CONVENTION"
         assert snap["callGex"] > 0  # call GEX is positive
@@ -568,7 +638,7 @@ class TestHistoricalGexUntouched:
 
         # Capture a live snapshot
         chain = _make_chain()
-        service.capture_once(db, chain, expiry="2026-08-28")
+        service.capture_once(db, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
 
         # Count historical_gex after
         after = db.execute(text("SELECT COUNT(*) FROM historical_gex")).scalar() or 0

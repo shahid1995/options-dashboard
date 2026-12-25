@@ -13,6 +13,7 @@ import json
 import os
 from datetime import date, datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -24,12 +25,13 @@ from app.db import Base, create_legacy_schema, GOVERNANCE_TABLES
 from app.models import (
     ContractSpec,
     DataCompleteness,
+    GexSnapshot,
     IngestionCheckpoint,
     NiftyCandle,
     OptionCandle,
     OptionGreeks,
 )
-from app.services import historical_data_governance as gov
+from app.services import gex_history, historical_data_governance as gov
 from app.services.backfill_orchestrator import (
     PIPELINE_CONTRACTS,
     PIPELINE_NIFTY,
@@ -646,6 +648,217 @@ class TestFailClosedCatalogAndRights:
         )
         assert row.license_status == "VERIFIED"
         assert row.collection_enabled is True
+
+
+class TestOwnerEnforcementVerifier:
+    """Verifier must prove real owner storage and enforcement behavior."""
+
+    def test_real_gex_snapshot_mechanism_is_verified(self):
+        assert gov.verify_owner_enforcement("gex_snapshots") == (True, "")
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            SimpleNamespace(
+                __tablename__="gex_snapshots",
+                __table__=SimpleNamespace(columns={"id": None}),
+            ),
+            SimpleNamespace(
+                __tablename__="not_gex_snapshots",
+                __table__=SimpleNamespace(columns={"owner_id": None}),
+            ),
+            SimpleNamespace(__tablename__="gex_snapshots", __table__=None),
+        ],
+    )
+    def test_missing_storage_owner_column_fails_closed(self, monkeypatch, model):
+        monkeypatch.setattr("app.models.GexSnapshot", model)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "no owner_id storage column" in reason
+
+    def test_missing_history_callable_fails_closed(self, monkeypatch):
+        monkeypatch.setattr(gex_history, "count_gex_snapshots", None)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "count_gex_snapshots" in reason
+
+    def test_callable_without_owner_parameter_fails_closed(self, monkeypatch):
+        def legacy_read(db, symbol):
+            return []
+
+        monkeypatch.setattr(gex_history, "get_gex_snapshots", legacy_read)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "get_gex_snapshots" in reason
+        assert "owner_id" in reason
+
+    def test_optional_default_owner_parameter_fails_closed(self, monkeypatch):
+        def optional_read(db, symbol, *, owner_id=None):
+            return []
+
+        monkeypatch.setattr(gex_history, "get_latest_snapshot", optional_read)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "get_latest_snapshot" in reason
+        assert "owner_id must be required" in reason
+
+    def test_optional_annotated_owner_parameter_fails_closed(self, monkeypatch):
+        def optional_read(db, symbol, *, owner_id: str | None):
+            return []
+
+        monkeypatch.setattr(gex_history, "get_latest_snapshot", optional_read)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "get_latest_snapshot" in reason
+        assert "owner_id must be non-optional" in reason
+
+    def test_read_allowing_ownerless_query_fails_closed(self, monkeypatch):
+        def permissive_read(db, symbol, *, owner_id: str):
+            db.scalars(select(GexSnapshot).where(GexSnapshot.symbol == symbol))
+            return []
+
+        monkeypatch.setattr(gex_history, "get_gex_snapshots", permissive_read)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "allows ownerless access" in reason
+
+    def test_decorative_owner_parameter_fails_closed(self, monkeypatch):
+        def decorative_read(db, symbol, *, owner_id: str):
+            if not owner_id or not owner_id.strip():
+                raise ValueError("owner required")
+            return []
+
+        monkeypatch.setattr(gex_history, "count_gex_snapshots", decorative_read)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "did not execute an owner-scoped query" in reason
+
+    def test_read_query_without_owner_filter_fails_closed(self, monkeypatch):
+        def unfiltered_read(db, symbol, *, owner_id: str):
+            if not owner_id or not owner_id.strip():
+                raise ValueError("owner required")
+            stmt = select(GexSnapshot).where(GexSnapshot.symbol == symbol)
+            return list(db.scalars(stmt))
+
+        monkeypatch.setattr(gex_history, "get_latest_snapshot", unfiltered_read)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "not filtered by the explicit owner_id" in reason
+
+    def test_read_query_with_wrong_owner_filter_fails_closed(self, monkeypatch):
+        def wrong_owner_read(db, symbol, *, owner_id: str):
+            if not owner_id or not owner_id.strip():
+                raise ValueError("owner required")
+            stmt = select(GexSnapshot).where(
+                GexSnapshot.owner_id == "owner-probe-a",
+            )
+            return list(db.scalars(stmt))
+
+        monkeypatch.setattr(gex_history, "get_gex_snapshots", wrong_owner_read)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "not filtered by the explicit owner_id" in reason
+
+    def test_write_accepting_ownerless_call_fails_closed(self, monkeypatch):
+        def permissive_write(db, snapshot, owner_id: str):
+            db.add(SimpleNamespace(owner_id=owner_id))
+            db.commit()
+            return 1
+
+        monkeypatch.setattr(gex_history, "record_gex_snapshot", permissive_write)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "allows ownerless access" in reason
+
+    def test_write_not_persisting_owner_fails_closed(self, monkeypatch):
+        def wrong_owner_write(db, snapshot, owner_id: str):
+            if not owner_id or not owner_id.strip():
+                raise ValueError("owner required")
+            db.add(SimpleNamespace(owner_id="someone-else"))
+            db.commit()
+            return 1
+
+        monkeypatch.setattr(gex_history, "record_gex_snapshot", wrong_owner_write)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "does not persist the explicit owner_id" in reason
+
+    def test_write_without_commit_fails_closed(self, monkeypatch):
+        def uncommitted_write(db, snapshot, owner_id: str):
+            if not owner_id or not owner_id.strip():
+                raise ValueError("owner required")
+            db.add(SimpleNamespace(owner_id=owner_id))
+            return 1
+
+        monkeypatch.setattr(gex_history, "record_gex_snapshot", uncommitted_write)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "did not commit the snapshot with owner_id" in reason
+
+    def test_import_failure_fails_closed(self, monkeypatch):
+        import builtins
+
+        real_import = builtins.__import__
+
+        def blocked_import(name, *args, **kwargs):
+            if name == "app.models":
+                raise ImportError("blocked for test")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", blocked_import)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "import failure" in reason
+
+    def test_storage_inspection_exception_fails_closed(self, monkeypatch):
+        class _ExplodingMeta(type):
+            @property
+            def __table__(cls):
+                raise RuntimeError("inspection failed")
+
+        class _ExplodingModel(metaclass=_ExplodingMeta):
+            __tablename__ = "gex_snapshots"
+
+        monkeypatch.setattr("app.models.GexSnapshot", _ExplodingModel)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "verification error" in reason
+
+    def test_verifier_internal_exception_fails_closed(self, monkeypatch):
+        def explode(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(gov, "_verify_gex_lookup_callable", explode)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "verification error" in reason
+
+    def test_registered_verifier_exception_fails_closed(self, monkeypatch):
+        def explode():
+            raise RuntimeError("boom")
+
+        monkeypatch.setitem(
+            gov._OWNER_MECHANISM_VERIFIERS, "gex_snapshots", explode,
+        )
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "verification error" in reason
 
 
 # ---------------------------------------------------------------------------

@@ -680,7 +680,10 @@ Derived datasets could silently outlive their upstream rights, and
    remains blocked until its ownership boundary is resolved. Unverified
    Upstox/global-table datasets stay blocked for acquisition and read access;
    candle and historical-GEX routes fail closed. `gex_snapshots` remain
-   separate, verified owner-scoped captures.
+   separate, verified owner-scoped captures: service reads/counts/writes and
+   capture reject ownerless calls before any DB/calculation work, and the
+   registered verifier proves the real storage column, mandatory owner
+   parameters, owner-filtered queries and owner-persisting writes.
 4. Derived datasets transitively inherit the most restrictive upstream
    ownership, permitted purposes and redistribution rights.
 5. Each top-level governed invocation creates one manifest before rights

@@ -1,6 +1,7 @@
 """Tests for the Phase 7.3 GEX-snapshot persistence repository."""
 
 from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import create_engine
@@ -9,6 +10,9 @@ from sqlalchemy.pool import StaticPool
 
 from app.db import Base
 from app.services import gex_history
+
+
+TEST_OWNER = "test-owner"
 
 
 @pytest.fixture
@@ -84,10 +88,11 @@ def _snap(**overrides):
 
 
 def test_record_and_query_roundtrip(db_session):
-    assert gex_history.record_gex_snapshot(db_session, _snap()) == 1
-    rows = gex_history.get_gex_snapshots(db_session, "NIFTY")
+    assert gex_history.record_gex_snapshot(db_session, _snap(), owner_id=TEST_OWNER) == 1
+    rows = gex_history.get_gex_snapshots(db_session, "NIFTY", owner_id=TEST_OWNER)
     assert len(rows) == 1
     assert rows[0]["symbol"] == "NIFTY"
+    assert rows[0]["owner_id"] == TEST_OWNER
     assert rows[0]["spot"] == 25512.0
     assert rows[0]["callGex"] == 125000000.0
     assert rows[0]["putGex"] == -98000000.0
@@ -108,30 +113,30 @@ def test_record_and_query_roundtrip(db_session):
 
 
 def test_query_filters_by_expiry(db_session):
-    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:00:00+00:00"))
+    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:00:00+00:00"), owner_id=TEST_OWNER)
     gex_history.record_gex_snapshot(
-        db_session, _snap(expiry="2026-09-04", capturedAt="2026-08-22T09:05:00+00:00")
+        db_session, _snap(expiry="2026-09-04", capturedAt="2026-08-22T09:05:00+00:00"), owner_id=TEST_OWNER
     )
-    assert len(gex_history.get_gex_snapshots(db_session, "NIFTY")) == 2
-    near = gex_history.get_gex_snapshots(db_session, "NIFTY", expiry="2026-08-28")
+    assert len(gex_history.get_gex_snapshots(db_session, "NIFTY", owner_id=TEST_OWNER)) == 2
+    near = gex_history.get_gex_snapshots(db_session, "NIFTY", expiry="2026-08-28", owner_id=TEST_OWNER)
     assert len(near) == 1 and near[0]["expiry"] == "2026-08-28"
 
 
 def test_query_returns_oldest_first(db_session):
-    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:10:00+00:00"))
-    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:00:00+00:00"))
-    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:05:00+00:00"))
-    rows = gex_history.get_gex_snapshots(db_session, "NIFTY")
+    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:10:00+00:00"), owner_id=TEST_OWNER)
+    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:00:00+00:00"), owner_id=TEST_OWNER)
+    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:05:00+00:00"), owner_id=TEST_OWNER)
+    rows = gex_history.get_gex_snapshots(db_session, "NIFTY", owner_id=TEST_OWNER)
     times = [r["capturedAt"] for r in rows]
     assert times == sorted(times)
 
 
 def test_query_since_filter(db_session):
-    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:00:00+00:00"))
-    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:10:00+00:00"))
-    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:20:00+00:00"))
+    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:00:00+00:00"), owner_id=TEST_OWNER)
+    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:10:00+00:00"), owner_id=TEST_OWNER)
+    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:20:00+00:00"), owner_id=TEST_OWNER)
     since = datetime.fromisoformat("2026-08-22T09:05:00+00:00")
-    rows = gex_history.get_gex_snapshots(db_session, "NIFTY", since=since)
+    rows = gex_history.get_gex_snapshots(db_session, "NIFTY", since=since, owner_id=TEST_OWNER)
     assert len(rows) == 2
     # SQLite strips timezone; compare as naive datetimes
     naive_since = since.replace(tzinfo=None)
@@ -144,9 +149,9 @@ def test_query_since_filter(db_session):
 def test_query_limit(db_session):
     for i in range(5):
         gex_history.record_gex_snapshot(
-            db_session, _snap(capturedAt=f"2026-08-22T09:0{i}:00+00:00")
+            db_session, _snap(capturedAt=f"2026-08-22T09:0{i}:00+00:00"), owner_id=TEST_OWNER
         )
-    rows = gex_history.get_gex_snapshots(db_session, "NIFTY", limit=3)
+    rows = gex_history.get_gex_snapshots(db_session, "NIFTY", limit=3, owner_id=TEST_OWNER)
     assert len(rows) == 3
 
 
@@ -156,22 +161,22 @@ def test_query_limit_returns_newest_window_oldest_first(db_session):
     for i in range(520):
         captured = (base + timedelta(seconds=i)).isoformat()
         assert gex_history.record_gex_snapshot(
-            db_session, _snap(capturedAt=captured, netGex=float(i))
+            db_session, _snap(capturedAt=captured, netGex=float(i)), owner_id=TEST_OWNER
         ) == 1
 
-    rows = gex_history.get_gex_snapshots(db_session, "NIFTY", limit=500)
+    rows = gex_history.get_gex_snapshots(db_session, "NIFTY", limit=500, owner_id=TEST_OWNER)
     assert len(rows) == 500
     assert rows[0]["netGex"] == 20.0
     assert rows[-1]["netGex"] == 519.0
     times = [r["capturedAt"] for r in rows]
     assert times == sorted(times)
 
-    latest = gex_history.get_latest_snapshot(db_session, "NIFTY")
+    latest = gex_history.get_latest_snapshot(db_session, "NIFTY", owner_id=TEST_OWNER)
     assert latest is not None
     assert latest["netGex"] == 519.0
 
     # limit=1 returns the latest match, not the oldest.
-    newest_one = gex_history.get_gex_snapshots(db_session, "NIFTY", limit=1)
+    newest_one = gex_history.get_gex_snapshots(db_session, "NIFTY", limit=1, owner_id=TEST_OWNER)
     assert len(newest_one) == 1
     assert newest_one[0]["netGex"] == 519.0
 
@@ -179,15 +184,15 @@ def test_query_limit_returns_newest_window_oldest_first(db_session):
 def test_latest_and_limit_prefer_newest_id_on_timestamp_tie(db_session):
     same_time = "2026-08-22T09:00:00+00:00"
     assert gex_history.record_gex_snapshot(
-        db_session, _snap(capturedAt=same_time, netGex=1.0)
+        db_session, _snap(capturedAt=same_time, netGex=1.0), owner_id=TEST_OWNER
     ) == 1
     assert gex_history.record_gex_snapshot(
-        db_session, _snap(capturedAt=same_time, netGex=2.0)
+        db_session, _snap(capturedAt=same_time, netGex=2.0), owner_id=TEST_OWNER
     ) == 1
 
-    latest = gex_history.get_latest_snapshot(db_session, "NIFTY")
+    latest = gex_history.get_latest_snapshot(db_session, "NIFTY", owner_id=TEST_OWNER)
     assert latest is not None and latest["netGex"] == 2.0
-    newest_one = gex_history.get_gex_snapshots(db_session, "NIFTY", limit=1)
+    newest_one = gex_history.get_gex_snapshots(db_session, "NIFTY", limit=1, owner_id=TEST_OWNER)
     assert len(newest_one) == 1 and newest_one[0]["netGex"] == 2.0
 
 
@@ -195,42 +200,42 @@ def test_latest_and_limit_prefer_newest_id_on_timestamp_tie(db_session):
 
 
 def test_invalid_spot_skipped(db_session):
-    n = gex_history.record_gex_snapshot(db_session, _snap(spot=0))
+    n = gex_history.record_gex_snapshot(db_session, _snap(spot=0), owner_id=TEST_OWNER)
     assert n == 0
-    n = gex_history.record_gex_snapshot(db_session, _snap(spot=-100))
+    n = gex_history.record_gex_snapshot(db_session, _snap(spot=-100), owner_id=TEST_OWNER)
     assert n == 0
-    n = gex_history.record_gex_snapshot(db_session, _snap(spot=None))
+    n = gex_history.record_gex_snapshot(db_session, _snap(spot=None), owner_id=TEST_OWNER)
     assert n == 0
 
 
 def test_invalid_status_skipped(db_session):
-    n = gex_history.record_gex_snapshot(db_session, _snap(availabilityStatus="bogus"))
+    n = gex_history.record_gex_snapshot(db_session, _snap(availabilityStatus="bogus"), owner_id=TEST_OWNER)
     assert n == 0
-    assert gex_history.count_gex_snapshots(db_session, "NIFTY") == 0
+    assert gex_history.count_gex_snapshots(db_session, "NIFTY", owner_id=TEST_OWNER) == 0
 
 
 def test_missing_symbol_skipped(db_session):
-    n = gex_history.record_gex_snapshot(db_session, _snap(symbol=""))
+    n = gex_history.record_gex_snapshot(db_session, _snap(symbol=""), owner_id=TEST_OWNER)
     assert n == 0
 
 
 def test_missing_expiry_skipped(db_session):
-    n = gex_history.record_gex_snapshot(db_session, _snap(expiry=None))
+    n = gex_history.record_gex_snapshot(db_session, _snap(expiry=None), owner_id=TEST_OWNER)
     assert n == 0
 
 
 def test_empty_input_records_nothing(db_session):
-    assert gex_history.record_gex_snapshot(db_session, {}) == 0
-    assert gex_history.record_gex_snapshot(db_session, None) == 0
-    assert gex_history.count_gex_snapshots(db_session, "NIFTY") == 0
+    assert gex_history.record_gex_snapshot(db_session, {}, owner_id=TEST_OWNER) == 0
+    assert gex_history.record_gex_snapshot(db_session, None, owner_id=TEST_OWNER) == 0
+    assert gex_history.count_gex_snapshots(db_session, "NIFTY", owner_id=TEST_OWNER) == 0
 
 
 def test_null_gex_values_are_stored_as_null(db_session):
     gex_history.record_gex_snapshot(
         db_session,
-        _snap(callGex=None, putGex=None, netGex=None, availabilityStatus="unavailable"),
+        _snap(callGex=None, putGex=None, netGex=None, availabilityStatus="unavailable"), owner_id=TEST_OWNER
     )
-    rows = gex_history.get_gex_snapshots(db_session, "NIFTY")
+    rows = gex_history.get_gex_snapshots(db_session, "NIFTY", owner_id=TEST_OWNER)
     assert len(rows) == 1
     assert rows[0]["callGex"] is None
     assert rows[0]["putGex"] is None
@@ -243,14 +248,14 @@ def test_null_gex_values_are_stored_as_null(db_session):
 def test_prune_removes_old_snapshots_only(db_session):
     now = datetime.now(timezone.utc)
     gex_history.record_gex_snapshot(
-        db_session, _snap(capturedAt=(now - timedelta(days=200)).isoformat())
+        db_session, _snap(capturedAt=(now - timedelta(days=200)).isoformat()), owner_id=TEST_OWNER
     )
     gex_history.record_gex_snapshot(
-        db_session, _snap(capturedAt=(now - timedelta(days=10)).isoformat())
+        db_session, _snap(capturedAt=(now - timedelta(days=10)).isoformat()), owner_id=TEST_OWNER
     )
-    gex_history.record_gex_snapshot(db_session, _snap(capturedAt=now.isoformat()))
+    gex_history.record_gex_snapshot(db_session, _snap(capturedAt=now.isoformat()), owner_id=TEST_OWNER)
     assert gex_history.prune_gex_snapshots(db_session, retention_days=90) == 1
-    rows = gex_history.get_gex_snapshots(db_session, "NIFTY")
+    rows = gex_history.get_gex_snapshots(db_session, "NIFTY", owner_id=TEST_OWNER)
     assert len(rows) == 2
 
 
@@ -258,34 +263,126 @@ def test_prune_removes_old_snapshots_only(db_session):
 
 
 def test_count_gex_snapshots(db_session):
-    assert gex_history.count_gex_snapshots(db_session, "NIFTY") == 0
-    gex_history.record_gex_snapshot(db_session, _snap())
-    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:05:00+00:00"))
-    assert gex_history.count_gex_snapshots(db_session, "NIFTY") == 2
-    assert gex_history.count_gex_snapshots(db_session, "BANKNIFTY") == 0
+    assert gex_history.count_gex_snapshots(db_session, "NIFTY", owner_id=TEST_OWNER) == 0
+    gex_history.record_gex_snapshot(db_session, _snap(), owner_id=TEST_OWNER)
+    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:05:00+00:00"), owner_id=TEST_OWNER)
+    assert gex_history.count_gex_snapshots(db_session, "NIFTY", owner_id=TEST_OWNER) == 2
+    assert gex_history.count_gex_snapshots(db_session, "BANKNIFTY", owner_id=TEST_OWNER) == 0
 
 
 # ---- Latest snapshot ---------------------------------------------------------
 
 
 def test_latest_snapshot(db_session):
-    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:00:00+00:00"))
-    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:10:00+00:00"))
-    latest = gex_history.get_latest_snapshot(db_session, "NIFTY")
+    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:00:00+00:00"), owner_id=TEST_OWNER)
+    gex_history.record_gex_snapshot(db_session, _snap(capturedAt="2026-08-22T09:10:00+00:00"), owner_id=TEST_OWNER)
+    latest = gex_history.get_latest_snapshot(db_session, "NIFTY", owner_id=TEST_OWNER)
     assert latest is not None
     # SQLite stores naive datetimes (no timezone offset)
     assert latest["capturedAt"].startswith("2026-08-22T09:10:00")
 
 
 def test_latest_snapshot_empty(db_session):
-    assert gex_history.get_latest_snapshot(db_session, "NIFTY") is None
+    assert gex_history.get_latest_snapshot(db_session, "NIFTY", owner_id=TEST_OWNER) is None
 
 
 # ---- Multi-symbol isolation --------------------------------------------------
 
 
 def test_multi_symbol_isolation(db_session):
-    gex_history.record_gex_snapshot(db_session, _snap(symbol="NIFTY"))
-    gex_history.record_gex_snapshot(db_session, _snap(symbol="BANKNIFTY"))
-    assert len(gex_history.get_gex_snapshots(db_session, "NIFTY")) == 1
-    assert len(gex_history.get_gex_snapshots(db_session, "BANKNIFTY")) == 1
+    gex_history.record_gex_snapshot(db_session, _snap(symbol="NIFTY"), owner_id=TEST_OWNER)
+    gex_history.record_gex_snapshot(db_session, _snap(symbol="BANKNIFTY"), owner_id=TEST_OWNER)
+    assert len(gex_history.get_gex_snapshots(db_session, "NIFTY", owner_id=TEST_OWNER)) == 1
+    assert len(gex_history.get_gex_snapshots(db_session, "BANKNIFTY", owner_id=TEST_OWNER)) == 1
+
+
+# ---- Explicit owner contract -------------------------------------------------
+
+
+@pytest.mark.parametrize("owner", [None, "", "   "])
+def test_ownerless_writes_and_reads_are_rejected_before_db_access(owner):
+    db = MagicMock()
+
+    with pytest.raises(ValueError, match="owner_id is required"):
+        gex_history.record_gex_snapshot(db, _snap(), owner_id=owner)
+    with pytest.raises(ValueError, match="owner_id is required"):
+        gex_history.record_gex_snapshot(
+            db, _snap(), owner_id=owner, data_source="api_upload",
+        )
+    with pytest.raises(ValueError, match="owner_id is required"):
+        gex_history.record_gex_snapshot(
+            db, _snap(), owner_id=owner,
+            connection_id="conn-1", data_source="analytics_token",
+        )
+    with pytest.raises(ValueError, match="owner_id is required"):
+        gex_history.get_gex_snapshots(db, "NIFTY", owner_id=owner)
+    with pytest.raises(ValueError, match="owner_id is required"):
+        gex_history.get_latest_snapshot(db, "NIFTY", owner_id=owner)
+    with pytest.raises(ValueError, match="owner_id is required"):
+        gex_history.count_gex_snapshots(db, "NIFTY", owner_id=owner)
+
+    assert db.mock_calls == []
+
+
+def test_owner_argument_is_required_on_all_history_operations():
+    db = MagicMock()
+
+    with pytest.raises(TypeError):
+        gex_history.record_gex_snapshot(db, _snap())
+    with pytest.raises(TypeError):
+        gex_history.get_gex_snapshots(db, "NIFTY")
+    with pytest.raises(TypeError):
+        gex_history.get_latest_snapshot(db, "NIFTY")
+    with pytest.raises(TypeError):
+        gex_history.count_gex_snapshots(db, "NIFTY")
+
+    assert db.mock_calls == []
+
+
+def test_owner_reads_and_counts_are_isolated(db_session):
+    assert gex_history.record_gex_snapshot(
+        db_session,
+        _snap(capturedAt="2026-08-22T09:00:00+00:00", netGex=11.0),
+        owner_id="owner-a",
+    ) == 1
+    assert gex_history.record_gex_snapshot(
+        db_session,
+        _snap(capturedAt="2026-08-22T09:10:00+00:00", netGex=22.0),
+        owner_id="owner-b",
+    ) == 1
+
+    rows_a = gex_history.get_gex_snapshots(db_session, "NIFTY", owner_id="owner-a")
+    rows_b = gex_history.get_gex_snapshots(db_session, "NIFTY", owner_id="owner-b")
+    assert len(rows_a) == 1
+    assert len(rows_b) == 1
+    assert rows_a[0]["owner_id"] == "owner-a"
+    assert rows_a[0]["netGex"] == 11.0
+    assert rows_b[0]["owner_id"] == "owner-b"
+    assert rows_b[0]["netGex"] == 22.0
+
+    latest_a = gex_history.get_latest_snapshot(db_session, "NIFTY", owner_id="owner-a")
+    latest_b = gex_history.get_latest_snapshot(db_session, "NIFTY", owner_id="owner-b")
+    assert latest_a is not None and latest_a["owner_id"] == "owner-a"
+    assert latest_a["netGex"] == 11.0
+    assert latest_b is not None and latest_b["owner_id"] == "owner-b"
+    assert latest_b["netGex"] == 22.0
+
+    assert gex_history.count_gex_snapshots(db_session, owner_id="owner-a") == 1
+    assert gex_history.count_gex_snapshots(db_session, owner_id="owner-b") == 1
+    assert gex_history.count_gex_snapshots(
+        db_session, "NIFTY", owner_id="owner-a",
+    ) == 1
+    assert gex_history.count_gex_snapshots(
+        db_session, "BANKNIFTY", owner_id="owner-a",
+    ) == 0
+
+
+def test_valid_owner_write_without_provenance_stores_owner(db_session):
+    assert gex_history.record_gex_snapshot(
+        db_session, _snap(), owner_id="owner-valid",
+    ) == 1
+    rows = gex_history.get_gex_snapshots(db_session, "NIFTY", owner_id="owner-valid")
+    assert len(rows) == 1
+    assert rows[0]["owner_id"] == "owner-valid"
+    assert rows[0]["data_source"] is None
+    assert rows[0]["connection_id"] is None

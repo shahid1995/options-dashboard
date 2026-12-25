@@ -17,6 +17,7 @@ from typing import Any, Iterable
 from sqlalchemy import inspect as sa_inspect, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from sqlalchemy.sql import visitors
 
 from app.governance_models import (
     HistoricalDatasetGovernance,
@@ -111,37 +112,241 @@ def _callable_accepts_owner_id(func: Any) -> bool:
     )
 
 
+class _OwnerProbeResult:
+    """Minimal read result double used by owner-enforcement probes."""
+
+    def first(self):
+        return None
+
+    def all(self):
+        return []
+
+    def __iter__(self):
+        return iter(())
+
+
+class _OwnerProbeSession:
+    """Minimal Session double that records calls without touching a database."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, Any]] = []
+
+    def scalars(self, stmt):
+        self.calls.append(("scalars", stmt))
+        return _OwnerProbeResult()
+
+    def scalar(self, stmt):
+        self.calls.append(("scalar", stmt))
+        return 0
+
+    def add(self, obj):
+        self.calls.append(("add", obj))
+
+    def commit(self):
+        self.calls.append(("commit", None))
+
+    def rollback(self):
+        self.calls.append(("rollback", None))
+
+    def execute(self, stmt):
+        self.calls.append(("execute", stmt))
+        return _OwnerProbeResult()
+
+
+def _owner_parameter_reason(func: Any) -> str | None:
+    """Return why a callable's owner_id parameter is not mandatory, or None."""
+    if not _callable_accepts_owner_id(func):
+        return "lacks explicit owner_id"
+    try:
+        param = inspect.signature(func).parameters["owner_id"]
+    except (KeyError, TypeError, ValueError):
+        return "lacks an inspectable owner_id parameter"
+    if param.default is not inspect.Parameter.empty:
+        return "owner_id must be required"
+    annotation = param.annotation
+    if annotation is not inspect.Parameter.empty:
+        text = str(annotation).replace(" ", "")
+        if "None" in text or "Optional" in text or "Any" in text:
+            return "owner_id must be non-optional"
+    return None
+
+
+def _ownerless_probe_is_rejected(func: Any, args: tuple[Any, ...], owner_id: Any) -> bool:
+    """Prove a callable rejects a missing/blank owner before touching the DB."""
+    probe_db = _OwnerProbeSession()
+    try:
+        result = func(probe_db, *args, owner_id=owner_id)
+    except (TypeError, ValueError):
+        return not probe_db.calls
+    except Exception:  # pylint: disable=broad-exception-caught  # unexpected probe failure is not valid rejection
+        return False
+    if probe_db.calls:
+        return False
+    return not result
+
+
+def _statement_filters_by_owner(stmt: Any, owner_id: str) -> bool:
+    """Return True only when a statement contains an owner_id equality filter."""
+    try:
+        whereclause = getattr(stmt, "whereclause", None)
+        if whereclause is None:
+            return False
+        for expr in visitors.iterate(whereclause):
+            left = getattr(expr, "left", None)
+            right = getattr(expr, "right", None)
+            operator_name = getattr(getattr(expr, "operator", None), "__name__", "")
+            table_name = getattr(getattr(left, "table", None), "name", None)
+            if (
+                operator_name == "eq"
+                and getattr(left, "name", None) == "owner_id"
+                and table_name == "gex_snapshots"
+                and getattr(right, "value", None) == owner_id
+            ):
+                return True
+    except Exception:  # pylint: disable=broad-exception-caught  # fail closed on inspection errors
+        return False
+    return False
+
+
+def _probe_read_owner_filter(
+    func: Any, args: tuple[Any, ...], owner_a: str, owner_b: str,
+) -> tuple[bool, str]:
+    """Probe that read/count callables really bind the explicit owner filter."""
+    for owner in (owner_a, owner_b):
+        probe_db = _OwnerProbeSession()
+        try:
+            func(probe_db, *args, owner_id=owner)
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # probe failure fails closed
+            return False, f"query probe failed ({type(exc).__name__})"
+        if not probe_db.calls:
+            return False, "did not execute an owner-scoped query"
+        for kind, statement in probe_db.calls:
+            if kind not in ("scalars", "scalar"):
+                return False, f"unexpected non-read database call ({kind})"
+            if not _statement_filters_by_owner(statement, owner):
+                return False, "query is not filtered by the explicit owner_id"
+    return True, ""
+
+
+def _verify_gex_lookup_callable(
+    name: str, func: Any, *, is_write: bool = False,
+) -> tuple[bool, str]:
+    """Verify one owner-scoped history callable by behavioral probes."""
+    if not _callable_accepts_owner_id(func):
+        return False, f"owner enforcement is missing: gex_history.{name} lacks owner_id"
+    param_reason = _owner_parameter_reason(func)
+    if param_reason:
+        return (
+            False,
+            f"owner enforcement is missing: gex_history.{name} {param_reason}",
+        )
+    snapshot = None
+    if is_write:
+        snapshot = {
+            "symbol": "NIFTY",
+            "expiry": "2026-08-28",
+            "spot": 25000.0,
+            "availabilityStatus": "available",
+            "capturedAt": "2026-08-22T09:05:00+00:00",
+            "strikeData": [],
+            "expiryData": [],
+            "methodologyMetadata": {},
+        }
+    probe_args: tuple[Any, ...] = (snapshot,) if is_write else ("NIFTY",)
+    for invalid_owner in (None, "", "   "):
+        if not _ownerless_probe_is_rejected(func, probe_args, invalid_owner):
+            return (
+                False,
+                f"owner enforcement is missing: gex_history.{name} allows ownerless access",
+            )
+    if is_write:
+        return _probe_write_owner_persistence(func, snapshot)
+    ok, reason = _probe_read_owner_filter(
+        func, probe_args, "owner-probe-a", "owner-probe-b",
+    )
+    if not ok:
+        return False, f"owner enforcement is missing: gex_history.{name} {reason}"
+    return True, ""
+
+
+def _probe_write_owner_persistence(
+    func: Any, snapshot: dict[str, Any],
+) -> tuple[bool, str]:
+    """Probe that a valid write persists the explicit owner_id."""
+    owner = "owner-probe-a"
+    probe_db = _OwnerProbeSession()
+    try:
+        result = func(probe_db, snapshot, owner_id=owner)
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # probe failure fails closed
+        return (
+            False,
+            f"owner enforcement is missing: gex_history.record_gex_snapshot "
+            f"write probe failed ({type(exc).__name__})",
+        )
+    if result != 1:
+        return (
+            False,
+            "owner enforcement is missing: gex_history.record_gex_snapshot "
+            "does not accept a valid owner write",
+        )
+    added = [obj for kind, obj in probe_db.calls if kind == "add"]
+    if len(added) != 1 or getattr(added[0], "owner_id", None) != owner:
+        return (
+            False,
+            "owner enforcement is missing: gex_history.record_gex_snapshot "
+            "does not persist the explicit owner_id",
+        )
+    if not any(kind == "commit" for kind, _ in probe_db.calls):
+        return (
+            False,
+            "owner enforcement is missing: gex_history.record_gex_snapshot "
+            "did not commit the snapshot with owner_id",
+        )
+    return True, ""
+
+
 def _verify_gex_snapshot_owner_mechanism() -> tuple[bool, str]:
-    """Verify the real owner-scoped storage and read paths for gex_snapshots."""
+    """Verify the real owner-scoped storage and read/write paths for snapshots."""
     try:
         from app.models import GexSnapshot
         from app.services import gex_history
     except Exception as exc:  # pylint: disable=broad-exception-caught  # fail closed on broken imports
         return False, f"owner enforcement is missing: import failure ({type(exc).__name__})"
 
-    table = getattr(GexSnapshot, "__table__", None)
-    table_name = getattr(GexSnapshot, "__tablename__", None)
-    columns = set(table.columns.keys()) if table is not None else set()
-    if table_name != "gex_snapshots" or "owner_id" not in columns:
-        return (
-            False,
-            "owner enforcement is missing: gex_snapshots has no owner_id storage column",
-        )
-
-    required_callables = (
-        "record_gex_snapshot",
-        "get_gex_snapshots",
-        "get_latest_snapshot",
-        "count_gex_snapshots",
-    )
-    for name in required_callables:
-        func = getattr(gex_history, name, None)
-        if not _callable_accepts_owner_id(func):
+    try:
+        table = getattr(GexSnapshot, "__table__", None)
+        table_name = getattr(GexSnapshot, "__tablename__", None)
+        columns = set(table.columns.keys()) if table is not None else set()
+        if table_name != "gex_snapshots" or "owner_id" not in columns:
             return (
                 False,
-                f"owner enforcement is missing: gex_history.{name} lacks owner_id",
+                "owner enforcement is missing: gex_snapshots has no owner_id storage column",
             )
-    return True, ""
+
+        required_callables = (
+            "record_gex_snapshot",
+            "get_gex_snapshots",
+            "get_latest_snapshot",
+            "count_gex_snapshots",
+        )
+        for name in required_callables:
+            func = getattr(gex_history, name, None)
+            if not callable(func):
+                return (
+                    False,
+                    f"owner enforcement is missing: gex_history.{name} lacks owner_id",
+                )
+            ok, reason = _verify_gex_lookup_callable(
+                name, func, is_write=(name == "record_gex_snapshot"),
+            )
+            if not ok:
+                return False, reason
+        return True, ""
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # fail closed on verification errors
+        return (
+            False,
+            f"owner enforcement is missing: verification error ({type(exc).__name__})",
+        )
 
 
 # Registry of datasets whose real, owner-scoped storage/read mechanism has
