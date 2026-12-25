@@ -254,9 +254,96 @@ def test_prune_removes_old_snapshots_only(db_session):
         db_session, _snap(capturedAt=(now - timedelta(days=10)).isoformat()), owner_id=TEST_OWNER
     )
     gex_history.record_gex_snapshot(db_session, _snap(capturedAt=now.isoformat()), owner_id=TEST_OWNER)
-    assert gex_history.prune_gex_snapshots(db_session, retention_days=90) == 1
+    assert gex_history.prune_gex_snapshots(
+        db_session, retention_days=90, owner_id=TEST_OWNER,
+    ) == 1
     rows = gex_history.get_gex_snapshots(db_session, "NIFTY", owner_id=TEST_OWNER)
     assert len(rows) == 2
+
+
+@pytest.mark.parametrize("owner", [None, "", "   "])
+def test_ownerless_prune_is_rejected_before_db_access(owner):
+    db = MagicMock()
+
+    with pytest.raises(ValueError, match="owner_id is required"):
+        gex_history.prune_gex_snapshots(db, retention_days=90, owner_id=owner)
+
+    assert db.mock_calls == []
+
+
+def test_prune_owner_argument_is_required():
+    db = MagicMock()
+
+    with pytest.raises(TypeError):
+        gex_history.prune_gex_snapshots(db, retention_days=90)
+
+    assert db.mock_calls == []
+
+
+def test_prune_only_deletes_expired_rows_for_explicit_owner(db_session):
+    from app.models import GexSnapshot
+
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(days=200)).isoformat()
+    recent = (now - timedelta(days=10)).isoformat()
+
+    assert gex_history.record_gex_snapshot(
+        db_session, _snap(capturedAt=old, netGex=1.0), owner_id="owner-a",
+    ) == 1
+    assert gex_history.record_gex_snapshot(
+        db_session, _snap(capturedAt=recent, netGex=2.0), owner_id="owner-a",
+    ) == 1
+    assert gex_history.record_gex_snapshot(
+        db_session, _snap(capturedAt=old, netGex=3.0), owner_id="owner-b",
+    ) == 1
+    assert gex_history.record_gex_snapshot(
+        db_session, _snap(capturedAt=recent, netGex=4.0), owner_id="owner-b",
+    ) == 1
+    # Legacy ownerless row older than the cutoff must remain untouched.
+    db_session.add(
+        GexSnapshot(
+            owner_id=None,
+            symbol="NIFTY",
+            expiry="2026-08-28",
+            spot=25512.0,
+            methodology="GEX_STANDARD_V1",
+            sign_convention="NAIVE_DEALER_CONVENTION",
+            availability_status="available",
+            valid_strike_count=0,
+            total_strike_count=0,
+            captured_at=now - timedelta(days=200),
+            net_gex=5.0,
+            strike_data="[]",
+            expiry_data="[]",
+            methodology_metadata="{}",
+        )
+    )
+    db_session.commit()
+
+    assert gex_history.prune_gex_snapshots(
+        db_session, retention_days=90, owner_id="owner-a",
+    ) == 1
+
+    remaining = db_session.query(GexSnapshot).all()
+    assert sorted(row.net_gex for row in remaining) == [2.0, 3.0, 4.0, 5.0]
+    assert {
+        owner: sum(1 for row in remaining if row.owner_id == owner)
+        for owner in ("owner-a", "owner-b", None)
+    } == {"owner-a": 1, "owner-b": 2, None: 1}
+
+    # Owner B's cleanup still cannot delete the ownerless legacy row.
+    db_session.expire_all()
+    assert gex_history.prune_gex_snapshots(
+        db_session, retention_days=90, owner_id="owner-b",
+    ) == 1
+    remaining = db_session.query(GexSnapshot).all()
+    assert sorted(row.net_gex for row in remaining) == [2.0, 4.0, 5.0]
+    assert [
+        row.owner_id for row in remaining if row.owner_id is None
+    ] == [None]
+    assert db_session.query(GexSnapshot).filter(
+        GexSnapshot.owner_id.is_(None),
+    ).one().net_gex == 5.0
 
 
 # ---- Count -------------------------------------------------------------------

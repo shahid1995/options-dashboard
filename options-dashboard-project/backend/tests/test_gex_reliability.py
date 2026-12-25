@@ -426,7 +426,9 @@ class TestDatabaseTransactionSafety:
         session = _make_session(engine)
 
         # Prune on empty table — should succeed (0 deleted)
-        deleted = prune_gex_snapshots(session, retention_days=90)
+        deleted = prune_gex_snapshots(
+            session, retention_days=90, owner_id=TEST_OWNER,
+        )
         assert deleted == 0
 
     def test_historical_gex_not_modified_by_capture(self):

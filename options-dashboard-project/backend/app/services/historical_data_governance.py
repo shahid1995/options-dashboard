@@ -14,10 +14,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
-from sqlalchemy import inspect as sa_inspect, select
+from sqlalchemy import Column, Table, inspect as sa_inspect, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
-from sqlalchemy.sql import visitors
+from sqlalchemy.sql import operators
+from sqlalchemy.sql.dml import Delete
+from sqlalchemy.sql.elements import BindParameter, BooleanClauseList, Grouping
 
 from app.governance_models import (
     HistoricalDatasetGovernance,
@@ -113,7 +115,9 @@ def _callable_accepts_owner_id(func: Any) -> bool:
 
 
 class _OwnerProbeResult:
-    """Minimal read result double used by owner-enforcement probes."""
+    """Minimal read/delete result double used by owner-enforcement probes."""
+
+    rowcount = 0
 
     def first(self):
         return None
@@ -185,31 +189,139 @@ def _ownerless_probe_is_rejected(func: Any, args: tuple[Any, ...], owner_id: Any
     return not result
 
 
-def _statement_filters_by_owner(stmt: Any, owner_id: str) -> bool:
-    """Return True only when a statement contains an owner_id equality filter."""
+def _is_canonical_gex_table(table: Any, canonical_table: Table) -> bool:
+    """Return True only for the canonical mapped table or its ORM annotation."""
+    if not isinstance(canonical_table, Table):
+        return False
+    if table is canonical_table:
+        return True
+    deannotate = getattr(table, "_deannotate", None)
+    if not callable(deannotate):
+        return False
     try:
-        whereclause = getattr(stmt, "whereclause", None)
-        if whereclause is None:
-            return False
-        for expr in visitors.iterate(whereclause):
-            left = getattr(expr, "left", None)
-            right = getattr(expr, "right", None)
-            operator_name = getattr(getattr(expr, "operator", None), "__name__", "")
-            table_name = getattr(getattr(left, "table", None), "name", None)
-            if (
-                operator_name == "eq"
-                and getattr(left, "name", None) == "owner_id"
-                and table_name == "gex_snapshots"
-                and getattr(right, "value", None) == owner_id
-            ):
-                return True
+        return deannotate() is canonical_table
     except Exception:  # pylint: disable=broad-exception-caught  # fail closed on inspection errors
         return False
-    return False
+
+
+def _is_gex_owner_column(node: Any, table: Any) -> bool:
+    """Return True only for the canonical owner_id column of ``table``."""
+    if not isinstance(node, Column) or not isinstance(table, Table):
+        return False
+    try:
+        canonical_column = table.c["owner_id"]
+    except (AttributeError, KeyError):
+        return False
+    if not isinstance(canonical_column, Column):
+        return False
+    return (
+        getattr(node, "name", None) == "owner_id"
+        and getattr(node, "table", None) is table
+        and node.shares_lineage(canonical_column)
+    )
+
+
+def _is_bound_owner_value(node: Any, owner_id: str) -> bool:
+    """Return True only for a bound literal string equal to the probed owner."""
+    return (
+        isinstance(node, BindParameter)
+        and isinstance(getattr(node, "value", None), str)
+        and getattr(node, "value", None) == owner_id
+    )
+
+
+def _is_exact_owner_equality(expr: Any, owner_id: str, table: Any) -> bool:
+    """Recognize only ``<table>.owner_id == <probed owner literal>``."""
+    if getattr(expr, "operator", None) is not operators.eq:
+        return False
+    left = getattr(expr, "left", None)
+    right = getattr(expr, "right", None)
+    return (
+        _is_gex_owner_column(left, table)
+        and _is_bound_owner_value(right, owner_id)
+    ) or (
+        _is_gex_owner_column(right, table)
+        and _is_bound_owner_value(left, owner_id)
+    )
+
+
+def _predicate_requires_owner(expr: Any, owner_id: str, table: Any) -> bool:
+    """Prove the full boolean predicate mandates the exact owner equality.
+
+    AND restricts: one mandatory conjunct is sufficient. OR is permissive:
+    every branch must itself mandate the same owner equality. Any other
+    expression shape is rejected fail-closed rather than treated as an owner
+    filter merely because an equality node appears somewhere in the tree.
+    """
+    if expr is None:
+        return False
+    if isinstance(expr, Grouping):
+        return _predicate_requires_owner(expr.element, owner_id, table)
+    if isinstance(expr, BooleanClauseList):
+        clauses = tuple(expr.clauses)
+        if not clauses:
+            return False
+        if expr.operator is operators.and_:
+            return any(
+                _predicate_requires_owner(clause, owner_id, table)
+                for clause in clauses
+            )
+        if expr.operator is operators.or_:
+            return all(
+                _predicate_requires_owner(clause, owner_id, table)
+                for clause in clauses
+            )
+        return False
+    return _is_exact_owner_equality(expr, owner_id, table)
+
+
+def _statement_filters_by_owner(stmt: Any, owner_id: str, table: Any) -> bool:
+    """Return True only when the complete WHERE predicate mandates owner_id."""
+    try:
+        whereclause = getattr(stmt, "whereclause", None)
+        if whereclause is None or not isinstance(owner_id, str):
+            return False
+        return _predicate_requires_owner(whereclause, owner_id, table)
+    except Exception:  # pylint: disable=broad-exception-caught  # fail closed on inspection errors
+        return False
+
+
+def _probe_delete_owner_filter(
+    func: Any, owner_a: str, owner_b: str, canonical_table: Table,
+) -> tuple[bool, str]:
+    """Probe that pruning executes real owner-filtered DELETE statements."""
+    for owner in (owner_a, owner_b):
+        probe_db = _OwnerProbeSession()
+        try:
+            func(probe_db, retention_days=90, owner_id=owner)
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # probe failure fails closed
+            return False, f"delete probe failed ({type(exc).__name__})"
+        if not any(kind == "execute" for kind, _ in probe_db.calls):
+            return False, "did not execute an owner-scoped delete"
+        for kind, statement in probe_db.calls:
+            if kind == "commit":
+                continue
+            if kind == "rollback":
+                continue
+            if kind != "execute":
+                return False, f"unexpected non-delete database call ({kind})"
+            try:
+                if not isinstance(statement, Delete):
+                    return False, "did not execute a real gex_snapshots DELETE"
+                if not _is_canonical_gex_table(
+                    getattr(statement, "table", None), canonical_table,
+                ):
+                    return False, "did not execute a real gex_snapshots DELETE"
+            except Exception as exc:  # pylint: disable=broad-exception-caught  # inspection failure fails closed
+                return False, f"delete inspection failed ({type(exc).__name__})"
+            if not _statement_filters_by_owner(statement, owner, canonical_table):
+                return False, "delete is not filtered by the explicit owner_id"
+    return True, ""
 
 
 def _probe_read_owner_filter(
     func: Any, args: tuple[Any, ...], owner_a: str, owner_b: str,
+    canonical_table: Table,
 ) -> tuple[bool, str]:
     """Probe that read/count callables really bind the explicit owner filter."""
     for owner in (owner_a, owner_b):
@@ -223,13 +335,13 @@ def _probe_read_owner_filter(
         for kind, statement in probe_db.calls:
             if kind not in ("scalars", "scalar"):
                 return False, f"unexpected non-read database call ({kind})"
-            if not _statement_filters_by_owner(statement, owner):
+            if not _statement_filters_by_owner(statement, owner, canonical_table):
                 return False, "query is not filtered by the explicit owner_id"
     return True, ""
 
 
 def _verify_gex_lookup_callable(
-    name: str, func: Any, *, is_write: bool = False,
+    name: str, func: Any, canonical_table: Table, *, is_write: bool = False,
 ) -> tuple[bool, str]:
     """Verify one owner-scoped history callable by behavioral probes."""
     if not _callable_accepts_owner_id(func):
@@ -262,7 +374,34 @@ def _verify_gex_lookup_callable(
     if is_write:
         return _probe_write_owner_persistence(func, snapshot)
     ok, reason = _probe_read_owner_filter(
-        func, probe_args, "owner-probe-a", "owner-probe-b",
+        func, probe_args, "owner-probe-a", "owner-probe-b", canonical_table,
+    )
+    if not ok:
+        return False, f"owner enforcement is missing: gex_history.{name} {reason}"
+    return True, ""
+
+
+def _verify_gex_prune_callable(
+    name: str, func: Any, canonical_table: Table,
+) -> tuple[bool, str]:
+    """Verify owner-scoped pruning by behavioral probes."""
+    if not _callable_accepts_owner_id(func):
+        return False, f"owner enforcement is missing: gex_history.{name} lacks owner_id"
+    param_reason = _owner_parameter_reason(func)
+    if param_reason:
+        return (
+            False,
+            f"owner enforcement is missing: gex_history.{name} {param_reason}",
+        )
+    for invalid_owner in (None, "", "   "):
+        if not _ownerless_probe_is_rejected(func, (), invalid_owner):
+            return (
+                False,
+                f"owner enforcement is missing: gex_history.{name} "
+                "allows ownerless deletion",
+            )
+    ok, reason = _probe_delete_owner_filter(
+        func, "owner-probe-a", "owner-probe-b", canonical_table,
     )
     if not ok:
         return False, f"owner enforcement is missing: gex_history.{name} {reason}"
@@ -314,10 +453,13 @@ def _verify_gex_snapshot_owner_mechanism() -> tuple[bool, str]:
         return False, f"owner enforcement is missing: import failure ({type(exc).__name__})"
 
     try:
-        table = getattr(GexSnapshot, "__table__", None)
+        canonical_table = getattr(GexSnapshot, "__table__", None)
         table_name = getattr(GexSnapshot, "__tablename__", None)
-        columns = set(table.columns.keys()) if table is not None else set()
-        if table_name != "gex_snapshots" or "owner_id" not in columns:
+        if (
+            not isinstance(canonical_table, Table)
+            or table_name != "gex_snapshots"
+            or "owner_id" not in canonical_table.c
+        ):
             return (
                 False,
                 "owner enforcement is missing: gex_snapshots has no owner_id storage column",
@@ -328,6 +470,7 @@ def _verify_gex_snapshot_owner_mechanism() -> tuple[bool, str]:
             "get_gex_snapshots",
             "get_latest_snapshot",
             "count_gex_snapshots",
+            "prune_gex_snapshots",
         )
         for name in required_callables:
             func = getattr(gex_history, name, None)
@@ -336,9 +479,15 @@ def _verify_gex_snapshot_owner_mechanism() -> tuple[bool, str]:
                     False,
                     f"owner enforcement is missing: gex_history.{name} lacks owner_id",
                 )
-            ok, reason = _verify_gex_lookup_callable(
-                name, func, is_write=(name == "record_gex_snapshot"),
-            )
+            if name == "prune_gex_snapshots":
+                ok, reason = _verify_gex_prune_callable(
+                    name, func, canonical_table,
+                )
+            else:
+                ok, reason = _verify_gex_lookup_callable(
+                    name, func, canonical_table,
+                    is_write=(name == "record_gex_snapshot"),
+                )
             if not ok:
                 return False, reason
         return True, ""

@@ -454,7 +454,7 @@ class TestRetention:
         record_gex_snapshot(db, snap, owner_id=TEST_OWNER)
         assert count_gex_snapshots(db, owner_id=TEST_OWNER) == 1
 
-        deleted = run_retention_cleanup(db)
+        deleted = run_retention_cleanup(db, owner_id=TEST_OWNER)
         assert deleted == 1
         assert count_gex_snapshots(db, owner_id=TEST_OWNER) == 0
 
@@ -479,15 +479,112 @@ class TestRetention:
         }
         record_gex_snapshot(db, snap, owner_id=TEST_OWNER)
 
-        deleted = run_retention_cleanup(db)
+        deleted = run_retention_cleanup(db, owner_id=TEST_OWNER)
         assert deleted == 0
         assert count_gex_snapshots(db, owner_id=TEST_OWNER) == 1
 
     def test_prune_idempotent(self, db):
-        deleted1 = run_retention_cleanup(db)
-        deleted2 = run_retention_cleanup(db)
+        deleted1 = run_retention_cleanup(db, owner_id=TEST_OWNER)
+        deleted2 = run_retention_cleanup(db, owner_id=TEST_OWNER)
         assert deleted1 == 0
         assert deleted2 == 0
+
+    @pytest.mark.parametrize("owner", [None, "", "   "])
+    def test_retention_cleanup_rejects_ownerless_before_db_access(self, owner):
+        db = MagicMock()
+
+        with pytest.raises(ValueError, match="owner_id is required"):
+            run_retention_cleanup(db, owner_id=owner)
+
+        assert db.mock_calls == []
+
+    def test_retention_cleanup_owner_argument_is_required(self):
+        db = MagicMock()
+
+        with pytest.raises(TypeError):
+            run_retention_cleanup(db)
+
+        assert db.mock_calls == []
+
+    def test_retention_cleanup_passes_exact_owner_to_pruning(self, monkeypatch):
+        db = MagicMock()
+        calls = []
+
+        def fake_prune(session, retention_days=90, *, owner_id):
+            calls.append((session, retention_days, owner_id))
+            return 0
+
+        monkeypatch.setattr(
+            "app.services.gex_capture.prune_gex_snapshots", fake_prune,
+        )
+        assert run_retention_cleanup(db, owner_id="owner-a") == 0
+        assert calls == [(db, get_retention_days(), "owner-a")]
+
+    def test_retention_cleanup_only_deletes_expired_owner_rows(self, db):
+        now = datetime.now(timezone.utc)
+        old_time = now - timedelta(days=200)
+        recent_time = now - timedelta(days=10)
+        base_snap = {
+            "symbol": "NIFTY",
+            "expiry": "2026-08-28",
+            "spot": 24230.5,
+            "methodology": "GEX_STANDARD_V1",
+            "signConvention": "NAIVE_DEALER_CONVENTION",
+            "callGex": 100.0,
+            "putGex": -100.0,
+            "netGex": 0.0,
+            "availabilityStatus": "available",
+            "validStrikeCount": 2,
+            "totalStrikeCount": 2,
+            "strikeData": [],
+            "expiryData": [],
+            "methodologyMetadata": {},
+        }
+        record_gex_snapshot(
+            db, {**base_snap, "capturedAt": old_time.isoformat(), "netGex": 1.0},
+            owner_id="owner-a",
+        )
+        record_gex_snapshot(
+            db, {**base_snap, "capturedAt": recent_time.isoformat(), "netGex": 2.0},
+            owner_id="owner-a",
+        )
+        record_gex_snapshot(
+            db, {**base_snap, "capturedAt": old_time.isoformat(), "netGex": 3.0},
+            owner_id="owner-b",
+        )
+        record_gex_snapshot(
+            db, {**base_snap, "capturedAt": recent_time.isoformat(), "netGex": 4.0},
+            owner_id="owner-b",
+        )
+        db.add(
+            GexSnapshot(
+                owner_id=None,
+                symbol="NIFTY",
+                expiry="2026-08-28",
+                spot=24230.5,
+                methodology="GEX_STANDARD_V1",
+                sign_convention="NAIVE_DEALER_CONVENTION",
+                availability_status="available",
+                valid_strike_count=0,
+                total_strike_count=0,
+                captured_at=old_time,
+                net_gex=5.0,
+                strike_data="[]",
+                expiry_data="[]",
+                methodology_metadata="{}",
+            )
+        )
+        db.commit()
+
+        assert run_retention_cleanup(db, owner_id="owner-a") == 1
+
+        remaining = db.query(GexSnapshot).all()
+        assert sorted(row.net_gex for row in remaining) == [2.0, 3.0, 4.0, 5.0]
+        assert [
+            row.net_gex for row in remaining if row.owner_id is None
+        ] == [5.0]
+        assert count_gex_snapshots(db, owner_id="owner-a") == 1
+        assert count_gex_snapshots(db, owner_id="owner-b") == 2
 
 
 # ---------------------------------------------------------------------------

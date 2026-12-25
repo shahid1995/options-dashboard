@@ -680,10 +680,22 @@ Derived datasets could silently outlive their upstream rights, and
    remains blocked until its ownership boundary is resolved. Unverified
    Upstox/global-table datasets stay blocked for acquisition and read access;
    candle and historical-GEX routes fail closed. `gex_snapshots` remain
-   separate, verified owner-scoped captures: service reads/counts/writes and
-   capture reject ownerless calls before any DB/calculation work, and the
-   registered verifier proves the real storage column, mandatory owner
-   parameters, owner-filtered queries and owner-persisting writes.
+   separate, verified owner-scoped captures: service reads/counts/writes,
+   capture and retention pruning reject ownerless calls before any
+   DB/calculation/deletion work; pruning is constrained to both the retention
+   cutoff and the explicit owner (never deleting other owners' snapshots or
+   ownerless legacy rows), and the background capture loop prunes only its
+   configured capture user. The registered verifier structurally proves the
+   canonical mapped `GexSnapshot.__table__` and its `owner_id` storage column,
+   that DELETE targets only that canonical mapped table (rejecting same-named
+   or wrong-schema tables, aliases and expressions), mandatory owner
+   parameters, owner-filtered queries, owner-persisting writes, and that the
+   complete DELETE predicate mandates the exact owner equality: AND requires
+   at least one mandatory conjunct while every OR branch must require the same
+   owner, so `OR 1=1`, other-owner branches, non-mandatory nesting,
+   missing/mismatched/hardcoded owners, and inspection failures fail closed.
+   Disposable PostgreSQL 16 tests verify actual owner-isolated pruning and
+   wrapper pass-through and rejection behavior.
 4. Derived datasets transitively inherit the most restrictive upstream
    ownership, permitted purposes and redistribution rights.
 5. Each top-level governed invocation creates one manifest before rights
@@ -716,9 +728,10 @@ Derived datasets could silently outlive their upstream rights, and
    setup uses `create_legacy_schema()` and cannot create them; seeded catalog
    rows are conservatively `REVIEW_REQUIRED`, purposes `[]`, redistribution
    `PROHIBITED`, collection disabled.
-9. Phase 1 records retention metadata only; it performs no retention, pruning
-   or GEX cleanup, and changes no raw upsert/correction/retry semantics or GEX
-   formula.
+9. Phase 1 records retention metadata only; it adds no retention engine,
+   scheduler or pruning policy and changes no raw upsert/correction/retry
+   semantics or GEX formula. Existing opt-in GEX snapshot cleanup follows the
+   owner-scoped pruning contract in point 3.
 
 ### Consequences
 
