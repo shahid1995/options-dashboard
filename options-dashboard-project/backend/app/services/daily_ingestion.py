@@ -104,12 +104,16 @@ def _record_stage_item(
     pipeline: str,
     instrument_key: str,
     status: str,
-    expected_count: int | None = 1,
+    expected_count: int | None = None,
     actual_count: int = 0,
     error_category: str | None = None,
     error_message: str | None = None,
 ) -> None:
-    """Record run-scoped evidence only when the invocation owns a manifest."""
+    """Record run-scoped observation evidence when the invocation owns a manifest.
+
+    Counts describe observations/data records only; unknown expectations stay
+    ``None`` rather than being encoded as status markers.
+    """
     if not evidence_run_id:
         return
     governance.record_run_item(
@@ -234,7 +238,8 @@ async def _ingest_nifty_day(  # pylint: disable=unused-argument  # run_id is par
         _record_stage_item(
             db, evidence_run_id,
             dataset_key="nifty_candles", pipeline=PIPELINE_DAILY_NIFTY,
-            instrument_key=date_str, status="SUCCESS", actual_count=1,
+            instrument_key=date_str, status="SKIPPED",
+            expected_count=None, actual_count=existing_count,
         )
         return 0, []
 
@@ -248,7 +253,8 @@ async def _ingest_nifty_day(  # pylint: disable=unused-argument  # run_id is par
             _record_stage_item(
                 db, evidence_run_id,
                 dataset_key="nifty_candles", pipeline=PIPELINE_DAILY_NIFTY,
-                instrument_key=date_str, status="SUCCESS", actual_count=1,
+                instrument_key=date_str, status="SUCCESS",
+                expected_count=None, actual_count=0,
             )
             return 0, []
 
@@ -263,16 +269,20 @@ async def _ingest_nifty_day(  # pylint: disable=unused-argument  # run_id is par
         _record_stage_item(
             db, evidence_run_id,
             dataset_key="nifty_candles", pipeline=PIPELINE_DAILY_NIFTY,
-            instrument_key=date_str, status="SUCCESS", actual_count=1,
+            instrument_key=date_str, status="SUCCESS",
+            expected_count=None, actual_count=len(valid),
         )
         logger.info("NIFTY %s: %d candles fetched, %d inserted", date_str, len(candles), inserted)
         return inserted, []
 
+    except governance.RunEvidenceError:
+        raise
     except UpstoxAuthenticationError as e:
         _record_stage_item(
             db, evidence_run_id,
             dataset_key="nifty_candles", pipeline=PIPELINE_DAILY_NIFTY,
-            instrument_key=date_str, status="FAILED", actual_count=0,
+            instrument_key=date_str, status="FAILED",
+            expected_count=None, actual_count=0,
             error_category="AUTH_EXPIRED", error_message=e.message,
         )
         errors.append(f"NIFTY auth failed: {e.message}")
@@ -281,7 +291,8 @@ async def _ingest_nifty_day(  # pylint: disable=unused-argument  # run_id is par
         _record_stage_item(
             db, evidence_run_id,
             dataset_key="nifty_candles", pipeline=PIPELINE_DAILY_NIFTY,
-            instrument_key=date_str, status="FAILED", actual_count=0,
+            instrument_key=date_str, status="FAILED",
+            expected_count=None, actual_count=0,
             error_category="CLIENT_ERROR", error_message=e.message,
         )
         errors.append(f"NIFTY API error for {date_str}: {e.message}")
@@ -289,7 +300,8 @@ async def _ingest_nifty_day(  # pylint: disable=unused-argument  # run_id is par
         _record_stage_item(
             db, evidence_run_id,
             dataset_key="nifty_candles", pipeline=PIPELINE_DAILY_NIFTY,
-            instrument_key=date_str, status="FAILED", actual_count=0,
+            instrument_key=date_str, status="FAILED",
+            expected_count=None, actual_count=0,
             error_category="UNKNOWN", error_message=str(e),
         )
         errors.append(f"NIFTY error for {date_str}: {e}")
@@ -351,7 +363,7 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
                 dataset_key="contract_specs",
                 pipeline=PIPELINE_DAILY_CONTRACTS,
                 instrument_keys=active,
-                expected_count=1,
+                expected_count=None,
             )
 
         for exp_date in active:
@@ -368,7 +380,8 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
                         db, evidence_run_id,
                         dataset_key="contract_specs",
                         pipeline=PIPELINE_DAILY_CONTRACTS,
-                        instrument_key=exp_date, status="SUCCESS", actual_count=1,
+                        instrument_key=exp_date, status="SUCCESS",
+                        expected_count=None, actual_count=0,
                     )
                     continue
 
@@ -379,20 +392,29 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
                     source_reference=source_ref,
                 )
                 new_count = sum(1 for r in results if r.action == "inserted")
+                processed = sum(
+                    1 for r in results
+                    if r.action in ("inserted", "idempotent", "filled_lot_size")
+                )
                 inserted += new_count
                 _record_stage_item(
                     db, evidence_run_id,
                     dataset_key="contract_specs",
                     pipeline=PIPELINE_DAILY_CONTRACTS,
-                    instrument_key=exp_date, status="SUCCESS", actual_count=1,
+                    instrument_key=exp_date, status="SUCCESS",
+                    expected_count=len(raw_contracts),
+                    actual_count=processed,
                 )
 
+            except governance.RunEvidenceError:
+                raise
             except UpstoxAuthenticationError:
                 _record_stage_item(
                     db, evidence_run_id,
                     dataset_key="contract_specs",
                     pipeline=PIPELINE_DAILY_CONTRACTS,
-                    instrument_key=exp_date, status="FAILED", actual_count=0,
+                    instrument_key=exp_date, status="FAILED",
+                    expected_count=None, actual_count=0,
                     error_category="AUTH_EXPIRED", error_message="Authentication expired",
                 )
                 raise
@@ -401,7 +423,8 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
                     db, evidence_run_id,
                     dataset_key="contract_specs",
                     pipeline=PIPELINE_DAILY_CONTRACTS,
-                    instrument_key=exp_date, status="FAILED", actual_count=0,
+                    instrument_key=exp_date, status="FAILED",
+                    expected_count=None, actual_count=0,
                     error_category="CLIENT_ERROR", error_message=e.message,
                 )
                 errors.append(f"Contracts for {exp_date}: {e.message}")
@@ -410,11 +433,14 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
                     db, evidence_run_id,
                     dataset_key="contract_specs",
                     pipeline=PIPELINE_DAILY_CONTRACTS,
-                    instrument_key=exp_date, status="FAILED", actual_count=0,
+                    instrument_key=exp_date, status="FAILED",
+                    expected_count=None, actual_count=0,
                     error_category="UNKNOWN", error_message=str(e),
                 )
                 errors.append(f"Contracts for {exp_date}: {e}")
 
+    except governance.RunEvidenceError:
+        raise
     except UpstoxAuthenticationError as e:
         errors.append(f"Contract refresh auth failed: {e.message}")
         raise
@@ -498,12 +524,13 @@ async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id i
             dataset_key="option_candles",
             pipeline=PIPELINE_DAILY_OPTIONS,
             instrument_keys=[s.instrument_key for s in remaining],
-            expected_count=1,
+            expected_count=None,
         )
 
     for spec in remaining:
         ik = spec.instrument_key
         processed += 1
+        observed_count = 0
 
         # Walk the bounded, chunked contract lifetime.  Upstox expired-candle
         # path args are inclusive (to_date, from_date); requesting
@@ -536,6 +563,7 @@ async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id i
 
                 normalized = normalize_option_candles(candles, instrument_key=ik)
                 valid = [c for c in normalized if validate_candle(c, 0).is_valid]
+                observed_count = len(valid)
                 saved = record_option_candles(db, valid)
                 inserted += saved
 
@@ -543,9 +571,12 @@ async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id i
                 db, evidence_run_id,
                 dataset_key="option_candles",
                 pipeline=PIPELINE_DAILY_OPTIONS,
-                instrument_key=ik, status="SUCCESS", actual_count=1,
+                instrument_key=ik, status="SUCCESS",
+                expected_count=None, actual_count=observed_count,
             )
 
+        except governance.RunEvidenceError:
+            raise
         except UpstoxEntitlementError as e:
             # Fail closed: missing plan entitlement (e.g. UDAPI1149) is not
             # a transient error and must not trigger further requests.
@@ -553,7 +584,8 @@ async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id i
                 db, evidence_run_id,
                 dataset_key="option_candles",
                 pipeline=PIPELINE_DAILY_OPTIONS,
-                instrument_key=ik, status="BLOCKED", actual_count=0,
+                instrument_key=ik, status="BLOCKED",
+                expected_count=None, actual_count=0,
                 error_category="ENTITLEMENT_REQUIRED",
                 error_message=str(e)[:300],
             )
@@ -567,7 +599,8 @@ async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id i
                 db, evidence_run_id,
                 dataset_key="option_candles",
                 pipeline=PIPELINE_DAILY_OPTIONS,
-                instrument_key=ik, status="FAILED", actual_count=0,
+                instrument_key=ik, status="FAILED",
+                expected_count=None, actual_count=0,
                 error_category="AUTH_EXPIRED", error_message="Authentication expired",
             )
             raise
@@ -576,7 +609,8 @@ async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id i
                 db, evidence_run_id,
                 dataset_key="option_candles",
                 pipeline=PIPELINE_DAILY_OPTIONS,
-                instrument_key=ik, status="FAILED", actual_count=0,
+                instrument_key=ik, status="FAILED",
+                expected_count=None, actual_count=0,
                 error_category="CLIENT_ERROR", error_message=e.message,
             )
             errors.append(f"Option {ik}: {e.message}")
@@ -585,7 +619,8 @@ async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id i
                 db, evidence_run_id,
                 dataset_key="option_candles",
                 pipeline=PIPELINE_DAILY_OPTIONS,
-                instrument_key=ik, status="FAILED", actual_count=0,
+                instrument_key=ik, status="FAILED",
+                expected_count=None, actual_count=0,
                 error_category="UNKNOWN", error_message=str(e),
             )
             errors.append(f"Option {ik}: {e}")
@@ -636,6 +671,8 @@ def _calculate_greeks(  # pylint: disable=unused-argument  # run_id is part of t
         )
         return instruments, calculated, skipped, errors
 
+    except governance.RunEvidenceError:
+        raise
     except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the pipeline
         _record_stage_item(
             db, evidence_run_id,
@@ -671,26 +708,26 @@ def _calculate_gex(  # pylint: disable=unused-argument  # run_id is part of the 
         result = service.run_batch()
 
         instruments = result.get("instruments_processed", 0)
-        calculated = result.get("gex_calculated", 0)
-        skipped = result.get("gex_skipped", 0)
-        failed = result.get("failed_instruments", 0)
+        calculated = result.get("total_persisted", 0)
+        skipped = result.get("total_excluded", 0)
 
-        if failed > 0:
-            errors.append(f"GEX: {failed} instruments failed")
-
+        # Derived GEX record counts do not imply raw-source completeness;
+        # expected_count stays None so stage completeness remains UNKNOWN.
         _record_stage_item(
             db, evidence_run_id,
             dataset_key="historical_gex", pipeline=PIPELINE_DAILY_GEX,
             instrument_key="batch",
-            status="PARTIAL" if failed > 0 else "SUCCESS",
+            status="SUCCESS",
             expected_count=None, actual_count=calculated,
         )
         logger.info(
-            "GEX: %d instruments, %d calculated, %d skipped, %d failed",
-            instruments, calculated, skipped, failed,
+            "GEX: %d instruments, %d calculated, %d excluded",
+            instruments, calculated, skipped,
         )
         return instruments, calculated, skipped, errors
 
+    except governance.RunEvidenceError:
+        raise
     except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the pipeline
         _record_stage_item(
             db, evidence_run_id,
@@ -1067,6 +1104,8 @@ class DailyIngestionPipeline:
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
+        except governance.RunEvidenceError:
+            raise
         except UpstoxAuthenticationError as e:
             result.status = "FAILED"
             result.errors.append(f"Authentication failed: {e.message}")

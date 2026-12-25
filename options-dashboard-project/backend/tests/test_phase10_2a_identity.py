@@ -274,12 +274,19 @@ class TestHistoricalGexAuth:
         "/gex/analytics",
         "/gex/stats",
         "/gex/data-quality",
+        "/gex/research",
     ])
-    def test_authenticated_access_succeeds(self, client, db_session, endpoint):
-        """Authenticated request to historical GEX endpoint succeeds (200)."""
+    def test_authenticated_access_fails_closed_until_owner_scope(
+        self, client, db_session, endpoint,
+    ):
+        """Authentication is not ownership; historical GEX has no verified
+        owner-scoped read path yet, so authenticated requests fail closed."""
         session_id, _ = create_test_identity(db_session, "tok-hgex")
         resp = client.get(endpoint, headers=_headers(session_id))
-        assert resp.status_code == 200, f"{endpoint} should return 200 for auth user"
+        assert resp.status_code == 403, (
+            f"{endpoint} must fail closed until owner scope is verified"
+        )
+        assert "governance" in resp.text.lower()
 
 
 # ===========================================================================

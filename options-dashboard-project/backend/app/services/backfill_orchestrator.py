@@ -380,11 +380,15 @@ class BackfillOrchestrator:
         status: str,
         *,
         actual_count: int = 0,
-        expected_count: int | None = 1,
+        expected_count: int | None = None,
         error_category: str | None = None,
         error_message: str | None = None,
     ) -> None:
-        """Record run-scoped evidence when this invocation owns a manifest."""
+        """Record run-scoped evidence when this invocation owns a manifest.
+
+        Counts describe observations/data records only; unknown expectations
+        stay ``None`` rather than being encoded as status markers.
+        """
         run_id = self._manifest_run_id
         if not run_id:
             return
@@ -613,6 +617,8 @@ class BackfillOrchestrator:
                 result.status = "BLOCKED"
             else:
                 result.status = "SUCCESS" if not result.errors else "PARTIAL"
+        except governance.RunEvidenceError:
+            raise
         except UpstoxAuthenticationError:
             result.status = "FAILED"
             result.errors.append("Authentication failed. Please re-authenticate.")
@@ -691,7 +697,7 @@ class BackfillOrchestrator:
                     dataset_key="contract_specs",
                     pipeline=PIPELINE_CONTRACTS,
                     instrument_keys=expiries,
-                    expected_count=1,
+                    expected_count=None,
                 )
 
             for exp_date in expiries:
@@ -706,7 +712,7 @@ class BackfillOrchestrator:
                     if not raw_contracts:
                         self._record_item(
                             "contract_specs", PIPELINE_CONTRACTS, exp_date,
-                            "SUCCESS", actual_count=1,
+                            "SUCCESS", expected_count=None, actual_count=0,
                         )
                         continue
 
@@ -718,11 +724,15 @@ class BackfillOrchestrator:
                     result.rows_skipped += idempotent
                     self._record_item(
                         "contract_specs", PIPELINE_CONTRACTS, exp_date,
-                        "SUCCESS", actual_count=1,
+                        "SUCCESS",
+                        expected_count=len(raw_contracts),
+                        actual_count=inserted + idempotent,
                     )
 
                     time.sleep(REQUEST_DELAY_SECONDS)
 
+                except governance.RunEvidenceError:
+                    raise
                 except UpstoxAuthenticationError:
                     self._record_item(
                         "contract_specs", PIPELINE_CONTRACTS, exp_date,
@@ -735,7 +745,7 @@ class BackfillOrchestrator:
                     result.errors.append(f"Expiry {exp_date}: {e.message}")
                     self._record_item(
                         "contract_specs", PIPELINE_CONTRACTS, exp_date,
-                        "FAILED", actual_count=0,
+                        "FAILED", expected_count=None, actual_count=0,
                         error_category="CLIENT_ERROR", error_message=e.message,
                     )
                     logger.warning("Contract fetch failed for %s: %s", exp_date, e.message)
@@ -743,12 +753,14 @@ class BackfillOrchestrator:
                     result.errors.append(f"Expiry {exp_date}: {e}")
                     self._record_item(
                         "contract_specs", PIPELINE_CONTRACTS, exp_date,
-                        "FAILED", actual_count=0,
+                        "FAILED", expected_count=None, actual_count=0,
                         error_category="UNKNOWN", error_message=str(e),
                     )
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
+        except governance.RunEvidenceError:
+            raise
         except UpstoxAuthenticationError as e:
             result.status = "FAILED"
             result.errors.append(f"Authentication failed: {e.message}")
@@ -862,19 +874,21 @@ class BackfillOrchestrator:
                         f"NIFTY:{cs.isoformat()}:{ce.isoformat()}"
                         for cs, ce in chunks
                     ],
-                    expected_count=1,
+                    expected_count=None,
                 )
 
             for chunk_start, chunk_end in chunks:
                 item_key = f"NIFTY:{chunk_start.isoformat()}:{chunk_end.isoformat()}"
-                # Resume: check if this chunk has data
-                if not self.force and _chunk_has_data(
+                # Resume: check if this chunk already has verifiable records
+                existing_count = _count_chunk_rows(
                     self.db, NIFTY_SYMBOL, chunk_start, chunk_end,
-                ):
+                )
+                if not self.force and existing_count > 0:
                     result.rows_skipped += 1
                     self._record_item(
                         "nifty_candles", PIPELINE_NIFTY, item_key,
-                        "SUCCESS", actual_count=1,
+                        "SKIPPED", expected_count=None,
+                        actual_count=existing_count,
                     )
                     continue
 
@@ -889,6 +903,7 @@ class BackfillOrchestrator:
                     self._api_calls += 1
                     result.rows_fetched += len(candles)
 
+                    observed_count = 0
                     if candles:
                         from app.services.candle_ingestion import normalize_candles
                         from app.services.nifty_candles import record_candles
@@ -896,20 +911,24 @@ class BackfillOrchestrator:
 
                         normalized = normalize_candles(candles, symbol=NIFTY_SYMBOL)
                         valid = [c for c in normalized if validate_candle(c, 0).is_valid]
+                        observed_count = len(valid)
                         inserted = record_candles(self.db, valid)
                         result.rows_inserted += inserted
 
                     self._record_item(
                         "nifty_candles", PIPELINE_NIFTY, item_key,
-                        "SUCCESS", actual_count=1,
+                        "SUCCESS", expected_count=None,
+                        actual_count=observed_count,
                     )
 
                     time.sleep(REQUEST_DELAY_SECONDS)
 
+                except governance.RunEvidenceError:
+                    raise
                 except UpstoxAuthenticationError:
                     self._record_item(
                         "nifty_candles", PIPELINE_NIFTY, item_key,
-                        "FAILED", actual_count=0,
+                        "FAILED", expected_count=None, actual_count=0,
                         error_category="AUTH_EXPIRED",
                         error_message="Authentication expired",
                     )
@@ -918,19 +937,21 @@ class BackfillOrchestrator:
                     result.errors.append(f"Chunk {chunk_start}: {e.message}")
                     self._record_item(
                         "nifty_candles", PIPELINE_NIFTY, item_key,
-                        "FAILED", actual_count=0,
+                        "FAILED", expected_count=None, actual_count=0,
                         error_category="CLIENT_ERROR", error_message=e.message,
                     )
                 except Exception as e:  # pylint: disable=broad-exception-caught  # per-chunk isolation: one bad chunk must not abort the backfill
                     result.errors.append(f"Chunk {chunk_start}: {e}")
                     self._record_item(
                         "nifty_candles", PIPELINE_NIFTY, item_key,
-                        "FAILED", actual_count=0,
+                        "FAILED", expected_count=None, actual_count=0,
                         error_category="UNKNOWN", error_message=str(e),
                     )
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
+        except governance.RunEvidenceError:
+            raise
         except UpstoxAuthenticationError as e:
             result.status = "FAILED"
             result.errors.append(f"Authentication failed: {e.message}")
@@ -1077,7 +1098,7 @@ class BackfillOrchestrator:
                     dataset_key="option_candles",
                     pipeline=PIPELINE_OPTIONS,
                     instrument_keys=[s.instrument_key for s in remaining],
-                    expected_count=1,
+                    expected_count=None,
                 )
 
             # Phase 7.24.8C: Process with global rate limiter
@@ -1090,6 +1111,8 @@ class BackfillOrchestrator:
             else:
                 result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
+        except governance.RunEvidenceError:
+            raise
         except UpstoxAuthenticationError as e:
             result.status = "FAILED"
             result.errors.append(f"Authentication failed: {e.message}")
@@ -1275,6 +1298,7 @@ class BackfillOrchestrator:
         async def process_one(spec: ContractSpec) -> None:
             ik = spec.instrument_key
             stopped = False
+            observed_count = 0
             try:
                 # Log progress
                 progress[0] += 1
@@ -1358,6 +1382,7 @@ class BackfillOrchestrator:
                         candles, instrument_key=ik,
                     )
                     valid = [c for c in normalized if validate_candle(c, 0).is_valid]
+                    observed_count = len(valid)
                     inserted = record_option_candles(self.db, valid)
 
                     async with lock:
@@ -1379,11 +1404,14 @@ class BackfillOrchestrator:
 
                 self._record_item(
                     "option_candles", PIPELINE_OPTIONS, ik,
-                    "SUCCESS", actual_count=1,
+                    "SUCCESS", expected_count=None,
+                    actual_count=observed_count,
                 )
                 self.db.commit()
                 await limiter.mark_instrument_done()
 
+            except governance.RunEvidenceError:
+                raise
             except UpstoxAuthenticationError:
                 # 401 is never retried; instrument stays FAILED
                 _upsert_checkpoint(
@@ -1393,7 +1421,7 @@ class BackfillOrchestrator:
                 )
                 self._record_item(
                     "option_candles", PIPELINE_OPTIONS, ik,
-                    "FAILED", actual_count=0,
+                    "FAILED", expected_count=None, actual_count=0,
                     error_category="AUTH_EXPIRED",
                     error_message="Authentication expired",
                 )
@@ -1423,7 +1451,7 @@ class BackfillOrchestrator:
                 )
                 self._record_item(
                     "option_candles", PIPELINE_OPTIONS, ik,
-                    "BLOCKED", actual_count=0,
+                    "BLOCKED", expected_count=None, actual_count=0,
                     error_category="ENTITLEMENT_REQUIRED",
                     error_message=str(e)[:300],
                 )
@@ -1451,7 +1479,7 @@ class BackfillOrchestrator:
                 )
                 self._record_item(
                     "option_candles", PIPELINE_OPTIONS, ik,
-                    "FAILED", actual_count=0,
+                    "FAILED", expected_count=None, actual_count=0,
                     error_category="RATE_LIMITED", error_message=e.message,
                 )
                 self.db.commit()
@@ -1480,9 +1508,10 @@ class BackfillOrchestrator:
         tasks = [process_one(spec) for spec in remaining]
         gathered = await asyncio.gather(*tasks, return_exceptions=True)
 
-        # Phase 7.24.8C: Re-raise401 so run_options top-level handler catches it
+        # Phase 7.24.8C: Re-raise401 so run_options top-level handler catches it.
+        # Evidence rejection is never swallowed by per-instrument isolation.
         for exc in gathered:
-            if isinstance(exc, UpstoxAuthenticationError):
+            if isinstance(exc, (UpstoxAuthenticationError, governance.RunEvidenceError)):
                 raise exc
 
     # ------------------------------------------------------------------
@@ -1527,18 +1556,24 @@ def _generate_date_chunks(
     return chunks
 
 
-def _chunk_has_data(
+def _count_chunk_rows(
     db: Session, symbol: str, start: date, end: date,
-) -> bool:
-    """Check if NIFTY candles already exist for a date range."""
+) -> int:
+    """Count verifiable existing NIFTY candle records for a date range."""
     from datetime import timedelta
     start_dt = datetime.combine(start, datetime.min.time())
     end_dt = datetime.combine(end + timedelta(days=1), datetime.min.time())
-    count = db.scalar(
+    return db.scalar(
         select(func.count(NiftyCandle.id)).where(
             NiftyCandle.symbol == symbol,
             NiftyCandle.open_time >= start_dt,
             NiftyCandle.open_time < end_dt,
         )
     ) or 0
-    return count > 0
+
+
+def _chunk_has_data(
+    db: Session, symbol: str, start: date, end: date,
+) -> bool:
+    """Check if NIFTY candles already exist for a date range."""
+    return _count_chunk_rows(db, symbol, start, end) > 0

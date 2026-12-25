@@ -246,6 +246,8 @@ Expected values should be independently derived where practical.
 
 Verify normalization, validation, retry behavior, idempotent persistence, checkpoints, completeness reporting, raw/derived separation, and source-specific failures.
 
+Historical-data governance verification additionally covers ownership enforcement (explicit owner required, verified mechanism required, catalog boolean alone rejected, cross-owner isolation, owner never inferred/fabricated, fail-closed read routes), terminal run-evidence immutability including a serialized finalization/write race on disposable PostgreSQL 16, and observation-based completeness semantics (unknown/empty/skipped/partial/complete, stage counts not mixed, derived counts do not imply raw completeness, prior-run evidence ignored).
+
 ---
 
 ## 6. Security verification

@@ -16,12 +16,13 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.routers.deps import AuthenticatedUser, CurrentUser
+from app.services import historical_data_governance as governance
 from app.services.historical_gex_analytics import GexAnalyticsEngine
 
 router = APIRouter()
@@ -169,6 +170,24 @@ def _parse_dt(s: Optional[str]) -> Optional[datetime]:
     return datetime.fromisoformat(s)
 
 
+def _require_historical_gex_access(db: Session, user: AuthenticatedUser) -> None:
+    """Fail closed unless the caller may read ``historical_gex``.
+
+    Authentication supplies an owner candidate only; it never substitutes for
+    a verified owner-scoped storage/read mechanism or an approved shared
+    exposure.
+    """
+    decision = governance.authorize_read_access(
+        db, ["historical_gex"], owner_id=user.user_id,
+    )
+    if not decision.allowed:
+        reason = "; ".join(decision.reasons) or "dataset access denied"
+        raise HTTPException(
+            status_code=403,
+            detail=f"Historical GEX reads are blocked by data governance: {reason}",
+        )
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -178,10 +197,11 @@ def get_history(
     start: Optional[str] = Query(None, description="Start timestamp (ISO 8601)"),
     end: Optional[str] = Query(None, description="End timestamp (ISO 8601)"),
     limit: int = Query(500, ge=1, le=5000),
-    _user: AuthenticatedUser = Depends(CurrentUser()),  # auth gate; the body reads only global history
+    user: AuthenticatedUser = Depends(CurrentUser()),  # canonical identity; read gate below is fail-closed
     db: Session = Depends(get_db),
 ):
     """Get historical GEX time-series with change and acceleration."""
+    _require_historical_gex_access(db, user)
     engine = GexAnalyticsEngine(db)
     timestamps = engine.get_timestamps(_parse_dt(start), _parse_dt(end))[:limit]
 
@@ -239,10 +259,11 @@ def get_regime(
     start: Optional[str] = Query(None),
     end: Optional[str] = Query(None),
     limit: int = Query(500, ge=1, le=5000),
-    _user: AuthenticatedUser = Depends(CurrentUser()),  # auth gate; the body reads only global history
+    user: AuthenticatedUser = Depends(CurrentUser()),  # canonical identity; read gate below is fail-closed
     db: Session = Depends(get_db),
 ):
     """Get gamma regime history."""
+    _require_historical_gex_access(db, user)
     engine = GexAnalyticsEngine(db)
     timestamps = engine.get_timestamps(_parse_dt(start), _parse_dt(end))[:limit]
     aggs = engine.aggregate_timestamps_bulk(timestamps)
@@ -270,10 +291,11 @@ def get_flip(
     start: Optional[str] = Query(None),
     end: Optional[str] = Query(None),
     limit: int = Query(200, ge=1, le=2000),
-    _user: AuthenticatedUser = Depends(CurrentUser()),  # auth gate; the body reads only global history
+    user: AuthenticatedUser = Depends(CurrentUser()),  # canonical identity; read gate below is fail-closed
     db: Session = Depends(get_db),
 ):
     """Get gamma flip detection history."""
+    _require_historical_gex_access(db, user)
     engine = GexAnalyticsEngine(db)
     timestamps = engine.get_timestamps(_parse_dt(start), _parse_dt(end))[:limit]
     flips = [engine.detect_gamma_flip(ts) for ts in timestamps]
@@ -300,10 +322,11 @@ def get_walls(
     end: Optional[str] = Query(None),
     top_n: int = Query(3, ge=1, le=10),
     limit: int = Query(200, ge=1, le=2000),
-    _user: AuthenticatedUser = Depends(CurrentUser()),  # auth gate; the body reads only global history
+    user: AuthenticatedUser = Depends(CurrentUser()),  # canonical identity; read gate below is fail-closed
     db: Session = Depends(get_db),
 ):
     """Get gamma wall detection history."""
+    _require_historical_gex_access(db, user)
     engine = GexAnalyticsEngine(db)
     timestamps = engine.get_timestamps(_parse_dt(start), _parse_dt(end))[:limit]
 
@@ -346,10 +369,11 @@ def get_analytics(
     start: Optional[str] = Query(None),
     end: Optional[str] = Query(None),
     limit: int = Query(500, ge=1, le=5000),
-    _user: AuthenticatedUser = Depends(CurrentUser()),  # auth gate; the body reads only global history
+    user: AuthenticatedUser = Depends(CurrentUser()),  # canonical identity; read gate below is fail-closed
     db: Session = Depends(get_db),
 ):
     """Get combined price+GEX relationship series with forward returns."""
+    _require_historical_gex_access(db, user)
     engine = GexAnalyticsEngine(db)
     series = engine.build_price_gex_series(_parse_dt(start), _parse_dt(end))
 
@@ -388,10 +412,11 @@ def get_stats(
     start: Optional[str] = Query(None),
     end: Optional[str] = Query(None),
     forward_return: str = Query("spot_return_15m", description="Forward return field to analyze"),
-    _user: AuthenticatedUser = Depends(CurrentUser()),  # auth gate; the body reads only global history
+    user: AuthenticatedUser = Depends(CurrentUser()),  # canonical identity; read gate below is fail-closed
     db: Session = Depends(get_db),
 ):
     """Get statistical analysis of forward returns grouped by regime/GEX change."""
+    _require_historical_gex_access(db, user)
     engine = GexAnalyticsEngine(db)
     series = engine.build_price_gex_series(_parse_dt(start), _parse_dt(end))
 
@@ -468,10 +493,11 @@ def get_research(
     start: Optional[str] = Query(None),
     end: Optional[str] = Query(None),
     maxTimestamps: int = Query(500, ge=1, le=12262),
-    _user: AuthenticatedUser = Depends(CurrentUser()),  # auth gate; the body reads only global history
+    user: AuthenticatedUser = Depends(CurrentUser()),  # canonical identity; read gate below is fail-closed
     db: Session = Depends(get_db),
 ):
     """Run the Phase 7.8E Historical GEX research pipeline."""
+    _require_historical_gex_access(db, user)
     import time
     from app.services.historical_gex_research import GexResearchEngine
 
@@ -568,7 +594,7 @@ class DataQualityOut(BaseModel):
 def gex_data_quality(
     startDate: Optional[str] = Query(None, description="ISO date filter (inclusive)"),
     endDate: Optional[str] = Query(None, description="ISO date filter (inclusive)"),
-    _user: AuthenticatedUser = Depends(CurrentUser()),  # auth gate; the body reads only global history
+    user: AuthenticatedUser = Depends(CurrentUser()),  # canonical identity; read gate below is fail-closed
     db: Session = Depends(get_db),
 ):
     """Data Quality Contract — Phase 7.8L.
@@ -584,6 +610,7 @@ def gex_data_quality(
     - Affected expiries and instruments
     - Quality warnings
     """
+    _require_historical_gex_access(db, user)
     from app.services.gex_data_quality import get_data_quality_report
 
     report = get_data_quality_report(db, start_date=startDate, end_date=endDate)

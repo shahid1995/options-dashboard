@@ -667,11 +667,20 @@ Derived datasets could silently outlive their upstream rights, and
    unresolved/missing/unknown/`REVIEW_REQUIRED` license status, unverified
    required entitlement, disabled collection, and invalid or cyclic dependency
    graphs deny all purposes, including `INTERNAL_RESEARCH` and `BACKTEST`.
-3. Shared/public exposure requires effective redistribution `ALLOWED` and
-   `SHARED_APPROVED` ownership; `OWNER_REQUIRED` requires owner enforcement and
-   a supplied `owner_id`. `historical_gex` is `OWNER_REQUIRED` but unenforced
-   and is therefore blocked until its ownership boundary is resolved.
-   `gex_snapshots` remain separate, owner-scoped captures.
+3. Ownership requires a verified mechanism, not a catalog boolean.
+   `PRIVATE_PERSONAL` / `OWNER_REQUIRED` datasets require a verified
+   owner-scoped storage and read/write mechanism and an explicit `owner_id`;
+   missing owner, missing mechanism, or a catalog `ownership_enforced` flag
+   alone is denied. Authentication/session/token context is not ownership;
+   owner identity is never inferred or manufactured, existing global rows are
+   never retrofitted to an owner, and cross-owner access is denied.
+   Shared/public exposure requires effective redistribution `ALLOWED`,
+   effective `SHARED_APPROVED` ownership and effective permission for
+   `SHARED_ANALYSIS`. `historical_gex` is `OWNER_REQUIRED` but unenforced and
+   remains blocked until its ownership boundary is resolved. Unverified
+   Upstox/global-table datasets stay blocked for acquisition and read access;
+   candle and historical-GEX routes fail closed. `gex_snapshots` remain
+   separate, verified owner-scoped captures.
 4. Derived datasets transitively inherit the most restrictive upstream
    ownership, permitted purposes and redistribution rights.
 5. Each top-level governed invocation creates one manifest before rights
@@ -680,13 +689,26 @@ Derived datasets could silently outlive their upstream rights, and
    paths start no acquisition manifest; setup/finalization failures never leave
    a run `RUNNING`.
 6. Durable work-item evidence lives in `historical_ingestion_run_items`, keyed
-   by `(run_id, dataset_key, pipeline, instrument_key)` and immutable after
-   finalization. It is separate from the mutable `ingestion_checkpoint` and
-   later runs never overwrite earlier evidence.
-7. Run status and completeness are independent. Completeness uses only the
-   run's declared population and item evidence: missing expectations or no
-   evidence yield `UNKNOWN`, and zero rows/expectations never imply `COMPLETE`.
-   Cumulative `data_completeness` is not run evidence.
+   by `(run_id, dataset_key, pipeline, instrument_key)`. Evidence writes for an
+   unknown `run_id` or any terminal run are rejected with `RunEvidenceError`
+   (including new item identities); terminal status, completeness, policy
+   snapshot and evidence are immutable. Active-run evidence updates remain
+   allowed. Finalization and evidence writes serialize through the run row's
+   database transaction lock (`SELECT ... FOR UPDATE` on PostgreSQL), and
+   callers propagate rejection rather than swallow it. It is separate from the
+   mutable `ingestion_checkpoint` and later runs never overwrite or delete
+   earlier evidence.
+7. Run status and completeness are independent. `expected_count`,
+   `actual_count` and `missing_count` describe observed data records, not
+   work-item status markers. Unknown expectations persist as `None`; a
+   successful empty provider response, failed unknown-expectation item or
+   skipped item never implies coverage; known positive expectation with zero
+   actual records is `INCOMPLETE`; counts are grouped by
+   `(dataset_key, pipeline)` stage and never summed across stages (multi-stage
+   top-level counts stay unset); requested datasets without item evidence are
+   `UNKNOWN`; evidence from other runs is ignored; derived Greeks/GEX counts
+   never imply raw-source completeness; `BLOCKED` is independent of
+   completeness; cumulative `data_completeness` is not run evidence.
 8. Alembic is the sole owner of the three governance tables. Operational CLI
    setup uses `create_legacy_schema()` and cannot create them; seeded catalog
    rows are conservatively `REVIEW_REQUIRED`, purposes `[]`, redistribution
@@ -714,7 +736,10 @@ Derived datasets could silently outlive their upstream rights, and
 - `options-dashboard-project/backend/app/db.py`
 - `options-dashboard-project/backend/app/services/backfill_orchestrator.py`
 - `options-dashboard-project/backend/app/services/daily_ingestion.py`
+- `options-dashboard-project/backend/app/routers/candles.py`
+- `options-dashboard-project/backend/app/routers/historical_gex.py`
 - `options-dashboard-project/backend/tests/test_historical_data_governance.py`
+- `options-dashboard-project/backend/tests/test_helpers.py`
 
 ---
 

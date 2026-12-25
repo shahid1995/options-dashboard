@@ -7,13 +7,14 @@ closed; license status must be explicitly VERIFIED for every purpose.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
-from sqlalchemy import inspect, select
+from sqlalchemy import inspect as sa_inspect, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -65,10 +66,15 @@ _OWNERSHIP_BREADTH = {
 }
 _REDISTRIBUTION_BREADTH = {"PROHIBITED": 0, "RESTRICTED": 1, "ALLOWED": 2}
 _SHARED_EXPOSURES = frozenset({"SHARED", "PUBLIC"})
+_PRIVATE_OWNERSHIP_SCOPES = frozenset({"PRIVATE_PERSONAL", "OWNER_REQUIRED"})
 
 
 class GovernanceSchemaUnavailable(RuntimeError):
     """Raised when governance tables have not been created by Alembic."""
+
+
+class RunEvidenceError(ValueError):
+    """Raised when run-scoped evidence is written to an unknown/terminal run."""
 
 
 @dataclass
@@ -85,6 +91,85 @@ class CompletenessResult:
     expected_count: int | None
     actual_count: int | None
     missing_count: int | None
+    stages: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _callable_accepts_owner_id(func: Any) -> bool:
+    """Return True only for a callable exposing an explicit owner_id parameter."""
+    if not callable(func):
+        return False
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return False
+    param = signature.parameters.get("owner_id")
+    if param is None:
+        return False
+    return param.kind not in (
+        inspect.Parameter.VAR_POSITIONAL,
+        inspect.Parameter.VAR_KEYWORD,
+    )
+
+
+def _verify_gex_snapshot_owner_mechanism() -> tuple[bool, str]:
+    """Verify the real owner-scoped storage and read paths for gex_snapshots."""
+    try:
+        from app.models import GexSnapshot
+        from app.services import gex_history
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # fail closed on broken imports
+        return False, f"owner enforcement is missing: import failure ({type(exc).__name__})"
+
+    table = getattr(GexSnapshot, "__table__", None)
+    table_name = getattr(GexSnapshot, "__tablename__", None)
+    columns = set(table.columns.keys()) if table is not None else set()
+    if table_name != "gex_snapshots" or "owner_id" not in columns:
+        return (
+            False,
+            "owner enforcement is missing: gex_snapshots has no owner_id storage column",
+        )
+
+    required_callables = (
+        "record_gex_snapshot",
+        "get_gex_snapshots",
+        "get_latest_snapshot",
+        "count_gex_snapshots",
+    )
+    for name in required_callables:
+        func = getattr(gex_history, name, None)
+        if not _callable_accepts_owner_id(func):
+            return (
+                False,
+                f"owner enforcement is missing: gex_history.{name} lacks owner_id",
+            )
+    return True, ""
+
+
+# Registry of datasets whose real, owner-scoped storage/read mechanism has
+# been independently verified. Catalog flags alone never qualify a dataset.
+_OWNER_MECHANISM_VERIFIERS = {
+    "gex_snapshots": _verify_gex_snapshot_owner_mechanism,
+}
+
+
+def verify_owner_enforcement(dataset_key: str) -> tuple[bool, str]:
+    """Return (verified, reason) for a dataset's concrete ownership mechanism."""
+    verifier = _OWNER_MECHANISM_VERIFIERS.get(dataset_key)
+    if verifier is None:
+        return (
+            False,
+            f"owner enforcement is missing: {dataset_key} has no verified "
+            "owner-scoped storage/read mechanism",
+        )
+    try:
+        verified, reason = verifier()
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # fail closed on verifier errors
+        return (
+            False,
+            f"owner enforcement is missing: verification error ({type(exc).__name__})",
+        )
+    if not verified:
+        return False, reason or f"owner enforcement is missing for {dataset_key}"
+    return True, ""
 
 
 def _utcnow() -> datetime:
@@ -476,8 +561,17 @@ def evaluate_effective_rights(
 
         if not effective_purposes:
             deny(f"{key}: effective permitted purposes are empty")
-        if row.ownership_scope == "OWNER_REQUIRED" and not row.ownership_enforced:
-            enforced = False
+        if row.ownership_scope in _PRIVATE_OWNERSHIP_SCOPES:
+            mechanism_ok, mechanism_reason = verify_owner_enforcement(key)
+            if not row.ownership_enforced:
+                enforced = False
+                deny(
+                    f"{key}: ownership_scope {row.ownership_scope} requires "
+                    "owner enforcement; owner enforcement is missing in catalog"
+                )
+            if not mechanism_ok:
+                enforced = False
+                deny(f"{key}: {mechanism_reason}")
 
         result = {
             "dataset_key": key,
@@ -509,16 +603,29 @@ def evaluate_effective_rights(
         eff_enforced = all(r["ownership_enforced"] for r in valid_results)
         eff_purposes = sorted(set.intersection(*(r["permitted_purposes"] for r in valid_results)))
         eff_collection = all(r["collection_enabled"] for r in valid_results)
-        if eff_scope == "OWNER_REQUIRED":
+        if eff_scope in _PRIVATE_OWNERSHIP_SCOPES:
             if not eff_enforced:
-                deny("effective ownership is OWNER_REQUIRED but owner enforcement is missing")
+                deny(
+                    f"effective ownership is {eff_scope} but owner enforcement is missing"
+                )
+            for key in keys:
+                mechanism_ok, mechanism_reason = verify_owner_enforcement(key)
+                if not mechanism_ok:
+                    deny(f"{key}: {mechanism_reason}")
             if not owner_id:
-                deny("effective ownership is OWNER_REQUIRED and no owner_id was supplied")
+                deny(
+                    f"effective ownership is {eff_scope} and no owner_id was supplied"
+                )
         if exposure in _SHARED_EXPOSURES or purpose == "SHARED_ANALYSIS":
             if eff_redist_name != "ALLOWED":
                 deny(f"effective redistribution is {eff_redist_name}; shared exposure denied")
             if eff_scope != "SHARED_APPROVED":
                 deny(f"effective ownership is {eff_scope}; shared exposure denied")
+            if "SHARED_ANALYSIS" not in eff_purposes:
+                deny(
+                    "shared exposure requires SHARED_ANALYSIS to be an effective "
+                    "permitted purpose"
+                )
         if not eff_collection:
             deny("effective collection is disabled")
     else:
@@ -548,14 +655,53 @@ def evaluate_effective_rights(
     )
 
 
+def authorize_read_access(
+    db: Session,
+    dataset_keys: Iterable[str],
+    *,
+    owner_id: str | None,
+    purpose: str = "PRIVATE_ANALYSIS",
+    exposure: str = "PRIVATE",
+) -> EffectiveRightsDecision:
+    """Fail-closed read gate for dataset-backed API routes.
+
+    Authentication supplies an owner candidate only; it never implies
+    ownership or bypasses missing enforcement. Missing schema or any rights
+    evaluation failure returns a denied decision rather than allowing reads.
+    """
+    keys = list(dict.fromkeys(dataset_keys))
+    try:
+        return evaluate_effective_rights(
+            db, keys, purpose=purpose, owner_id=owner_id, exposure=exposure,
+        )
+    except GovernanceSchemaUnavailable:
+        return EffectiveRightsDecision(
+            allowed=False,
+            reasons=["governance catalog is unavailable"],
+            datasets=keys,
+        )
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # read gate must fail closed
+        logger.warning("Read-access rights evaluation failed closed: %s", type(exc).__name__)
+        return EffectiveRightsDecision(
+            allowed=False,
+            reasons=[f"governance rights evaluation failed ({type(exc).__name__})"],
+            datasets=keys,
+        )
+
+
 # ---------------------------------------------------------------------------
 # Manifest lifecycle
 # ---------------------------------------------------------------------------
 
-def _get_run(db: Session, run_id: str) -> HistoricalIngestionRun | None:
-    return db.execute(
-        select(HistoricalIngestionRun).where(HistoricalIngestionRun.run_id == run_id)
-    ).scalar_one_or_none()
+def _get_run(
+    db: Session, run_id: str, *, for_update: bool = False,
+) -> HistoricalIngestionRun | None:
+    stmt = select(HistoricalIngestionRun).where(
+        HistoricalIngestionRun.run_id == run_id
+    )
+    if for_update:
+        stmt = stmt.with_for_update()
+    return db.execute(stmt).scalar_one_or_none()
 
 
 def create_ingestion_run(
@@ -616,6 +762,8 @@ def mark_run_blocked(db: Session, run_id: str, reasons: Iterable[str]) -> Histor
     run = _get_run(db, run_id)
     if run is None:
         raise ValueError(f"Unknown run_id: {run_id}")
+    if run.status in TERMINAL_RUN_STATUSES:
+        return run
     if run.status == "PENDING":
         transition_run_status(run, "BLOCKED")
     elif run.status == "RUNNING":
@@ -689,8 +837,10 @@ def record_run_item(
 ) -> HistoricalIngestionRunItem:
     """Create/update one run-scoped work-item evidence row.
 
-    A finalized run's rows are never modified. A later run has a different
-    ``run_id`` and therefore cannot overwrite earlier evidence.
+    Evidence is immutable once a run reaches a terminal status. Writing to an
+    unknown run or any terminal run raises :class:`RunEvidenceError` for both
+    existing and new item identities. Locking the run row serializes writers
+    against finalization on databases that support ``SELECT ... FOR UPDATE``.
     """
     if status not in ITEM_STATUSES:
         raise ValueError(f"Unknown item status: {status}")
@@ -699,18 +849,13 @@ def record_run_item(
     if actual_count < 0:
         raise ValueError("actual_count must be non-negative")
 
-    run = _get_run(db, run_id)
-    if run is not None and run.status in TERMINAL_RUN_STATUSES:
-        existing = db.execute(
-            select(HistoricalIngestionRunItem).where(
-                HistoricalIngestionRunItem.run_id == run_id,
-                HistoricalIngestionRunItem.dataset_key == dataset_key,
-                HistoricalIngestionRunItem.pipeline == pipeline,
-                HistoricalIngestionRunItem.instrument_key == instrument_key,
-            )
-        ).scalar_one_or_none()
-        if existing is not None:
-            return existing
+    run = _get_run(db, run_id, for_update=True)
+    if run is None:
+        raise RunEvidenceError(f"Unknown run_id: {run_id}")
+    if run.status in TERMINAL_RUN_STATUSES:
+        raise RunEvidenceError(
+            f"Cannot write evidence for terminal run {run_id} (status={run.status})"
+        )
 
     item = db.execute(
         select(HistoricalIngestionRunItem).where(
@@ -762,9 +907,13 @@ def initialize_run_items(
     dataset_key: str,
     pipeline: str,
     instrument_keys: Iterable[str],
-    expected_count: int | None = 1,
+    expected_count: int | None = None,
 ) -> None:
-    """Create PENDING items for a known work-item population."""
+    """Create PENDING items for a known work-item population.
+
+    ``expected_count`` is an observation/data-record count, not a status
+    marker. Unknown expectations must remain ``None``.
+    """
     for key in instrument_keys:
         record_run_item(
             db, run_id=run_id, dataset_key=dataset_key, pipeline=pipeline,
@@ -780,14 +929,14 @@ def get_run_items(db: Session, run_id: str) -> list[HistoricalIngestionRunItem]:
     ).all())
 
 
-def calculate_run_completeness(db: Session, run_id: str) -> CompletenessResult:
-    """Compute completeness only from one run's declared item population."""
-    items = get_run_items(db, run_id)
-    if not items:
-        return CompletenessResult("UNKNOWN", None, None, None)
-
+def _calculate_stage_completeness(
+    items: list[HistoricalIngestionRunItem],
+) -> CompletenessResult:
+    """Completeness for one (dataset_key, pipeline) stage of observations."""
     actual_total = sum(item.actual_count for item in items)
-    if any(item.expected_count is None or item.missing_count is None for item in items):
+    if any(
+        item.expected_count is None or item.missing_count is None for item in items
+    ):
         return CompletenessResult("UNKNOWN", None, actual_total, None)
 
     expected_total = sum(item.expected_count for item in items)
@@ -796,16 +945,73 @@ def calculate_run_completeness(db: Session, run_id: str) -> CompletenessResult:
         # Zero declared expectations never prove completeness.
         return CompletenessResult("UNKNOWN", 0, actual_total, None)
 
-    incomplete_item = any(
-        item.status != "SUCCESS" or (item.missing_count or 0) > 0 for item in items
-    )
-    if missing_total == 0 and not incomplete_item:
+    all_success = all(item.status == "SUCCESS" for item in items)
+    if all_success and missing_total == 0 and actual_total >= expected_total:
         status = "COMPLETE"
     elif actual_total > 0:
         status = "PARTIAL"
     else:
         status = "INCOMPLETE"
     return CompletenessResult(status, expected_total, actual_total, missing_total)
+
+
+def calculate_run_completeness(db: Session, run_id: str) -> CompletenessResult:
+    """Compute completeness from one run's observation counts, per stage.
+
+    Stages are grouped by ``(dataset_key, pipeline)`` so counts from different
+    datasets are never summed together. Multi-stage runs expose per-stage
+    breakdowns in ``stages`` and keep top-level counts unset rather than mixing
+    them. Requested datasets without any run-item evidence make the result
+    ``UNKNOWN``.
+    """
+    items = get_run_items(db, run_id)
+    if not items:
+        return CompletenessResult("UNKNOWN", None, None, None)
+
+    grouped: dict[tuple[str, str], list[HistoricalIngestionRunItem]] = {}
+    for item in items:
+        grouped.setdefault((item.dataset_key, item.pipeline), []).append(item)
+
+    stages: list[dict[str, Any]] = []
+    stage_results: dict[tuple[str, str], CompletenessResult] = {}
+    for (dataset_key, pipeline), stage_items in grouped.items():
+        stage_result = _calculate_stage_completeness(stage_items)
+        stage_results[(dataset_key, pipeline)] = stage_result
+        stages.append({
+            "dataset_key": dataset_key,
+            "pipeline": pipeline,
+            "status": stage_result.status,
+            "expected_count": stage_result.expected_count,
+            "actual_count": stage_result.actual_count,
+            "missing_count": stage_result.missing_count,
+        })
+
+    run = _get_run(db, run_id)
+    if run is not None:
+        requested = _json_list(run.requested_datasets)
+        if requested is None:
+            return CompletenessResult("UNKNOWN", None, None, None, stages=stages)
+        evidenced_datasets = {item.dataset_key for item in items}
+        if any(key not in evidenced_datasets for key in requested):
+            return CompletenessResult("UNKNOWN", None, None, None, stages=stages)
+
+    if len(stage_results) == 1:
+        only = next(iter(stage_results.values()))
+        return CompletenessResult(
+            only.status, only.expected_count, only.actual_count,
+            only.missing_count, stages=stages,
+        )
+
+    stage_statuses = [r.status for r in stage_results.values()]
+    if any(status == "UNKNOWN" for status in stage_statuses):
+        combined = "UNKNOWN"
+    elif all(status == "COMPLETE" for status in stage_statuses):
+        combined = "COMPLETE"
+    elif all(status == "INCOMPLETE" for status in stage_statuses):
+        combined = "INCOMPLETE"
+    else:
+        combined = "PARTIAL"
+    return CompletenessResult(combined, None, None, None, stages=stages)
 
 
 def finalize_ingestion_run(
@@ -817,9 +1023,9 @@ def finalize_ingestion_run(
     error_message: str | None = None,
 ) -> HistoricalIngestionRun:
     """Finalize a run atomically with honest completeness values."""
-    run = _get_run(db, run_id)
+    run = _get_run(db, run_id, for_update=True)
     if run is None:
-        raise ValueError(f"Unknown run_id: {run_id}")
+        raise RunEvidenceError(f"Unknown run_id: {run_id}")
     if run.status in TERMINAL_RUN_STATUSES:
         return run
     if status not in {"SUCCESS", "PARTIAL", "FAILED", "BLOCKED", "SKIPPED"}:
@@ -843,7 +1049,7 @@ def force_fail_run(
 ) -> None:
     """Best-effort recovery so an exception cannot strand RUNNING."""
     try:
-        run = _get_run(db, run_id)
+        run = _get_run(db, run_id, for_update=True)
         if run is not None and run.status not in TERMINAL_RUN_STATUSES:
             run.status = "FAILED"
             run.completeness_status = "UNKNOWN"
@@ -858,7 +1064,7 @@ def force_fail_run(
 
 def governance_schema_available(db: Session) -> bool:
     try:
-        inspector = inspect(db.get_bind())
+        inspector = sa_inspect(db.get_bind())
         return all(
             inspector.has_table(name)
             for name in (
