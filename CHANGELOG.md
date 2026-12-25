@@ -36,6 +36,28 @@ Do not add entries for:
 
 ## Current baseline
 
+### 2026-12 — Issue #211: historical option data and GEX Intelligence truthfulness
+
+- Fixed expired option-candle ingestion to request a bounded, contiguous
+  chunked contract lifetime (`candle_range.build_contract_candle_plan`,
+  90-day default lookback via `CANDLE_CONTRACT_LOOKBACK_DAYS`, provider-sized
+  windows) instead of the expiry date as both range ends.
+- Added distinct entitlement classification (`UpstoxEntitlementError`,
+  `UDAPI1149`) with fail-closed behaviour: no retry, run status `BLOCKED`,
+  checkpoint `ENTITLEMENT_REQUIRED`, no partial writes.
+- Restored the adaptive `GlobalRateLimiter` (pacing, 429 cooldown,
+  concurrency reduction/recovery) that the orchestrator depends on; its stub
+  had caused every option instrument to fail.
+- Added the **Captured Snapshots** panel to GEX Intelligence: owner-scoped
+  `GET /gex/snapshots` with `dataSource` provenance, symbol/expiry selection,
+  loading/empty/error/stale states, explicitly labelled as discrete captures
+  (never merged with reconstructed historical GEX or live GEX).
+- Recorded ADR-020 and `docs/ISSUE_211_HISTORICAL_DATA_SOURCE_DECISION.md` /
+  `docs/ISSUE_211_HISTORICAL_INGESTION_RUNBOOK.md` documenting entitlement,
+  licensing, ownership boundaries, and the founder decisions still open.
+- Historical collection flags remain disabled by default; no data was
+  backfilled, migrated, deployed or merged as part of this change.
+
 ### 2026-09 — Runtime topology
 
 - Frontend runtime/deployment: Vercel.

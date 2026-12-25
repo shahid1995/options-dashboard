@@ -349,6 +349,23 @@ The GEX quality layer explicitly distinguishes valid observations from:
 
 Missing or invalid data must not be silently converted into valid-looking analytics.
 
+### 9.5 Captured snapshots, reconstructed historical GEX and live GEX are distinct
+
+Three datasets must never be merged or presented as one continuous series:
+
+1. **Live GEX** — computed from the current option chain via an entitled connection.
+2. **Captured GEX snapshots** (`gex_snapshots`) — discrete snapshots saved at a point in time (API upload, analytics token capture, broker OAuth capture). Owner-scoped; exposed only through the authenticated `GET /gex/snapshots` (with `dataSource` provenance, never connection secrets). Displayed as discrete captures, not a time series.
+3. **Reconstructed historical GEX** (`historical_gex`) — derived from historical underlying and option data (option candles + Greeks + NIFTY candles) with preserved provenance and calculation status.
+
+An empty historical dataset means collection has not occurred; it must not be filled from captured snapshots or estimates.
+
+### 9.6 Historical source entitlement and ownership
+
+- Expired historical option candles from Upstox require an Upstox Plus entitlement; an unentitled request returns `UDAPI1149` and is classified as an entitlement failure (no retry, fail closed).
+- A valid broker/Analytics token proves authentication, not entitlement.
+- Upstox market data is private personal use only. It may not be displayed to other StrikeNova users. A shared/global historical dataset requires a licensed, exchange-authorised vendor agreement.
+- Entitlement/ownership decisions are recorded in ADR-020 and `options-dashboard-project/docs/ISSUE_211_HISTORICAL_DATA_SOURCE_DECISION.md`.
+
 ---
 
 ## 10. Provenance
@@ -482,7 +499,22 @@ Enabling collection requires explicit consideration of:
 - retention;
 - provenance;
 - operational failure/retry behavior;
-- user ownership where applicable.
+- user ownership where applicable;
+- source entitlement (e.g. Upstox Plus for expired candles);
+- redistribution licensing for any multi-user display.
+
+### 12.1 Bounded historical candle acquisition
+
+Historical option-candle collection is bounded and resumable:
+
+- Range planning (`backend/app/services/candle_range.py`) starts no earlier than `expiry − CANDLE_CONTRACT_LOOKBACK_DAYS` (default `90`) and ends at expiry, split into contiguous provider-sized chunks (28 calendar days for minute intervals, 84 for hourly, 365 for daily).
+- The expired-candle endpoint is called with path order `to_date` then `from_date`, both inclusive.
+- `GlobalRateLimiter` governs concurrency, pacing and global 429 cooldown; a 429 is never bypassed to accelerate collection.
+- An entitlement failure (`UDAPI1149`) stops the run with status `BLOCKED` and checkpoint `ENTITLEMENT_REQUIRED`; no partial rows are written for the blocked instrument.
+- Checkpoints and existing-data checks make resume skip completed instruments and prevent duplicate candles.
+- No backfill runs automatically on application startup.
+
+Operational detail: `options-dashboard-project/docs/ISSUE_211_HISTORICAL_INGESTION_RUNBOOK.md`.
 
 ---
 
