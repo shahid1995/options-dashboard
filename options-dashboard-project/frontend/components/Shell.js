@@ -417,7 +417,7 @@ export default function Shell({ children, executionMode = "PAPER", marketStatus:
       }
     };
 
-    fetchStatus();
+    void fetchStatus();
     const interval = setInterval(fetchStatus, 60000);
 
     return () => {
