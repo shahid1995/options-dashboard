@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from typing import Any
 
 from app.brokers.adapters.upstox import mapper
 from app.brokers.domain.capabilities import (
@@ -34,7 +33,7 @@ from app.brokers.domain.capabilities import (
     BrokerCapability,
     CapabilityState,
 )
-from app.brokers.domain.enums import BROKER_ID_UPSTOX, BrokerId
+from app.brokers.domain.enums import BROKER_ID_UPSTOX
 from app.brokers.domain.errors import BrokerError, BrokerErrorCode
 from app.brokers.domain.models import (
     BrokerConnectionContext,

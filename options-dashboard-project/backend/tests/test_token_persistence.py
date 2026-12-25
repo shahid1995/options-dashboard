@@ -254,6 +254,123 @@ class TestDualLayer:
 
 
 # ---------------------------------------------------------------------------
+# 2b. DB token decrypt failure modes
+# ---------------------------------------------------------------------------
+
+
+class TestDbTokenDecryptFailureModes:
+    """Configuration errors and corrupted tokens must fail closed with distinct logs."""
+
+    @staticmethod
+    def _create_db_backed_broker_session(user, connection, token="db-fallback-secret"):
+        session_id = token_store.set_token(
+            token,
+            connection_id=connection.id,
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+        )
+        db = _get_db()
+        try:
+            create_session_record(db, str(user.id), session_id, broker_connection_id=connection.id)
+            db.commit()
+        finally:
+            db.close()
+        token_store._sessions.clear()
+        assert session_id not in token_store._sessions
+        return session_id
+
+    def test_missing_encryption_config_logs_error_and_fails_closed(
+        self, user, connection, caplog, monkeypatch
+    ):
+        """Missing/invalid TOKEN_ENCRYPTION_KEY is an actionable error, not token corruption."""
+        session_id = self._create_db_backed_broker_session(user, connection, "secret-config-test")
+
+        def _missing_config():
+            raise ValueError("TOKEN_ENCRYPTION_KEY must be set for broker credential encryption.")
+
+        monkeypatch.setattr("app.crypto.get_fernet", _missing_config)
+        with caplog.at_level("ERROR", logger="app.services.token_store"):
+            assert token_store.get_token(session_id) is None
+
+        assert session_id not in token_store._sessions
+        config_records = [
+            record for record in caplog.records
+            if getattr(record, "event", None) == "auth.token.decrypt_config_error"
+        ]
+        assert len(config_records) == 1
+        assert config_records[0].levelname == "ERROR"
+        assert "secret-config-test" not in caplog.text
+
+    def test_corrupted_encrypted_token_logs_warning_and_fails_closed(
+        self, user, connection, caplog
+    ):
+        """An undecryptable stored token returns None and logs a warning, not a config error."""
+        session_id = self._create_db_backed_broker_session(user, connection, "secret-corrupt-test")
+        db = _get_db()
+        try:
+            bt = (
+                db.query(BrokerToken)
+                .filter(BrokerToken.session_hash == hash_session_id(session_id))
+                .first()
+            )
+            bt.broker_token_encrypted = "not-a-valid-fernet-token"
+            db.commit()
+        finally:
+            db.close()
+
+        with caplog.at_level("WARNING", logger="app.services.token_store"):
+            assert token_store.get_token(session_id) is None
+
+        assert session_id not in token_store._sessions
+        invalid_records = [
+            record for record in caplog.records
+            if getattr(record, "event", None) == "auth.token.decrypt_invalid"
+        ]
+        assert len(invalid_records) == 1
+        assert invalid_records[0].levelname == "WARNING"
+        assert "secret-corrupt-test" not in caplog.text
+
+    @pytest.mark.parametrize(
+        "exception_type",
+        [AttributeError, UnicodeError],
+        ids=["attribute_error", "unicode_error"],
+    )
+    def test_malformed_encrypted_value_logs_warning_and_fails_closed(
+        self, user, connection, caplog, monkeypatch, exception_type
+    ):
+        """Malformed ciphertext types/encoding fail closed as a warning, not a config error."""
+        session_id = self._create_db_backed_broker_session(user, connection, "secret-malformed-test")
+
+        def _bad_decrypt(_value):
+            raise exception_type("malformed encrypted value")
+
+        monkeypatch.setattr("app.crypto.decrypt", _bad_decrypt)
+        with caplog.at_level("WARNING", logger="app.services.token_store"):
+            assert token_store.get_token(session_id) is None
+
+        assert session_id not in token_store._sessions
+        malformed_records = [
+            record for record in caplog.records
+            if getattr(record, "event", None) == "auth.token.decrypt_malformed"
+        ]
+        assert len(malformed_records) == 1
+        assert malformed_records[0].levelname == "WARNING"
+        assert "secret-malformed-test" not in caplog.text
+
+    def test_db_error_fails_closed(self, monkeypatch):
+        """A database error while loading a token still returns None and closes the session."""
+        from unittest.mock import MagicMock
+        from sqlalchemy.exc import SQLAlchemyError
+
+        fake_db = MagicMock()
+        fake_db.query.side_effect = SQLAlchemyError("database unavailable")
+        monkeypatch.setattr("app.db.SessionLocal", lambda: fake_db)
+
+        token_store._sessions.clear()
+        assert token_store._load_token_from_db("session-with-db-failure") is None
+        fake_db.close.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
 # 3. Rehydrate Cache
 # ---------------------------------------------------------------------------
 
@@ -473,6 +590,56 @@ class TestSignedOAuthState:
         """create_oauth_state() without session_id must NOT produce dots."""
         state = token_store.create_oauth_state()  # No session_id
         assert "." not in state, "Unsigned state must not contain dots"
+
+
+    @pytest.mark.parametrize(
+        "state_func",
+        [
+            token_store.consume_oauth_state,
+            token_store.peek_google_oauth_nonce,
+            token_store.consume_google_oauth_state,
+        ],
+        ids=["consume_oauth_state", "peek_google_oauth_nonce", "consume_google_oauth_state"],
+    )
+    def test_signed_state_config_error_is_not_swallowed(self, state_func, monkeypatch):
+        """Missing state-signing config must propagate ValueError for every state decoder."""
+        def _missing_key():
+            raise ValueError("TOKEN_ENCRYPTION_KEY must be set for OAuth state signing.")
+
+        monkeypatch.setattr(token_store, "_get_state_hmac_key", _missing_key)
+        with pytest.raises(ValueError, match="TOKEN_ENCRYPTION_KEY"):
+            state_func("not-a-real-payload.signature")
+
+    def test_missing_encryption_key_propagates_from_real_state_decoder(self, monkeypatch):
+        """Real empty TOKEN_ENCRYPTION_KEY config surfaces as ValueError, not malformed state."""
+        from app.config import settings
+
+        monkeypatch.setattr(token_store, "_state_hmac_key", None)
+        monkeypatch.setattr(settings, "TOKEN_ENCRYPTION_KEY", "")
+        with pytest.raises(ValueError, match="TOKEN_ENCRYPTION_KEY"):
+            token_store.consume_oauth_state("not-a-real-payload.signature")
+
+    @pytest.mark.parametrize(
+        "state_func",
+        [
+            token_store.consume_oauth_state,
+            token_store.peek_google_oauth_nonce,
+            token_store.consume_google_oauth_state,
+        ],
+        ids=["consume_oauth_state", "peek_google_oauth_nonce", "consume_google_oauth_state"],
+    )
+    def test_correctly_signed_malformed_payload_still_returns_none(self, state_func, monkeypatch):
+        """A validly signed but non-JSON payload stays a malformed state and returns None."""
+        import base64
+        import hashlib
+        import hmac
+
+        key = b"unit-test-state-key"
+        b64 = base64.urlsafe_b64encode(b"not-json").decode()
+        sig = hmac.new(key, b64.encode(), hashlib.sha256).hexdigest()[:32]
+        monkeypatch.setattr(token_store, "_get_state_hmac_key", lambda: key)
+
+        assert state_func(f"{b64}.{sig}") is None
 
 
 # ---------------------------------------------------------------------------

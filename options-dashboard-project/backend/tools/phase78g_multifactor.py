@@ -12,7 +12,6 @@ import os
 import sys
 import time
 from collections import defaultdict
-from datetime import datetime, timedelta
 
 sys.stdout.reconfigure(encoding="utf-8")
 _backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -89,7 +88,6 @@ def _classify(rets):
     m = _mean(rets)
     t = _tstat(rets)
     p = _pval(t, len(rets)-1)
-    w = sum(1 for r in rets if r > 0) / len(rets) * 100
     # Not useful if mean near zero
     if abs(m) < 0.001 or len(rets) < 30:
         return "REJECTED"
@@ -356,7 +354,7 @@ def compute_features(data):
                     flip = s1 - g1 * (s2 - s1) / (g2 - g1)
                     sign_changes.append(flip)
             if sign_changes:
-                f["gamma_flip"] = min(sign_changes, key=lambda x: abs(x - spots[i]))
+                f["gamma_flip"] = min(sign_changes, key=lambda x, target=spots[i]: abs(x - target))
                 f["flip_distance"] = f["gamma_flip"] - spots[i]
             else:
                 f["gamma_flip"] = None
@@ -465,8 +463,6 @@ def screen_single_factors(features, data):
         ("regime_momentum", "Regime + Momentum"),
     ]
 
-    results = []
-
     for fwd_horizon in ["15m", "30m", "60m"]:
         print(f"\n--- Forward Horizon: {fwd_horizon} ---")
 
@@ -574,7 +570,7 @@ def screen_single_factors(features, data):
 # Multi-Factor Combinations
 # ==================================================================
 
-def test_multifactor(features, data, sig_tests):
+def test_multifactor(features, data, _sig_tests):
     """Test multi-factor combinations."""
     print("\n" + "=" * 70)
     print("MULTI-FACTOR COMBINATIONS")
@@ -701,7 +697,7 @@ def test_multifactor(features, data, sig_tests):
 # Walk-Forward for Top Candidates
 # ==================================================================
 
-def walk_forward_top(features, data, sig_tests):
+def walk_forward_top(features, data, _sig_tests):
     """Walk-forward validation for top candidates."""
     print("\n" + "=" * 70)
     print("WALK-FORWARD VALIDATION (Top Candidates)")
@@ -768,7 +764,7 @@ def main():
         print(f"  {len(features)} feature vectors computed in {time.time()-t0:.1f}s")
 
         # Single-factor screening
-        tests, sig_tests = screen_single_factors(features, data)
+        _, sig_tests = screen_single_factors(features, data)
 
         # Multi-factor combinations
         test_multifactor(features, data, sig_tests)

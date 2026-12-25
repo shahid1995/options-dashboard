@@ -48,24 +48,53 @@ permissions:
 jobs:
 
   Trigger_APIsec_scan:
+    # External fork pull requests never receive repository secrets, so the
+    # configuration guard below would fail for an expected reason. Skip only
+    # those fork PRs; a skipped job is not a successful scan. Pushes,
+    # same-repository PRs, schedules and manual dispatches still run the guard
+    # and scanner, and missing configuration remains a visible failure there.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       security-events: write # for github/codeql-action/upload-sarif to upload SARIF results
       actions: read # only required for a private repository by github/codeql-action/upload-sarif to get the Action run status
     runs-on: ubuntu-latest
 
     steps:
+       - name: Check APIsec configuration
+         shell: bash
+         env:
+           APISEC_USERNAME: ${{ secrets.apisec_username }}
+           APISEC_PASSWORD: ${{ secrets.apisec_password }}
+           APISEC_PROJECT: ${{ vars.APISEC_PROJECT }}
+         run: |
+           missing=0
+           if [ -z "$APISEC_USERNAME" ]; then
+             echo "::error::Missing repository secret 'apisec_username' required by the APIsec scan."
+             missing=1
+           fi
+           if [ -z "$APISEC_PASSWORD" ]; then
+             echo "::error::Missing repository secret 'apisec_password' required by the APIsec scan."
+             missing=1
+           fi
+           if [ -z "$APISEC_PROJECT" ]; then
+             echo "::error::Missing repository variable 'APISEC_PROJECT' naming the API registered in APIsec."
+             missing=1
+           fi
+           exit "$missing"
        - name: APIsec scan
-         uses: apisec-inc/apisec-run-scan@025432089674a28ba8fb55f8ab06c10215e772ea
+         uses: apisec-inc/apisec-run-scan@8f66ce948afb779712a1d57ecb0a528d7ded5a45 # v1.0.7
          with:
           # The APIsec username with which the scans will be executed
           apisec-username: ${{ secrets.apisec_username }}
           # The Password of the APIsec user with which the scans will be executed
-          apisec-password: ${{ secrets.apisec_password}}
-          # The name of the project for security scan
-          apisec-project: "VAmPI"
+          apisec-password: ${{ secrets.apisec_password }}
+          # The name of the project for security scan (registered API name in APIsec)
+          apisec-project: ${{ vars.APISEC_PROJECT }}
           # The name of the sarif format result file The file is written only if this property is provided.
           sarif-result-file: "apisec-results.sarif"
        - name: Import results
-         uses: github/codeql-action/upload-sarif@v3
+         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
          with:
           sarif_file: ./apisec-results.sarif

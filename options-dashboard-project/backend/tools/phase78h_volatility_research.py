@@ -11,7 +11,7 @@ import os
 import sys
 import time
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime as dt, timedelta
 
 sys.stdout.reconfigure(encoding="utf-8")
 _backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -51,7 +51,6 @@ def _pval(t, df):
     return 0.3
 def _corr(xs, ys):
     if len(xs)<3: return 0.0
-    n=len(xs)
     mx, my = _mean(xs), _mean(ys)
     num = sum((x-mx)*(y-my) for x,y in zip(xs,ys))
     dx = math.sqrt(sum((x-mx)**2 for x in xs))
@@ -65,8 +64,6 @@ def _percentile(vals, pct):
     idx=int(pct/100*(len(s)-1))
     return s[max(0,min(idx,len(s)-1))]
 def _quintile_labels(vals):
-    s=sorted(vals)
-    n=len(s)
     return [_percentile(vals, 20), _percentile(vals, 40), _percentile(vals, 60), _percentile(vals, 80)]
 
 
@@ -242,13 +239,13 @@ def main():
         print("\n--- GEX Quintiles vs Future Range ---")
         for label in ["15m", "30m", "60m"]:
             print(f"\n  {label} Range:")
-            for qi, (lo, hi, qname) in enumerate([
+            for lo, hi, qname in [
                 (0, q20, "Q1 (Very Low)"),
                 (q20, q40, "Q2 (Low)"),
                 (q40, q60, "Q3 (Medium)"),
                 (q60, q80, "Q4 (High)"),
                 (q80, float("inf"), "Q5 (Very High)"),
-            ]):
+            ]:
                 ranges = []
                 for i in range(len(timestamps)):
                     if lo <= abs_gex[i] < hi:
@@ -366,7 +363,6 @@ def main():
         ts_options = defaultdict(lambda: defaultdict(dict))
         for r in opt_data:
             ts = r[0]
-            ik = r[1]
             strike = r[2]
             expiry = r[3]
             opt_type = r[4]
@@ -395,7 +391,7 @@ def main():
             if not strikes_in_ts:
                 continue
 
-            closest = min(strikes_in_ts, key=lambda k: abs(k[0] - spot))
+            closest = min(strikes_in_ts, key=lambda k, target=spot: abs(k[0] - target))
             strike, expiry = closest
 
             if "CE" in ts_options[ts][closest] and "PE" in ts_options[ts][closest]:
@@ -433,13 +429,13 @@ def main():
             q60_s = _percentile(gex_vals, 60)
             q80_s = _percentile(gex_vals, 80)
 
-            for qi, (lo, hi, qname) in enumerate([
+            for lo, hi, qname in [
                 (0, q20_s, "Q1 (Very Low)"),
                 (q20_s, q40_s, "Q2 (Low)"),
                 (q40_s, q60_s, "Q3 (Medium)"),
                 (q60_s, q80_s, "Q4 (High)"),
                 (q80_s, float("inf"), "Q5 (Very High)"),
-            ]):
+            ]:
                 group = [d for d in straddle_data if lo <= d["abs_gex"] < hi]
                 if group:
                     premiums = [d["straddle_premium"] for d in group]
@@ -575,7 +571,7 @@ def main():
             if high_gex_straddles:
                 avg_premium = _mean([d["straddle_premium"] for d in high_gex_straddles])
                 cost_pct = avg_premium * 0.0015  # 0.15% of premium
-                print(f"  High GEX straddle:")
+                print("  High GEX straddle:")
                 print(f"    Avg premium: {avg_premium:.2f} pts")
                 print(f"    Estimated cost: {cost_pct:.2f} pts")
                 if ranges_15m:
@@ -687,7 +683,6 @@ def main():
         all_15m.sort(key=lambda x: x[2])
 
         if all_15m:
-            from datetime import datetime as dt, timedelta
             def to_dt(v):
                 if isinstance(v, str):
                     return dt.fromisoformat(v.replace("Z","").split(".")[0])

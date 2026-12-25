@@ -40,7 +40,6 @@ import asyncio
 import logging
 import sys
 import time
-from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import create_engine, func, select
@@ -54,10 +53,8 @@ from app.services.candle_validation import validate_candle
 from app.services.option_candles import (
     normalize_option_candles,
     record_option_candles,
-    count_option_candles,
 )
 from app.services.upstox import (
-    get_expired_option_contracts,
     get_expired_historical_candles,
     UpstoxError,
 )
@@ -215,7 +212,7 @@ async def backfill_contract(
     except UpstoxError as e:
         result["status"] = "error"
         result["error"] = f"UpstoxError({e.status_code}): {e.message}"
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught  # verification report boundary: every check reports, never raises
         result["status"] = "error"
         result["error"] = f"{type(e).__name__}: {e}"
 
@@ -371,7 +368,7 @@ def report_status():
             .limit(1)
         )
 
-        print(f"Option candle backfill status:")
+        print("Option candle backfill status:")
         print(f"  Total contracts in registry: {total_contracts}")
         print(f"  Contracts with candle data:  {completed_count}")
         print(f"  Contracts missing data:      {total_contracts - completed_count}")
@@ -420,9 +417,12 @@ def main():
         print("\nERROR: Specify --all or --expiry")
         sys.exit(1)
 
-    # Get token
+    # CLI tools run without an HTTP session, so no session_id is available here;
+    # get_token(None) keeps the tool fail-closed with an actionable message
+    # (same pattern as app/tools/candle_backfill.py).
     from app.services.token_store import get_token
-    token = get_token()
+
+    token = get_token(None)
     if not token:
         print("Error: No active Upstox session. Please log in first.", file=sys.stderr)
         sys.exit(1)
@@ -437,7 +437,7 @@ def main():
     ))
 
     # Summary
-    print(f"\nBackfill complete:")
+    print("\nBackfill complete:")
     print(f"  Contracts discovered: {stats['contracts_discovered']}")
     print(f"  Contracts skipped:    {stats['contracts_skipped']}")
     print(f"  Contracts fetched:    {stats['contracts_fetched']}")
@@ -446,7 +446,7 @@ def main():
     print(f"  Candles persisted:    {stats['total_candles_persisted']}")
     print(f"  Elapsed:              {stats['elapsed_seconds']}s")
     if stats["errors"]:
-        print(f"  Errors:")
+        print("  Errors:")
         for e in stats["errors"][:5]:
             print(f"    - {e}")
 

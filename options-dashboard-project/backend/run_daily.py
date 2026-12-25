@@ -33,7 +33,7 @@ import asyncio
 import logging
 import os
 import sys
-from datetime import date, datetime
+from datetime import date
 
 _backend_dir = os.path.dirname(os.path.abspath(__file__))
 if _backend_dir not in sys.path:
@@ -53,10 +53,9 @@ from app.models import (
 from app.services.backfill_orchestrator import TokenBridge
 from app.services.daily_ingestion import (
     DailyIngestionPipeline,
-    _get_previous_trading_day,
     _is_after_market_close,
-    _get_ist_date,
     _get_ist_now,
+    _get_previous_trading_day,
 )
 from app.services.upstox_client import UpstoxClient
 
@@ -117,12 +116,12 @@ def _print_result(result):
     print(f"  Option instruments: {result.option_instruments_processed}")
     print(f"  Option candles:     {result.option_candles_inserted} inserted")
     print()
-    print(f"  Greeks:")
+    print("  Greeks:")
     print(f"    Instruments:     {result.greek_instruments_processed}")
     print(f"    Calculated:      {result.greek_records_calculated}")
     print(f"    Skipped:         {result.greek_records_skipped}")
     print()
-    print(f"  Historical GEX:")
+    print("  Historical GEX:")
     print(f"    Instruments:     {result.gex_instruments_processed}")
     print(f"    Calculated:      {result.gex_records_calculated}")
     print(f"    Skipped:         {result.gex_records_skipped}")
@@ -130,7 +129,7 @@ def _print_result(result):
     # Validation report
     validation = result.metadata.get("validation", {})
     if validation:
-        print(f"  Validation:")
+        print("  Validation:")
         print(f"    Total candles:   {validation.get('total_candles', '?')}")
         print(f"    Total Greeks:    {validation.get('total_greeks', '?')}")
         print(f"    Total GEX:       {validation.get('total_gex', '?')}")
@@ -173,11 +172,9 @@ async def _run(args):
     )
 
     if args.dry_run:
-        from app.services.daily_ingestion import (
-            _get_previous_trading_day as gptd,
-            _is_weekday,
-        )
-        effective_target = target or gptd()
+        from app.services.daily_ingestion import _is_weekday
+
+        effective_target = target or _get_previous_trading_day()
         print("DRY RUN — no API calls, no database changes")
         print(f"  Target date:   {effective_target.isoformat()}")
         print(f"  Is weekday:    {_is_weekday(effective_target)}")

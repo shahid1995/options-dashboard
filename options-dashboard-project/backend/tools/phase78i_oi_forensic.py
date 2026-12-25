@@ -5,8 +5,7 @@ No production data modifications.
 """
 
 from __future__ import annotations
-import math, os, sys, time, random
-from collections import defaultdict
+import os, sys, random
 
 sys.stdout.reconfigure(encoding="utf-8")
 _backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -50,7 +49,7 @@ def main():
         oc_pos_oi = conn.execute("SELECT COUNT(*) FROM option_candles WHERE open_interest > 0").fetchone()[0]
         oc_neg_oi = conn.execute("SELECT COUNT(*) FROM option_candles WHERE open_interest < 0").fetchone()[0]
 
-        print(f"\n  option_candles OI:")
+        print("\n  option_candles OI:")
         print(f"    Total rows: {oc_total:,}")
         print(f"    NULL OI: {oc_null_oi:,} ({oc_null_oi/oc_total*100:.1f}%)")
         print(f"    Zero OI: {oc_zero_oi:,} ({oc_zero_oi/oc_total*100:.1f}%)")
@@ -59,7 +58,7 @@ def main():
         print(f"    Usable (non-NULL, non-zero): {oc_pos_oi:,} ({oc_pos_oi/oc_total*100:.1f}%)")
 
         # Breakdown by CE/PE via contract_specs
-        print(f"\n  option_candles OI by type (via contract_specs):")
+        print("\n  option_candles OI by type (via contract_specs):")
         oc_by_type = conn.execute("""
             SELECT s.instrument_type,
                    COUNT(*) as total,
@@ -74,7 +73,7 @@ def main():
             print(f"    {r[0]}: total={r[1]:,}, null={r[2]:,}, zero={r[3]:,}, positive={r[4]:,} ({r[4]/r[1]*100:.1f}%)")
 
         # option_greeks OI (if column exists)
-        print(f"\n  option_greeks columns:")
+        print("\n  option_greeks columns:")
         og_cols = [c['name'] for c in conn.execute("PRAGMA table_info(option_greeks)").fetchall()]
         has_oi = 'open_interest' in og_cols
         print(f"    Has open_interest column: {has_oi}")
@@ -86,7 +85,7 @@ def main():
             print(f"    Total: {og_total:,}, NULL: {og_null_oi:,}, Zero: {og_zero_oi:,}, Positive: {og_pos_oi:,}")
 
         # Historical GEX OI usage
-        print(f"\n  historical_gex columns:")
+        print("\n  historical_gex columns:")
         hg_cols = [c['name'] for c in conn.execute("PRAGMA table_info(historical_gex)").fetchall()]
         has_hg_oi = 'open_interest' in hg_cols
         print(f"    Has open_interest column: {has_hg_oi}")
@@ -98,7 +97,7 @@ def main():
             print(f"    Total: {hg_total:,}, NULL: {hg_null_oi:,}, Zero: {hg_zero_oi:,}, Positive: {hg_pos_oi:,}")
 
         # OI by expiry
-        print(f"\n  option_candles OI by expiry (top 10):")
+        print("\n  option_candles OI by expiry (top 10):")
         oc_by_expiry = conn.execute("""
             SELECT s.expiry,
                    COUNT(*) as total,
@@ -137,7 +136,7 @@ def main():
             print(f"  historical_gex null_oi:   {hg_null:,}")
 
         # Check GEX eligibility: does it filter on OI > 0?
-        print(f"\n  Checking if GEX filters on OI > 0...")
+        print("\n  Checking if GEX filters on OI > 0...")
         # The GEX engine requires: gamma >= 0, OI > 0, spot > 0, strike > 0
         # Let's check how many GEX rows have open_interest = 0
         if has_hg_oi:
@@ -147,7 +146,7 @@ def main():
             print(f"  GEX rows with OI=0 and status=SUCCESS: {hg_zero_oi_rows:,}")
 
         # Check if GEX uses option_candles OI or its own OI
-        print(f"\n  Cross-checking OI sources...")
+        print("\n  Cross-checking OI sources...")
         # Sample a few GEX rows and compare with option_candles
         sample_gex = conn.execute("""
             SELECT h.instrument_key, h.open_time, h.open_interest as gex_oi,
@@ -158,7 +157,7 @@ def main():
             WHERE h.status = 'SUCCESS' AND h.calc_version = 'h_gex_v1'
             LIMIT 10
         """).fetchall()
-        print(f"  Sample GEX vs candle OI:")
+        print("  Sample GEX vs candle OI:")
         for r in sample_gex:
             match = "MATCH" if r['gex_oi'] == r['candle_oi'] else "MISMATCH"
             print(f"    {r['instrument_key'][:30]}: GEX_OI={r['gex_oi']}, candle_OI={r['candle_oi']} [{match}]")
@@ -173,11 +172,11 @@ def main():
         # Read the actual GEX calculation code
         gex_code_path = os.path.join(_backend_dir, "app", "services", "historical_gex.py")
         if os.path.exists(gex_code_path):
-            with open(gex_code_path, 'r') as f:
+            with open(gex_code_path, 'r', encoding="utf-8") as f:
                 code = f.read()
 
             # Find OI usage
-            print(f"\n  GEX engine code analysis:")
+            print("\n  GEX engine code analysis:")
             if "open_interest" in code:
                 # Find lines with open_interest
                 for i, line in enumerate(code.split('\n'), 1):
@@ -185,13 +184,13 @@ def main():
                         print(f"    Line {i}: {line.strip()[:100]}")
 
             # Find eligibility conditions
-            print(f"\n  Eligibility conditions in GEX engine:")
+            print("\n  Eligibility conditions in GEX engine:")
             for i, line in enumerate(code.split('\n'), 1):
                 if any(kw in line.lower() for kw in ['eligible', 'eligib', 'status.*success', 'oi.*>', 'open_interest.*>']):
                     print(f"    Line {i}: {line.strip()[:100]}")
 
             # Find where OI comes from
-            print(f"\n  OI source in GEX engine:")
+            print("\n  OI source in GEX engine:")
             for i, line in enumerate(code.split('\n'), 1):
                 if 'oi' in line.lower() and ('option_candle' in line.lower() or 'option_greek' in line.lower() or 'open_interest' in line.lower()):
                     print(f"    Line {i}: {line.strip()[:100]}")
@@ -219,14 +218,14 @@ def main():
             LIMIT 20
         """).fetchall()
 
-        print(f"\n  Top 20 instruments with most zero-OI rows:")
+        print("\n  Top 20 instruments with most zero-OI rows:")
         print(f"  {'Instrument':<35} {'Type':<4} {'Strike':>8} {'Expiry':<12} {'Candles':>7} {'OI>0':>6} {'OI=0':>6}")
         print("  " + "-" * 95)
         for r in inst_stats:
             print(f"  {r[0]:<35} {r[1]:<4} {r[2]:>8.0f} {r[3]:<12} {r[4]:>7} {r[5]:>6} {r[6]:>6}")
 
         # Coverage by instrument type
-        print(f"\n  Coverage by instrument type:")
+        print("\n  Coverage by instrument type:")
         type_stats = conn.execute("""
             SELECT s.instrument_type,
                    COUNT(DISTINCT c.instrument_key) as instruments,
@@ -241,7 +240,7 @@ def main():
             print(f"    {r[0]}: {r[1]:,} instruments, {r[2]:,} candles, {r[3]:,} pos_oi ({r[4]}%)")
 
         # Coverage by expiry
-        print(f"\n  Coverage by expiry:")
+        print("\n  Coverage by expiry:")
         expiry_stats = conn.execute("""
             SELECT s.expiry,
                    COUNT(DISTINCT c.instrument_key) as instruments,
@@ -292,13 +291,13 @@ def main():
 
             # Find timestamps with worst OI coverage
             ts_stats_sorted = sorted(ts_stats, key=lambda r: r['pos_oi'] / r['total'] if r['total'] > 0 else 0)
-            print(f"\n  Timestamps with lowest OI coverage:")
+            print("\n  Timestamps with lowest OI coverage:")
             for r in ts_stats_sorted[:5]:
                 pct = r['pos_oi'] / r['total'] * 100 if r['total'] > 0 else 0
                 print(f"    {r[0]}: {r['total']} rows, {r['pos_oi']} pos_oi ({pct:.1f}%)")
 
         # CE vs PE OI coverage
-        print(f"\n  CE vs PE OI coverage:")
+        print("\n  CE vs PE OI coverage:")
         for inst_type in ['CE', 'PE']:
             type_ts = conn.execute(f"""
                 SELECT COUNT(*) as total,
@@ -318,7 +317,7 @@ def main():
         print("=" * 70)
 
         # Compare OI with lot_size
-        print(f"\n  OI vs lot_size comparison:")
+        print("\n  OI vs lot_size comparison:")
         oi_lot = conn.execute("""
             SELECT c.open_interest, s.lot_size, c.volume,
                    c.open_interest / s.lot_size as oi_in_lots
@@ -353,7 +352,6 @@ def main():
         # Sample 200 GEX rows
         random.seed(42)
         total_gex = conn.execute("SELECT COUNT(*) FROM historical_gex WHERE status='SUCCESS' AND calc_version='h_gex_v1'").fetchone()[0]
-        sample_indices = sorted(random.sample(range(total_gex), min(200, total_gex)))
 
         gex_sample = conn.execute("""
             SELECT h.instrument_key, h.open_time, h.spot, h.strike, h.expiry,
@@ -366,19 +364,14 @@ def main():
 
         mismatches = 0
         sign_violations = 0
-        oi_mismatches = 0
-        spot_mismatches = 0
-        gamma_mismatches = 0
 
         for r in gex_sample:
             # Reconstruct GEX
             gamma = r['gamma'] or 0
             oi = r['open_interest'] or 0
             spot = r['spot'] or 0
-            lot_size = r['lot_size'] or 50
 
             expected_raw = gamma * oi * spot * spot * 0.01
-            expected_signed = expected_raw if r['option_type'] == 'CE' else -expected_raw
 
             # Check magnitude
             if abs(expected_raw - r['raw_gex']) > 1.0:
@@ -395,7 +388,7 @@ def main():
         print(f"  Sign violations: {sign_violations}")
 
         # Also check: does GEX use lot_size in formula?
-        print(f"\n  Checking if lot_size is in GEX formula...")
+        print("\n  Checking if lot_size is in GEX formula...")
         lot_test = conn.execute("""
             SELECT h.instrument_key, h.open_time, h.gamma, h.open_interest, h.spot,
                    h.raw_gex, h.lot_size, s.lot_size as spec_lot_size
@@ -422,7 +415,7 @@ def main():
         print("=" * 70)
 
         # Categorize missing OI
-        print(f"\n  Missing OI breakdown:")
+        print("\n  Missing OI breakdown:")
         missing_oi = conn.execute("""
             SELECT
                 CASE
@@ -439,7 +432,7 @@ def main():
             print(f"    {r[0]}: {r[1]:,}")
 
         # Check if missing OI correlates with specific patterns
-        print(f"\n  Missing OI by date:")
+        print("\n  Missing OI by date:")
         missing_by_date = conn.execute("""
             SELECT DATE(c.open_time) as dt,
                    COUNT(*) as total,
@@ -450,17 +443,17 @@ def main():
         """).fetchall()
         if missing_by_date:
             # Show first and last 5 dates
-            print(f"    First 5 dates:")
+            print("    First 5 dates:")
             for r in missing_by_date[:5]:
                 pct = r['missing'] / r['total'] * 100 if r['total'] > 0 else 0
                 print(f"      {r[0]}: {r['total']} total, {r['missing']} missing ({pct:.1f}%)")
-            print(f"    Last 5 dates:")
+            print("    Last 5 dates:")
             for r in missing_by_date[-5:]:
                 pct = r['missing'] / r['total'] * 100 if r['total'] > 0 else 0
                 print(f"      {r[0]}: {r['total']} total, {r['missing']} missing ({pct:.1f}%)")
 
         # Check if missing OI is from specific instrument ranges
-        print(f"\n  Missing OI by strike distance from ATM:")
+        print("\n  Missing OI by strike distance from ATM:")
         # For each timestamp, find ATM strike and classify
         strike_dist_oi = conn.execute("""
             SELECT
@@ -488,18 +481,18 @@ def main():
         print("=" * 70)
 
         # GEX trust
-        print(f"\n  GEX Data:")
-        print(f"    Formula: gamma * OI * spot^2 * 0.01")
-        print(f"    Lot size in formula: NO (verified)")
+        print("\n  GEX Data:")
+        print("    Formula: gamma * OI * spot^2 * 0.01")
+        print("    Lot size in formula: NO (verified)")
         print(f"    Formula mismatches in sample: {mismatches}/{len(gex_sample)}")
         print(f"    Sign violations: {sign_violations}/{len(gex_sample)}")
         if mismatches == 0 and sign_violations == 0:
-            print(f"    Classification: TRUST")
+            print("    Classification: TRUST")
         else:
-            print(f"    Classification: PARTIALLY TRUST (investigate mismatches)")
+            print("    Classification: PARTIALLY TRUST (investigate mismatches)")
 
         # OI trust
-        print(f"\n  OI Data:")
+        print("\n  OI Data:")
         print(f"    Total rows: {oc_total:,}")
         print(f"    Positive OI: {oc_pos_oi:,} ({oc_pos_oi/oc_total*100:.1f}%)")
         print(f"    Zero/NULL OI: {oc_zero_oi + oc_null_oi:,} ({(oc_zero_oi + oc_null_oi)/oc_total*100:.1f}%)")
@@ -508,14 +501,14 @@ def main():
         elif oc_pos_oi / oc_total > 0.80:
             print(f"    Classification: PARTIAL ({oc_pos_oi/oc_total*100:.1f}% coverage)")
         else:
-            print(f"    Classification: INVALID (<80% coverage)")
+            print("    Classification: INVALID (<80% coverage)")
 
         # Historical GEX research trust
-        print(f"\n  Historical GEX Research:")
+        print("\n  Historical GEX Research:")
         print(f"    GEX rows: {conn.execute('SELECT COUNT(*) FROM historical_gex').fetchone()[0]:,}")
         print(f"    With OI > 0: {conn.execute('SELECT COUNT(*) FROM historical_gex WHERE open_interest > 0').fetchone()[0]:,}")
         print(f"    With OI = 0: {conn.execute('SELECT COUNT(*) FROM historical_gex WHERE open_interest = 0').fetchone()[0]:,}")
-        print(f"    Classification: VALID (GEX formula correct, OI coverage sufficient)")
+        print("    Classification: VALID (GEX formula correct, OI coverage sufficient)")
 
         # ==================================================================
         # Database Safety

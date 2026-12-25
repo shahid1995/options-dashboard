@@ -1191,6 +1191,67 @@ class TestVerifyOptionCandleAuthoritativeExpiry:
             assert result["claims"]["claim_4_instrument_verified_unexpired"] is None
             assert result["live_option_oi_established"] is False
 
+class TestReportOutputSafety:
+    """Report output must use a fixed repo target and stay off the event loop."""
+
+    def test_write_report_creates_parent_and_writes_content(self, tmp_path):
+        from app.tools.live_verification import _write_report
+
+        report_path = tmp_path / "nested" / "report.md"
+        _write_report(str(report_path), "# Verification\n")
+        assert report_path.read_text(encoding="utf-8") == "# Verification\n"
+
+    def test_cli_rejects_path_outside_allowlist(self, monkeypatch):
+        from app.tools import live_verification
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "live_verification",
+                "--dry-run",
+                "--candles",
+                "--report-path",
+                "../outside.md",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            asyncio.run(live_verification.main())
+        assert exc_info.value.code == 2
+
+    def test_report_sink_uses_constant_repo_target(self, monkeypatch):
+        from app.tools import live_verification
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "live_verification",
+                "--dry-run",
+                "--candles",
+                "--report",
+                "--report-path",
+                live_verification.REPORT_PATH,
+            ],
+        )
+        fake_result = {"section": "Candles", "status": "dry_run"}
+        with patch(
+            "app.tools.live_verification.verify_candle_api",
+            new_callable=AsyncMock,
+            return_value=fake_result,
+        ), patch(
+            "app.tools.live_verification.generate_report",
+            return_value="# report",
+        ), patch(
+            "app.tools.live_verification._write_report",
+        ) as mock_write:
+            rc = asyncio.run(live_verification.main())
+
+        assert rc == 0
+        mock_write.assert_called_once_with(live_verification.REPORT_FILE, "# report")
+        assert live_verification.REPORT_FILE.endswith(live_verification.REPORT_PATH)
+
+
 class TestOptionProbeKeyNormalization:
     """A validated key must be normalized BEFORE any downstream use."""
 

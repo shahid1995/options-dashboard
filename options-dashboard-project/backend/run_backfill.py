@@ -70,15 +70,8 @@ from app.models import (
     NiftyCandle,
     OptionCandle,
 )
-from app.services.backfill_orchestrator import (
-    BackfillOrchestrator,
-    TokenBridge,
-    NIFTY_INDEX_KEY,
-)
-from app.services.upstox_client import (
-    UpstoxClient,
-    UpstoxAuthenticationError,
-)
+from app.services.backfill_orchestrator import BackfillOrchestrator, TokenBridge
+from app.services.upstox_client import UpstoxClient
 from app.services.rate_limiter import GlobalRateLimiter, RateLimiterConfig
 
 
