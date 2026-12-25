@@ -2,6 +2,10 @@
 import { useState, useEffect, useCallback } from "react";
 import { usePathname } from "next/navigation";
 import { C, useIsMobile } from "@/lib/ui";
+import { MarketStatusProvider, useMarketStatus } from "./MarketStatusProvider";
+
+// Kept as a public re-export; the implementation lives in lib/marketStatus.
+export { normalizeMarketStatus } from "@/lib/marketStatus";
 
 /**
  * Phase 2.1 — Restructured navigation
@@ -68,7 +72,8 @@ function getActiveKey(pathname) {
 
 /* ---------- Top Bar ---------- */
 
-function TopBar({ executionMode, marketStatus, sidebarOpen, onToggleSidebar, authUser, onLogout }) {
+function TopBar({ executionMode, sidebarOpen, onToggleSidebar, authUser, onLogout }) {
+  const { status: marketStatus } = useMarketStatus();
   return (
     <div
       style={{
@@ -348,7 +353,7 @@ function Sidebar({ activeKey, isMobile, isOpen, onClose }) {
 
 /* ---------- Shell ---------- */
 
-export default function Shell({ children, executionMode = "PAPER", marketStatus = "unknown" }) {
+export default function Shell({ children, executionMode = "PAPER" }) {
   const pathname = usePathname();
   const isMobile = useIsMobile(900);
   const [sidebarOpen, setSidebarOpen] = useState(!isMobile);
@@ -356,6 +361,7 @@ export default function Shell({ children, executionMode = "PAPER", marketStatus 
 
   // Lightweight auth check — reads session from localStorage and checks status
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       try {
         const { getSessionId } = await import("@/lib/session");
@@ -365,12 +371,15 @@ export default function Shell({ children, executionMode = "PAPER", marketStatus 
         const status = await getStatus();
         if (status.logged_in) {
           const me = await getMe();
-          setAuthUser(me);
+          if (!cancelled) setAuthUser(me);
         }
       } catch {
         // Not logged in or session expired — silently ignore
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleLogout = useCallback(async () => {
@@ -401,7 +410,7 @@ export default function Shell({ children, executionMode = "PAPER", marketStatus 
   const contentMarginLeft = isMobile ? 0 : sidebarOpen ? 220 : 0;
 
   return (
-    <>
+    <MarketStatusProvider>
       <style>{`
         @media (max-width: 900px) {
           .shell-hamburger { display: block !important; }
@@ -412,7 +421,6 @@ export default function Shell({ children, executionMode = "PAPER", marketStatus 
 
       <TopBar
         executionMode={executionMode}
-        marketStatus={marketStatus}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
         authUser={authUser}
@@ -454,6 +462,6 @@ export default function Shell({ children, executionMode = "PAPER", marketStatus 
       >
         {children}
       </main>
-    </>
+    </MarketStatusProvider>
   );
 }

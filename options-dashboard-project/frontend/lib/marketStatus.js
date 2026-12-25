@@ -191,6 +191,21 @@ export function sessionStateLabel(sessionState) {
 export const MARKET_CLOSED_MSG = "Market is closed. Paper order was not executed.";
 export const MARKET_UNKNOWN_MSG = "Unable to verify market status. Order was not executed.";
 
+// Single shared polling cadence for GET /paper/market-status.
+export const MARKET_STATUS_POLL_MS = 60_000;
+
+// Normalize the backend GET /paper/market-status contract. Only explicit valid
+// backend values are honored; contradictory, missing, malformed or unsupported
+// payloads fail closed to "unknown". Never infers openness from the local
+// clock, calendar or a bare `open` flag.
+export function normalizeMarketStatus(data) {
+  if (!data || typeof data !== "object") return "unknown";
+  const status = typeof data.status === "string" ? data.status.trim() : "";
+  if (status === "open") return data.open === false ? "unknown" : "open";
+  if (status === "closed") return data.open === true ? "unknown" : "closed";
+  return "unknown";
+}
+
 // Price-provenance label for the UI. While the market is open, quotes are
 // live; after close (or when status can't be verified) the simulator only
 // has the last available traded/closing prices and stale values must not be
