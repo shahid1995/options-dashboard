@@ -221,6 +221,197 @@ describe("frontendLegsToUpdatePayload", () => {
   });
 });
 
+// ===== shared create/update leg mapping =====
+
+describe("shared frontend-leg mapping in create and update payloads", () => {
+  const mapViaCreate = (legs) =>
+    frontendLegsToTemplatePayload("Shared mapping", "NIFTY", legs).legs;
+  const mapViaUpdate = (legs) =>
+    frontendLegsToUpdatePayload(undefined, undefined, legs).legs;
+
+  function expectIdenticalMapping(legs, expected) {
+    const created = mapViaCreate(legs);
+    const updated = mapViaUpdate(legs);
+    expect(created).toStrictEqual(expected);
+    expect(updated).toStrictEqual(expected);
+    expect(created).toStrictEqual(updated);
+    return created;
+  }
+
+  it("maps a fixed-mode leg with all normal fields identically", () => {
+    const legs = [{
+      action: "buy", type: "call", strike: 24500, expiry: "2026-08-28",
+      qty: 2, lotSize: 75, price: 142.5,
+    }];
+    const [leg] = expectIdenticalMapping(legs, [{
+      action: "buy", option_type: "call", strike: 24500,
+      expiry: "2026-08-28", quantity: 2, lot_size: 75, price: 142.5,
+      position: 0,
+    }]);
+    for (const field of [
+      "strike_mode", "expiry_mode", "strike_offset", "target_delta",
+      "expiry_dte_min", "expiry_dte_max",
+    ]) {
+      expect(Object.hasOwn(leg, field)).toBe(false);
+    }
+  });
+
+  it("defaults missing lotSize to 50 and null or missing price to 0 identically", () => {
+    const legs = [
+      {
+        action: "sell", type: "put", strike: 24000, expiry: "2026-08-28",
+        qty: 1, price: null,
+      },
+      {
+        action: "buy", type: "call", strike: 24500, expiry: "2026-08-28",
+        qty: 1, lotSize: 50,
+      },
+      {
+        action: "sell", type: "call", strike: 25000, expiry: "2026-08-28",
+        qty: 1, lotSize: 0, price: 0,
+      },
+    ];
+    expectIdenticalMapping(legs, [
+      {
+        action: "sell", option_type: "put", strike: 24000,
+        expiry: "2026-08-28", quantity: 1, lot_size: 50, price: 0,
+        position: 0,
+      },
+      {
+        action: "buy", option_type: "call", strike: 24500,
+        expiry: "2026-08-28", quantity: 1, lot_size: 50, price: 0,
+        position: 1,
+      },
+      {
+        action: "sell", option_type: "call", strike: 25000,
+        expiry: "2026-08-28", quantity: 1, lot_size: 50, price: 0,
+        position: 2,
+      },
+    ]);
+  });
+
+  it("maps a dynamic strike-mode leg identically and includes both mode fields", () => {
+    const legs = [{
+      action: "buy", type: "call", strike: 25000, expiry: "2026-08-28",
+      qty: 1, lotSize: 50, strikeMode: "atm_offset_steps", strikeOffset: 2,
+    }];
+    const [leg] = expectIdenticalMapping(legs, [{
+      action: "buy", option_type: "call", strike: 25000,
+      expiry: "2026-08-28", quantity: 1, lot_size: 50, price: 0,
+      position: 0, strike_mode: "atm_offset_steps", expiry_mode: "fixed",
+      strike_offset: 2,
+    }]);
+    for (const field of ["target_delta", "expiry_dte_min", "expiry_dte_max"]) {
+      expect(Object.hasOwn(leg, field)).toBe(false);
+    }
+  });
+
+  it("maps a dynamic expiry-mode leg identically and includes both mode fields", () => {
+    const legs = [{
+      action: "sell", type: "put", strike: 24000, expiry: "2026-08-28",
+      qty: 1, lotSize: 50, price: 90, expiryMode: "dte_range",
+      expiryDteMin: 5, expiryDteMax: 15,
+    }];
+    const [leg] = expectIdenticalMapping(legs, [{
+      action: "sell", option_type: "put", strike: 24000,
+      expiry: "2026-08-28", quantity: 1, lot_size: 50, price: 90,
+      position: 0, strike_mode: "fixed", expiry_mode: "dte_range",
+      expiry_dte_min: 5, expiry_dte_max: 15,
+    }]);
+    for (const field of ["strike_offset", "target_delta"]) {
+      expect(Object.hasOwn(leg, field)).toBe(false);
+    }
+  });
+
+  it("maps a leg with both modes dynamic identically", () => {
+    const legs = [{
+      action: "sell", type: "put", strike: 24500, expiry: "2026-08-28",
+      qty: 2, lotSize: 65, price: 80, strikeMode: "delta",
+      targetDelta: -0.30, expiryMode: "monthly",
+    }];
+    const [leg] = expectIdenticalMapping(legs, [{
+      action: "sell", option_type: "put", strike: 24500,
+      expiry: "2026-08-28", quantity: 2, lot_size: 65, price: 80,
+      position: 0, strike_mode: "delta", expiry_mode: "monthly",
+      target_delta: -0.30,
+    }]);
+    for (const field of ["strike_offset", "expiry_dte_min", "expiry_dte_max"]) {
+      expect(Object.hasOwn(leg, field)).toBe(false);
+    }
+  });
+
+  it("preserves zero-valued optional formula fields identically", () => {
+    const legs = [{
+      action: "buy", type: "call", strike: 25000, expiry: "2026-08-28",
+      qty: 1, lotSize: 50, price: 10, strikeMode: "atm_offset_steps",
+      expiryMode: "dte_range", strikeOffset: 0, targetDelta: 0,
+      expiryDteMin: 0, expiryDteMax: 0,
+    }];
+    expectIdenticalMapping(legs, [{
+      action: "buy", option_type: "call", strike: 25000,
+      expiry: "2026-08-28", quantity: 1, lot_size: 50, price: 10,
+      position: 0, strike_mode: "atm_offset_steps", expiry_mode: "dte_range",
+      strike_offset: 0, target_delta: 0, expiry_dte_min: 0, expiry_dte_max: 0,
+    }]);
+  });
+
+  it("maps multiple legs identically with correct zero-based positions", () => {
+    const legs = [
+      {
+        action: "buy", type: "call", strike: 24500, expiry: "2026-08-28",
+        qty: 1, lotSize: 50, price: 200,
+      },
+      {
+        action: "sell", type: "call", strike: 25500, expiry: "2026-08-28",
+        qty: 1, lotSize: 50, price: 100, strikeMode: "atm", expiryMode: "fixed",
+      },
+      {
+        action: "sell", type: "put", strike: 24000, expiry: "2026-08-28",
+        qty: 2, lotSize: 25, price: 50, strikeMode: "delta",
+        targetDelta: 0.25, expiryMode: "next_week",
+      },
+    ];
+    const mapped = expectIdenticalMapping(legs, [
+      {
+        action: "buy", option_type: "call", strike: 24500,
+        expiry: "2026-08-28", quantity: 1, lot_size: 50, price: 200,
+        position: 0,
+      },
+      {
+        action: "sell", option_type: "call", strike: 25500,
+        expiry: "2026-08-28", quantity: 1, lot_size: 50, price: 100,
+        position: 1, strike_mode: "atm", expiry_mode: "fixed",
+      },
+      {
+        action: "sell", option_type: "put", strike: 24000,
+        expiry: "2026-08-28", quantity: 2, lot_size: 25, price: 50,
+        position: 2, strike_mode: "delta", expiry_mode: "next_week",
+        target_delta: 0.25,
+      },
+    ]);
+    expect(mapped.map((leg) => leg.position)).toStrictEqual([0, 1, 2]);
+  });
+
+  it("maps empty legs arrays identically while preserving outer payload semantics", () => {
+    expect(mapViaCreate([])).toStrictEqual([]);
+    expect(mapViaUpdate([])).toStrictEqual([]);
+    expect(frontendLegsToTemplatePayload("Empty", "", [])).toStrictEqual({
+      name: "Empty",
+      symbol: "NIFTY",
+      legs: [],
+    });
+    const emptyUpdate = frontendLegsToUpdatePayload(undefined, undefined, []);
+    expect(emptyUpdate).toStrictEqual({ legs: [] });
+    expect(Object.hasOwn(emptyUpdate, "legs")).toBe(true);
+    expect(frontendLegsToUpdatePayload(undefined, undefined, undefined)).toStrictEqual({});
+    expect(frontendLegsToUpdatePayload("Renamed", undefined, undefined)).toStrictEqual({ name: "Renamed" });
+    expect(frontendLegsToUpdatePayload(undefined, "BANKNIFTY", [])).toStrictEqual({
+      symbol: "BANKNIFTY",
+      legs: [],
+    });
+  });
+});
+
 // ===== legSummary =====
 
 describe("legSummary", () => {
