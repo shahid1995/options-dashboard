@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy import create_engine, delete, inspect, select, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -806,6 +806,111 @@ class TestOwnerEnforcementVerifier:
         assert ok is False
         assert "owner enforcement is missing" in reason
         assert "did not commit the snapshot with owner_id" in reason
+
+    def test_prune_without_owner_parameter_fails_closed(self, monkeypatch):
+        def legacy_delete(db, retention_days=90):
+            return 0
+
+        monkeypatch.setattr(gex_history, "prune_gex_snapshots", legacy_delete)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "prune_gex_snapshots" in reason
+        assert "owner_id" in reason
+
+    def test_prune_optional_default_owner_parameter_fails_closed(self, monkeypatch):
+        def optional_delete(db, retention_days=90, *, owner_id=None):
+            return 0
+
+        monkeypatch.setattr(gex_history, "prune_gex_snapshots", optional_delete)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "prune_gex_snapshots" in reason
+        assert "owner_id must be required" in reason
+
+    def test_prune_optional_annotated_owner_parameter_fails_closed(self, monkeypatch):
+        def optional_delete(db, retention_days=90, *, owner_id: str | None):
+            return 0
+
+        monkeypatch.setattr(gex_history, "prune_gex_snapshots", optional_delete)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "prune_gex_snapshots" in reason
+        assert "owner_id must be non-optional" in reason
+
+    def test_prune_accepting_ownerless_call_fails_closed(self, monkeypatch):
+        def permissive_delete(db, retention_days=90, *, owner_id: str):
+            db.execute(
+                delete(GexSnapshot).where(GexSnapshot.owner_id == owner_id),
+            )
+            db.commit()
+            return 0
+
+        monkeypatch.setattr(gex_history, "prune_gex_snapshots", permissive_delete)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "prune_gex_snapshots" in reason
+        assert "allows ownerless deletion" in reason
+
+    def test_prune_unfiltered_delete_fails_closed(self, monkeypatch):
+        def unfiltered_delete(db, retention_days=90, *, owner_id: str):
+            if not owner_id or not owner_id.strip():
+                raise ValueError("owner required")
+            db.execute(delete(GexSnapshot))
+            db.commit()
+            return 0
+
+        monkeypatch.setattr(gex_history, "prune_gex_snapshots", unfiltered_delete)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "prune_gex_snapshots" in reason
+        assert "delete is not filtered by the explicit owner_id" in reason
+
+    def test_prune_delete_filtered_by_different_owner_fails_closed(self, monkeypatch):
+        def wrong_owner_delete(db, retention_days=90, *, owner_id: str):
+            if not owner_id or not owner_id.strip():
+                raise ValueError("owner required")
+            db.execute(
+                delete(GexSnapshot).where(
+                    GexSnapshot.owner_id == "owner-probe-a",
+                ),
+            )
+            db.commit()
+            return 0
+
+        monkeypatch.setattr(gex_history, "prune_gex_snapshots", wrong_owner_delete)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "prune_gex_snapshots" in reason
+        assert "delete is not filtered by the explicit owner_id" in reason
+
+    def test_prune_probe_exception_fails_closed(self, monkeypatch):
+        def exploding_delete(db, retention_days=90, *, owner_id: str):
+            if not owner_id or not owner_id.strip():
+                raise ValueError("owner required")
+            raise RuntimeError("probe failed")
+
+        monkeypatch.setattr(gex_history, "prune_gex_snapshots", exploding_delete)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "prune_gex_snapshots" in reason
+        assert "delete probe failed" in reason
+
+    def test_prune_inspection_exception_fails_closed(self, monkeypatch):
+        def explode(*args, **kwargs):
+            raise RuntimeError("inspection failed")
+
+        monkeypatch.setattr(gov, "_statement_filters_by_owner", explode)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "verification error" in reason
 
     def test_import_failure_fails_closed(self, monkeypatch):
         import builtins

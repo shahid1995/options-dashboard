@@ -379,13 +379,18 @@ class GexCaptureService:
 # Retention cleanup
 # ---------------------------------------------------------------------------
 
-def run_retention_cleanup(db: Session) -> int:
-    """Prune old GEX snapshots based on configured retention.
+def run_retention_cleanup(db: Session, *, owner_id: str) -> int:
+    """Prune one owner's old GEX snapshots based on configured retention.
 
-    Returns the number of snapshots deleted.
+    Requires an explicit non-blank ``owner_id`` before calling pruning and
+    passes that exact owner through; there is no global fallback. Returns the
+    number of snapshots deleted.
     """
+    owner_id = require_owner_id(owner_id)
     days = get_retention_days()
-    deleted = prune_gex_snapshots(db, retention_days=days)
+    deleted = prune_gex_snapshots(
+        db, retention_days=days, owner_id=owner_id,
+    )
     if deleted > 0:
         logger.info("GEX snapshot retention cleanup", extra={"retention_days": days, "deleted": deleted})
     return deleted

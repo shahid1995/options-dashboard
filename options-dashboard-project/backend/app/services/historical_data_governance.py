@@ -18,6 +18,7 @@ from sqlalchemy import inspect as sa_inspect, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import visitors
+from sqlalchemy.sql.dml import Delete
 
 from app.governance_models import (
     HistoricalDatasetGovernance,
@@ -113,7 +114,9 @@ def _callable_accepts_owner_id(func: Any) -> bool:
 
 
 class _OwnerProbeResult:
-    """Minimal read result double used by owner-enforcement probes."""
+    """Minimal read/delete result double used by owner-enforcement probes."""
+
+    rowcount = 0
 
     def first(self):
         return None
@@ -208,6 +211,38 @@ def _statement_filters_by_owner(stmt: Any, owner_id: str) -> bool:
     return False
 
 
+def _probe_delete_owner_filter(
+    func: Any, owner_a: str, owner_b: str,
+) -> tuple[bool, str]:
+    """Probe that pruning executes real owner-filtered DELETE statements."""
+    for owner in (owner_a, owner_b):
+        probe_db = _OwnerProbeSession()
+        try:
+            func(probe_db, retention_days=90, owner_id=owner)
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # probe failure fails closed
+            return False, f"delete probe failed ({type(exc).__name__})"
+        if not any(kind == "execute" for kind, _ in probe_db.calls):
+            return False, "did not execute an owner-scoped delete"
+        for kind, statement in probe_db.calls:
+            if kind == "commit":
+                continue
+            if kind == "rollback":
+                continue
+            if kind != "execute":
+                return False, f"unexpected non-delete database call ({kind})"
+            try:
+                if not isinstance(statement, Delete):
+                    return False, "did not execute a real gex_snapshots DELETE"
+                table = getattr(statement, "table", None)
+                if getattr(table, "name", None) != "gex_snapshots":
+                    return False, "did not execute a real gex_snapshots DELETE"
+            except Exception as exc:  # pylint: disable=broad-exception-caught  # inspection failure fails closed
+                return False, f"delete inspection failed ({type(exc).__name__})"
+            if not _statement_filters_by_owner(statement, owner):
+                return False, "delete is not filtered by the explicit owner_id"
+    return True, ""
+
+
 def _probe_read_owner_filter(
     func: Any, args: tuple[Any, ...], owner_a: str, owner_b: str,
 ) -> tuple[bool, str]:
@@ -263,6 +298,31 @@ def _verify_gex_lookup_callable(
         return _probe_write_owner_persistence(func, snapshot)
     ok, reason = _probe_read_owner_filter(
         func, probe_args, "owner-probe-a", "owner-probe-b",
+    )
+    if not ok:
+        return False, f"owner enforcement is missing: gex_history.{name} {reason}"
+    return True, ""
+
+
+def _verify_gex_prune_callable(name: str, func: Any) -> tuple[bool, str]:
+    """Verify owner-scoped pruning by behavioral probes."""
+    if not _callable_accepts_owner_id(func):
+        return False, f"owner enforcement is missing: gex_history.{name} lacks owner_id"
+    param_reason = _owner_parameter_reason(func)
+    if param_reason:
+        return (
+            False,
+            f"owner enforcement is missing: gex_history.{name} {param_reason}",
+        )
+    for invalid_owner in (None, "", "   "):
+        if not _ownerless_probe_is_rejected(func, (), invalid_owner):
+            return (
+                False,
+                f"owner enforcement is missing: gex_history.{name} "
+                "allows ownerless deletion",
+            )
+    ok, reason = _probe_delete_owner_filter(
+        func, "owner-probe-a", "owner-probe-b",
     )
     if not ok:
         return False, f"owner enforcement is missing: gex_history.{name} {reason}"
@@ -328,6 +388,7 @@ def _verify_gex_snapshot_owner_mechanism() -> tuple[bool, str]:
             "get_gex_snapshots",
             "get_latest_snapshot",
             "count_gex_snapshots",
+            "prune_gex_snapshots",
         )
         for name in required_callables:
             func = getattr(gex_history, name, None)
@@ -336,9 +397,12 @@ def _verify_gex_snapshot_owner_mechanism() -> tuple[bool, str]:
                     False,
                     f"owner enforcement is missing: gex_history.{name} lacks owner_id",
                 )
-            ok, reason = _verify_gex_lookup_callable(
-                name, func, is_write=(name == "record_gex_snapshot"),
-            )
+            if name == "prune_gex_snapshots":
+                ok, reason = _verify_gex_prune_callable(name, func)
+            else:
+                ok, reason = _verify_gex_lookup_callable(
+                    name, func, is_write=(name == "record_gex_snapshot"),
+                )
             if not ok:
                 return False, reason
         return True, ""

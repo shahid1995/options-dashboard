@@ -231,14 +231,29 @@ def get_latest_snapshot(
     return _row_to_dict(row) if row else None
 
 
-def prune_gex_snapshots(db: Session, retention_days: int = 90) -> int:
-    """Delete snapshots older than ``retention_days``; return rows deleted.
+def prune_gex_snapshots(
+    db: Session,
+    retention_days: int = 90,
+    *,
+    owner_id: str,
+) -> int:
+    """Delete one owner's snapshots older than ``retention_days``.
+
+    Requires an explicit non-blank ``owner_id`` before any DB access and
+    constrains the delete to both the cutoff and that owner. Missing/blank
+    owners raise ``ValueError``; there is no all-owner fallback. Other owners'
+    snapshots and ownerless legacy rows are never touched.
 
     Uses explicit commit with rollback-on-failure for safety.
     """
+    owner_id = require_owner_id(owner_id)
     cutoff = _utcnow() - timedelta(days=max(1, retention_days))
     try:
-        result = db.execute(delete(GexSnapshot).where(GexSnapshot.captured_at < cutoff))
+        result = db.execute(
+            delete(GexSnapshot)
+            .where(GexSnapshot.captured_at < cutoff)
+            .where(GexSnapshot.owner_id == owner_id)
+        )
         db.commit()
         return result.rowcount or 0
     except Exception:
