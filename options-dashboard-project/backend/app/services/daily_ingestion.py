@@ -54,7 +54,9 @@ from app.services.upstox_client import (
     UpstoxClient,
     UpstoxAuthenticationError,
     UpstoxClientError,
+    UpstoxEntitlementError,
 )
+from app.services.candle_range import build_contract_candle_plan
 from app.utils.market_time import IST
 
 logger = logging.getLogger(__name__)
@@ -349,11 +351,23 @@ async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id i
         ik = spec.instrument_key
         processed += 1
 
-        # Use expiry as both from/to for expired contracts
+        # Walk the bounded, chunked contract lifetime.  Upstox expired-candle
+        # path args are inclusive (to_date, from_date); requesting
+        # expiry==from==to only returns the expiry-day window.
         try:
-            candles = await client.get_expired_historical_candles(
-                ik, DEFAULT_INTERVAL_API, spec.expiry, spec.expiry,
+            from app.config import settings
+            plan = build_contract_candle_plan(
+                spec.expiry,
+                interval=DEFAULT_INTERVAL_API,
+                lookback_days=settings.CANDLE_CONTRACT_LOOKBACK_DAYS,
             )
+            candles: list = []
+            for chunk in plan:
+                chunk_candles = await client.get_expired_historical_candles(
+                    ik, DEFAULT_INTERVAL_API, chunk.to_iso, chunk.from_iso,
+                )
+                if chunk_candles:
+                    candles.extend(chunk_candles)
 
             if candles:
                 from app.services.option_candles import (
@@ -369,6 +383,14 @@ async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id i
 
             time.sleep(REQUEST_DELAY)
 
+        except UpstoxEntitlementError as e:
+            # Fail closed: missing plan entitlement (e.g. UDAPI1149) is not
+            # a transient error and must not trigger further requests.
+            errors.append(
+                f"Option {ik}: entitlement required "
+                f"({e.error_code or 'ENTITLEMENT_REQUIRED'})"
+            )
+            break
         except UpstoxAuthenticationError:
             raise
         except UpstoxClientError as e:

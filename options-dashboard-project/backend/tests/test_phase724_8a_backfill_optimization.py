@@ -788,8 +788,11 @@ class TestExistingCompletedSkipped:
 
         # First instrument should be skipped
         assert result.rows_skipped >= 1
-        # Only remaining instruments should be fetched
-        assert client.get_expired_historical_candles.call_count == len(all_specs) - 1
+        # Only remaining instruments should be fetched, each across the
+        # bounded chunked contract-lifetime plan (not a single expiry-day call).
+        from app.services.candle_range import build_contract_candle_plan
+        chunks_per_instrument = len(build_contract_candle_plan("2024-10-03", "3minute"))
+        assert client.get_expired_historical_candles.call_count == (len(all_specs) - 1) * chunks_per_instrument
 
     @pytest.mark.asyncio
     async def test_force_flag_overrides_skip(self, db):
@@ -814,7 +817,9 @@ class TestExistingCompletedSkipped:
 
         # Force should process ALL instruments
         assert result.rows_skipped == 0
-        assert client.get_expired_historical_candles.call_count == len(all_specs)
+        from app.services.candle_range import build_contract_candle_plan
+        chunks_per_instrument = len(build_contract_candle_plan("2024-10-03", "3minute"))
+        assert client.get_expired_historical_candles.call_count == len(all_specs) * chunks_per_instrument
 
 
 # ===========================================================================

@@ -550,9 +550,12 @@ class TestCheckpointResume:
         orch = BackfillOrchestrator(db, client, rate_limiter=limiter)
         result = await orch.run_options(concurrency=2)
 
-        # Only instruments without data should be fetched
+        # Only instruments without data should be fetched, each across the
+        # bounded chunked contract-lifetime plan.
+        from app.services.candle_range import build_contract_candle_plan
+        chunks_per_instrument = len(build_contract_candle_plan("2024-10-03", "3minute"))
         assert result.rows_skipped >= 1
-        assert client.get_expired_historical_candles.call_count <= 4  # 2 strikes × 2 types - 2 existing
+        assert client.get_expired_historical_candles.call_count <= 4 * chunks_per_instrument  # 2 strikes × 2 types - 2 existing
 
 
 # ===========================================================================

@@ -52,6 +52,10 @@ class ErrorCategory(str, Enum):
     BAD_REQUEST = "BAD_REQUEST"
     NOT_FOUND = "NOT_FOUND"
     FORBIDDEN = "FORBIDDEN"
+    # The account is authenticated but its Upstox plan does not include the
+    # requested dataset (e.g. UDAPI1149: expired candles need Upstox Plus).
+    # This is NOT retryable and must fail closed.
+    ENTITLEMENT_REQUIRED = "ENTITLEMENT_REQUIRED"
     SERVER_ERROR = "SERVER_ERROR"
     NETWORK = "NETWORK"
     TIMEOUT = "TIMEOUT"
@@ -87,6 +91,35 @@ class UpstoxRateLimitError(UpstoxClientError):
     def __init__(self, message: str = "Rate limit exceeded", retry_after: float | None = None):
         super().__init__(ErrorCategory.RATE_LIMIT, message, status_code=429)
         self.retry_after = retry_after
+
+
+class UpstoxEntitlementError(UpstoxClientError):
+    """The account's Upstox plan does not include the requested dataset.
+
+    Raised for entitlement failures such as ``UDAPI1149`` (expired-instrument
+    historical candles require Upstox Plus).  Never retried: the caller must
+    stop and report the missing entitlement rather than request further
+    chunks or persist partial data.
+    """
+
+    def __init__(self, message: str = "Upstox plan entitlement required for this data",
+                 error_code: str | None = None):
+        super().__init__(ErrorCategory.ENTITLEMENT_REQUIRED, message, status_code=403)
+        self.error_code = error_code
+
+
+# Error codes that mean "authenticated, but plan/entitlement is insufficient".
+ENTITLEMENT_ERROR_CODES = frozenset({"UDAPI1149"})
+
+
+def _looks_like_entitlement_error(text: str | None) -> bool:
+    """True when an Upstox error text indicates a missing plan entitlement."""
+    if not text:
+        return False
+    lowered = text.lower()
+    return "plus" in lowered and (
+        "subscription" in lowered or "entitlement" in lowered or "plan" in lowered
+    )
 
 
 class UpstoxValidationError(UpstoxClientError):
@@ -195,6 +228,24 @@ V3_BASE = "https://api.upstox.com/v3"
 # Response validation
 # ---------------------------------------------------------------------------
 
+def _extract_error_code_from_body(body: Any) -> str | None:
+    """Extract the first Upstox ``errorCode`` from a parsed response body."""
+    if not isinstance(body, dict):
+        return None
+    errors = body.get("errors")
+    if isinstance(errors, list):
+        for entry in errors:
+            if isinstance(entry, dict):
+                code = (
+                    entry.get("errorCode")
+                    or entry.get("error_code")
+                    or entry.get("code")
+                )
+                if code:
+                    return str(code)
+    return None
+
+
 def _validate_upstox_envelope(data: Any, method: str, path: str) -> Any:
     """Validate the Upstox response envelope structure.
 
@@ -217,6 +268,11 @@ def _validate_upstox_envelope(data: Any, method: str, path: str) -> Any:
         errors = data.get("errors")
         if errors:
             error_msg = str(errors)[:200]
+            code = _extract_error_code_from_body(data)
+            if code in ENTITLEMENT_ERROR_CODES or _looks_like_entitlement_error(error_msg):
+                raise UpstoxEntitlementError(
+                    f"Upstox entitlement required: {error_msg}", error_code=code,
+                )
             raise UpstoxResponseError(
                 f"Upstox returned status={status} with errors: {error_msg}",
                 status_code=400,
@@ -359,6 +415,11 @@ class UpstoxClient:
                     self.metrics.failed_requests += 1
                     self._log_request(method, path, resp.status_code, elapsed, attempt)
                     msg = self._extract_error_message(resp)
+                    error_code = self._extract_error_code(resp)
+                    if error_code in ENTITLEMENT_ERROR_CODES or _looks_like_entitlement_error(msg):
+                        # Entitlement failure: fail closed, never treat as a
+                        # generic validation/forbidden error.
+                        raise UpstoxEntitlementError(msg, error_code=error_code)
                     if resp.status_code == 400:
                         raise UpstoxValidationError(msg)
                     elif resp.status_code == 403:
@@ -462,6 +523,15 @@ class UpstoxClient:
             if message:
                 return str(message)[:300]
         return str(body)[:300]
+
+    @staticmethod
+    def _extract_error_code(resp: httpx.Response) -> str | None:
+        """Extract the Upstox error code (e.g. ``UDAPI1149``) from a response."""
+        try:
+            body = resp.json()
+        except ValueError:
+            return None
+        return _extract_error_code_from_body(body)
 
     @staticmethod
     def _parse_retry_after(resp: httpx.Response) -> float | None:

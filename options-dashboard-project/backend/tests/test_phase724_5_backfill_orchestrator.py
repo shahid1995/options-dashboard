@@ -387,13 +387,20 @@ class TestOptionBackfill:
         _add_spec(db, "NSE_FO|63935|28-07-2026", "2026-07-28", 24500, "CE")
         _add_spec(db, "NSE_FO|63936|28-07-2026", "2026-07-28", 24500, "PE")
 
+        from app.services.candle_range import build_contract_candle_plan
+
+        # One instrument is fetched across a bounded chunk plan (one call per
+        # chunk), so the first instrument succeeds only if every chunk of its
+        # plan succeeds.
+        chunks_per_instrument = len(build_contract_candle_plan("2026-07-28", "3minute"))
+
         client = _mock_client()
         call_count = [0]
 
         async def failing_get_candles(*args, **kwargs):
             call_count[0] += 1
-            if call_count[0] == 1:
-                # First instrument succeeds
+            if call_count[0] <= chunks_per_instrument:
+                # First instrument succeeds across all its chunks
                 return [
                     ["2026-07-28T09:15:00+05:30", 150.0, 155.0, 148.0, 152.0, 5000, 325000],
                 ]

@@ -59,8 +59,10 @@ from app.services.upstox_client import (
     UpstoxClient,
     UpstoxAuthenticationError,
     UpstoxClientError,
+    UpstoxEntitlementError,
     UpstoxRateLimitError,
 )
+from app.services.candle_range import build_contract_candle_plan
 from app.services.rate_limiter import GlobalRateLimiter
 
 logger = logging.getLogger(__name__)
@@ -659,10 +661,9 @@ class BackfillOrchestrator:
         result = BackfillResult(operation="option_candles")
         start_time = time.time()
         concurrency = max(1, min(concurrency, MAX_CONCURRENCY))
-        # Update the rate limiter's concurrency ceiling (the limiter has no public
-        # setter; the ceiling and its semaphore must move together).
-        self._rate_limiter._concurrency = concurrency  # pylint: disable=protected-access
-        self._rate_limiter._semaphore = asyncio.Semaphore(concurrency)  # pylint: disable=protected-access
+        # Update the rate limiter's concurrency ceiling (ceiling and semaphore
+        # move together).  configure_concurrency clamps to the limiter's bounds.
+        self._rate_limiter.configure_concurrency(concurrency)
         self._current_concurrency = concurrency
 
         try:
@@ -730,7 +731,11 @@ class BackfillOrchestrator:
             # The rate limiter handles both concurrency and pacing
             await self._run_options_rate_limited(result, remaining)
 
-            result.status = "SUCCESS" if not result.errors else "PARTIAL"
+            if result.metadata.get("entitlement_required"):
+                # Provider entitlement missing — not a transient failure.
+                result.status = "BLOCKED"
+            else:
+                result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
         except UpstoxAuthenticationError as e:
             result.status = "FAILED"
@@ -887,12 +892,19 @@ class BackfillOrchestrator:
         progress = [0]
         total = len(remaining)
         limiter = self._rate_limiter
+        # Fail closed: once the provider reports a missing entitlement
+        # (e.g. UDAPI1149 — expired candles need Upstox Plus) no further
+        # instrument is attempted in this run.
+        stop_event = asyncio.Event()
 
         async def process_one(spec: ContractSpec) -> None:
             ik = spec.instrument_key
             # Phase 7.24.8C: Wait for rate limiter permission
             await limiter.acquire()
             try:
+                if stop_event.is_set():
+                    return
+
                 # Log progress
                 progress[0] += 1
                 if progress[0] % 10 == 0 or progress[0] == total:
@@ -910,17 +922,31 @@ class BackfillOrchestrator:
                 )
                 self.db.commit()
 
-                # Fetch candles
-                candles = await self.client.get_expired_historical_candles(
-                    ik, DEFAULT_INTERVAL_API, spec.expiry, spec.expiry,
+                # Fetch candles across the bounded, chunked contract lifetime.
+                # Upstox expired-candle path args are inclusive (to_date,
+                # from_date); requesting expiry==from==to only returns the
+                # expiry-day window.
+                from app.config import settings
+                plan = build_contract_candle_plan(
+                    spec.expiry,
+                    interval=DEFAULT_INTERVAL_API,
+                    lookback_days=settings.CANDLE_CONTRACT_LOOKBACK_DAYS,
                 )
+                candles: list = []
+                for chunk in plan:
+                    chunk_candles = await self.client.get_expired_historical_candles(
+                        ik, DEFAULT_INTERVAL_API, chunk.to_iso, chunk.from_iso,
+                    )
+                    if chunk_candles:
+                        candles.extend(chunk_candles)
+                    async with lock:
+                        result.api_calls += 1
+                        self._api_calls += 1
 
                 # Signal success to the rate limiter
                 await limiter.on_success()
 
                 async with lock:
-                    result.api_calls += 1
-                    self._api_calls += 1
                     result.rows_fetched += len(candles)
 
                 # Normalize and persist
@@ -966,6 +992,33 @@ class BackfillOrchestrator:
                 )
                 self.db.commit()
                 raise
+
+            except UpstoxEntitlementError as e:
+                # Missing plan entitlement (e.g. UDAPI1149 — Upstox Plus is
+                # required for expired-instrument candles).  Fail closed:
+                # mark this instrument, stop the run, never retry or write
+                # partial observations.
+                stop_event.set()
+                async with lock:
+                    result.errors.append(
+                        f"{ik}: entitlement required "
+                        f"({e.error_code or 'ENTITLEMENT_REQUIRED'})"
+                    )
+                    result.metadata["entitlement_required"] = True
+                    result.metadata["entitlement_error_code"] = (
+                        e.error_code or "ENTITLEMENT_REQUIRED"
+                    )
+                    result.metadata["entitlement_error"] = str(e)[:300]
+                _upsert_checkpoint(
+                    self.db, PIPELINE_OPTIONS, ik,
+                    status="ENTITLEMENT_REQUIRED", run_id=self.run_id,
+                    error_message=str(e)[:500],
+                )
+                self.db.commit()
+                logger.warning(
+                    "Instrument %s blocked: Upstox entitlement required (%s)",
+                    ik, e.error_code or "ENTITLEMENT_REQUIRED",
+                )
 
             except UpstoxRateLimitError as e:
                 # Phase 7.24.8C: 429 goes through the global rate limiter,

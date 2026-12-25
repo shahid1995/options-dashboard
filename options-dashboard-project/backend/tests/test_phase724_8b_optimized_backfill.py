@@ -563,12 +563,15 @@ class TestTransactionIsolation:
         ).scalars().all()
         first_ik = all_specs[0].instrument_key
 
-        call_count = 0
+        # Each instrument is fetched in several bounded date chunks, so fail
+        # the first call for a *different* instrument rather than the second
+        # raw API call (which would still be a chunk of the first instrument).
+        failed_other = False
 
-        async def fail_after_first(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 2:
+        async def fail_after_first(ik, *args, **kwargs):
+            nonlocal failed_other
+            if ik != first_ik and not failed_other:
+                failed_other = True
                 raise Exception("Simulated failure")
             return [
                 ["2024-10-03T09:15:00+05:30", 150.0, 155.0, 148.0, 152.0, 5000, 325000],
