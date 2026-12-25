@@ -41,6 +41,21 @@ Issue closed
 Release / deployment when separately authorized
 ```
 
+### Branch and release model
+
+StrikeNova uses a staging-first release path:
+
+- `develop` is the integration branch. New feature and fix branches should be based on the current `develop` head and open pull requests into `develop`.
+- The dedicated staging website is intended to track `develop`. Changes are tested on staging and their exact commit SHA is recorded before release consideration.
+- Production remains on `main`. A release is proposed through a separate `develop` → `main` pull request containing the exact staging-verified SHA and its verification evidence.
+- The founder explicitly accepts the release pull request and separately authorizes the production deployment. A successful merge or build is not, by itself, production acceptance.
+- During release acceptance, pause new merges into `develop`. If its head changes, repeat staging verification for the new SHA.
+- Emergency fixes may go directly to `main` only as founder-approved exceptions; they must then be brought back into `develop` through a reviewed pull request.
+- Keep `main` as the GitHub default branch until temporary workflows and automation that assume the current default branch have been audited and safely retired. Until then, select `develop` explicitly as the base for new normal work pull requests.
+- Existing open pull requests are not mass-retargeted. Review each one individually and preserve its dependency and safety instructions.
+
+This branch model does not authorize changes to Render, Neon, broker integrations, production database state, or other runtime infrastructure. Vercel branch tracking and branch protection are configured only after their separate safety and verification gates are satisfied.
+
 ## Project board
 
 Create one canonical GitHub Project for StrikeNova:
