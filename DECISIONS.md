@@ -638,6 +638,45 @@ discrete uploaded captures, not reconstructed history.
 
 ---
 
+## ADR-021 — Staging-First Develop-to-Main Release Workflow
+
+**Status:** Active  
+**Date:** 2026-12-25  
+**Category:** Release / Deployment / Governance
+
+### Context
+
+The two Vercel projects are linked to the same GitHub repository. Both currently build from `main`, so the dedicated staging website does not independently test changes before the primary website receives them. The repository also has a substantial open-PR backlog and a temporary one-shot staging database migration workflow that assumes `main` remains the default branch.
+
+### Decision
+
+1. Use `develop` as the normal integration branch. Feature and fix branches should be created from `develop` and reviewed through pull requests targeting `develop`.
+2. Use the dedicated `strikenova-frontend-staging` Vercel project as the staging channel, with its Production Branch configured to `develop` only after its API endpoint, OAuth registration, and access protections have been verified.
+3. Keep the primary `options-dashboard` Vercel project on `main`.
+4. Keep `main` as GitHub's default branch during the initial rollout. Reconsider the default only after the temporary staging-lease workflow and all automations that assume the current default branch have been audited and safely retired.
+5. Promote a staging-verified exact commit through a separate `develop` → `main` release pull request. Freeze `develop` during acceptance; a changed head requires fresh staging verification.
+6. The founder explicitly accepts the release pull request and separately authorizes the production deployment. Emergency fixes may bypass the staging sequence only as explicit founder-approved exceptions and must be brought back into `develop`.
+7. Do not mass-retarget existing open pull requests. Triage each one individually, preserving dependency chains and explicit do-not-merge/do-not-deploy instructions.
+8. Configure GitHub required checks only after the real workflows have run successfully and their exact check names have been observed. Do not impose a second-person approval requirement while the founder is the sole maintainer.
+9. This release workflow does not authorize changes to Render, Neon, database state, broker/provider configuration, or production cutover.
+
+### Consequences
+
+- New normal work must explicitly target `develop` while GitHub's default remains `main`.
+- The CI workflow must live in the repository-root `.github/workflows/` directory so GitHub Actions discovers it.
+- Branch protection and Vercel Production Branch tracking remain separate rollout tasks and require their own access and safety verification.
+- Staging API/OAuth/domain configuration must be verified before changing the staging project's Git branch tracking.
+- A release is not complete merely because code was merged or a deployment became Ready; the relevant environment and product acceptance evidence must be recorded.
+
+### Evidence
+
+- Issue #216 — staging-first release workflow implementation.
+- `PROJECT-CONTROL.md` — canonical branch and release process.
+- `TESTING.md` — active CI workflow and verification contract.
+- `CONTEXT.md` — current GitHub Actions location.
+
+---
+
 ## 3. Historical decision material
 
 The repository contains many phase-specific specifications, audits, and plans.
