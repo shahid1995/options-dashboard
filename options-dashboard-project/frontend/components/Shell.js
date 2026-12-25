@@ -1,7 +1,11 @@
 "use client";
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { usePathname } from "next/navigation";
 import { C, useIsMobile } from "@/lib/ui";
+import { MarketStatusProvider, useMarketStatus } from "./MarketStatusProvider";
+
+// Kept as a public re-export; the implementation lives in lib/marketStatus.
+export { normalizeMarketStatus } from "@/lib/marketStatus";
 
 /**
  * Phase 2.1 — Restructured navigation
@@ -68,7 +72,8 @@ function getActiveKey(pathname) {
 
 /* ---------- Top Bar ---------- */
 
-function TopBar({ executionMode, marketStatus, sidebarOpen, onToggleSidebar, authUser, onLogout }) {
+function TopBar({ executionMode, sidebarOpen, onToggleSidebar, authUser, onLogout }) {
+  const { status: marketStatus } = useMarketStatus();
   return (
     <div
       style={{
@@ -346,39 +351,17 @@ function Sidebar({ activeKey, isMobile, isOpen, onClose }) {
   );
 }
 
-/* ---------- Market status normalization ---------- */
-
-export function normalizeMarketStatus(data) {
-  if (!data || typeof data !== "object") return "unknown";
-  const status = String(data.status ?? "").trim();
-  if (status === "open") {
-    if (data.open === false) return "unknown";
-    return "open";
-  }
-  if (status === "closed") {
-    if (data.open === true) return "unknown";
-    return "closed";
-  }
-  if (status === "unknown") return "unknown";
-  return "unknown";
-}
-
-export const parseMarketStatus = normalizeMarketStatus;
-export const resolveMarketStatus = normalizeMarketStatus;
-
 /* ---------- Shell ---------- */
 
-export default function Shell({ children, executionMode = "PAPER", marketStatus: initialMarketStatus = "unknown" }) {
+export default function Shell({ children, executionMode = "PAPER" }) {
   const pathname = usePathname();
   const isMobile = useIsMobile(900);
   const [sidebarOpen, setSidebarOpen] = useState(!isMobile);
   const [authUser, setAuthUser] = useState(null);
-  const [marketStatus, setMarketStatus] = useState(initialMarketStatus ?? "unknown");
-  const marketStatusInFlight = useRef(false);
-  const marketStatusMounted = useRef(true);
 
   // Lightweight auth check — reads session from localStorage and checks status
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       try {
         const { getSessionId } = await import("@/lib/session");
@@ -388,42 +371,14 @@ export default function Shell({ children, executionMode = "PAPER", marketStatus:
         const status = await getStatus();
         if (status.logged_in) {
           const me = await getMe();
-          if (marketStatusMounted.current) setAuthUser(me);
+          if (!cancelled) setAuthUser(me);
         }
       } catch {
         // Not logged in or session expired — silently ignore
       }
     })();
-  }, []);
-
-  useEffect(() => {
-    marketStatusMounted.current = true;
-    let cancelled = false;
-
-    const fetchStatus = async () => {
-      if (marketStatusInFlight.current) return;
-      marketStatusInFlight.current = true;
-      try {
-        const { getMarketStatus } = await import("@/lib/api");
-        if (typeof getMarketStatus !== "function") throw new Error("missing");
-        const data = await getMarketStatus();
-        if (cancelled || !marketStatusMounted.current) return;
-        setMarketStatus(normalizeMarketStatus(data));
-      } catch {
-        if (cancelled || !marketStatusMounted.current) return;
-        setMarketStatus("unknown");
-      } finally {
-        marketStatusInFlight.current = false;
-      }
-    };
-
-    void fetchStatus();
-    const interval = setInterval(fetchStatus, 60000);
-
     return () => {
       cancelled = true;
-      marketStatusMounted.current = false;
-      clearInterval(interval);
     };
   }, []);
 
@@ -455,7 +410,7 @@ export default function Shell({ children, executionMode = "PAPER", marketStatus:
   const contentMarginLeft = isMobile ? 0 : sidebarOpen ? 220 : 0;
 
   return (
-    <>
+    <MarketStatusProvider>
       <style>{`
         @media (max-width: 900px) {
           .shell-hamburger { display: block !important; }
@@ -466,7 +421,6 @@ export default function Shell({ children, executionMode = "PAPER", marketStatus:
 
       <TopBar
         executionMode={executionMode}
-        marketStatus={marketStatus}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
         authUser={authUser}
@@ -508,6 +462,6 @@ export default function Shell({ children, executionMode = "PAPER", marketStatus:
       >
         {children}
       </main>
-    </>
+    </MarketStatusProvider>
   );
 }

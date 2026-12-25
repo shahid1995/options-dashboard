@@ -63,10 +63,16 @@ describe("Shell market status indicator", () => {
     expect(normalizeMarketStatus({})).toBe("unknown");
   });
 
+  it("returns UNKNOWN for a missing status field", () => {
+    expect(normalizeMarketStatus({ open: true })).toBe("unknown");
+    expect(normalizeMarketStatus({ tradeDate: "2026-12-25" })).toBe("unknown");
+  });
+
   it("returns UNKNOWN for malformed or unsupported values", () => {
     expect(normalizeMarketStatus({ status: "OPEN" })).toBe("unknown");
     expect(normalizeMarketStatus({ status: "foo" })).toBe("unknown");
     expect(normalizeMarketStatus({ status: 42 })).toBe("unknown");
+    expect(normalizeMarketStatus("open")).toBe("unknown");
   });
 
   it("does not trust a contradictory OPEN payload", () => {
@@ -82,27 +88,30 @@ describe("Shell market status indicator", () => {
     expect(normalizeMarketStatus({ open: false })).toBe("unknown");
   });
 
-  it("uses getMarketStatus from the API client", () => {
-    const source = readFileSync(new URL("./Shell.js", import.meta.url), "utf8");
-    expect(source).toContain("getMarketStatus");
-  });
-
   it("does not infer openness from the local clock", () => {
     const source = readFileSync(new URL("./Shell.js", import.meta.url), "utf8");
-    expect(source).not.toMatch(/new Date\\(\\)/);
-    expect(source).not.toMatch(/getHours\\(\\)/);
-    expect(source).not.toMatch(/getDay\\(\\)/);
+    expect(source).not.toMatch(/new Date\(\)/);
+    expect(source).not.toMatch(/getHours\(\)/);
+    expect(source).not.toMatch(/getDay\(\)/);
   });
 
-  it("uses a single 60-second refresh interval", () => {
+  it("consumes the shared market-status source instead of polling on its own", () => {
     const source = readFileSync(new URL("./Shell.js", import.meta.url), "utf8");
-    expect(source).toContain("setInterval(fetchStatus, 60000)");
+    expect(source).toContain("MarketStatusProvider");
+    expect(source).toContain("useMarketStatus");
+    expect(source).not.toContain("setInterval");
+    expect(source).not.toContain("getMarketStatus");
   });
 
-  it("guards unmount and overlapping requests", () => {
+  it("does not expose the removed unused aliases", async () => {
+    const mod = await import("./Shell");
+    expect(mod.parseMarketStatus).toBeUndefined();
+    expect(mod.resolveMarketStatus).toBeUndefined();
+  });
+
+  it("gives the auth effect its own cancellation lifecycle", () => {
     const source = readFileSync(new URL("./Shell.js", import.meta.url), "utf8");
-    expect(source).toContain("marketStatusInFlight");
-    expect(source).toContain("cancelled");
-    expect(source).toContain("clearInterval(interval)");
+    expect(source).not.toContain("marketStatusMounted");
+    expect(source).not.toContain("marketStatusInFlight");
   });
 });
