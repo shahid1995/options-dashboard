@@ -14,6 +14,7 @@
  */
 import { useEffect, useState, useMemo } from "react";
 import { C, fmtIN, useIsMobile } from "@/lib/ui";
+import { fmtGex } from "@/lib/gexFormatting";
 import { AppPanel, SectionTitle } from "@/components/app/styles";
 import {
   getGexHistory,
@@ -461,15 +462,6 @@ function QualityTab({ quality, error, isMobile }) {
 }
 
 /* ── Shared helpers ───────────────────────────────────────────────── */
-
-function fmtGex(v) {
-  if (v == null || !Number.isFinite(v)) return "—";
-  const abs = Math.abs(v);
-  const sign = v >= 0 ? "+" : "−";
-  if (abs >= 1e7) return `${sign}₹${(abs / 1e7).toFixed(2)} Cr`;
-  if (abs >= 1e5) return `${sign}₹${(abs / 1e5).toFixed(2)} L`;
-  return `${sign}₹${abs.toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
-}
 
 function EmptyState({ message }) {
   return (
