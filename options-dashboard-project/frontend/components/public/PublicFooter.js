@@ -117,7 +117,7 @@ export default function PublicFooter() {
               ACCOUNT
             </div>
             <button
-              onClick={openAuth}
+              onClick={() => openAuth("signin")}
               data-testid="footer-login-btn"
               className="od-link ds-focus-ring"
               style={{
@@ -133,7 +133,7 @@ export default function PublicFooter() {
               Log in
             </button>
             <button
-              onClick={openAuth}
+              onClick={() => openAuth("signup")}
               data-testid="footer-get-started-btn"
               className="od-link ds-focus-ring"
               style={{

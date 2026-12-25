@@ -1,7 +1,7 @@
 import AboutClientPage from "./ClientPage";
 
 export const metadata = {
-  title: "About StrikeNova — Options Intelligence for Structured Decisions",
+  title: "About — Options Intelligence for Structured Decisions",
   description:
     "StrikeNova is built to make options analysis more structured. Learn about the product philosophy, principles and what we are building next.",
 };

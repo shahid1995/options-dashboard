@@ -1,9 +1,9 @@
 import PaperTradingClientPage from "./ClientPage";
 
 export const metadata = {
-  title: "Paper Trading — StrikeNova",
+  title: "Paper Trading",
   description:
-    "Practice options trading with simulated capital. Test strategies and execution decisions before committing real money.",
+    "Practice options trading with simulated capital. All execution in StrikeNova is paper-only — no real broker orders are placed.",
 };
 
 export default function PaperTradingPage() {

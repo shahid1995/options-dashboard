@@ -83,30 +83,47 @@ const CTA_CSS = `
 }
 `;
 
-export default function PrimaryCTA({ href = "/features", children }) {
+export default function PrimaryCTA({ href = "/features", children, onClick }) {
+  const inner = (
+    <>
+      <span className="sn-cta-label">{children}</span>
+      <svg
+        className="sn-cta-arrow"
+        width="14"
+        height="14"
+        viewBox="0 0 14 14"
+        fill="none"
+        aria-hidden="true"
+      >
+        <path
+          d="M2 7h10M8 3l4 4-4 4"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+      <span className="sn-cta-trajectory" aria-hidden="true" />
+    </>
+  );
+
   return (
     <>
       <style dangerouslySetInnerHTML={{ __html: CTA_CSS }} />
-      <a href={href} className="sn-cta-primary ds-focus-ring">
-        <span className="sn-cta-label">{children}</span>
-        <svg
-          className="sn-cta-arrow"
-          width="14"
-          height="14"
-          viewBox="0 0 14 14"
-          fill="none"
-          aria-hidden="true"
+      {onClick ? (
+        <button
+          type="button"
+          data-testid="hero-create-account"
+          onClick={onClick}
+          className="sn-cta-primary ds-focus-ring"
         >
-          <path
-            d="M2 7h10M8 3l4 4-4 4"
-            stroke="currentColor"
-            strokeWidth="1.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-        <span className="sn-cta-trajectory" aria-hidden="true" />
-      </a>
+          {inner}
+        </button>
+      ) : (
+        <a href={href} className="sn-cta-primary ds-focus-ring">
+          {inner}
+        </a>
+      )}
     </>
   );
 }

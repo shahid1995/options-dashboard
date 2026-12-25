@@ -439,7 +439,7 @@ export default function PaperTradingClientPage() {
               <Button
                 variant="primary"
                 size="lg"
-                onClick={openAuth}
+                onClick={() => openAuth("signup")}
                 testId="hero-cta-primary"
               >
                 Start Simulated Session
@@ -1045,7 +1045,7 @@ export default function PaperTradingClientPage() {
               <Button
                 variant="primary"
                 size="lg"
-                onClick={openAuth}
+                onClick={() => openAuth("signup")}
                 testId="cta-primary"
               >
                 Start Simulated Session &rarr;

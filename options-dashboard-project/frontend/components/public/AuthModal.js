@@ -150,9 +150,32 @@ function GoogleSignInButton({ onError }) {
   );
 }
 
-export default function AuthModal({ open, onClose, onAuth }) {
+const AUTH_TABS = [
+  { key: "signin", label: "Sign In" },
+  { key: "signup", label: "Create Account" },
+];
+
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(",");
+
+function getFocusable(container) {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+    (el) =>
+      el.getAttribute("tabindex") !== "-1" &&
+      (el.offsetParent !== null || el === document.activeElement || !el.hidden)
+  );
+}
+
+export default function AuthModal({ open, onClose, onAuth, mode = "signin" }) {
   const router = useRouter();
-  const [tab, setTab] = useState("signin");
+  const [tab, setTab] = useState(mode === "signup" ? "signup" : "signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -160,28 +183,85 @@ export default function AuthModal({ open, onClose, onAuth }) {
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const panelRef = useRef(null);
+  const tabRefs = useRef([]);
+  const previouslyFocusedRef = useRef(null);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
-  // Reset state on open/close
+  // Reset state on open/close and honour the requested entry intent.
   useEffect(() => {
     if (!open) return;
-    setTab("signin");
+    setTab(mode === "signup" ? "signup" : "signin");
     setEmail("");
     setPassword("");
     setDisplayName("");
     setError("");
     setSuccess("");
     setLoading(false);
-  }, [open]);
+  }, [open, mode]);
 
-  // Close on Escape
+  // Initial focus, focus containment, Escape dismiss, and focus restoration.
   useEffect(() => {
     if (!open) return;
-    const onKey = (e) => {
-      if (e.key === "Escape") onClose();
+    previouslyFocusedRef.current =
+      typeof document !== "undefined" ? document.activeElement : null;
+
+    const panel = panelRef.current;
+    const requestedTab = modeRef.current === "signup" ? "signup" : "signin";
+    const initialTarget =
+      panel?.querySelector(`#auth-modal-tab-${requestedTab}`) ||
+      getFocusable(panel)[0] ||
+      panel;
+    initialTarget?.focus?.();
+
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCloseRef.current?.();
+        return;
+      }
+      if (e.key !== "Tab") return;
+      const currentPanel = panelRef.current;
+      const focusables = getFocusable(currentPanel);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        currentPanel?.focus?.();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey) {
+        if (active === first || !currentPanel.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !currentPanel.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
     };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+
+    const onFocusIn = (e) => {
+      const currentPanel = panelRef.current;
+      if (!currentPanel || currentPanel.contains(e.target)) return;
+      const first = getFocusable(currentPanel)[0] || currentPanel;
+      first.focus?.();
+    };
+
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("focusin", onFocusIn);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("focusin", onFocusIn);
+      const previous = previouslyFocusedRef.current;
+      if (previous && typeof previous.focus === "function" && document.contains(previous)) {
+        previous.focus();
+      }
+    };
+  }, [open]);
 
   // Lock body scroll
   useEffect(() => {
@@ -192,6 +272,29 @@ export default function AuthModal({ open, onClose, onAuth }) {
   }, [open]);
 
   if (!open) return null;
+
+  const selectTab = (nextTab) => {
+    setTab(nextTab);
+    setError("");
+    setSuccess("");
+  };
+
+  const handleTabKeyDown = (event, index) => {
+    let nextIndex = null;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      nextIndex = (index + 1) % AUTH_TABS.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      nextIndex = (index - 1 + AUTH_TABS.length) % AUTH_TABS.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = AUTH_TABS.length - 1;
+    }
+    if (nextIndex === null) return;
+    event.preventDefault();
+    selectTab(AUTH_TABS[nextIndex].key);
+    tabRefs.current[nextIndex]?.focus();
+  };
 
   const handleAuthSuccess = (data) => {
     if (data?.session_id) setSessionId(data.session_id);
@@ -242,7 +345,7 @@ export default function AuthModal({ open, onClose, onAuth }) {
       onClick={handleBackdrop}
       role="dialog"
       aria-modal="true"
-      aria-label="Authentication"
+      aria-labelledby="auth-modal-title"
       style={{
         position: "fixed",
         inset: 0,
@@ -275,6 +378,7 @@ export default function AuthModal({ open, onClose, onAuth }) {
       >
         {/* Close button */}
         <button
+          type="button"
           data-testid="auth-modal-close"
           onClick={onClose}
           aria-label="Close"
@@ -311,30 +415,43 @@ export default function AuthModal({ open, onClose, onAuth }) {
                 fontSize: 11,
               }}
             >
-              OD
+              SN
             </span>
             <span style={{ fontSize: 14, fontWeight: 800, letterSpacing: 1.2, color: C.text }}>
               STRIKENOVA
             </span>
           </div>
-          <div style={{ fontSize: 18, fontWeight: 700, color: C.text, marginTop: 8 }}>
+          <h2
+            id="auth-modal-title"
+            style={{ fontSize: 18, fontWeight: 700, color: C.text, margin: "8px 0 0" }}
+          >
             {tab === "signin" ? "Welcome back" : "Create your account"}
-          </div>
+          </h2>
         </div>
 
         {/* Tabs */}
-        <div style={{ display: "flex", borderRadius: 8, border: `1px solid ${C.border}`, overflow: "hidden", marginBottom: 20 }}>
-          {[
-            { key: "signin", label: "Sign In" },
-            { key: "signup", label: "Create Account" },
-          ].map((t) => (
+        <div
+          role="tablist"
+          aria-label="Authentication mode"
+          style={{ display: "flex", borderRadius: 8, border: `1px solid ${C.border}`, overflow: "hidden", marginBottom: 20 }}
+        >
+          {AUTH_TABS.map((t, index) => (
             <button
               key={t.key}
+              ref={(el) => { tabRefs.current[index] = el; }}
+              type="button"
+              role="tab"
+              id={`auth-modal-tab-${t.key}`}
+              aria-selected={tab === t.key}
+              aria-controls="auth-modal-panel"
+              tabIndex={tab === t.key ? 0 : -1}
               data-testid={`auth-tab-${t.key}`}
-              onClick={() => { setTab(t.key); setError(""); setSuccess(""); }}
+              onClick={() => selectTab(t.key)}
+              onKeyDown={(event) => handleTabKeyDown(event, index)}
               style={{
                 flex: 1,
                 padding: "9px 0",
+                minHeight: 44,
                 background: tab === t.key ? "rgba(201,161,90,0.12)" : "transparent",
                 border: "none",
                 borderBottom: tab === t.key ? `2px solid ${C.gold}` : "2px solid transparent",
@@ -351,6 +468,7 @@ export default function AuthModal({ open, onClose, onAuth }) {
           ))}
         </div>
 
+        <div role="tabpanel" id="auth-modal-panel" aria-labelledby={`auth-modal-tab-${tab}`}>
         {/* Error */}
         {error && (
           <div
@@ -497,11 +615,15 @@ export default function AuthModal({ open, onClose, onAuth }) {
           Connect with Upstox
         </a>
 
-        {/* Footer note */}
-        <div style={{ marginTop: 20, textAlign: "center", fontSize: 11, color: C.faint, lineHeight: 1.5 }}>
-          By continuing, you agree to our Terms of Service.
+        {/* Footer note — verified against backend identity.py and crypto.py */}
+        <div
+          data-testid="auth-security-note"
+          style={{ marginTop: 20, textAlign: "center", fontSize: 11, color: C.faint, lineHeight: 1.5 }}
+        >
+          Passwords are stored as salted PBKDF2-HMAC-SHA256 hashes.
           <br />
-          Your credentials are encrypted and never shared.
+          Broker credentials and tokens are encrypted at rest with server-side keys.
+        </div>
         </div>
       </div>
     </div>
