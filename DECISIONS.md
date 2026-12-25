@@ -686,14 +686,16 @@ Derived datasets could silently outlive their upstream rights, and
    cutoff and the explicit owner (never deleting other owners' snapshots or
    ownerless legacy rows), and the background capture loop prunes only its
    configured capture user. The registered verifier structurally proves the
-   real storage column, mandatory owner parameters, owner-filtered queries,
-   owner-persisting writes, and that the complete DELETE predicate mandates
-   the exact owner equality: AND requires at least one mandatory conjunct
-   while every OR branch must require the same owner, so `OR 1=1`,
-   other-owner branches, non-mandatory nesting, missing/mismatched/hardcoded
-   owners, and inspection failures fail closed. Disposable PostgreSQL 16
-   tests verify actual owner-isolated pruning and wrapper pass-through and
-   rejection behavior.
+   canonical mapped `GexSnapshot.__table__` and its `owner_id` storage column,
+   that DELETE targets only that canonical mapped table (rejecting same-named
+   or wrong-schema tables, aliases and expressions), mandatory owner
+   parameters, owner-filtered queries, owner-persisting writes, and that the
+   complete DELETE predicate mandates the exact owner equality: AND requires
+   at least one mandatory conjunct while every OR branch must require the same
+   owner, so `OR 1=1`, other-owner branches, non-mandatory nesting,
+   missing/mismatched/hardcoded owners, and inspection failures fail closed.
+   Disposable PostgreSQL 16 tests verify actual owner-isolated pruning and
+   wrapper pass-through and rejection behavior.
 4. Derived datasets transitively inherit the most restrictive upstream
    ownership, permitted purposes and redistribution rights.
 5. Each top-level governed invocation creates one manifest before rights

@@ -11,13 +11,17 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from sqlalchemy import and_, create_engine, delete, inspect, or_, select, text
+from sqlalchemy import (
+    Column, MetaData, String, Table,
+    and_, create_engine, delete, inspect, or_, select, text,
+)
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -908,6 +912,38 @@ class TestOwnerEnforcementVerifier:
 
         monkeypatch.setattr(gex_history, "prune_gex_snapshots", scoped_delete)
         assert gov.verify_owner_enforcement("gex_snapshots") == (True, "")
+
+    @pytest.mark.parametrize(
+        "schema",
+        [None, "shadow"],
+        ids=["unrelated_same_name_table", "different_schema_same_name_table"],
+    )
+    def test_prune_same_named_non_canonical_table_fails_closed(
+        self, monkeypatch, schema,
+    ):
+        shadow_table = Table(
+            "gex_snapshots",
+            MetaData(),
+            Column("owner_id", String(128)),
+            schema=schema,
+        )
+
+        def shadow_delete(db, retention_days=90, *, owner_id: str):
+            if not owner_id or not owner_id.strip():
+                raise ValueError("owner required")
+            db.execute(
+                delete(shadow_table).where(
+                    shadow_table.c.owner_id == owner_id,
+                ),
+            )
+            db.commit()
+            return 0
+
+        monkeypatch.setattr(gex_history, "prune_gex_snapshots", shadow_delete)
+        ok, reason = gov.verify_owner_enforcement("gex_snapshots")
+        assert ok is False
+        assert "owner enforcement is missing" in reason
+        assert "did not execute a real gex_snapshots DELETE" in reason
 
     def test_prune_owner_equality_or_true_bypass_fails_closed(self, monkeypatch):
         def or_true_delete(db, retention_days=90, *, owner_id: str):
@@ -2778,42 +2814,75 @@ def _postgres_gex_row(*, owner_id, captured_at, net_gex, symbol="NIFTY"):
     )
 
 
-@pytest.mark.skipif(
-    not os.environ.get("GOVERNANCE_POSTGRES_URL"),
-    reason="PostgreSQL 16 rehearsal URL not configured",
-)
-def test_postgresql_16_prune_gex_snapshots_isolates_owners():
-    """Real disposable PG16 cleanup must not cross owners or delete legacy rows."""
+def _postgres_gex_rows(session, owners, legacy_symbol):
+    """Load only the rows created for one disposable PG16 test."""
+    return session.scalars(
+        select(GexSnapshot).where(
+            or_(
+                GexSnapshot.owner_id.in_(list(owners)),
+                and_(
+                    GexSnapshot.owner_id.is_(None),
+                    GexSnapshot.symbol == legacy_symbol,
+                ),
+            ),
+        ),
+    ).all()
+
+
+def _cleanup_postgres_gex_rows(session_factory, owners, legacy_symbol):
+    """Remove rows created for one disposable PG16 test."""
+    cleanup = session_factory()
+    try:
+        cleanup.execute(
+            delete(GexSnapshot).where(
+                GexSnapshot.owner_id.in_(list(owners)),
+            ),
+        )
+        cleanup.execute(
+            delete(GexSnapshot).where(
+                GexSnapshot.owner_id.is_(None),
+                GexSnapshot.symbol == legacy_symbol,
+            ),
+        )
+        cleanup.commit()
+    except Exception:  # pragma: no cover - best-effort cleanup
+        cleanup.rollback()
+    finally:
+        cleanup.close()
+
+
+@contextmanager
+def _postgres_gex_work_session(prefix):
+    """Prepare an isolated disposable PG16 fixture and clean it up afterward."""
     from alembic import command
     from sqlalchemy.orm import sessionmaker as _sessionmaker
 
     url = os.environ["GOVERNANCE_POSTGRES_URL"]
-    cfg = _alembic_config(url)
-    command.upgrade(cfg, "head")
+    command.upgrade(_alembic_config(url), "head")
     engine = create_engine(url)
     Session = _sessionmaker(bind=engine, autocommit=False, autoflush=False)
-    tag = f"pg16-prune-{os.urandom(4).hex()}"
-    owner_a = f"{tag}-a"
-    owner_b = f"{tag}-b"
+    tag = f"{prefix}-{os.urandom(4).hex()}"
+    owners = (f"{tag}-a", f"{tag}-b")
     legacy_symbol = f"LEG{os.urandom(4).hex().upper()}"
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     old = now - timedelta(days=200)
     recent = now - timedelta(days=10)
+    work = None
     try:
         setup = Session()
         try:
             setup.add_all([
                 _postgres_gex_row(
-                    owner_id=owner_a, captured_at=old, net_gex=1.0,
+                    owner_id=owners[0], captured_at=old, net_gex=1.0,
                 ),
                 _postgres_gex_row(
-                    owner_id=owner_a, captured_at=recent, net_gex=2.0,
+                    owner_id=owners[0], captured_at=recent, net_gex=2.0,
                 ),
                 _postgres_gex_row(
-                    owner_id=owner_b, captured_at=old, net_gex=3.0,
+                    owner_id=owners[1], captured_at=old, net_gex=3.0,
                 ),
                 _postgres_gex_row(
-                    owner_id=owner_b, captured_at=recent, net_gex=4.0,
+                    owner_id=owners[1], captured_at=recent, net_gex=4.0,
                 ),
                 _postgres_gex_row(
                     owner_id=None, captured_at=old, net_gex=5.0,
@@ -2823,76 +2892,48 @@ def test_postgresql_16_prune_gex_snapshots_isolates_owners():
             setup.commit()
         finally:
             setup.close()
-
         work = Session()
-        try:
-            deleted = gex_history.prune_gex_snapshots(
-                work, retention_days=90, owner_id=owner_a,
-            )
-            assert deleted == 1
-            rows = work.scalars(
-                select(GexSnapshot).where(
-                    or_(
-                        GexSnapshot.owner_id.in_([owner_a, owner_b]),
-                        and_(
-                            GexSnapshot.owner_id.is_(None),
-                            GexSnapshot.symbol == legacy_symbol,
-                        ),
-                    ),
-                ),
-            ).all()
-            assert sorted(row.net_gex for row in rows) == [2.0, 3.0, 4.0, 5.0]
-            assert sum(row.owner_id == owner_a for row in rows) == 1
-            assert sum(row.owner_id == owner_b for row in rows) == 2
-            legacy_rows = [row for row in rows if row.owner_id is None]
-            assert len(legacy_rows) == 1
-            assert legacy_rows[0].net_gex == 5.0
-            assert legacy_rows[0].symbol == legacy_symbol
-
-            # Owner B cleanup must also leave the ownerless legacy row intact.
-            work.expire_all()
-            deleted_b = gex_history.prune_gex_snapshots(
-                work, retention_days=90, owner_id=owner_b,
-            )
-            assert deleted_b == 1
-            work.expire_all()
-            remaining = work.scalars(
-                select(GexSnapshot).where(
-                    or_(
-                        GexSnapshot.owner_id.in_([owner_a, owner_b]),
-                        and_(
-                            GexSnapshot.owner_id.is_(None),
-                            GexSnapshot.symbol == legacy_symbol,
-                        ),
-                    ),
-                ),
-            ).all()
-            assert sorted(row.net_gex for row in remaining) == [2.0, 4.0, 5.0]
-            assert [
-                row.owner_id for row in remaining if row.owner_id is None
-            ] == [None]
-        finally:
-            work.close()
+        yield work, owners, legacy_symbol
     finally:
-        cleanup = Session()
-        try:
-            cleanup.execute(
-                delete(GexSnapshot).where(
-                    GexSnapshot.owner_id.in_([owner_a, owner_b]),
-                ),
-            )
-            cleanup.execute(
-                delete(GexSnapshot).where(
-                    GexSnapshot.owner_id.is_(None),
-                    GexSnapshot.symbol == legacy_symbol,
-                ),
-            )
-            cleanup.commit()
-        except Exception:  # pragma: no cover - best-effort cleanup
-            cleanup.rollback()
-        finally:
-            cleanup.close()
+        if work is not None:
+            work.close()
+        _cleanup_postgres_gex_rows(Session, owners, legacy_symbol)
         engine.dispose()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("GOVERNANCE_POSTGRES_URL"),
+    reason="PostgreSQL 16 rehearsal URL not configured",
+)
+def test_postgresql_16_prune_gex_snapshots_isolates_owners():
+    """Real disposable PG16 cleanup must not cross owners or delete legacy rows."""
+    with _postgres_gex_work_session("pg16-prune") as (work, owners, legacy_symbol):
+        owner_a, owner_b = owners
+        deleted = gex_history.prune_gex_snapshots(
+            work, retention_days=90, owner_id=owner_a,
+        )
+        assert deleted == 1
+        rows = _postgres_gex_rows(work, owners, legacy_symbol)
+        assert sorted(row.net_gex for row in rows) == [2.0, 3.0, 4.0, 5.0]
+        assert sum(row.owner_id == owner_a for row in rows) == 1
+        assert sum(row.owner_id == owner_b for row in rows) == 2
+        legacy_rows = [row for row in rows if row.owner_id is None]
+        assert len(legacy_rows) == 1
+        assert legacy_rows[0].net_gex == 5.0
+        assert legacy_rows[0].symbol == legacy_symbol
+
+        # Owner B cleanup must also leave the ownerless legacy row intact.
+        work.expire_all()
+        deleted_b = gex_history.prune_gex_snapshots(
+            work, retention_days=90, owner_id=owner_b,
+        )
+        assert deleted_b == 1
+        work.expire_all()
+        remaining = _postgres_gex_rows(work, owners, legacy_symbol)
+        assert sorted(row.net_gex for row in remaining) == [2.0, 4.0, 5.0]
+        assert [
+            row.owner_id for row in remaining if row.owner_id is None
+        ] == [None]
 
 
 @pytest.mark.skipif(
@@ -2903,23 +2944,8 @@ def test_postgresql_16_retention_wrapper_owner_isolation_and_pass_through(
     monkeypatch,
 ):
     """PG16 wrapper rejects blank owners and forwards the exact owner to pruning."""
-    from alembic import command
-    from sqlalchemy.orm import sessionmaker as _sessionmaker
-
     from app.services.gex_capture import get_retention_days, run_retention_cleanup
 
-    url = os.environ["GOVERNANCE_POSTGRES_URL"]
-    cfg = _alembic_config(url)
-    command.upgrade(cfg, "head")
-    engine = create_engine(url)
-    Session = _sessionmaker(bind=engine, autocommit=False, autoflush=False)
-    tag = f"pg16-wrapper-{os.urandom(4).hex()}"
-    owner_a = f"{tag}-a"
-    owner_b = f"{tag}-b"
-    legacy_symbol = f"LEG{os.urandom(4).hex().upper()}"
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
-    old = now - timedelta(days=200)
-    recent = now - timedelta(days=10)
     calls = []
     real_prune = gex_history.prune_gex_snapshots
 
@@ -2929,97 +2955,32 @@ def test_postgresql_16_retention_wrapper_owner_isolation_and_pass_through(
             session, retention_days=retention_days, owner_id=owner_id,
         )
 
-    try:
-        setup = Session()
-        try:
-            setup.add_all([
-                _postgres_gex_row(
-                    owner_id=owner_a, captured_at=old, net_gex=1.0,
-                ),
-                _postgres_gex_row(
-                    owner_id=owner_a, captured_at=recent, net_gex=2.0,
-                ),
-                _postgres_gex_row(
-                    owner_id=owner_b, captured_at=old, net_gex=3.0,
-                ),
-                _postgres_gex_row(
-                    owner_id=owner_b, captured_at=recent, net_gex=4.0,
-                ),
-                _postgres_gex_row(
-                    owner_id=None, captured_at=old, net_gex=5.0,
-                    symbol=legacy_symbol,
-                ),
-            ])
-            setup.commit()
-        finally:
-            setup.close()
+    with _postgres_gex_work_session("pg16-wrapper") as (
+        work, owners, legacy_symbol,
+    ):
+        owner_a, owner_b = owners
+        for invalid_owner in (None, "", "   "):
+            with pytest.raises(ValueError, match="owner_id is required"):
+                run_retention_cleanup(work, owner_id=invalid_owner)
+        assert calls == []
+        untouched = _postgres_gex_rows(work, owners, legacy_symbol)
+        assert sorted(row.net_gex for row in untouched) == [
+            1.0, 2.0, 3.0, 4.0, 5.0,
+        ]
 
-        work = Session()
-        try:
-            for invalid_owner in (None, "", "   "):
-                with pytest.raises(ValueError, match="owner_id is required"):
-                    run_retention_cleanup(work, owner_id=invalid_owner)
-            assert calls == []
-            untouched = work.scalars(
-                select(GexSnapshot).where(
-                    or_(
-                        GexSnapshot.owner_id.in_([owner_a, owner_b]),
-                        and_(
-                            GexSnapshot.owner_id.is_(None),
-                            GexSnapshot.symbol == legacy_symbol,
-                        ),
-                    ),
-                ),
-            ).all()
-            assert sorted(row.net_gex for row in untouched) == [
-                1.0, 2.0, 3.0, 4.0, 5.0,
-            ]
-
-            monkeypatch.setattr(
-                "app.services.gex_capture.prune_gex_snapshots",
-                recording_prune,
-            )
-            work.expire_all()
-            deleted = run_retention_cleanup(work, owner_id=owner_a)
-            assert deleted == 1
-            assert calls == [(work, get_retention_days(), owner_a)]
-            work.expire_all()
-            remaining = work.scalars(
-                select(GexSnapshot).where(
-                    or_(
-                        GexSnapshot.owner_id.in_([owner_a, owner_b]),
-                        and_(
-                            GexSnapshot.owner_id.is_(None),
-                            GexSnapshot.symbol == legacy_symbol,
-                        ),
-                    ),
-                ),
-            ).all()
-            assert sorted(row.net_gex for row in remaining) == [2.0, 3.0, 4.0, 5.0]
-            assert sum(row.owner_id == owner_a for row in remaining) == 1
-            assert sum(row.owner_id == owner_b for row in remaining) == 2
-            assert [
-                row.net_gex for row in remaining if row.owner_id is None
-            ] == [5.0]
-        finally:
-            work.close()
-    finally:
-        cleanup = Session()
-        try:
-            cleanup.execute(
-                delete(GexSnapshot).where(
-                    GexSnapshot.owner_id.in_([owner_a, owner_b]),
-                ),
-            )
-            cleanup.execute(
-                delete(GexSnapshot).where(
-                    GexSnapshot.owner_id.is_(None),
-                    GexSnapshot.symbol == legacy_symbol,
-                ),
-            )
-            cleanup.commit()
-        except Exception:  # pragma: no cover - best-effort cleanup
-            cleanup.rollback()
-        finally:
-            cleanup.close()
-        engine.dispose()
+        monkeypatch.setattr(
+            "app.services.gex_capture.prune_gex_snapshots",
+            recording_prune,
+        )
+        work.expire_all()
+        deleted = run_retention_cleanup(work, owner_id=owner_a)
+        assert deleted == 1
+        assert calls == [(work, get_retention_days(), owner_a)]
+        work.expire_all()
+        remaining = _postgres_gex_rows(work, owners, legacy_symbol)
+        assert sorted(row.net_gex for row in remaining) == [2.0, 3.0, 4.0, 5.0]
+        assert sum(row.owner_id == owner_a for row in remaining) == 1
+        assert sum(row.owner_id == owner_b for row in remaining) == 2
+        assert [
+            row.net_gex for row in remaining if row.owner_id is None
+        ] == [5.0]
