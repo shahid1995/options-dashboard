@@ -107,7 +107,7 @@ GitHub Actions currently verifies:
 - backend imports;
 - selected backend GEX tests;
 - selected backend candle tests;
-- historical-data governance tests, including a disposable PostgreSQL 16 migration rehearsal (`GOVERNANCE_POSTGRES_URL`, `postgres:16` service; never hosted Neon);
+- historical-data governance tests, including disposable PostgreSQL 16 migration rehearsal and owner-scoped GEX retention-isolation tests (`GOVERNANCE_POSTGRES_URL`, `postgres:16` service; never hosted Neon);
 - full frontend Vitest suite;
 - frontend Next.js production build.
 
@@ -246,7 +246,7 @@ Expected values should be independently derived where practical.
 
 Verify normalization, validation, retry behavior, idempotent persistence, checkpoints, completeness reporting, raw/derived separation, and source-specific failures.
 
-Historical-data governance verification additionally covers ownership enforcement (explicit owner required, verified mechanism required, catalog boolean alone rejected, cross-owner isolation, owner never inferred/fabricated, fail-closed read routes), direct ownerless rejection before any DB/calculation/deletion work for `gex_snapshots` reads/counts/writes/captures/retention pruning, owner-scoped cleanup isolation (owner A deletes only expired owner-A rows, preserving non-expired A, all owner-B rows including expired, and ownerless legacy rows), wrapper/background-loop owner identity pass-through, behavioral verifier proof of the real owner column, mandatory owner parameters, owner-filtered queries, owner-persisting writes, owner-filtered DELETE pruning with unfiltered/wrong-owner/probe-exception negatives, and fail-closed verification errors, terminal run-evidence immutability including a serialized finalization/write race on disposable PostgreSQL 16, and observation-based completeness semantics (unknown/empty/skipped/partial/complete, stage counts not mixed, derived counts do not imply raw completeness, prior-run evidence ignored).
+Historical-data governance verification additionally covers ownership enforcement (explicit owner required, verified mechanism required, catalog boolean alone rejected, cross-owner isolation, owner never inferred/fabricated, fail-closed read routes), direct ownerless rejection before any DB/calculation/deletion work for `gex_snapshots` reads/counts/writes/captures/retention pruning, owner-scoped cleanup isolation (owner A deletes only expired owner-A rows, preserving non-expired A, all owner-B rows including expired, and ownerless legacy rows), wrapper/background-loop owner identity pass-through, structural verifier proof of the real owner column, mandatory owner parameters, owner-filtered queries, owner-persisting writes, and mandatory owner enforcement in the complete DELETE predicate (AND-conjunction proof, OR branches must all require the owner; `OR 1=1`, other-owner OR branches, nested non-mandatory owner equality, missing/mismatched/hardcoded owners, unfiltered deletes, and probe/inspection exceptions rejected), fail-closed verification errors, real disposable PostgreSQL 16 owner-isolated pruning and wrapper validation/pass-through (owner A deletes only expired rows, owner B and ownerless legacy rows are preserved, blank owners are rejected), terminal run-evidence immutability including a serialized finalization/write race on disposable PostgreSQL 16, and observation-based completeness semantics (unknown/empty/skipped/partial/complete, stage counts not mixed, derived counts do not imply raw completeness, prior-run evidence ignored).
 
 ---
 
@@ -319,7 +319,7 @@ GitHub Actions is the repository's automated verification layer.
 - application import verification;
 - selected GEX tests;
 - selected candle tests;
-- historical-data governance tests and a disposable PostgreSQL 16 migration rehearsal in the `governance-postgres16` job (`GOVERNANCE_POSTGRES_URL`).
+- historical-data governance tests, including disposable PostgreSQL 16 migration rehearsal and owner-scoped GEX retention-isolation tests, in the `governance-postgres16` job (`GOVERNANCE_POSTGRES_URL`).
 
 ### Pylint CI
 

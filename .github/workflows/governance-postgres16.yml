@@ -40,5 +40,5 @@ jobs:
         run: |
           pip install --only-binary :all: --no-binary upstox-python-sdk,uuid --require-hashes -r requirements-dev.txt
           pip install --only-binary :all: --require-hashes --no-deps -r requirements-governance-postgres16.txt
-      - name: Run governance tests and disposable PostgreSQL 16 migration rehearsal
+      - name: Run governance, retention-isolation, and disposable PostgreSQL 16 migration tests
         run: python -m pytest tests/test_historical_data_governance.py tests/test_alembic_migrations.py -q

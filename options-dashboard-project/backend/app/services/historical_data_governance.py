@@ -14,11 +14,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
-from sqlalchemy import inspect as sa_inspect, select
+from sqlalchemy import Column, inspect as sa_inspect, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
-from sqlalchemy.sql import visitors
+from sqlalchemy.sql import operators
 from sqlalchemy.sql.dml import Delete
+from sqlalchemy.sql.elements import BindParameter, BooleanClauseList, Grouping
 
 from app.governance_models import (
     HistoricalDatasetGovernance,
@@ -188,27 +189,76 @@ def _ownerless_probe_is_rejected(func: Any, args: tuple[Any, ...], owner_id: Any
     return not result
 
 
+def _is_gex_owner_column(node: Any) -> bool:
+    """Return True only for the real gex_snapshots.owner_id column."""
+    return (
+        isinstance(node, Column)
+        and getattr(node, "name", None) == "owner_id"
+        and getattr(getattr(node, "table", None), "name", None) == "gex_snapshots"
+    )
+
+
+def _is_bound_owner_value(node: Any, owner_id: str) -> bool:
+    """Return True only for a bound literal string equal to the probed owner."""
+    return (
+        isinstance(node, BindParameter)
+        and isinstance(getattr(node, "value", None), str)
+        and getattr(node, "value", None) == owner_id
+    )
+
+
+def _is_exact_owner_equality(expr: Any, owner_id: str) -> bool:
+    """Recognize only ``gex_snapshots.owner_id == <probed owner literal>``."""
+    if getattr(expr, "operator", None) is not operators.eq:
+        return False
+    left = getattr(expr, "left", None)
+    right = getattr(expr, "right", None)
+    return (
+        _is_gex_owner_column(left) and _is_bound_owner_value(right, owner_id)
+    ) or (
+        _is_gex_owner_column(right) and _is_bound_owner_value(left, owner_id)
+    )
+
+
+def _predicate_requires_owner(expr: Any, owner_id: str) -> bool:
+    """Prove the full boolean predicate mandates the exact owner equality.
+
+    AND restricts: one mandatory conjunct is sufficient. OR is permissive:
+    every branch must itself mandate the same owner equality. Any other
+    expression shape is rejected fail-closed rather than treated as an owner
+    filter merely because an equality node appears somewhere in the tree.
+    """
+    if expr is None:
+        return False
+    if isinstance(expr, Grouping):
+        return _predicate_requires_owner(expr.element, owner_id)
+    if isinstance(expr, BooleanClauseList):
+        clauses = tuple(expr.clauses)
+        if not clauses:
+            return False
+        if expr.operator is operators.and_:
+            return any(
+                _predicate_requires_owner(clause, owner_id)
+                for clause in clauses
+            )
+        if expr.operator is operators.or_:
+            return all(
+                _predicate_requires_owner(clause, owner_id)
+                for clause in clauses
+            )
+        return False
+    return _is_exact_owner_equality(expr, owner_id)
+
+
 def _statement_filters_by_owner(stmt: Any, owner_id: str) -> bool:
-    """Return True only when a statement contains an owner_id equality filter."""
+    """Return True only when the complete WHERE predicate mandates owner_id."""
     try:
         whereclause = getattr(stmt, "whereclause", None)
-        if whereclause is None:
+        if whereclause is None or not isinstance(owner_id, str):
             return False
-        for expr in visitors.iterate(whereclause):
-            left = getattr(expr, "left", None)
-            right = getattr(expr, "right", None)
-            operator_name = getattr(getattr(expr, "operator", None), "__name__", "")
-            table_name = getattr(getattr(left, "table", None), "name", None)
-            if (
-                operator_name == "eq"
-                and getattr(left, "name", None) == "owner_id"
-                and table_name == "gex_snapshots"
-                and getattr(right, "value", None) == owner_id
-            ):
-                return True
+        return _predicate_requires_owner(whereclause, owner_id)
     except Exception:  # pylint: disable=broad-exception-caught  # fail closed on inspection errors
         return False
-    return False
 
 
 def _probe_delete_owner_filter(
