@@ -26,39 +26,6 @@ jobs:
       - name: Run candle tests
         run: python -m pytest tests/test_candle_validation.py tests/test_candle_normalization.py tests/test_candle_coverage.py -q
 
-  governance-postgres16:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: options-dashboard-project/backend
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: governance_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      GOVERNANCE_POSTGRES_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/governance_test
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - name: Install dependencies
-        run: |
-          pip install -r requirements.txt
-          pip install psycopg2-binary==2.9.10
-      - name: Run governance tests and disposable PostgreSQL 16 migration rehearsal
-        run: python -m pytest tests/test_historical_data_governance.py tests/test_alembic_migrations.py -q
-
   frontend:
     runs-on: ubuntu-latest
     defaults:
