@@ -32,12 +32,13 @@ Architecture::
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -54,7 +55,9 @@ from app.services.upstox_client import (
     UpstoxClient,
     UpstoxAuthenticationError,
     UpstoxClientError,
+    UpstoxEntitlementError,
 )
+from app.services.candle_range import build_contract_candle_plan
 from app.utils.market_time import IST
 
 logger = logging.getLogger(__name__)
@@ -223,13 +226,21 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
     db: Session,
     client: UpstoxClient,
     run_id: str,
+    *,
+    sleep_fn: Callable[[float], Awaitable[None]] | None = None,
 ) -> tuple[int, list[str]]:
     """Refresh contract metadata for recent/expiring expiries.
+
+    Request spacing is awaited so the event loop (and concurrent stages) are
+    never blocked by a synchronous sleep.  ``sleep_fn`` is an optional test
+    seam; production callers use :func:`asyncio.sleep`.
 
     Returns (contracts_upserted, errors).
     """
     errors: list[str] = []
     inserted = 0
+    sleep = sleep_fn or asyncio.sleep
+    requests_started = 0
 
     try:
         # Get available expiries from Upstox
@@ -255,6 +266,12 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
 
         for exp_date in active:
             try:
+                # Space requests without blocking the event loop.  This is
+                # awaited before each subsequent request, including retries of
+                # the same stage across expiries.
+                if requests_started:
+                    await sleep(REQUEST_DELAY)
+                requests_started += 1
                 raw_contracts = await client.get_contracts(NIFTY_INDEX_KEY, exp_date)
                 if not raw_contracts:
                     continue
@@ -267,7 +284,6 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
                 )
                 new_count = sum(1 for r in results if r.action == "inserted")
                 inserted += new_count
-                time.sleep(REQUEST_DELAY)
 
             except UpstoxAuthenticationError:
                 raise
@@ -294,17 +310,23 @@ async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id i
     client: UpstoxClient,
     target_date: date,
     run_id: str,
+    *,
+    sleep_fn: Callable[[float], Awaitable[None]] | None = None,
 ) -> tuple[int, int, list[str]]:
     """Fetch option candles for instruments that are missing today's data.
 
     Only processes instruments that exist in contract_specs and are
-    missing candle data for the target date.
+    missing candle data for the target date.  Request spacing is awaited at
+    every chunk boundary so the event loop is never blocked by a synchronous
+    sleep.  ``sleep_fn`` is an optional test seam.
 
     Returns (instruments_processed, candles_inserted, errors).
     """
     errors: list[str] = []
     inserted = 0
     processed = 0
+    sleep = sleep_fn or asyncio.sleep
+    requests_started = 0
 
     # Get instruments that already have candles for this date
     day_start = datetime.combine(target_date, datetime.min.time())
@@ -349,11 +371,27 @@ async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id i
         ik = spec.instrument_key
         processed += 1
 
-        # Use expiry as both from/to for expired contracts
+        # Walk the bounded, chunked contract lifetime.  Upstox expired-candle
+        # path args are inclusive (to_date, from_date); requesting
+        # expiry==from==to only returns the expiry-day window.
         try:
-            candles = await client.get_expired_historical_candles(
-                ik, DEFAULT_INTERVAL_API, spec.expiry, spec.expiry,
+            from app.config import settings
+            plan = build_contract_candle_plan(
+                spec.expiry,
+                interval=DEFAULT_INTERVAL_API,
+                lookback_days=settings.CANDLE_CONTRACT_LOOKBACK_DAYS,
             )
+            candles: list = []
+            for chunk in plan:
+                # Space each request boundary without blocking the event loop.
+                if requests_started:
+                    await sleep(REQUEST_DELAY)
+                requests_started += 1
+                chunk_candles = await client.get_expired_historical_candles(
+                    ik, DEFAULT_INTERVAL_API, chunk.to_iso, chunk.from_iso,
+                )
+                if chunk_candles:
+                    candles.extend(chunk_candles)
 
             if candles:
                 from app.services.option_candles import (
@@ -367,8 +405,14 @@ async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id i
                 saved = record_option_candles(db, valid)
                 inserted += saved
 
-            time.sleep(REQUEST_DELAY)
-
+        except UpstoxEntitlementError as e:
+            # Fail closed: missing plan entitlement (e.g. UDAPI1149) is not
+            # a transient error and must not trigger further requests.
+            errors.append(
+                f"Option {ik}: entitlement required "
+                f"({e.error_code or 'ENTITLEMENT_REQUIRED'})"
+            )
+            break
         except UpstoxAuthenticationError:
             raise
         except UpstoxClientError as e:

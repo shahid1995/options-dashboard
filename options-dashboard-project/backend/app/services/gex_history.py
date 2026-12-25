@@ -168,13 +168,16 @@ def get_gex_snapshots(
     since: datetime | None = None,
     owner_id: str | None = None,
 ) -> list[dict]:
-    """Query stored GEX snapshots, oldest-first, optionally filtered.
+    """Query the most recent stored GEX snapshots, oldest-first.
 
     Phase 8F: when ``owner_id`` is provided, only returns snapshots
     belonging to that authenticated session.
 
     ``since`` filters to snapshots captured after the given datetime.
-    Results are returned oldest-first so consumers can compute sequential ΔGEX.
+    ``limit`` selects the newest matching window (descending by captured_at,
+    with id as a deterministic tie-breaker), then results are reversed to
+    oldest-first so consumers can still treat the last element as the latest
+    capture and compute sequential ΔGEX.
     """
     stmt = select(GexSnapshot).where(GexSnapshot.symbol == symbol.upper())
     if expiry:
@@ -183,8 +186,12 @@ def get_gex_snapshots(
         stmt = stmt.where(GexSnapshot.captured_at >= since)
     if owner_id:
         stmt = stmt.where(GexSnapshot.owner_id == owner_id)
-    stmt = stmt.order_by(GexSnapshot.captured_at.asc()).limit(max(1, limit))
-    return [_row_to_dict(row) for row in db.scalars(stmt)]
+    stmt = stmt.order_by(
+        GexSnapshot.captured_at.desc(), GexSnapshot.id.desc(),
+    ).limit(max(1, limit))
+    rows = list(db.scalars(stmt))
+    rows.reverse()
+    return [_row_to_dict(row) for row in rows]
 
 
 def get_latest_snapshot(
@@ -203,7 +210,9 @@ def get_latest_snapshot(
         stmt = stmt.where(GexSnapshot.expiry == expiry)
     if owner_id:
         stmt = stmt.where(GexSnapshot.owner_id == owner_id)
-    stmt = stmt.order_by(GexSnapshot.captured_at.desc()).limit(1)
+    stmt = stmt.order_by(
+        GexSnapshot.captured_at.desc(), GexSnapshot.id.desc(),
+    ).limit(1)
     row = db.scalars(stmt).first()
     return _row_to_dict(row) if row else None
 
@@ -256,6 +265,8 @@ def _row_to_dict(row: GexSnapshot) -> dict:
         "owner_id": row.owner_id,
         "connection_id": row.connection_id,
         "data_source": row.data_source,
+        # camelCase alias consumed by the snapshot API response model
+        "dataSource": row.data_source,
         "symbol": row.symbol,
         "expiry": row.expiry,
         "spot": row.spot,

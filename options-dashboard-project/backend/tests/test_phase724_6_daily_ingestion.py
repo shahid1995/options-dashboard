@@ -17,6 +17,7 @@ All tests use mocked HTTP responses. No real Upstox API calls are made.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date, datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -42,6 +43,7 @@ from app.services.daily_ingestion import (
     _ingest_option_candles,
     NIFTY_INDEX_KEY,
     NIFTY_SYMBOL,
+    REQUEST_DELAY,
 )
 from app.services.upstox_client import UpstoxClient, UpstoxAuthenticationError
 
@@ -288,6 +290,73 @@ class TestOptionIncremental:
         )
         assert processed == 0
         client.get_expired_historical_candles.assert_not_called()
+
+
+class TestAsyncRequestSpacing:
+    @pytest.mark.asyncio
+    async def test_refresh_contracts_awaits_spacing_between_requests(self, db):
+        """Contract refresh awaits spacing before each subsequent request."""
+        events: list[str] = []
+        delays: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            delays.append(delay)
+            events.append("sleep")
+            await asyncio.sleep(0)
+
+        today = datetime.now(timezone.utc).date()
+        expiries = [(today - timedelta(days=1)).isoformat(), today.isoformat()]
+
+        async def get_contracts(*args, **kwargs):
+            events.append("request")
+            return []
+
+        client = _mock_client()
+        client.get_expiries = AsyncMock(return_value=expiries)
+        client.get_contracts = AsyncMock(side_effect=get_contracts)
+
+        inserted, errors = await _refresh_contracts(
+            db, client, "test_run", sleep_fn=fake_sleep,
+        )
+
+        assert inserted == 0
+        assert errors == []
+        assert events == ["request", "sleep", "request"]
+        assert delays == [REQUEST_DELAY]
+
+    @pytest.mark.asyncio
+    async def test_option_chunks_await_spacing_at_every_request_boundary(self, db):
+        """Option ingestion awaits spacing before each subsequent chunk."""
+        _add_spec(db, "NSE_FO|63935|28-07-2026", "2026-07-28", 24500, "CE")
+        _add_spec(db, "NSE_FO|63936|28-07-2026", "2026-07-28", 24550, "PE")
+
+        events: list[str] = []
+        delays: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            # Reaching this body proves the production code awaits sleep_fn.
+            delays.append(delay)
+            events.append("sleep")
+            await asyncio.sleep(0)
+
+        async def fetch(*args, **kwargs):
+            events.append("request")
+            return []
+
+        client = _mock_client()
+        client.get_expired_historical_candles = AsyncMock(side_effect=fetch)
+
+        processed, inserted, errors = await _ingest_option_candles(
+            db, client, date(2026, 7, 28), "test_run", sleep_fn=fake_sleep,
+        )
+
+        request_count = client.get_expired_historical_candles.call_count
+        assert processed == 2
+        assert inserted == 0
+        assert errors == []
+        assert request_count > 2  # multiple chunks per instrument
+        assert events == ["request", "sleep"] * (request_count - 1) + ["request"]
+        assert delays == [REQUEST_DELAY] * (request_count - 1)
 
 
 # ---------------------------------------------------------------------------

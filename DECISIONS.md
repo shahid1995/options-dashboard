@@ -61,6 +61,7 @@ Do not rewrite historical decisions to make the history look cleaner. When direc
 | ADR-009 | Keep historical market-data collection disabled by default and operationally bounded | Active |
 | ADR-010 | Keep the public website and authenticated application as separate application/deployment concerns | Active |
 | ADR-011 | Preserve GitHub as implementation/project authority and keep durable knowledge outside implementation state | Active |
+| ADR-020 | Historical market data is entitlement-gated, bounded and owner-scoped; captured snapshots are not reconstructed history | Active |
 | ADR-017 | PostgreSQL migration-lease protocol, versioned bootstrap/barrier and guarded operator migration path (see `docs/ADR-017-018-POSTGRES-LEASE-DESIGN.md`) | Approved |
 | ADR-018 | Dedicated migration identity and zero runtime privilege on migration infrastructure (see `docs/ADR-017-018-POSTGRES-LEASE-DESIGN.md`) | Approved |
 | ADR-019 | Clean-slate Neon PostgreSQL target; CockroachDB retired (`docs/ADR-019-NEON-CLEAN-SLATE.md`) | Active |
@@ -577,6 +578,63 @@ A change to an accepted architectural decision requires an explicit decision tra
 - `PROJECT-CONTROL.md`
 - `options-dashboard-project/docs/PROJECT_STATUS_CURRENT.md`
 - current AI workspace control documents.
+
+---
+
+## ADR-020 — Historical Market Data is Entitlement-Gated, Bounded and Owner-Scoped
+
+**Status:** Active
+**Date:** 2026-12 (Issue #211)
+**Category:** Data / Licensing / Operations
+
+### Context
+
+Issue #211 investigated why historical option candles, historical Greeks and
+historical GEX were empty. Two code defects were found (the expired-candle
+request used the expiry as both range ends; the adaptive `GlobalRateLimiter`
+had been reduced to a stub missing methods the orchestrator calls). In
+addition, expired Upstox candles require an Upstox Plus entitlement
+(`UDAPI1149`), and Upstox data is private-use only — it cannot be displayed
+to other StrikeNova users. The inspected `gex_snapshots` table held 52
+discrete uploaded captures, not reconstructed history.
+
+### Decision
+
+1. Historical candle acquisition uses a bounded, contiguous range plan
+   (`candle_range.build_contract_candle_plan`): start no earlier than
+   `expiry − CANDLE_CONTRACT_LOOKBACK_DAYS` (default 90), end at expiry, and
+   split into provider-sized chunks (28d minute, 84d hourly, 365d daily).
+2. Entitlement failures are classified distinctly (`UpstoxEntitlementError`,
+   `UDAPI1149`) and fail closed: no retry, run status `BLOCKED`, checkpoint
+   `ENTITLEMENT_REQUIRED`, no partial writes.
+3. The founder's broker data is private personal data. It may only back a
+   single-owner (founder) dataset and must never be shown to other users.
+   Any shared multi-user historical dataset requires a licensed,
+   exchange-authorised vendor agreement with founder approval.
+4. Captured GEX snapshots (`gex_snapshots`, owner-scoped) are displayed as
+   discrete captures and are never merged into `historical_gex`, live GEX,
+   or a continuous time series.
+5. Historical collection stays opt-in and disabled by default (ADR-009);
+   no backfill runs on server startup.
+
+### Consequences
+
+- When the source is unavailable or unentitled, the product reports
+  `BLOCKED` / empty states honestly instead of fabricating data.
+- Founder decisions remain for: Upstox Plus subscription, licensed vendor
+  selection, and verifying the Neon target of Render staging.
+- Range window limits and lookback are configurable and must be revisited
+  if provider limits change.
+
+### Evidence
+
+- `options-dashboard-project/docs/ISSUE_211_HISTORICAL_DATA_SOURCE_DECISION.md`
+- `options-dashboard-project/docs/ISSUE_211_HISTORICAL_INGESTION_RUNBOOK.md`
+- `options-dashboard-project/backend/app/services/candle_range.py`
+- `options-dashboard-project/backend/app/services/backfill_orchestrator.py`
+- `options-dashboard-project/backend/app/services/upstox_client.py`
+- `options-dashboard-project/backend/app/services/rate_limiter.py`
+- `options-dashboard-project/backend/tests/test_issue211_historical_range_and_entitlement.py`
 
 ---
 

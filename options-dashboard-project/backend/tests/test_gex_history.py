@@ -150,6 +150,47 @@ def test_query_limit(db_session):
     assert len(rows) == 3
 
 
+def test_query_limit_returns_newest_window_oldest_first(db_session):
+    """limit=500 over >500 rows must keep the newest 500, not the oldest."""
+    base = datetime(2026, 8, 22, 9, 0, tzinfo=timezone.utc)
+    for i in range(520):
+        captured = (base + timedelta(seconds=i)).isoformat()
+        assert gex_history.record_gex_snapshot(
+            db_session, _snap(capturedAt=captured, netGex=float(i))
+        ) == 1
+
+    rows = gex_history.get_gex_snapshots(db_session, "NIFTY", limit=500)
+    assert len(rows) == 500
+    assert rows[0]["netGex"] == 20.0
+    assert rows[-1]["netGex"] == 519.0
+    times = [r["capturedAt"] for r in rows]
+    assert times == sorted(times)
+
+    latest = gex_history.get_latest_snapshot(db_session, "NIFTY")
+    assert latest is not None
+    assert latest["netGex"] == 519.0
+
+    # limit=1 returns the latest match, not the oldest.
+    newest_one = gex_history.get_gex_snapshots(db_session, "NIFTY", limit=1)
+    assert len(newest_one) == 1
+    assert newest_one[0]["netGex"] == 519.0
+
+
+def test_latest_and_limit_prefer_newest_id_on_timestamp_tie(db_session):
+    same_time = "2026-08-22T09:00:00+00:00"
+    assert gex_history.record_gex_snapshot(
+        db_session, _snap(capturedAt=same_time, netGex=1.0)
+    ) == 1
+    assert gex_history.record_gex_snapshot(
+        db_session, _snap(capturedAt=same_time, netGex=2.0)
+    ) == 1
+
+    latest = gex_history.get_latest_snapshot(db_session, "NIFTY")
+    assert latest is not None and latest["netGex"] == 2.0
+    newest_one = gex_history.get_gex_snapshots(db_session, "NIFTY", limit=1)
+    assert len(newest_one) == 1 and newest_one[0]["netGex"] == 2.0
+
+
 # ---- Invalid inputs are skipped ---------------------------------------------
 
 

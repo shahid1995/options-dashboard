@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     CANDLE_RETENTION_DAYS: int = 365
     CANDLE_INTERVAL: str = "3min"
     CANDLE_BACKFILL_ENABLED: bool = False
+    # Bounded contract-lifetime range: how many days before expiry a chunked
+    # expired-option backfill walks.  Keeps requests bounded (see candle_range).
+    CANDLE_CONTRACT_LOOKBACK_DAYS: int = 90
 
     # Phase 10.2B-1: Broker credential encryption key.
     # Generate with: python -c "import secrets; print(secrets.token_urlsafe(32))"

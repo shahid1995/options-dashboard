@@ -148,6 +148,8 @@ def _is_duplicate(
     tolerance_seconds.
     """
     cutoff = captured_at - timedelta(seconds=tolerance_seconds)
+    # limit=1 now returns the newest match in the window (oldest-first by
+    # contract, so the single row is the latest capture after ``since``).
     recent = get_gex_snapshots(db, symbol=symbol, expiry=expiry, limit=1, since=cutoff, owner_id=owner_id)
     if recent:
         last = recent[-1]

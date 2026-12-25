@@ -15,11 +15,16 @@ Limits are configurable per endpoint. Default: 60 requests/minute.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
+from typing import Awaitable, Callable
 
 from fastapi import HTTPException
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -148,73 +153,299 @@ rate_limiter = SessionRateLimiter()
 
 
 # ---------------------------------------------------------------------------
-# Backward-compatible aliases (Phase 7.24 backfill_orchestrator)
+# Global adaptive rate limiter for bulk historical backfills (Phase 7.24.8C)
+#
+# This is NOT the same as ``SessionRateLimiter`` (per-user HTTP throttling).
+# ``GlobalRateLimiter`` is shared by every worker task in a backfill run and
+# controls: concurrent request ceiling, request pacing, global 429 cooldown,
+# and adaptive widening/reduction of throughput.
 # ---------------------------------------------------------------------------
-import asyncio as _asyncio
 
 
-class _BackfillRateConfig:
-    """Minimal config shim for backward-compat with backfill_orchestrator."""
-    def __init__(self, **kwargs: object):
-        self.max_concurrency: int = int(kwargs.get("max_concurrency", 5))
+@dataclass
+class RateLimiterConfig:
+    """Tunable parameters for :class:`GlobalRateLimiter`."""
+
+    initial_concurrency: int = 2
+    min_concurrency: int = 1
+    max_concurrency: int = 6
+    initial_interval: float = 0.5
+    min_interval: float = 0.05
+    max_interval: float = 10.0
+    cooldown_base: float = 5.0
+    cooldown_max: float = 60.0
+    cooldown_multiplier: float = 2.0
+    recovery_step: float = 0.05
+    reduce_concurrency_threshold: int = 3
+    recovery_success_threshold: int = 10
 
 
-RateLimiterConfig = _BackfillRateConfig  # type: ignore[misc]
+@dataclass
+class RateLimiterMetrics:
+    """Point-in-time snapshot of the limiter's state (no secrets)."""
+
+    current_concurrency: int = 0
+    interval_s: float = 0.0
+    cooldown_remaining_s: float = 0.0
+    cooldown_total_s: float = 0.0
+    total_requests: int = 0
+    successful_requests: int = 0
+    rate_limit_429s: int = 0
+    consecutive_429s: int = 0
+    errors: int = 0
+    retries_from_client: int = 0
+    instruments_total: int = 0
+    instruments_completed: int = 0
+    instruments_remaining: int = 0
+
+    def to_dict(self) -> dict:
+        return {
+            "concurrency": self.current_concurrency,
+            "interval_s": self.interval_s,
+            "cooldown_remaining_s": self.cooldown_remaining_s,
+            "cooldown_total_s": self.cooldown_total_s,
+            "total_requests": self.total_requests,
+            "successful_requests": self.successful_requests,
+            "rate_limit_429s": self.rate_limit_429s,
+            "consecutive_429s": self.consecutive_429s,
+            "errors": self.errors,
+            "retries_from_client": self.retries_from_client,
+            "instruments_total": self.instruments_total,
+            "instruments_completed": self.instruments_completed,
+            "instruments_remaining": self.instruments_remaining,
+        }
 
 
 class GlobalRateLimiter:
-    """Async concurrency limiter used by the backfill orchestrator.
+    """Adaptive concurrency + pacing limiter shared by all backfill workers.
 
-    This is NOT the same as ``SessionRateLimiter`` which throttles
-    per-user HTTP requests.  ``GlobalRateLimiter`` controls the
-    maximum number of concurrent Upstox API fetches during bulk
-    historical backfills.
+    Responsibilities:
+      - cap concurrent in-flight requests (live concurrency gate);
+      - pace request starts with an adaptive interval;
+      - enforce a global cooldown after HTTP 429;
+      - widen pacing and reduce concurrency under repeated 429s;
+      - shrink pacing back toward ``min_interval`` after success;
+      - recover concurrency one step at a time after sustained successes.
     """
 
-    def __init__(self, max_concurrency: int = 5, **_kwargs: object):
-        self._concurrency = max_concurrency
-        self._semaphore: _asyncio.Semaphore = _asyncio.Semaphore(max_concurrency)
-        self._total_instruments: int = 0
+    def __init__(
+        self,
+        config: RateLimiterConfig | None = None,
+        *,
+        clock: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+        **_kwargs: object,
+    ):
+        self._cfg = config or RateLimiterConfig()
+        self._clock = clock or time.monotonic
+        self._sleep = sleep_fn or asyncio.sleep
+        self._concurrency = self._clamp(self._cfg.initial_concurrency)
+        # Concurrency is enforced by a waiter queue rather than a fixed
+        # Semaphore so the live capacity can change while requests are in
+        # flight without leaking permits through a stale semaphore.
+        self._waiters: deque[asyncio.Future] = deque()
+        self._in_flight = 0
+        self._interval = float(self._cfg.initial_interval)
+        self._total_instruments = 0
+        self._instruments_completed = 0
+        self._total_requests = 0
+        self._successful_requests = 0
+        self._rate_limit_429s = 0
+        self._consecutive_429s = 0
+        self._successes_since_recovery = 0
+        self._errors = 0
+        self._retries_from_client = 0
+        self._cooldown_until = 0.0
+        self._cooldown_total = 0.0
+        self._last_request_start = 0.0
+        self._pace_lock = asyncio.Lock()
 
-    # -- properties used by backfill_orchestrator --------------------------------
+    def _clamp(self, value: int) -> int:
+        return max(self._cfg.min_concurrency, min(int(value), self._cfg.max_concurrency))
+
+    # -- properties -------------------------------------------------------
 
     @property
     def concurrency(self) -> int:
         return self._concurrency
 
-    async def set_total_instruments(self, count: int) -> None:
-        self._total_instruments = count
+    @property
+    def interval(self) -> float:
+        return self._interval
 
-    # -- acquire / release used by worker tasks -----------------------------------
+    @property
+    def cooldown_remaining(self) -> float:
+        return max(0.0, self._cooldown_until - self._clock())
+
+    # -- work accounting --------------------------------------------------
+
+    async def set_total_instruments(self, count: int) -> None:
+        self._total_instruments = max(0, int(count))
+        self._instruments_completed = 0
+
+    async def mark_instrument_done(self) -> None:
+        self._instruments_completed += 1
+
+    async def on_client_retry(self, count: int = 1) -> None:
+        """Record retries performed inside the HTTP client's retry policy."""
+        self._retries_from_client += max(0, int(count))
+
+    async def on_success(self) -> None:
+        self._successful_requests += 1
+        if self._consecutive_429s > 0:
+            # A clean response ends the 429 streak and opens a fresh recovery
+            # window; it does not widen concurrency while 429s are active.
+            self._consecutive_429s = 0
+            self._successes_since_recovery = 1
+        else:
+            self._successes_since_recovery += 1
+        self._interval = max(
+            self._cfg.min_interval, self._interval - self._cfg.recovery_step,
+        )
+        await self._maybe_increase_concurrency()
+
+    async def on_error(self) -> None:
+        self._errors += 1
+
+    async def on_429(self, retry_after: float | None = None) -> None:
+        self._rate_limit_429s += 1
+        self._consecutive_429s += 1
+        self._successes_since_recovery = 0
+        if retry_after is not None:
+            cooldown = min(float(retry_after), self._cfg.cooldown_max)
+        else:
+            exponent = max(0, self._consecutive_429s - 1)
+            cooldown = min(
+                self._cfg.cooldown_base * (self._cfg.cooldown_multiplier ** exponent),
+                self._cfg.cooldown_max,
+            )
+        cooldown = max(0.0, cooldown)
+        self._cooldown_until = max(
+            self._cooldown_until, self._clock() + cooldown,
+        )
+        self._cooldown_total += cooldown
+        self._interval = min(
+            self._cfg.max_interval,
+            max(self._interval * 2.0, self._cfg.min_interval),
+        )
+        if self._consecutive_429s >= self._cfg.reduce_concurrency_threshold:
+            self._set_concurrency(self._concurrency - 1)
+
+    def _set_concurrency(self, value: int) -> None:
+        value = self._clamp(value)
+        if value == self._concurrency:
+            return
+        self._concurrency = value
+        # The gate reads _concurrency directly, so raising the ceiling can
+        # admit queued waiters immediately while in-flight work is preserved.
+        self._wake_waiters()
+
+    def configure_concurrency(self, concurrency: int) -> None:
+        """Set the current concurrency ceiling within min/max bounds."""
+        self._successes_since_recovery = 0
+        self._set_concurrency(concurrency)
+
+    async def _maybe_increase_concurrency(self) -> None:
+        if self._consecutive_429s > 0:
+            return
+        threshold = max(1, int(self._cfg.recovery_success_threshold))
+        if self._successes_since_recovery < threshold:
+            return
+        if self._concurrency >= self._cfg.max_concurrency:
+            return
+        self._successes_since_recovery = 0
+        self._set_concurrency(self._concurrency + 1)
+
+    def _wake_waiters(self) -> None:
+        available = self._concurrency - self._in_flight
+        while available > 0 and self._waiters:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                available -= 1
+
+    async def _acquire_slot(self) -> None:
+        loop = asyncio.get_running_loop()
+        while self._in_flight >= self._concurrency:
+            waiter = loop.create_future()
+            self._waiters.append(waiter)
+            try:
+                await waiter
+            except BaseException:
+                if waiter in self._waiters:
+                    self._waiters.remove(waiter)
+                self._wake_waiters()
+                raise
+        self._in_flight += 1
+
+    # -- acquire / release ------------------------------------------------
 
     async def acquire(self) -> None:
-        await self._semaphore.acquire()
+        await self._acquire_slot()
+        try:
+            async with self._pace_lock:
+                now = self._clock()
+                wait = max(0.0, self._cooldown_until - now)
+                if self._last_request_start > 0.0:
+                    wait = max(
+                        wait, self._last_request_start + self._interval - now,
+                    )
+                if wait > 0.0:
+                    await self._sleep(wait)
+                self._last_request_start = self._clock()
+            self._total_requests += 1
+        except BaseException:
+            self.release()
+            raise
 
     def release(self) -> None:
-        try:
-            self._semaphore.release()
-        except ValueError:
-            pass  # release when nothing acquired
+        if self._in_flight <= 0:
+            return
+        self._in_flight -= 1
+        self._wake_waiters()
 
+    async def reset(self) -> None:
+        self._concurrency = self._clamp(self._cfg.initial_concurrency)
+        self._in_flight = 0
+        self._interval = float(self._cfg.initial_interval)
+        self._total_instruments = 0
+        self._instruments_completed = 0
+        self._total_requests = 0
+        self._successful_requests = 0
+        self._rate_limit_429s = 0
+        self._consecutive_429s = 0
+        self._successes_since_recovery = 0
+        self._errors = 0
+        self._retries_from_client = 0
+        self._cooldown_until = 0.0
+        self._cooldown_total = 0.0
+        self._last_request_start = 0.0
+        self._wake_waiters()
 
+    def snapshot(self) -> RateLimiterMetrics:
+        remaining = max(0, self._total_instruments - self._instruments_completed)
+        return RateLimiterMetrics(
+            current_concurrency=self._concurrency,
+            interval_s=round(self._interval, 4),
+            cooldown_remaining_s=round(self.cooldown_remaining, 3),
+            cooldown_total_s=round(self._cooldown_total, 3),
+            total_requests=self._total_requests,
+            successful_requests=self._successful_requests,
+            rate_limit_429s=self._rate_limit_429s,
+            consecutive_429s=self._consecutive_429s,
+            errors=self._errors,
+            retries_from_client=self._retries_from_client,
+            instruments_total=self._total_instruments,
+            instruments_completed=self._instruments_completed,
+            instruments_remaining=remaining,
+        )
 
-class RateLimiterMetrics:
-    """Stub metrics container for backward compat with Phase 7.24 tests."""
-
-    def __init__(self) -> None:
-        self.api_calls: int = 0
-        self.rate_limit_hits: int = 0
-        self.concurrency: int = 5
-        self.total_instruments: int = 0
-        self.instruments_completed: int = 0
-        self.instruments_failed: int = 0
-
-    def to_dict(self) -> dict:
-        return {
-            "api_calls": self.api_calls,
-            "rate_limit_hits": self.rate_limit_hits,
-            "concurrency": self.concurrency,
-            "total_instruments": self.total_instruments,
-            "instruments_completed": self.instruments_completed,
-            "instruments_failed": self.instruments_failed,
-        }
+    def log_status(self) -> None:
+        m = self.snapshot()
+        logger.debug(
+            "Rate limiter: concurrency=%d interval=%.3fs cooldown=%.2fs "
+            "requests=%d ok=%d 429s=%d instruments=%d/%d",
+            m.current_concurrency, m.interval_s, m.cooldown_remaining_s,
+            m.total_requests, m.successful_requests, m.rate_limit_429s,
+            m.instruments_completed, m.instruments_total,
+        )
