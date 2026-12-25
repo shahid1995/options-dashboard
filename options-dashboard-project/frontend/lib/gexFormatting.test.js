@@ -75,22 +75,32 @@ describe("fmtGex", () => {
   });
 
   describe("crore boundaries", () => {
-    it("keeps values below the rounded crore threshold in lakh", () => {
+    it("keeps values below the 100.00 L rounding boundary in lakh", () => {
       expect(fmtGex(9_949_000)).toBe("+₹99.49 L");
       expect(fmtGex(9_949_999)).toBe("+₹99.50 L");
+      expect(fmtGex(9_950_000)).toBe("+₹99.50 L");
+      expect(fmtGex(9_999_499)).toBe("+₹99.99 L");
       expect(fmtGex(-9_949_999)).toBe("−₹99.50 L");
+      expect(fmtGex(-9_950_000)).toBe("−₹99.50 L");
+      expect(fmtGex(-9_999_499)).toBe("−₹99.99 L");
     });
 
-    it("promotes values whose lakh representation rounds to 100.00 L", () => {
-      expect(fmtGex(9_950_000)).toBe("+₹1.00 Cr");
+    it("promotes at ₹9,999,500 where lakh rounds to 100.00 L", () => {
       expect(fmtGex(9_999_500)).toBe("+₹1.00 Cr");
-      expect(fmtGex(-9_950_000)).toBe("−₹1.00 Cr");
       expect(fmtGex(-9_999_500)).toBe("−₹1.00 Cr");
     });
 
     it("formats exactly ₹1 crore in crore notation", () => {
       expect(fmtGex(10_000_000)).toBe("+₹1.00 Cr");
       expect(fmtGex(-10_000_000)).toBe("−₹1.00 Cr");
+    });
+
+    it("matches the exact boundary policy table", () => {
+      expect(fmtGex(9_949_999)).toBe("+₹99.50 L");
+      expect(fmtGex(9_950_000)).toBe("+₹99.50 L");
+      expect(fmtGex(9_999_499)).toBe("+₹99.99 L");
+      expect(fmtGex(9_999_500)).toBe("+₹1.00 Cr");
+      expect(fmtGex(10_000_000)).toBe("+₹1.00 Cr");
     });
   });
 
