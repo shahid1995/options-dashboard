@@ -676,12 +676,17 @@ class TestNumericalIntegrity:
 class TestExistingApis:
     """Verify existing GEX snapshot APIs are not broken.
 
-    These tests use the production database via TestClient.
+    These tests use the in-memory test database via TestClient.
     They verify API contracts, not database state.
     """
 
     def _make_client(self):
+        import app.identity  # noqa: F401  # register identity tables on Base
+        from app.db import Base, engine
         from app.main import app
+        # conftest swaps app.db.engine for an empty shared in-memory SQLite
+        # database, so create the schema before exercising auth paths.
+        Base.metadata.create_all(bind=engine)
         return TestClient(app)
 
     @patch("app.routers.gex.token_store")

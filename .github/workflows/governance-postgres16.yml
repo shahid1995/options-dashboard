@@ -2,9 +2,9 @@ name: Governance PostgreSQL 16
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, develop]
   push:
-    branches: [main, feat/*]
+    branches: [main, develop, feat/*]
 
 permissions:
   contents: read

@@ -62,10 +62,11 @@ Do not rewrite historical decisions to make the history look cleaner. When direc
 | ADR-010 | Keep the public website and authenticated application as separate application/deployment concerns | Active |
 | ADR-011 | Preserve GitHub as implementation/project authority and keep durable knowledge outside implementation state | Active |
 | ADR-020 | Historical market data is entitlement-gated, bounded and owner-scoped; captured snapshots are not reconstructed history | Active |
-| ADR-021 | Historical data acquisition is governed fail-closed by a versioned rights catalog, per-run manifests and run-scoped evidence | Active |
 | ADR-017 | PostgreSQL migration-lease protocol, versioned bootstrap/barrier and guarded operator migration path (see `docs/ADR-017-018-POSTGRES-LEASE-DESIGN.md`) | Approved |
 | ADR-018 | Dedicated migration identity and zero runtime privilege on migration infrastructure (see `docs/ADR-017-018-POSTGRES-LEASE-DESIGN.md`) | Approved |
 | ADR-019 | Clean-slate Neon PostgreSQL target; CockroachDB retired (`docs/ADR-019-NEON-CLEAN-SLATE.md`) | Active |
+| ADR-021 | Staging-first develop-to-main release workflow and SHA policy | Active |
+| ADR-022 | Historical data acquisition is governed fail-closed by a versioned rights catalog, per-run manifests and run-scoped evidence | Active |
 
 **Founder approval note (2026-11-21):** ADR-017/018 decisions D-2 through D-7 are approved for implementation. This does not authorize Neon production provisioning, live role/grant changes, production migrations, deployment or cutover. The application implementation and integration verification remain incomplete.
 
@@ -639,7 +640,52 @@ discrete uploaded captures, not reconstructed history.
 
 ---
 
-## ADR-021 — Historical Data Acquisition is Governed Fail-Closed
+## ADR-021 — Staging-First Develop-to-Main Release Workflow and SHA Policy
+
+**Status:** Active  
+**Date:** 2026-12-25  
+**Category:** Release / Deployment / Governance
+
+### Context
+
+The two Vercel projects are linked to the same GitHub repository. Both initially built from `main`, so the dedicated staging website did not independently test changes before the primary website received them. The repository also has a substantial open-PR backlog and a temporary one-shot staging database migration workflow that assumes `main` remains the default branch.
+
+### Decision
+
+1. Use `develop` as the normal integration branch. Feature and fix branches should be created from `develop` and reviewed through pull requests targeting `develop`.
+2. Use the dedicated `strikenova-frontend-staging` Vercel project as the staging channel, with its Production Branch configured to `develop` only after its API endpoint, OAuth registration, and access protections have been verified.
+3. Keep the primary `options-dashboard` Vercel project on `main`.
+4. Keep `main` as GitHub's default branch during the initial rollout. Reconsider the default only after the temporary staging-lease workflow and all automations that assume the current default branch have been audited and safely retired.
+5. Promote the staging-tested commit through a separate `develop` → `main` release pull request. Record the full staging-tested commit SHA (`T`) and its staging verification evidence in the release PR. Freeze `develop` and avoid direct pushes to `main` during acceptance; if either head changes, repeat staging verification before release consideration.
+6. The founder explicitly accepts the release pull request and separately authorizes the production deployment. Emergency fixes may bypass the staging sequence only as explicit founder-approved exceptions and must be brought back into `develop`.
+7. Do not mass-retarget existing open pull requests. Triage each one individually, preserving dependency chains and explicit do-not-merge/do-not-deploy instructions.
+8. Configure GitHub required checks only after the real workflows have run successfully and their exact check names have been observed. Do not impose a second-person approval requirement while the founder is the sole maintainer.
+9. This release workflow does not authorize changes to Render, Neon, database state, broker/provider configuration, or production cutover.
+10. Standard GitHub pull-request merge methods (merge commit, squash and merge, rebase and merge) create new commit SHAs on `main`; none places `T` itself at the head of `main`. The default promotion method is a normal GitHub pull-request merge (merge commit recommended) that preserves the review and acceptance gates. After merge, record the deployed `main` commit SHA (`D`) and the Vercel production deployment identifier, verify that Vercel built `D`, and verify source-tree equivalence between `T` and `D` with `git diff --exit-code T D`. Source-tree equivalence is not commit-SHA identity; if the diff is non-empty, stop, repeat staging verification and do not treat the release as accepted.
+11. Exact-SHA promotion (`main` head equals `T`) is an exception requiring explicit founder authorization. It is only possible by fast-forwarding `main` to `T` when `main` is an ancestor of `T` and both branches are frozen; GitHub's pull-request merge button does not provide fast-forward merging, so it requires a direct fast-forward push/update to `main` (subject to branch-protection bypass rules) and may cause GitHub to mark the release PR merged indirectly. It is not the default promotion path.
+
+### Consequences
+
+- New normal work must explicitly target `develop` while GitHub's default remains `main`.
+- The CI workflow must live in the repository-root `.github/workflows/` directory so GitHub Actions discovers it.
+- Branch protection and Vercel Production Branch tracking remain separate rollout tasks and require their own access and safety verification.
+- Staging API/OAuth/domain configuration must be verified before changing the staging project's Git branch tracking.
+- Standard GitHub release-PR merge methods produce a new commit SHA on `main`; verification evidence must therefore record both the tested SHA and the deployed `main` SHA and confirm source-tree equivalence rather than claiming identical commit SHAs.
+- Exact-SHA promotion requires explicit founder authorization, a frozen unchanged `main` that is an ancestor of the candidate, and a fast-forward update outside the standard PR merge button; do not treat it as the default.
+- A release is not complete merely because code was merged or a deployment became Ready; the relevant environment and product acceptance evidence must be recorded.
+
+### Evidence
+
+- Issue #216 — staging-first release workflow implementation.
+- `PROJECT-CONTROL.md` — canonical branch and release process.
+- `TESTING.md` section 23 — tested/deployed SHA recording and source-tree equivalence procedure.
+- `CONTEXT.md` — current GitHub Actions location.
+- GitHub Docs, "Pull request merges" (https://docs.github.com/en/pull-requests/reference/pull-request-merges).
+- Vercel Docs, "Deploying Git Repositories with Vercel" (https://vercel.com/docs/git).
+
+---
+
+## ADR-022 — Historical Data Acquisition is Governed Fail-Closed
 
 **Status:** Active
 **Date:** 2026-12 (Issue #114, Phase 1)
