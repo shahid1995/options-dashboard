@@ -108,9 +108,7 @@ def _fast_config():
         cooldown_max=1.0,
         cooldown_multiplier=2.0,
         recovery_step=0.002,
-        recovery_floor_pct=0.7,
         reduce_concurrency_threshold=3,
-        reduce_cooldown=0.05,
     )
 
 
@@ -178,20 +176,40 @@ class TestNo429GradualIncrease:
             limiter.release()
 
         assert limiter.interval < initial
-        assert limiter.interval >= cfg.min_interval * cfg.recovery_floor_pct
+        assert limiter.interval == pytest.approx(cfg.min_interval)
 
     @pytest.mark.asyncio
-    async def test_concurrency_stable_without_429(self):
-        cfg = _fast_config()
+    async def test_concurrency_recovers_after_sustained_success(self):
+        """Sustained success should automatically recover concurrency to max."""
+        cfg = RateLimiterConfig(
+            initial_concurrency=2,
+            min_concurrency=1,
+            max_concurrency=4,
+            initial_interval=0.0,
+            min_interval=0.0,
+            max_interval=0.0,
+            recovery_success_threshold=3,
+        )
         limiter = GlobalRateLimiter(config=cfg)
 
-        for _ in range(20):
-            await limiter.acquire()
-            await limiter.on_success()
-            limiter.release()
+        async def succeed(count: int) -> None:
+            for _ in range(count):
+                await limiter.acquire()
+                await limiter.on_success()
+                limiter.release()
 
-        # Concurrency should not change without 429s
-        assert limiter.concurrency == cfg.initial_concurrency
+        await succeed(cfg.recovery_success_threshold - 1)
+        assert limiter.concurrency == 2
+
+        await succeed(1)
+        assert limiter.concurrency == 3
+
+        await succeed(cfg.recovery_success_threshold)
+        assert limiter.concurrency == 4
+
+        # Already at max: further success does not exceed the ceiling.
+        await succeed(cfg.recovery_success_threshold * 2)
+        assert limiter.concurrency == cfg.max_concurrency
 
     @pytest.mark.asyncio
     async def test_metrics_reflect_successes(self):
@@ -301,8 +319,6 @@ class TestRetryAfterHandling:
             cooldown_base=0.05, cooldown_max=10.0, cooldown_multiplier=2.0,
             initial_concurrency=2, min_concurrency=1, max_concurrency=4,
             initial_interval=0.01, min_interval=0.005, max_interval=1.0,
-            recovery_step=0.002, recovery_floor_pct=0.7,
-            reduce_concurrency_threshold=3, reduce_cooldown=0.05,
         )
         limiter = GlobalRateLimiter(config=cfg)
 
@@ -405,24 +421,113 @@ class TestRecoveryAfterCooldown:
         assert limiter.interval < widened
 
     @pytest.mark.asyncio
-    async def test_concurrency_may_increase_after_sustained_success(self):
-        """After 0 consecutive 429s and enough headroom, concurrency may increase."""
-        cfg = _fast_config()
+    async def test_429_resets_success_window_before_recovery(self):
+        """A 429 must clear accumulated successes so recovery needs a full window."""
+        cfg = RateLimiterConfig(
+            initial_concurrency=2,
+            min_concurrency=1,
+            max_concurrency=4,
+            initial_interval=0.0,
+            min_interval=0.0,
+            max_interval=0.0,
+            recovery_success_threshold=3,
+        )
         limiter = GlobalRateLimiter(config=cfg)
 
-        # Bump to have room
-        limiter._concurrency = cfg.initial_concurrency - 1
-        limiter._semaphore = asyncio.Semaphore(limiter._concurrency)
+        async def succeed(count: int) -> None:
+            for _ in range(count):
+                await limiter.acquire()
+                await limiter.on_success()
+                limiter.release()
 
-        # Sustained success → consecutive_429s = 0
-        for _ in range(5):
+        # Two successes accumulate toward the threshold...
+        await succeed(2)
+        assert limiter.concurrency == 2
+
+        # ...then a 429 resets the window (and cooldown is immediate here).
+        await limiter.on_429(retry_after=0.0)
+        assert limiter.snapshot().consecutive_429s == 1
+
+        # The first success after 429 only clears the streak; it does not
+        # combine with the pre-429 successes.
+        await succeed(1)
+        assert limiter.snapshot().consecutive_429s == 0
+        await succeed(1)
+        assert limiter.concurrency == 2
+
+        # The third consecutive success after 429 reaches the threshold.
+        await succeed(1)
+        assert limiter.concurrency == 3
+
+    @pytest.mark.asyncio
+    async def test_waiter_gate_honours_live_concurrency_reduction(self):
+        """Reducing concurrency while requests are in flight never over-admits."""
+        cfg = RateLimiterConfig(
+            initial_concurrency=3,
+            min_concurrency=1,
+            max_concurrency=3,
+            initial_interval=0.0,
+            min_interval=0.0,
+            max_interval=0.0,
+            cooldown_base=0.0,
+            cooldown_max=0.0,
+            reduce_concurrency_threshold=1,
+        )
+        limiter = GlobalRateLimiter(config=cfg)
+
+        for _ in range(3):
             await limiter.acquire()
-            await limiter.on_success()
-            limiter.release()
 
-        # Trigger increase check
-        await limiter._maybe_increase_concurrency()
-        assert limiter.concurrency == cfg.initial_concurrency
+        waiter = asyncio.create_task(limiter.acquire())
+        await asyncio.sleep(0)
+        assert not waiter.done()
+
+        # One 429 reduces the live ceiling from 3 to 2 while 3 are in flight.
+        await limiter.on_429(retry_after=0.0)
+        await asyncio.sleep(0)
+        assert limiter.concurrency == 2
+        assert not waiter.done()  # 3 in flight >= ceiling 2
+
+        # Releasing down to the ceiling still leaves no capacity.
+        limiter.release()
+        await asyncio.sleep(0)
+        assert not waiter.done()  # 2 in flight >= ceiling 2
+
+        # Dropping below the ceiling admits exactly one waiter.
+        limiter.release()
+        await asyncio.wait_for(waiter, timeout=1.0)
+        limiter.release()
+        limiter.release()
+
+    @pytest.mark.asyncio
+    async def test_waiter_gate_wakes_on_automatic_concurrency_recovery(self):
+        """A queued waiter is admitted when sustained success raises the ceiling."""
+        cfg = RateLimiterConfig(
+            initial_concurrency=1,
+            min_concurrency=1,
+            max_concurrency=2,
+            initial_interval=0.0,
+            min_interval=0.0,
+            max_interval=0.0,
+            recovery_success_threshold=2,
+        )
+        limiter = GlobalRateLimiter(config=cfg)
+
+        await limiter.acquire()
+        waiter = asyncio.create_task(limiter.acquire())
+        await asyncio.sleep(0)
+        assert not waiter.done()
+
+        await limiter.on_success()
+        await asyncio.sleep(0)
+        assert limiter.concurrency == 1
+        assert not waiter.done()
+
+        await limiter.on_success()  # threshold reached → ceiling 1 -> 2
+        await asyncio.wait_for(waiter, timeout=1.0)
+        assert limiter.concurrency == 2
+        limiter.release()
+        limiter.release()
 
 
 # ===========================================================================
@@ -825,9 +930,7 @@ class TestRateLimiterUnit:
             min_interval=0.005,
             max_interval=1.0,
             recovery_step=0.002,
-            recovery_floor_pct=0.7,
             reduce_concurrency_threshold=5,
-            reduce_cooldown=0.01,
         )
         limiter = GlobalRateLimiter(config=cfg)
 

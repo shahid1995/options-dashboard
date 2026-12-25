@@ -38,11 +38,13 @@ from app.services.candle_range import (
     build_contract_candle_plan,
     max_window_days_for,
 )
+from app.services.rate_limiter import GlobalRateLimiter, RateLimiterConfig
 from app.services.upstox_client import (
     ErrorCategory,
     RetryPolicy,
     UpstoxClient,
     UpstoxEntitlementError,
+    UpstoxRateLimitError,
     UpstoxResponseError,
     UpstoxValidationError,
     _validate_upstox_envelope,
@@ -324,3 +326,205 @@ class TestOrchestratorEntitlementFailClosed:
             select(IngestionCheckpoint).where(IngestionCheckpoint.pipeline == PIPELINE_OPTIONS)
         ).scalars().all()
         assert any(cp.status == "ENTITLEMENT_REQUIRED" for cp in checkpoints)
+
+
+# ---------------------------------------------------------------------------
+# Orchestrator: per-chunk limiter gating, stop propagation, cooldown
+# ---------------------------------------------------------------------------
+
+def _zero_wait_limiter(
+    *,
+    initial_concurrency: int = 2,
+    max_concurrency: int = 4,
+    recovery_success_threshold: int = 10,
+    clock=None,
+    sleep_fn=None,
+) -> GlobalRateLimiter:
+    return GlobalRateLimiter(
+        config=RateLimiterConfig(
+            initial_concurrency=initial_concurrency,
+            min_concurrency=1,
+            max_concurrency=max_concurrency,
+            initial_interval=0.0,
+            min_interval=0.0,
+            max_interval=0.0,
+            cooldown_base=0.0,
+            cooldown_max=0.0,
+            cooldown_multiplier=1.0,
+            recovery_step=0.0,
+            reduce_concurrency_threshold=3,
+            recovery_success_threshold=recovery_success_threshold,
+        ),
+        clock=clock,
+        sleep_fn=sleep_fn,
+    )
+
+
+class _FakeClock:
+    """Deterministic monotonic clock whose async sleep advances time."""
+
+    def __init__(self, start: float = 100.0):
+        self.now = start
+        self.sleeps: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+        await asyncio.sleep(0)
+
+
+class TestOrchestratorChunkStopAndLimiter:
+    @pytest.mark.asyncio
+    async def test_entitlement_stop_prevents_other_worker_second_chunk_and_write(self, db):
+        """A mid-run entitlement error halts other workers without partial writes."""
+        entitlement_ik = "NSE_FO|1|03-10-2024"
+        healthy_ik = "NSE_FO|2|03-10-2024"
+        _add_spec(db, entitlement_ik, "2024-10-03", 25000, "CE")
+        _add_spec(db, healthy_ik, "2024-10-03", 25000, "PE")
+
+        healthy_started = asyncio.Event()
+        release_healthy = asyncio.Event()
+        calls = {entitlement_ik: 0, healthy_ik: 0}
+
+        async def fetch(ik, interval, to_date, from_date):
+            calls[ik] += 1
+            if ik == entitlement_ik:
+                # Ensure the healthy worker is inside its first chunk when
+                # the run is halted, so its loop must check the stop flag.
+                await asyncio.wait_for(healthy_started.wait(), timeout=2.0)
+                raise UpstoxEntitlementError(
+                    "Upstox Plus entitlement required", error_code="UDAPI1149",
+                )
+            if calls[ik] == 1:
+                healthy_started.set()
+            await asyncio.wait_for(release_healthy.wait(), timeout=2.0)
+            return [["2024-10-03T09:15:00+05:30", 150.0, 155.0, 148.0, 152.0, 5000, 325000]]
+
+        client = _mock_client()
+        client.get_expired_historical_candles = fetch
+        limiter = _zero_wait_limiter(initial_concurrency=2, max_concurrency=2)
+        orch = BackfillOrchestrator(db, client, rate_limiter=limiter)
+
+        run_task = asyncio.create_task(orch.run_options(concurrency=2))
+
+        entitlement_checkpoint = None
+        for _ in range(200):
+            db.expire_all()
+            entitlement_checkpoint = db.execute(
+                select(IngestionCheckpoint).where(
+                    IngestionCheckpoint.pipeline == PIPELINE_OPTIONS,
+                    IngestionCheckpoint.instrument_key == entitlement_ik,
+                )
+            ).scalars().first()
+            if (
+                entitlement_checkpoint is not None
+                and entitlement_checkpoint.status == "ENTITLEMENT_REQUIRED"
+            ):
+                break
+            await asyncio.sleep(0.005)
+        assert entitlement_checkpoint is not None
+        assert entitlement_checkpoint.status == "ENTITLEMENT_REQUIRED"
+
+        # The stop flag is already set; release the mid-flight healthy chunk.
+        release_healthy.set()
+        result = await asyncio.wait_for(run_task, timeout=2.0)
+
+        assert result.status == "BLOCKED"
+        assert result.metadata["entitlement_required"] is True
+        assert calls[entitlement_ik] == 1
+        assert calls[healthy_ik] == 1  # no second chunk after the stop
+        assert db.execute(select(OptionCandle)).scalars().all() == []
+
+        db.expire_all()
+        healthy_checkpoint = db.execute(
+            select(IngestionCheckpoint).where(
+                IngestionCheckpoint.pipeline == PIPELINE_OPTIONS,
+                IngestionCheckpoint.instrument_key == healthy_ik,
+            )
+        ).scalars().first()
+        assert healthy_checkpoint is not None
+        assert healthy_checkpoint.status == "PENDING"
+        assert "entitlement" in (healthy_checkpoint.error_message or "").lower()
+
+    @pytest.mark.asyncio
+    async def test_orchestrator_gates_every_chunk_and_separates_client_retries(self, db):
+        """Limiter counts per chunk request, not per instrument."""
+        _add_spec(db, "NSE_FO|1|03-10-2024", "2024-10-03", 25000, "CE")
+        plan = build_contract_candle_plan("2024-10-03", "3minute")
+        assert len(plan) == 4
+
+        client = _mock_client()
+        retry_counts = [0, 2, 2, 3]
+        client.metrics.snapshot.side_effect = [
+            {"total_requests": idx + 1, "retry_count": count}
+            for idx, count in enumerate(retry_counts)
+        ]
+        limiter = _zero_wait_limiter(initial_concurrency=1, max_concurrency=1)
+        orch = BackfillOrchestrator(db, client, rate_limiter=limiter)
+
+        result = await orch.run_options(concurrency=1)
+
+        assert result.status == "SUCCESS"
+        assert result.api_calls == len(plan)
+        assert client.get_expired_historical_candles.call_count == len(plan)
+
+        metrics = limiter.snapshot()
+        assert metrics.total_requests == len(plan)
+        assert metrics.successful_requests == len(plan)
+        assert metrics.errors == 0
+        assert metrics.retries_from_client == 3  # 0 -> 2 -> 2 -> 3
+
+    @pytest.mark.asyncio
+    async def test_429_cooldown_gates_next_worker_request(self, db):
+        """A 429 on one worker holds the next worker's request for cooldown."""
+        _add_spec(db, "NSE_FO|1|03-10-2024", "2024-10-03", 25000, "CE")
+        _add_spec(db, "NSE_FO|2|03-10-2024", "2024-10-03", 25000, "PE")
+
+        clock = _FakeClock()
+        call_times: list[float] = []
+
+        async def fetch(ik, interval, to_date, from_date):
+            call_times.append(clock.now)
+            if len(call_times) == 1:
+                raise UpstoxRateLimitError("Rate limit exceeded", retry_after=5.0)
+            return [["2024-10-03T09:15:00+05:30", 150.0, 155.0, 148.0, 152.0, 5000, 325000]]
+
+        client = _mock_client()
+        client.get_expired_historical_candles = fetch
+        limiter = GlobalRateLimiter(
+            config=RateLimiterConfig(
+                initial_concurrency=1,
+                min_concurrency=1,
+                max_concurrency=2,
+                initial_interval=0.0,
+                min_interval=0.0,
+                max_interval=10.0,
+                cooldown_base=5.0,
+                cooldown_max=60.0,
+                cooldown_multiplier=2.0,
+                recovery_step=0.0,
+                reduce_concurrency_threshold=3,
+            ),
+            clock=clock,
+            sleep_fn=clock.sleep,
+        )
+        orch = BackfillOrchestrator(db, client, rate_limiter=limiter)
+
+        result = await orch.run_options(concurrency=1)
+
+        assert result.status == "PARTIAL"
+        assert len(call_times) > 1
+        assert call_times[1] - call_times[0] >= 5.0 - 1e-9
+        assert any(abs(delay - 5.0) < 1e-9 for delay in clock.sleeps)
+
+        checkpoints = db.execute(
+            select(IngestionCheckpoint).where(
+                IngestionCheckpoint.pipeline == PIPELINE_OPTIONS,
+            )
+        ).scalars().all()
+        statuses = {cp.instrument_key: cp.status for cp in checkpoints}
+        assert "PENDING" in statuses.values()
+        assert "COMPLETED" in statuses.values()

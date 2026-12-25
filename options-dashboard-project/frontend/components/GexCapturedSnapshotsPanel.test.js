@@ -106,6 +106,29 @@ describe("GexCapturedSnapshotsPanel — pure view", () => {
     expect(html).toContain("older than 24 hours");
   });
 
+  it("treats the final row as latest in a capped 500-row window", () => {
+    // Simulates GET /gex/snapshots returning the newest 500 captures
+    // oldest-first: 499 older rows followed by one fresh newest row.
+    const oldBase = Date.parse("2026-12-20T09:00:00Z");
+    const cappedWindow = Array.from({ length: 500 }, (_, i) =>
+      snap({
+        id: i + 1,
+        netGex: 1000000,
+        capturedAt: new Date(oldBase + i * 60000).toISOString(),
+      })
+    );
+    cappedWindow[499] = snap({
+      id: 500,
+      netGex: 40000000,
+      capturedAt: "2026-12-25T09:00:00Z",
+    });
+
+    const html = render(<SnapshotsView snapshots={cappedWindow} now={NOW} />);
+    expect(html).toContain("+₹4.00 Cr");
+    expect(html).toContain("1h ago");
+    expect(html).not.toContain("STALE —");
+  });
+
   it("does not warn stale for a fresh capture", () => {
     const fresh = [snap({ capturedAt: "2026-12-25T09:00:00Z" })];
     const html = render(<SnapshotsView snapshots={fresh} now={NOW} />);

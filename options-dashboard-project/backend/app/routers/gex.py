@@ -170,12 +170,15 @@ def create_snapshot(
 def list_snapshots(
     symbol: str = Query(..., description="Underlying symbol"),
     expiry: str | None = Query(None, description="Filter by expiry"),
-    limit: int = Query(200, ge=1, le=500, description="Max snapshots"),
+    limit: int = Query(
+        200, ge=1, le=500,
+        description="Max snapshots; the newest matching window is returned oldest-first",
+    ),
     since: str | None = Query(None, description="ISO-8601 timestamp filter"),
     user: AuthenticatedUser = Depends(CurrentUser()),
     db: Session = Depends(get_db),
 ):
-    """GET /gex/snapshots — Query stored GEX snapshots (oldest-first)."""
+    """GET /gex/snapshots — Query the newest stored GEX snapshots (oldest-first)."""
     user_id = require_session(user)
 
     since_dt = None

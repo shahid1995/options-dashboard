@@ -401,8 +401,6 @@ class TestAdaptiveConcurrency:
             initial_concurrency=4, min_concurrency=1, max_concurrency=6,
             initial_interval=0.01, min_interval=0.005, max_interval=1.0,
             cooldown_base=0.05, cooldown_max=1.0, cooldown_multiplier=2.0,
-            recovery_step=0.002, recovery_floor_pct=0.7,
-            reduce_concurrency_threshold=3, reduce_cooldown=0.05,
         )
         limiter = GlobalRateLimiter(config=cfg)
 
@@ -424,8 +422,6 @@ class TestAdaptiveConcurrency:
             initial_concurrency=4, min_concurrency=1, max_concurrency=6,
             initial_interval=0.01, min_interval=0.005, max_interval=1.0,
             cooldown_base=0.05, cooldown_max=1.0, cooldown_multiplier=2.0,
-            recovery_step=0.002, recovery_floor_pct=0.7,
-            reduce_concurrency_threshold=5, reduce_cooldown=0.05,
         )
         limiter = GlobalRateLimiter(config=cfg)
 

@@ -18,8 +18,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
+from typing import Awaitable, Callable
 
 from fastapi import HTTPException
 
@@ -175,9 +176,8 @@ class RateLimiterConfig:
     cooldown_max: float = 60.0
     cooldown_multiplier: float = 2.0
     recovery_step: float = 0.05
-    recovery_floor_pct: float = 0.7
     reduce_concurrency_threshold: int = 3
-    reduce_cooldown: float = 5.0
+    recovery_success_threshold: int = 10
 
 
 @dataclass
@@ -220,18 +220,30 @@ class GlobalRateLimiter:
     """Adaptive concurrency + pacing limiter shared by all backfill workers.
 
     Responsibilities:
-      - cap concurrent API requests (semaphore);
+      - cap concurrent in-flight requests (live concurrency gate);
       - pace request starts with an adaptive interval;
       - enforce a global cooldown after HTTP 429;
       - widen pacing and reduce concurrency under repeated 429s;
-      - shrink pacing back toward ``min_interval`` after success.
+      - shrink pacing back toward ``min_interval`` after success;
+      - recover concurrency one step at a time after sustained successes.
     """
 
-    def __init__(self, config: RateLimiterConfig | None = None, **_kwargs: object):
+    def __init__(
+        self,
+        config: RateLimiterConfig | None = None,
+        *,
+        clock: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+        **_kwargs: object,
+    ):
         self._cfg = config or RateLimiterConfig()
+        self._clock = clock or time.monotonic
+        self._sleep = sleep_fn or asyncio.sleep
         self._concurrency = self._clamp(self._cfg.initial_concurrency)
-        self._semaphore: asyncio.Semaphore = asyncio.Semaphore(self._concurrency)
-        self._semaphore_capacity = self._concurrency
+        # Concurrency is enforced by a waiter queue rather than a fixed
+        # Semaphore so the live capacity can change while requests are in
+        # flight without leaking permits through a stale semaphore.
+        self._waiters: deque[asyncio.Future] = deque()
         self._in_flight = 0
         self._interval = float(self._cfg.initial_interval)
         self._total_instruments = 0
@@ -240,6 +252,7 @@ class GlobalRateLimiter:
         self._successful_requests = 0
         self._rate_limit_429s = 0
         self._consecutive_429s = 0
+        self._successes_since_recovery = 0
         self._errors = 0
         self._retries_from_client = 0
         self._cooldown_until = 0.0
@@ -262,7 +275,7 @@ class GlobalRateLimiter:
 
     @property
     def cooldown_remaining(self) -> float:
-        return max(0.0, self._cooldown_until - time.monotonic())
+        return max(0.0, self._cooldown_until - self._clock())
 
     # -- work accounting --------------------------------------------------
 
@@ -273,15 +286,23 @@ class GlobalRateLimiter:
     async def mark_instrument_done(self) -> None:
         self._instruments_completed += 1
 
-    async def on_client_retry(self) -> None:
-        self._retries_from_client += 1
+    async def on_client_retry(self, count: int = 1) -> None:
+        """Record retries performed inside the HTTP client's retry policy."""
+        self._retries_from_client += max(0, int(count))
 
     async def on_success(self) -> None:
         self._successful_requests += 1
-        self._consecutive_429s = 0
+        if self._consecutive_429s > 0:
+            # A clean response ends the 429 streak and opens a fresh recovery
+            # window; it does not widen concurrency while 429s are active.
+            self._consecutive_429s = 0
+            self._successes_since_recovery = 1
+        else:
+            self._successes_since_recovery += 1
         self._interval = max(
             self._cfg.min_interval, self._interval - self._cfg.recovery_step,
         )
+        await self._maybe_increase_concurrency()
 
     async def on_error(self) -> None:
         self._errors += 1
@@ -289,6 +310,7 @@ class GlobalRateLimiter:
     async def on_429(self, retry_after: float | None = None) -> None:
         self._rate_limit_429s += 1
         self._consecutive_429s += 1
+        self._successes_since_recovery = 0
         if retry_after is not None:
             cooldown = min(float(retry_after), self._cfg.cooldown_max)
         else:
@@ -299,7 +321,7 @@ class GlobalRateLimiter:
             )
         cooldown = max(0.0, cooldown)
         self._cooldown_until = max(
-            self._cooldown_until, time.monotonic() + cooldown,
+            self._cooldown_until, self._clock() + cooldown,
         )
         self._cooldown_total += cooldown
         self._interval = min(
@@ -314,63 +336,76 @@ class GlobalRateLimiter:
         if value == self._concurrency:
             return
         self._concurrency = value
-        # Rebuild the semaphore only when no slot is held; otherwise the
-        # rebuild is deferred to release() once in-flight work drains.
-        if self._in_flight == 0:
-            self._semaphore = asyncio.Semaphore(value)
-            self._semaphore_capacity = value
+        # The gate reads _concurrency directly, so raising the ceiling can
+        # admit queued waiters immediately while in-flight work is preserved.
+        self._wake_waiters()
 
     def configure_concurrency(self, concurrency: int) -> None:
-        """Set the current concurrency ceiling and rebuild the semaphore."""
-        self._concurrency = self._clamp(concurrency)
-        if self._in_flight == 0:
-            self._semaphore = asyncio.Semaphore(self._concurrency)
-            self._semaphore_capacity = self._concurrency
+        """Set the current concurrency ceiling within min/max bounds."""
+        self._successes_since_recovery = 0
+        self._set_concurrency(concurrency)
 
     async def _maybe_increase_concurrency(self) -> None:
         if self._consecutive_429s > 0:
             return
-        if self._concurrency < self._cfg.max_concurrency:
-            self._set_concurrency(self._concurrency + 1)
+        threshold = max(1, int(self._cfg.recovery_success_threshold))
+        if self._successes_since_recovery < threshold:
+            return
+        if self._concurrency >= self._cfg.max_concurrency:
+            return
+        self._successes_since_recovery = 0
+        self._set_concurrency(self._concurrency + 1)
+
+    def _wake_waiters(self) -> None:
+        available = self._concurrency - self._in_flight
+        while available > 0 and self._waiters:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                available -= 1
+
+    async def _acquire_slot(self) -> None:
+        loop = asyncio.get_running_loop()
+        while self._in_flight >= self._concurrency:
+            waiter = loop.create_future()
+            self._waiters.append(waiter)
+            try:
+                await waiter
+            except BaseException:
+                if waiter in self._waiters:
+                    self._waiters.remove(waiter)
+                self._wake_waiters()
+                raise
+        self._in_flight += 1
 
     # -- acquire / release ------------------------------------------------
 
     async def acquire(self) -> None:
-        await self._semaphore.acquire()
-        self._in_flight += 1
+        await self._acquire_slot()
         try:
             async with self._pace_lock:
-                now = time.monotonic()
+                now = self._clock()
                 wait = max(0.0, self._cooldown_until - now)
                 if self._last_request_start > 0.0:
                     wait = max(
                         wait, self._last_request_start + self._interval - now,
                     )
                 if wait > 0.0:
-                    await asyncio.sleep(wait)
-                self._last_request_start = time.monotonic()
+                    await self._sleep(wait)
+                self._last_request_start = self._clock()
             self._total_requests += 1
         except BaseException:
-            self._in_flight -= 1
-            self._semaphore.release()
+            self.release()
             raise
 
     def release(self) -> None:
-        if self._in_flight > 0:
-            self._in_flight -= 1
-        try:
-            self._semaphore.release()
-        except ValueError:
-            pass  # release when nothing acquired
-        if self._in_flight == 0 and self._semaphore_capacity != self._concurrency:
-            # Safe point: rebuild the semaphore to reflect reduced concurrency.
-            self._semaphore = asyncio.Semaphore(self._concurrency)
-            self._semaphore_capacity = self._concurrency
+        if self._in_flight <= 0:
+            return
+        self._in_flight -= 1
+        self._wake_waiters()
 
     async def reset(self) -> None:
         self._concurrency = self._clamp(self._cfg.initial_concurrency)
-        self._semaphore = asyncio.Semaphore(self._concurrency)
-        self._semaphore_capacity = self._concurrency
         self._in_flight = 0
         self._interval = float(self._cfg.initial_interval)
         self._total_instruments = 0
@@ -379,11 +414,13 @@ class GlobalRateLimiter:
         self._successful_requests = 0
         self._rate_limit_429s = 0
         self._consecutive_429s = 0
+        self._successes_since_recovery = 0
         self._errors = 0
         self._retries_from_client = 0
         self._cooldown_until = 0.0
         self._cooldown_total = 0.0
         self._last_request_start = 0.0
+        self._wake_waiters()
 
     def snapshot(self) -> RateLimiterMetrics:
         remaining = max(0, self._total_instruments - self._instruments_completed)
