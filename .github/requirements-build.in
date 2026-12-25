@@ -1,0 +1,6 @@
+# Direct Python build tooling for .github/workflows/python-publish.yml (Python 3.13).
+# Regenerate the hash lock with:
+#   uv pip compile .github/requirements-build.in --generate-hashes --python-version 3.13 -o .github/requirements-build.txt
+build==1.6.1
+setuptools==84.2.1
+wheel==0.48.0
