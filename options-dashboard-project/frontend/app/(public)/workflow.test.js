@@ -9,6 +9,8 @@ vi.mock("next/navigation", async () => {
 
 import HomePage from "./page";
 import WorkflowTabs from "@/components/public/WorkflowTabs";
+import { derivePayoffGeometry } from "@/components/public/PayoffChart";
+import { derivePayoff } from "@/components/public/landingPayoff";
 import { STRATEGY_SCENARIO } from "@/components/public/landingScenarios";
 import { COLOR } from "@/components/public/tokens";
 
@@ -85,19 +87,22 @@ describe("Context to Strategy Workflow", () => {
 
   it("renders a capped payoff with one straight rising segment (PAYOFF tab)", () => {
     const html = renderPanel("payoff");
+    const geometry = derivePayoffGeometry(derivePayoff());
     expect(missingFrom(html, [
       "ILLUSTRATIVE EXPIRY PAYOFF · BULL CALL SPREAD",
       // Loss leg flat below the long strike, then one linear rise to breakeven…
-      "M48 170 L160 170 L286 125",
+      geometry.lossStroke,
       // …then one straight rising segment capped above the short strike.
-      "M286 125 L440 70 L590 70",
-      "L440 70 L590 70",
+      geometry.profitStroke,
       `stroke="${COLOR.negative}"`,
       `stroke="${COLOR.positive}"`,
       `stroke="${COLOR.strategy}"`,
       "MAX PROFIT · CAPPED",
     ])).toEqual([]);
     expect(presentFrom(html, ['fill={COLOR.negative}', "M160 170 L440 70"])).toEqual([]);
+    // The chart is derived from scenario values, not fixed coordinates.
+    expect(html).not.toContain("M48 170 L160 170 L286 125");
+    expect(html).not.toContain("M286 125 L440 70 L590 70");
   });
 
   it("keeps the RISK tab consistent with the payoff math", () => {
@@ -152,12 +157,13 @@ describe("Context to Strategy Workflow", () => {
       "REVIEW",
       "BULL CALL SPREAD",
       "Buy 25,450 CE · Sell 25,550 CE",
-      // The EXECUTE tab exists as an accessible tab; its fill status is not
-      // shown until selected, so the default render stays on DECIDE.
+      // Every tabpanel stays mounted so each tab's aria-controls always
+      // resolves; the inactive EXECUTE panel is hidden until selected.
       'id="tab-execution"',
       'aria-controls="tabpanel-execution"',
+      'id="tabpanel-execution"',
     ])).toEqual([]);
-    expect(presentFrom(html, ["Order Status", "FILLED"])).toEqual([]);
+    expect(html).toMatch(/<div[^>]*role="tabpanel"[^>]*id="tabpanel-execution"[^>]*hidden/);
   });
 
   it("preserves the homepage strategy CTA and illustrative-data semantics", () => {

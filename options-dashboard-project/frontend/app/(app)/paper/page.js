@@ -6,7 +6,6 @@ import {
   getChain,
   isAuthError,
   getPaperJournal,
-  getMarketStatus,
   getPaperPositions,
   getPaperPortfolio,
   getPaperAnalytics,
@@ -70,7 +69,8 @@ import {
   unrealizedPnl as markUnrealizedPnl,
   validateExitQuantity,
 } from "@/lib/portfolio";
-import { nseCalendarStatus, priceModeLabel, sessionStateLabel, MARKET_STATUS_LABELS, MARKET_CLOSED_MSG, MARKET_UNKNOWN_MSG } from "@/lib/marketStatus";
+import { priceModeLabel, sessionStateLabel, MARKET_STATUS_LABELS, MARKET_CLOSED_MSG, MARKET_UNKNOWN_MSG } from "@/lib/marketStatus";
+import { useMarketStatus } from "@/components/MarketStatusProvider";
 import { formatOptionPrice, NIFTY_OPTION_TICK_SIZE, roundOptionPrice } from "@/lib/pricing";
 import { loadJSON, saveJSON } from "@/lib/storage";
 import {
@@ -222,55 +222,22 @@ export default function PaperTradingPage() {
   const bulkInFlightRef = useRef(false);
 
   // ---- Market-hours execution gate ----
-  const [marketStatus, setMarketStatus] = useState(null); // { status, source, message, checkedAt, tradeDate }
-  const [marketStatusError, setMarketStatusError] = useState(false);
+  // Market status comes from the single shared polling source owned by Shell
+  // (MarketStatusProvider), so the top bar and this page always agree. This
+  // value is informational only: assertMarketOpen re-queries the server live
+  // at the exact moment of execution and remains the execution authority.
+  const { marketStatus, refreshMarketStatus } = useMarketStatus();
   const [orderInFlight, setOrderInFlight] = useState(false);
   const orderInFlightRef = useRef(false);
-
-  const refreshMarketStatus = useCallback(async () => {
-    try {
-      const st = await getMarketStatus();
-      setMarketStatus(st);
-      setMarketStatusError(false);
-    } catch (e) {
-      // Backend unreachable: keep the badge in a blocked "unable to verify"
-      // state and only attach the local calendar's expectation as context.
-      // The execution gate never trusts a stale badge — it re-validates live.
-      const cal = nseCalendarStatus(new Date());
-      setMarketStatusError(true);
-      setMarketStatus({
-        status: "unknown",
-        source: "calendar-local",
-        expected: cal.status,
-        tradeDate: cal.tradeDate,
-        checkedAt: new Date().toISOString(),
-        message: `Could not verify market status with the server. Local calendar expects: ${cal.reason}`,
-      });
-    }
-  }, []);
-
-  useEffect(() => {
-    if (loggedIn !== true) return;
-    refreshMarketStatus();
-    const t = setInterval(refreshMarketStatus, 60_000);
-    return () => clearInterval(t);
-  }, [loggedIn, refreshMarketStatus]);
 
   // Exact execution-time check. Never trusts the badge: re-queries the server
   // gate at the moment an order is submitted. Closed or unknown → rejected;
   // a failed check is treated as "unable to verify" (never as open).
   const assertMarketOpen = useCallback(async () => {
-    try {
-      const st = await getMarketStatus();
-      setMarketStatus(st);
-      setMarketStatusError(false);
-      if (st.status === "open") return null;
-      return st.status === "unknown" ? MARKET_UNKNOWN_MSG : MARKET_CLOSED_MSG;
-    } catch (e) {
-      setMarketStatusError(true);
-      return MARKET_UNKNOWN_MSG;
-    }
-  }, []);
+    const st = await refreshMarketStatus();
+    if (st?.status === "open") return null;
+    return st?.status === "unknown" ? MARKET_UNKNOWN_MSG : MARKET_CLOSED_MSG;
+  }, [refreshMarketStatus]);
 
   const loadChain = useCallback(async (expiryDate) => {
     if (!expiryDate) return;

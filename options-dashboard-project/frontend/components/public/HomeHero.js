@@ -128,7 +128,7 @@ export default function HomeHero({ onGetStarted }) {
               maxWidth: "54ch",
             }}
           >
-            StrikeNova brings positioning, volatility, Greeks, risk and strategy analysis into one structured decision workflow.
+            StrikeNova brings positioning, volatility, Greeks, risk and strategy analysis into one structured decision workflow with paper-only execution and clearly labelled illustrative previews.
           </p>
 
           <div
@@ -141,9 +141,12 @@ export default function HomeHero({ onGetStarted }) {
               marginTop: SPACE.cardLg,
             }}
           >
-            <PrimaryCTA href="/features">
-              Explore the Platform
+            <PrimaryCTA onClick={onGetStarted}>
+              Create Account
             </PrimaryCTA>
+            <SecondaryCTA href="/features">
+              Explore the Platform
+            </SecondaryCTA>
             <SecondaryCTA href="/how-it-works">
               See How It Works
             </SecondaryCTA>

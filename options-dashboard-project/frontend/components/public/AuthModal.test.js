@@ -43,23 +43,32 @@ describe("AuthModal — rendering", () => {
     expect(html).toBe("");
   });
 
-  it("renders the modal backdrop when open", () => {
+  it("renders a labelled modal dialog when open", () => {
     const html = renderToStaticMarkup(React.createElement(AuthModal, defaultProps));
     expect(html).toContain('role="dialog"');
     expect(html).toContain('aria-modal="true"');
-    expect(html).toContain('aria-label="Authentication"');
+    expect(html).toContain('aria-labelledby="auth-modal-title"');
+    expect(html).toContain('id="auth-modal-title"');
+    expect(html).toContain("Welcome back");
   });
 
-  it("renders Sign In and Create Account tabs", () => {
+  it("renders Sign In and Create Account tabs with tab semantics", () => {
     const html = renderToStaticMarkup(React.createElement(AuthModal, defaultProps));
     expect(html).toContain("Sign In");
     expect(html).toContain("Create Account");
+    expect(html).toContain('role="tablist"');
+    expect(html).toContain('role="tab"');
+    expect(html).toContain('role="tabpanel"');
+    expect(html).toContain('id="auth-modal-tab-signin"');
+    expect(html).toContain('id="auth-modal-tab-signup"');
+    expect(html).toContain('aria-controls="auth-modal-panel"');
   });
 
-  it("renders the OD logo / STRIKENOVA branding", () => {
+  it("renders the SN logo / STRIKENOVA branding", () => {
     const html = renderToStaticMarkup(React.createElement(AuthModal, defaultProps));
-    expect(html).toContain("OD");
+    expect(html).toContain("SN");
     expect(html).toContain("STRIKENOVA");
+    expect(html).not.toContain(">OD<");
   });
 
   it("renders email and password inputs", () => {
@@ -95,16 +104,32 @@ describe("AuthModal — rendering", () => {
     expect(html).toContain("or continue with");
   });
 
-  it("renders the Terms of Service note", () => {
+  it("renders verified security wording without unsupported sharing or terms claims", () => {
     const html = renderToStaticMarkup(React.createElement(AuthModal, defaultProps));
-    expect(html).toContain("Terms of Service");
-    expect(html).toContain("encrypted");
+    expect(html).toContain("salt");
+    expect(html).toContain("PBKDF2-HMAC-SHA256");
+    expect(html).toContain("encrypted at rest");
+    expect(html).toContain("server-side keys");
+    // Unsupported or destination-less claims must stay out.
+    expect(html.toLowerCase()).not.toContain("never shared");
+    expect(html.toLowerCase()).not.toContain("terms of service");
+    expect(html.toLowerCase()).not.toContain("privacy policy");
   });
 
   it("does not render the display name field in Sign In mode", () => {
     const html = renderToStaticMarkup(React.createElement(AuthModal, defaultProps));
     // Sign In tab is default — display name should not appear
     expect(html).not.toContain('id="auth-display-name"');
+  });
+
+  it("opens on Create Account when the signup intent is passed", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(AuthModal, { ...defaultProps, mode: "signup" })
+    );
+    expect(html).toContain("Create your account");
+    expect(html).toContain('id="auth-display-name"');
+    expect(html).toContain('data-testid="auth-tab-signup"');
+    expect(html).toMatch(/aria-selected="true"[^>]*data-testid="auth-tab-signup"|data-testid="auth-tab-signup"[^>]*aria-selected="true"/);
   });
 });
 

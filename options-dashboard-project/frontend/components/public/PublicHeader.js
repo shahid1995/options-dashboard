@@ -259,7 +259,7 @@ export default function PublicHeader() {
           {/* Right side */}
           <div className="pub-nav-actions" style={{ display: "flex", alignItems: "center", gap: SPACE.small, flexShrink: 0 }}>
             <button
-              onClick={openAuth}
+              onClick={() => openAuth("signin")}
               data-testid="header-login-btn"
               className="ds-focus-ring pub-nav-login"
               style={{
@@ -280,7 +280,7 @@ export default function PublicHeader() {
               Log in
             </button>
             <button
-              onClick={openAuth}
+              onClick={() => openAuth("signup")}
               data-testid="header-get-started-btn"
               className="od-btn-gold ds-focus-ring pub-nav-cta"
               style={{ padding: `${SPACE.small} ${SPACE.compLg}`, fontSize: 14, cursor: "pointer", borderRadius: RADIUS.md, border: "none", fontFamily: "inherit" }}
@@ -406,7 +406,7 @@ export default function PublicHeader() {
             })}
             <div style={{ display: "flex", gap: SPACE.comp, marginTop: SPACE.cardLg, flexWrap: "wrap" }}>
               <button
-                onClick={() => { setMobileOpen(false); openAuth(); }}
+                onClick={() => { setMobileOpen(false); openAuth("signin"); }}
                 data-testid="mobile-login-btn"
                 className="od-btn-ghost ds-focus-ring"
                 style={{ flex: 1, justifyContent: "center", cursor: "pointer", borderRadius: RADIUS.md, fontFamily: "inherit" }}
@@ -414,7 +414,7 @@ export default function PublicHeader() {
                 Log in
               </button>
               <button
-                onClick={() => { setMobileOpen(false); openAuth(); }}
+                onClick={() => { setMobileOpen(false); openAuth("signup"); }}
                 data-testid="mobile-get-started-btn"
                 className="od-btn-gold ds-focus-ring"
                 style={{ flex: 1, justifyContent: "center", cursor: "pointer", borderRadius: RADIUS.md, border: "none", fontFamily: "inherit" }}
