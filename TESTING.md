@@ -110,7 +110,7 @@ GitHub Actions currently verifies:
 - full frontend Vitest suite;
 - frontend Next.js production build.
 
-The workflow is defined in options-dashboard-project/.github/workflows/ci.yml.
+The workflow is defined in `.github/workflows/ci.yml`.
 
 ---
 
