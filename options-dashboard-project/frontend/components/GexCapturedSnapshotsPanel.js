@@ -136,6 +136,26 @@ function StatCard({ label, value, sub }) {
 }
 
 /**
+ * Compare two expiry labels chronologically.
+ *
+ * A bare `Array.prototype.sort()` compares strings lexicographically, which
+ * puts e.g. "2026-10-01" before "2026-9-5". Parse YYYY-M-D (padded or not)
+ * numerically and fall back to a locale compare for non-date labels.
+ */
+export function compareExpiries(a, b) {
+  const sa = String(a ?? "");
+  const sb = String(b ?? "");
+  const pa = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(sa);
+  const pb = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(sb);
+  if (pa && pb) {
+    const na = Number(pa[1]) * 10000 + Number(pa[2]) * 100 + Number(pa[3]);
+    const nb = Number(pb[1]) * 10000 + Number(pb[2]) * 100 + Number(pb[3]);
+    if (na !== nb) return na - nb;
+  }
+  return sa.localeCompare(sb);
+}
+
+/**
  * Pure presentational view — exported for tests.
  * `snapshots` is the array returned by GET /gex/snapshots (oldest-first).
  */
@@ -159,7 +179,7 @@ export function SnapshotsView({
     for (const s of list) {
       if (s?.expiry) set.add(s.expiry);
     }
-    return Array.from(set).sort();
+    return Array.from(set).sort(compareExpiries);
   }, [list]);
 
   const filtered = useMemo(() => {

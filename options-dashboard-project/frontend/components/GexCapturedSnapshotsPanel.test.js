@@ -8,6 +8,7 @@ import GexCapturedSnapshotsPanel, {
   formatCapturedAt,
   ageLabel,
   sourceLabel,
+  compareExpiries,
 } from "./GexCapturedSnapshotsPanel";
 
 function render(node) {
@@ -139,6 +140,33 @@ describe("GexCapturedSnapshotsPanel — pure view", () => {
     expect(single).not.toContain("Filter snapshots by expiry");
     const multi = render(<SnapshotsView snapshots={SNAPSHOTS} now={NOW} />);
     expect(multi).toContain("Filter snapshots by expiry");
+  });
+
+  it("orders expiry options chronologically, not lexicographically", () => {
+    // Default string sort would put "2026-10-01" before "2026-9-5".
+    const sorted = ["2026-10-01", "2026-9-5", "2027-01-01"].sort(
+      compareExpiries
+    );
+    expect(sorted).toEqual(["2026-9-5", "2026-10-01", "2027-01-01"]);
+
+    const mixed = [
+      snap({ id: 10, expiry: "2026-10-01", capturedAt: "2026-12-24T09:30:00Z" }),
+      snap({ id: 11, expiry: "2026-9-5", capturedAt: "2026-12-24T09:30:00Z" }),
+    ];
+    const html = render(<SnapshotsView snapshots={mixed} now={NOW} />);
+    expect(html).toContain("Filter snapshots by expiry");
+    const sept = html.indexOf('value="2026-9-5"');
+    const oct = html.indexOf('value="2026-10-01"');
+    expect(sept).toBeGreaterThan(-1);
+    expect(oct).toBeGreaterThan(-1);
+    expect(sept).toBeLessThan(oct);
+  });
+
+  it("falls back to locale ordering for non-date expiry labels", () => {
+    expect(["Z-series", "A-series"].sort(compareExpiries)).toEqual([
+      "A-series",
+      "Z-series",
+    ]);
   });
 
   it("renders the symbol selector with the active symbol pressed", () => {
