@@ -46,13 +46,17 @@ Release / deployment when separately authorized
 StrikeNova uses a staging-first release path:
 
 - `develop` is the integration branch. New feature and fix branches should be based on the current `develop` head and open pull requests into `develop`.
-- The dedicated staging website is intended to track `develop`. Changes are tested on staging and their exact commit SHA is recorded before release consideration.
-- Production remains on `main`. A release is proposed through a separate `develop` → `main` pull request containing the exact staging-verified SHA and its verification evidence.
+- The dedicated staging website is intended to track `develop`. Changes are tested on staging and the full tested commit SHA (`T`) is recorded with the verification evidence before release consideration.
+- Production remains on `main`. A release is proposed through a separate `develop` → `main` pull request that records `T` and its verification evidence.
+- Standard GitHub pull-request merge methods create a new commit SHA on `main`. After merge, record the deployed `main` SHA (`D`) and the Vercel production deployment identifier, verify Vercel built `D`, and confirm source-tree equivalence with `git diff --exit-code T D`. Source-tree equivalence is not commit-SHA identity; a non-empty diff stops release acceptance and requires fresh staging verification.
+- Exact-SHA promotion (`main` head equals `T`) is an explicit founder-approved exception only when `main` is an ancestor of `T` and both branches are frozen; it requires a fast-forward update to `main` outside GitHub's pull-request merge button and is not the default.
 - The founder explicitly accepts the release pull request and separately authorizes the production deployment. A successful merge or build is not, by itself, production acceptance.
-- During release acceptance, pause new merges into `develop`. If its head changes, repeat staging verification for the new SHA.
+- During release acceptance, pause new merges into `develop` and avoid direct pushes to `main`. If either head changes, repeat staging verification for the new candidate; after merge, verify the deployed SHA and source-tree equivalence.
 - Emergency fixes may go directly to `main` only as founder-approved exceptions; they must then be brought back into `develop` through a reviewed pull request.
 - Keep `main` as the GitHub default branch until temporary workflows and automation that assume the current default branch have been audited and safely retired. Until then, select `develop` explicitly as the base for new normal work pull requests.
 - Existing open pull requests are not mass-retargeted. Review each one individually and preserve its dependency and safety instructions.
+
+See `TESTING.md` section 23 for the tested/deployed SHA recording procedure and `DECISIONS.md` (ADR-021) for the decision record.
 
 This branch model does not authorize changes to Render, Neon, broker integrations, production database state, or other runtime infrastructure. Vercel branch tracking and branch protection are configured only after their separate safety and verification gates are satisfied.
 
