@@ -351,7 +351,7 @@ export default function AboutClientPage() {
         }
         body="Understand the market, build strategies, test decisions and practice — all in one structured environment."
         primaryLabel="Get Started"
-        primaryOnClick={openAuth}
+        primaryOnClick={() => openAuth("signup")}
         secondaryLabel="How It Works"
         secondaryHref="/how-it-works"
       />

@@ -13,6 +13,8 @@ import SignalMetricOverview from "@/components/public/SignalMetricOverview";
 import MarketIntelligenceGrid from "@/components/public/MarketIntelligenceGrid";
 import EvidenceTrustSection from "@/components/public/EvidenceTrustSection";
 import WorkflowTabs from "@/components/public/WorkflowTabs";
+import PayoffChart from "@/components/public/PayoffChart";
+import { derivePayoff } from "@/components/public/landingPayoff";
 
 // Signup microcopy near the final CTA. Verified against AuthModal (email +
 // password + display name, or Google where NEXT_PUBLIC_GOOGLE_CLIENT_ID is
@@ -47,11 +49,13 @@ function TransitionSection() {
 
 function RiskFirstSection() {
   const isMobile = useIsMobile();
+  const payoff = derivePayoff();
+  const { strategy, longLeg, shortLeg } = payoff;
   const boundaries = [
-    ["MAX LOSS", "-45 pts", COLOR.negative],
-    ["MAX PROFIT", "+55 pts", COLOR.positive],
-    ["BREAKEVEN", "25,495", COLOR.strategy],
-    ["REWARD / RISK", "1.22 : 1", COLOR.strategy],
+    ["MAX LOSS", strategy.maxLoss, COLOR.negative],
+    ["MAX PROFIT", strategy.maxProfit, COLOR.positive],
+    ["BREAKEVEN", strategy.breakeven, COLOR.strategy],
+    ["REWARD / RISK", strategy.rewardRisk, COLOR.strategy],
   ];
   return (
     <Section>
@@ -60,31 +64,9 @@ function RiskFirstSection() {
         <div style={{ borderTop: `1px solid ${COLOR.border}`, borderBottom: `1px solid ${COLOR.border}`, padding: `${SPACE.section} 0` }}>
           <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "minmax(0, 1.65fr) minmax(280px, 0.75fr)", gap: isMobile ? SPACE.section : SPACE.cardLg, alignItems: "start" }}>
             <div>
-              <Eyebrow>ILLUSTRATIVE EXPIRY PAYOFF · BULL CALL SPREAD</Eyebrow>
+              <Eyebrow>{`ILLUSTRATIVE EXPIRY PAYOFF · ${strategy.name}`}</Eyebrow>
               <div style={{ marginTop: SPACE.comp, width: "100%", overflow: "hidden" }}>
-                <svg viewBox="0 0 620 250" width="100%" height="250" role="img" aria-label="Illustrative Bull Call Spread payoff with negative 45 point maximum loss, 25,495 breakeven, 25,550 short strike and positive 55 point maximum profit.">
-                  <line x1="48" y1="125" x2="590" y2="125" stroke={COLOR.border} strokeWidth="1.5" />
-                  <line x1="48" y1="70" x2="590" y2="70" stroke={COLOR.borderSubtle} strokeWidth="1" strokeDasharray="3 4" />
-                  <line x1="48" y1="170" x2="590" y2="170" stroke={COLOR.borderSubtle} strokeWidth="1" strokeDasharray="3 4" />
-                  <path d="M48 170 L160 170 L286 125" fill="none" stroke={COLOR.negative} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" opacity="0.9" />
-                  <path d="M48 170 L160 170 L286 125 L48 125 Z" fill={COLOR.negative} opacity="0.08" />
-                  <path d="M286 125 L440 70 L590 70" fill="none" stroke={COLOR.positive} strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
-                  <path d="M286 125 L440 70 L590 70 L590 125 L286 125 Z" fill={COLOR.positive} opacity="0.08" />
-                  <line x1="286" y1="38" x2="286" y2="210" stroke={COLOR.strategy} strokeWidth="1" strokeDasharray="4 4" opacity="0.8" />
-                  <line x1="300" y1="38" x2="300" y2="210" stroke={COLOR.borderSubtle} strokeWidth="1" strokeDasharray="2 5" opacity="0.8" />
-                  <line x1="440" y1="38" x2="440" y2="210" stroke={COLOR.strategy} strokeWidth="1" strokeDasharray="4 4" opacity="0.65" />
-                  <circle cx="300" cy="120" r="4" fill={COLOR.textPrimary} />
-                  <text x="44" y="63" fill={COLOR.textFaint} fontSize="10" textAnchor="end" fontFamily="monospace">+55</text>
-                  <text x="44" y="129" fill={COLOR.textFaint} fontSize="10" textAnchor="end" fontFamily="monospace">0</text>
-                  <text x="44" y="174" fill={COLOR.textFaint} fontSize="10" textAnchor="end" fontFamily="monospace">-45</text>
-                  <text x="160" y="216" fill={COLOR.textFaint} fontSize="10" textAnchor="middle" fontFamily="monospace">25,450</text>
-                  <text x="286" y="232" fill={COLOR.strategy} fontSize="9" textAnchor="middle" fontFamily="monospace">BREAKEVEN 25,495</text>
-                  <text x="300" y="216" fill={COLOR.textPrimary} fontSize="10" textAnchor="middle" fontFamily="monospace">SPOT 25,500</text>
-                  <text x="440" y="232" fill={COLOR.strategy} fontSize="9" textAnchor="middle" fontFamily="monospace">SHORT 25,550</text>
-                  <text x="590" y="216" fill={COLOR.textFaint} fontSize="10" textAnchor="end" fontFamily="monospace">25,650</text>
-                  <text x="82" y="158" fill={COLOR.negative} fontSize="9" fontWeight="700">MAX LOSS</text>
-                  <text x="475" y="63" fill={COLOR.positive} fontSize="9" fontWeight="700">MAX PROFIT · CAPPED</text>
-                </svg>
+                <PayoffChart fillOpacity={0.08} />
               </div>
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: SPACE.cardLg, paddingTop: isMobile ? 0 : SPACE.comp }}>
@@ -99,9 +81,9 @@ function RiskFirstSection() {
               <div style={{ borderTop: `1px solid ${COLOR.borderSubtle}`, paddingTop: SPACE.comp }}>
                 <div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint, marginBottom: SPACE.small }}>RISK BOUNDARIES</div>
                 <div style={{ display: "grid", gap: SPACE.small }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", gap: SPACE.small, color: COLOR.textSecondary, fontSize: "0.75rem" }}><span>Below 25,450</span><span style={{ fontFamily: TYPE.data, color: COLOR.negative }}>-45 pts</span></div>
-                  <div style={{ display: "flex", justifyContent: "space-between", gap: SPACE.small, color: COLOR.textSecondary, fontSize: "0.75rem" }}><span>25,450 → 25,550</span><span style={{ fontFamily: TYPE.data, color: COLOR.strategy }}>Payoff rises linearly</span></div>
-                  <div style={{ display: "flex", justifyContent: "space-between", gap: SPACE.small, color: COLOR.textSecondary, fontSize: "0.75rem" }}><span>Above 25,550</span><span style={{ fontFamily: TYPE.data, color: COLOR.positive }}>+55 pts capped</span></div>
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: SPACE.small, color: COLOR.textSecondary, fontSize: "0.75rem" }}><span>{payoff.belowStrikeLabel}</span><span style={{ fontFamily: TYPE.data, color: COLOR.negative }}>{strategy.maxLoss}</span></div>
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: SPACE.small, color: COLOR.textSecondary, fontSize: "0.75rem" }}><span>{payoff.rangeLabel}</span><span style={{ fontFamily: TYPE.data, color: COLOR.strategy }}>Payoff rises linearly</span></div>
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: SPACE.small, color: COLOR.textSecondary, fontSize: "0.75rem" }}><span>{payoff.aboveStrikeLabel}</span><span style={{ fontFamily: TYPE.data, color: COLOR.positive }}>{`${strategy.maxProfit} capped`}</span></div>
                 </div>
               </div>
             </div>
@@ -109,9 +91,9 @@ function RiskFirstSection() {
           <div style={{ marginTop: SPACE.cardLg, borderTop: `1px solid ${COLOR.borderSubtle}`, paddingTop: SPACE.cardLg }}>
             <div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint, marginBottom: SPACE.comp }}>WHAT THIS MEANS</div>
             <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "repeat(3, minmax(0, 1fr))", gap: SPACE.cardLg }}>
-              <div><div style={{ fontFamily: TYPE.data, fontSize: TYPE.caption.size, color: COLOR.strategy }}>01 · LOSS CAPPED</div><p style={{ margin: `${SPACE.xs} 0 0`, color: COLOR.textMuted, fontSize: "0.75rem", lineHeight: 1.6 }}>The initial 45-point debit defines the maximum expiry loss.</p></div>
-              <div><div style={{ fontFamily: TYPE.data, fontSize: TYPE.caption.size, color: COLOR.strategy }}>02 · BREAKEVEN VISIBLE</div><p style={{ margin: `${SPACE.xs} 0 0`, color: COLOR.textMuted, fontSize: "0.75rem", lineHeight: 1.6 }}>Profit begins above 25,495 before costs, slippage or early exit.</p></div>
-              <div><div style={{ fontFamily: TYPE.data, fontSize: TYPE.caption.size, color: COLOR.strategy }}>03 · PROFIT CAPPED</div><p style={{ margin: `${SPACE.xs} 0 0`, color: COLOR.textMuted, fontSize: "0.75rem", lineHeight: 1.6 }}>The short 25,550 call caps the payoff at 55 points.</p></div>
+              <div><div style={{ fontFamily: TYPE.data, fontSize: TYPE.caption.size, color: COLOR.strategy }}>01 · LOSS CAPPED</div><p style={{ margin: `${SPACE.xs} 0 0`, color: COLOR.textMuted, fontSize: "0.75rem", lineHeight: 1.6 }}>{`The initial ${payoff.debitPoints}-point debit defines the maximum expiry loss.`}</p></div>
+              <div><div style={{ fontFamily: TYPE.data, fontSize: TYPE.caption.size, color: COLOR.strategy }}>02 · BREAKEVEN VISIBLE</div><p style={{ margin: `${SPACE.xs} 0 0`, color: COLOR.textMuted, fontSize: "0.75rem", lineHeight: 1.6 }}>{`Profit begins above ${strategy.breakeven} before costs, slippage or early exit.`}</p></div>
+              <div><div style={{ fontFamily: TYPE.data, fontSize: TYPE.caption.size, color: COLOR.strategy }}>03 · PROFIT CAPPED</div><p style={{ margin: `${SPACE.xs} 0 0`, color: COLOR.textMuted, fontSize: "0.75rem", lineHeight: 1.6 }}>{`The short ${shortLeg.strike} call caps the payoff at ${payoff.maxProfitAbs} points.`}</p></div>
             </div>
           </div>
           {/* One Illustrative data pill for this standalone payoff preview. */}
@@ -143,7 +125,7 @@ export default function HomePage() {
 
   return (
     <>
-      <HomeHero onGetStarted={openAuth} />
+      <HomeHero onGetStarted={() => openAuth("signup")} />
       <TransitionSection />
       <Section style={{ background: COLOR.baseElevated, borderTop: `1px solid ${COLOR.border}`, borderBottom: `1px solid ${COLOR.border}` }}>
         <Container maxWidth={1100}><SectionTitle eyebrow="MARKET STATE" title="Start with context, not isolated indicators." subtitle="See the market state, positioning and core option metrics together before moving into deeper analysis." /><SignalMetricOverview /></Container>
