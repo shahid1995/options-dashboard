@@ -66,53 +66,11 @@ export function refreshTemplateLegPrices(legs, chainByStrike, expiry) {
 }
 
 /**
- * Convert frontend builder legs back to the backend template creation payload.
- *
- * @param {string} name - Template name
- * @param {string} symbol - Underlying symbol (default: NIFTY)
- * @param {Array} legs - Frontend builder legs
- * @returns {Object} POST body for /paper/templates
+ * Map frontend builder legs to backend template leg payloads.
+ * Shared by the create and update payload builders so both send the same leg shape.
  */
-export function frontendLegsToTemplatePayload(name, symbol, legs) {
-  return {
-    name,
-    symbol: symbol || "NIFTY",
-    legs: legs.map((l, i) => {
-      const leg = {
-        action: l.action,
-        option_type: l.type,
-        strike: l.strike,
-        expiry: l.expiry,
-        quantity: l.qty,
-        lot_size: l.lotSize || 50,
-        price: l.price ?? 0,
-        position: i,
-      };
-      // Phase 6.8D: include dynamic formula fields when non-default
-      const sm = l.strikeMode || "fixed";
-      const em = l.expiryMode || "fixed";
-      if (sm !== "fixed" || em !== "fixed") {
-        leg.strike_mode = sm;
-        leg.expiry_mode = em;
-        if (l.strikeOffset != null) leg.strike_offset = l.strikeOffset;
-        if (l.targetDelta != null) leg.target_delta = l.targetDelta;
-        if (l.expiryDteMin != null) leg.expiry_dte_min = l.expiryDteMin;
-        if (l.expiryDteMax != null) leg.expiry_dte_max = l.expiryDteMax;
-      }
-      return leg;
-    }),
-  };
-}
-
-/**
- * Convert frontend builder legs to an update payload.
- * Only sends name, symbol, and legs (the backend does full leg replacement).
- */
-export function frontendLegsToUpdatePayload(name, symbol, legs) {
-  const payload = {};
-  if (name !== undefined) payload.name = name;
-  if (symbol !== undefined) payload.symbol = symbol;
-  if (legs !== undefined) payload.legs = legs.map((l, i) => {
+function frontendLegsToBackendLegs(legs) {
+  return legs.map((l, i) => {
     const leg = {
       action: l.action,
       option_type: l.type,
@@ -136,6 +94,33 @@ export function frontendLegsToUpdatePayload(name, symbol, legs) {
     }
     return leg;
   });
+}
+
+/**
+ * Convert frontend builder legs back to the backend template creation payload.
+ *
+ * @param {string} name - Template name
+ * @param {string} symbol - Underlying symbol (default: NIFTY)
+ * @param {Array} legs - Frontend builder legs
+ * @returns {Object} POST body for /paper/templates
+ */
+export function frontendLegsToTemplatePayload(name, symbol, legs) {
+  return {
+    name,
+    symbol: symbol || "NIFTY",
+    legs: frontendLegsToBackendLegs(legs),
+  };
+}
+
+/**
+ * Convert frontend builder legs to an update payload.
+ * Only sends name, symbol, and legs (the backend does full leg replacement).
+ */
+export function frontendLegsToUpdatePayload(name, symbol, legs) {
+  const payload = {};
+  if (name !== undefined) payload.name = name;
+  if (symbol !== undefined) payload.symbol = symbol;
+  if (legs !== undefined) payload.legs = frontendLegsToBackendLegs(legs);
   return payload;
 }
 
