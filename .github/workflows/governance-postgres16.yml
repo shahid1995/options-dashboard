@@ -39,6 +39,6 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --only-binary :all: --no-binary upstox-python-sdk,uuid --require-hashes -r requirements-dev.txt
-          pip install --only-binary :all: --require-hashes --no-deps psycopg2-binary==2.9.10 --hash=sha256:8608c078134f0b3cbd9f89b34bd60a943b23fd33cc5f065e8d5f840061bd0673
+          pip install --only-binary :all: --require-hashes --no-deps -r requirements-governance-postgres16.txt
       - name: Run governance tests and disposable PostgreSQL 16 migration rehearsal
         run: python -m pytest tests/test_historical_data_governance.py tests/test_alembic_migrations.py -q
