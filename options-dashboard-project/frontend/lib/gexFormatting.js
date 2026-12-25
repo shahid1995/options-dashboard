@@ -18,12 +18,10 @@ export function fmtGex(v) {
   const negative = v < 0;
 
   if (abs >= CRORE_THRESHOLD) {
-    const crore = Math.round(abs / 1e5) / 100;
-    return `${negative ? "−" : "+"}₹${crore.toFixed(2)} Cr`;
+    return `${negative ? "−" : "+"}₹${(abs / 1e7).toFixed(2)} Cr`;
   }
   if (abs >= LAKH_THRESHOLD) {
-    const lakh = Math.round(abs / 1e3) / 100;
-    return `${negative ? "−" : "+"}₹${lakh.toFixed(2)} L`;
+    return `${negative ? "−" : "+"}₹${(abs / 1e5).toFixed(2)} L`;
   }
 
   const rupees = Math.round(abs);

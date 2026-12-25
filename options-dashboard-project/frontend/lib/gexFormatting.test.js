@@ -120,6 +120,13 @@ describe("fmtGex", () => {
       expect(fmtGex(-25_000_000)).toBe("−₹2.50 Cr");
     });
 
+    it("preserves original two-decimal rounding for midpoint values", () => {
+      expect(fmtGex(100_500)).toBe("+₹1.00 L");
+      expect(fmtGex(-100_500)).toBe("−₹1.00 L");
+      expect(fmtGex(10_050_000)).toBe("+₹1.00 Cr");
+      expect(fmtGex(-10_050_000)).toBe("−₹1.00 Cr");
+    });
+
     it("preserves Indian digit grouping and two-decimal unit precision", () => {
       expect(fmtGex(12_345)).toBe("+₹12,345");
       expect(fmtGex(1_234_567)).toBe("+₹12.35 L");
