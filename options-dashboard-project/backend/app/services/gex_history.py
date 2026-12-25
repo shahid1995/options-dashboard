@@ -256,6 +256,8 @@ def _row_to_dict(row: GexSnapshot) -> dict:
         "owner_id": row.owner_id,
         "connection_id": row.connection_id,
         "data_source": row.data_source,
+        # camelCase alias consumed by the snapshot API response model
+        "dataSource": row.data_source,
         "symbol": row.symbol,
         "expiry": row.expiry,
         "spot": row.spot,

@@ -74,6 +74,9 @@ class GexSnapshotOut(BaseModel):
     id: int
     symbol: str
     expiry: str | None = None
+    # Provenance of the capture (analytics_token | broker_oauth | api_upload | None).
+    # Additive: never includes connection secrets.
+    dataSource: str | None = None
     spot: float
     methodology: str
     signConvention: str

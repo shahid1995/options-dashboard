@@ -28,6 +28,7 @@ import GexRegimeTimeline from "@/components/GexRegimeTimeline";
 import GexWallTracker from "@/components/GexWallTracker";
 import GexFlipPanel from "@/components/GexFlipPanel";
 import GexDataQualityPanel from "@/components/GexDataQualityPanel";
+import GexCapturedSnapshotsPanel from "@/components/GexCapturedSnapshotsPanel";
 
 export default function GexPage() {
   const isMobile = useIsMobile();
@@ -131,6 +132,7 @@ export default function GexPage() {
   const tabs = [
     { key: "overview", label: "Overview" },
     { key: "history", label: "Historical GEX" },
+    { key: "snapshots", label: "Captured Snapshots" },
     { key: "regime", label: "Regime" },
     { key: "walls", label: "Gamma Walls" },
     { key: "flip", label: "Gamma Flip" },
@@ -240,6 +242,9 @@ export default function GexPage() {
           )}
           {activeTab === "history" && (
             <HistoryTab history={history} error={errors.history} isMobile={isMobile} />
+          )}
+          {activeTab === "snapshots" && (
+            <SnapshotsTab isMobile={isMobile} />
           )}
           {activeTab === "regime" && (
             <RegimeTab regime={regime} error={errors.regime} isMobile={isMobile} />
@@ -410,6 +415,14 @@ function HistoryTab({ history, error, isMobile }) {
     return <EmptyState message="No historical GEX data available." />;
   }
   return <GexHistoryChart data={history} isMobile={isMobile} />;
+}
+
+/* ── Captured Snapshots Tab ───────────────────────────────────────── */
+
+function SnapshotsTab({ isMobile }) {
+  // Self-contained: fetches owner-scoped GET /gex/snapshots for the
+  // selected symbol.  Discrete captures — never merged with Historical GEX.
+  return <GexCapturedSnapshotsPanel isMobile={isMobile} />;
 }
 
 /* ── Regime Tab ───────────────────────────────────────────────────── */

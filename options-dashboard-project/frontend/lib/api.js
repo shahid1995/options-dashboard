@@ -274,3 +274,14 @@ export const getGexDataQuality = () =>
 export const getGexLive = (symbol, expiryDate) =>
   api.get("/gex/live", { params: { symbol, expiry_date: expiryDate } }).then((r) => r.data);
 
+// Captured GEX snapshots (discrete, owner-scoped captures — NOT reconstructed
+// historical GEX).  GET /gex/snapshots is authenticated and returns only the
+// current user's snapshots.
+export const getGexSnapshots = (symbol, params = {}) =>
+  api.get("/gex/snapshots", { params: { symbol, ...params } }).then((r) => r.data);
+
+export const getGexSnapshotsCount = (symbol) =>
+  api
+    .get("/gex/snapshots/count", { params: symbol ? { symbol } : {} })
+    .then((r) => r.data);
+
