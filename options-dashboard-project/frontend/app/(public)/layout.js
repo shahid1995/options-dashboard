@@ -1,4 +1,5 @@
 import PublicLayout from "@/components/public/PublicLayout";
+import { buildOpenGraph, buildTwitter } from "@/lib/publicMetadata";
 
 const SITE_TITLE = "StrikeNova — Options Intelligence & Paper Trading";
 const SITE_DESCRIPTION =
@@ -26,18 +27,8 @@ export const metadata = {
     "NSE index options",
     "BSE index options",
   ],
-  openGraph: {
-    type: "website",
-    siteName: "StrikeNova",
-    locale: "en_IN",
-    title: SITE_TITLE,
-    description: SITE_DESCRIPTION,
-  },
-  twitter: {
-    card: "summary",
-    title: SITE_TITLE,
-    description: SITE_DESCRIPTION,
-  },
+  openGraph: buildOpenGraph({ title: SITE_TITLE, description: SITE_DESCRIPTION }),
+  twitter: buildTwitter({ title: SITE_TITLE, description: SITE_DESCRIPTION }),
   robots: {
     index: true,
     follow: true,

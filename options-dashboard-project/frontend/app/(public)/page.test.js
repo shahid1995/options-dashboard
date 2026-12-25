@@ -254,8 +254,15 @@ describe("HomePage — Landing", () => {
         "-45 pts",
         "1.22 : 1",
       ])).toEqual([]);
-      // EXECUTE-tab-only content is not in the default render.
-      expect(presentFrom(html, "FILLED")).toEqual([]);
+      // Every tabpanel is mounted so aria-controls always resolves; inactive
+      // panels stay hidden and the default DECIDE panel remains exposed.
+      const decidePanel = html.match(/<div[^>]*id="tabpanel-decision"[^>]*>/)?.[0] ?? "";
+      const executePanel = html.match(/<div[^>]*id="tabpanel-execution"[^>]*>/)?.[0] ?? "";
+      expect(decidePanel).toBeTruthy();
+      expect(decidePanel).not.toContain(" hidden");
+      expect(executePanel).toBeTruthy();
+      expect(executePanel).toContain(" hidden");
+      expect(html).toContain("FILLED");
     });
 
     it("keeps paper-only guardrails and the paper-environment note", () => {

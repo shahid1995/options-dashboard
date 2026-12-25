@@ -18,13 +18,13 @@ export function derivePayoff(scenario = STRATEGY_SCENARIO) {
   const { strategy, spot } = scenario;
   const [longLeg, shortLeg] = strategy.legs;
   const axisMax = formatIndian(
-    toNumber(shortLeg.strike) + parseInt(strategy.width, 10)
+    toNumber(shortLeg.strike) + Number.parseInt(strategy.width, 10)
   );
   const maxProfitPoints = pointsValue(strategy.maxProfit);
   const maxLossPoints = pointsValue(strategy.maxLoss);
-  const maxProfitAbs = Math.abs(parseInt(strategy.maxProfit, 10));
-  const maxLossAbs = Math.abs(parseInt(strategy.maxLoss, 10));
-  const debitPoints = Math.abs(parseInt(strategy.debit, 10));
+  const maxProfitAbs = Math.abs(Number.parseInt(strategy.maxProfit, 10));
+  const maxLossAbs = Math.abs(Number.parseInt(strategy.maxLoss, 10));
+  const debitPoints = Math.abs(Number.parseInt(strategy.debit, 10));
   const riskRewardInverse = strategy.rewardRisk.split(" : ").reverse().join(" : ");
 
   return {

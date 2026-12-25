@@ -349,11 +349,42 @@ describe("WorkflowTabs — orientation, roving focus and ARIA relationships (Wor
 
   const getTabs = (app) => app.all('[role="tab"]');
 
+  // Verifies, for every tablist, that each tab's aria-controls target exists,
+  // is a tabpanel labelled by that tab, and that only the selected tab's panel
+  // is exposed.
+  function expectTabPanelSync(app) {
+    const tablists = app.all('[role="tablist"]');
+    expect(tablists.length).toBeGreaterThan(0);
+    const panelIds = new Set();
+    for (const tablist of tablists) {
+      const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+      expect(tabs.length).toBeGreaterThan(0);
+      const selectedTabs = tabs.filter((tab) => tab.getAttribute("aria-selected") === "true");
+      expect(selectedTabs).toHaveLength(1);
+      for (const tab of tabs) {
+        const targetId = tab.getAttribute("aria-controls");
+        expect(targetId, `tab ${tab.id} must expose aria-controls`).toBeTruthy();
+        const panel = app.byId(targetId);
+        expect(panel, `aria-controls target ${targetId} must exist`).toBeTruthy();
+        expect(panel.getAttribute("role")).toBe("tabpanel");
+        expect(panel.getAttribute("aria-labelledby")).toBe(tab.id);
+        panelIds.add(panel.id);
+        if (tab === selectedTabs[0]) {
+          expect(panel.hidden).toBe(false);
+          expect(panel.getAttribute("tabindex")).toBe("0");
+        } else {
+          expect(panel.hidden).toBe(true);
+          expect(panel.getAttribute("tabindex")).toBe("-1");
+        }
+      }
+    }
+    expect(panelIds.size).toBe(app.all('[role="tabpanel"]').length);
+  }
+
   it("uses horizontal orientation and wraps ArrowRight/ArrowLeft with Home/End", () => {
     const app = mount(<WorkflowTabs steps={STEPS} defaultStep="one" ariaLabel="Workflow" />);
     const tablist = app.container.querySelector('[role="tablist"]');
     const tabs = getTabs(app);
-    const panel = app.container.querySelector('[role="tabpanel"]');
 
     expect(tablist.getAttribute("aria-orientation")).toBe("horizontal");
     expect(tablist.getAttribute("aria-label")).toBe("Workflow");
@@ -363,9 +394,10 @@ describe("WorkflowTabs — orientation, roving focus and ARIA relationships (Wor
     expect(tabs[1].getAttribute("tabindex")).toBe("-1");
     expect(tabs[2].getAttribute("tabindex")).toBe("-1");
     expect(tabs[0].getAttribute("aria-controls")).toBe("tabpanel-one");
-    expect(panel.getAttribute("aria-labelledby")).toBe("tab-one");
-    expect(panel.getAttribute("tabindex")).toBe("0");
+    expect(app.byId("tabpanel-one").getAttribute("aria-labelledby")).toBe("tab-one");
+    expect(app.byId("tabpanel-one").getAttribute("tabindex")).toBe("0");
     expect(app.get("panel-one")).toBeTruthy();
+    expectTabPanelSync(app);
 
     focus(tabs[0]);
     pressKey(tabs[0], "ArrowRight");
@@ -373,26 +405,30 @@ describe("WorkflowTabs — orientation, roving focus and ARIA relationships (Wor
     expect(tabs[1].getAttribute("tabindex")).toBe("0");
     expect(tabs[0].getAttribute("tabindex")).toBe("-1");
     expect(document.activeElement).toBe(tabs[1]);
-    expect(panel.getAttribute("id")).toBe("tabpanel-two");
-    expect(panel.getAttribute("aria-labelledby")).toBe("tab-two");
+    expect(app.byId("tabpanel-two").getAttribute("aria-labelledby")).toBe("tab-two");
     expect(app.get("panel-two")).toBeTruthy();
+    expectTabPanelSync(app);
 
     pressKey(tabs[1], "ArrowLeft");
     expect(tabs[0].getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(tabs[0]);
+    expectTabPanelSync(app);
 
     // ArrowLeft from the first tab wraps to the last.
     pressKey(tabs[0], "ArrowLeft");
     expect(tabs[2].getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(tabs[2]);
+    expectTabPanelSync(app);
 
     pressKey(tabs[2], "Home");
     expect(tabs[0].getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(tabs[0]);
+    expectTabPanelSync(app);
 
     pressKey(tabs[0], "End");
     expect(tabs[2].getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(tabs[2]);
+    expectTabPanelSync(app);
 
     // Vertical-only arrow keys do nothing in horizontal orientation.
     pressKey(tabs[2], "ArrowDown");
@@ -401,6 +437,7 @@ describe("WorkflowTabs — orientation, roving focus and ARIA relationships (Wor
     click(tabs[1]);
     expect(tabs[1].getAttribute("aria-selected")).toBe("true");
     expect(app.get("panel-two")).toBeTruthy();
+    expectTabPanelSync(app);
   });
 
   it("uses vertical orientation with ArrowUp/ArrowDown on mobile", () => {
@@ -410,28 +447,72 @@ describe("WorkflowTabs — orientation, roving focus and ARIA relationships (Wor
     const tabs = getTabs(app);
 
     expect(tablist.getAttribute("aria-orientation")).toBe("vertical");
+    expectTabPanelSync(app);
     focus(tabs[0]);
     pressKey(tabs[0], "ArrowDown");
     expect(tabs[1].getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(tabs[1]);
+    expectTabPanelSync(app);
 
     pressKey(tabs[1], "ArrowUp");
     expect(tabs[0].getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(tabs[0]);
+    expectTabPanelSync(app);
 
     // ArrowDown wraps from the last back to the first.
     pressKey(tabs[0], "ArrowUp");
     expect(tabs[2].getAttribute("aria-selected")).toBe("true");
     pressKey(tabs[2], "ArrowDown");
     expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+    expectTabPanelSync(app);
 
     pressKey(tabs[0], "End");
     expect(tabs[2].getAttribute("aria-selected")).toBe("true");
+    expectTabPanelSync(app);
     pressKey(tabs[2], "Home");
     expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+    expectTabPanelSync(app);
 
     // Horizontal-only arrows do nothing in vertical orientation.
     pressKey(tabs[0], "ArrowRight");
     expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("keeps every homepage tab's aria-controls target mounted before and after switches in both workflows", () => {
+    const app = mount(
+      <AuthModalProvider>
+        <HomePage />
+      </AuthModalProvider>
+    );
+    const tabs = getTabs(app);
+    expect(tabs).toHaveLength(8);
+    expect(app.all('[role="tablist"]')).toHaveLength(2);
+    expectTabPanelSync(app);
+
+    for (const id of [
+      "tabpanel-market",
+      "tabpanel-strategy",
+      "tabpanel-payoff",
+      "tabpanel-risk",
+      "tabpanel-decision",
+      "tabpanel-execution",
+      "tabpanel-management",
+      "tabpanel-review",
+    ]) {
+      expect(app.byId(id), `missing homepage tabpanel ${id}`).toBeTruthy();
+    }
+
+    click(app.byId("tab-payoff"));
+    expect(app.byId("tab-payoff").getAttribute("aria-selected")).toBe("true");
+    expectTabPanelSync(app);
+
+    click(app.byId("tab-review"));
+    expect(app.byId("tab-review").getAttribute("aria-selected")).toBe("true");
+    expectTabPanelSync(app);
+
+    focus(app.byId("tab-review"));
+    pressKey(app.byId("tab-review"), "Home");
+    expect(app.byId("tab-decision").getAttribute("aria-selected")).toBe("true");
+    expectTabPanelSync(app);
   });
 });

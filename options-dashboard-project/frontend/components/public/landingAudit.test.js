@@ -19,7 +19,7 @@ vi.mock("@/lib/session", () => ({
 import AuthModal from "./AuthModal";
 import PublicFooter from "./PublicFooter";
 import PublicHeader from "./PublicHeader";
-import PayoffChart from "./PayoffChart";
+import PayoffChart, { derivePayoffGeometry } from "./PayoffChart";
 import WorkflowTabs from "./WorkflowTabs";
 import { derivePayoff } from "./landingPayoff";
 import { evidenceTrustContent } from "./EvidenceTrustContent";
@@ -117,8 +117,44 @@ describe("Landing previews — scenario consistency (Workstream 1)", () => {
     expect(html).not.toContain("+55");
   });
 
+  it("derives PayoffChart geometry from the supplied scenario payoff values", () => {
+    const canonical = derivePayoffGeometry(derivePayoff());
+    const custom = derivePayoffGeometry(derivePayoff(CUSTOM_SCENARIO));
+    const customHtml = render(PayoffChart, { scenario: CUSTOM_SCENARIO });
+
+    // Canonical bull call spread: losses sit on the left, profits on the right,
+    // and the breakeven line matches the derived zero crossing.
+    expect(canonical.isBull).toBe(true);
+    expect(canonical.longX).toBeLessThan(canonical.zeroX);
+    expect(canonical.zeroX).toBeLessThan(canonical.shortX);
+    expect(canonical.zeroX).toBe(canonical.breakevenX);
+    expect(canonical.lossStroke.startsWith("M48 170")).toBe(true);
+    expect(canonical.profitStroke.endsWith("L590 70")).toBe(true);
+    expect(canonical.spotY).toBeGreaterThan(70);
+    expect(canonical.spotY).toBeLessThan(170);
+
+    // Custom bear put spread: the mirror-image payoff shape, with strikes,
+    // zero crossing and paths that differ from the canonical chart.
+    expect(custom.isBull).toBe(false);
+    expect(custom.shortX).toBeLessThan(custom.zeroX);
+    expect(custom.zeroX).toBeLessThan(custom.longX);
+    expect(custom.profitStroke.startsWith("M48 70")).toBe(true);
+    expect(custom.lossStroke.endsWith("L590 170")).toBe(true);
+    expect(custom.lossStroke).not.toBe(canonical.lossStroke);
+    expect(custom.profitStroke).not.toBe(canonical.profitStroke);
+    expect(customHtml).toContain(`d="${custom.lossStroke}"`);
+    expect(customHtml).toContain(`d="${custom.profitStroke}"`);
+    expect(customHtml).not.toContain(`d="${canonical.lossStroke}"`);
+    expect(customHtml).not.toContain(`d="${canonical.profitStroke}"`);
+    expect(customHtml).not.toContain("M48 170 L160 170 L286 125");
+    expect(customHtml).not.toContain("M286 125 L440 70 L590 70");
+    expect(customHtml).not.toContain("25,495");
+    expect(customHtml).not.toContain("25,500");
+  });
+
   it("homepage Risk First and workflow PAYOFF share the same derived chart and aria copy", () => {
     const payoff = derivePayoff();
+    const geometry = derivePayoffGeometry(payoff);
     const home = render(HomePage);
     const payoffPanel = render(WorkflowTabs, {
       steps: STRATEGY_STEPS,
@@ -128,8 +164,8 @@ describe("Landing previews — scenario consistency (Workstream 1)", () => {
 
     for (const html of [home, payoffPanel]) {
       expect(html).toContain(`aria-label="${payoff.ariaLabel}"`);
-      expect(html).toContain("M48 170 L160 170 L286 125");
-      expect(html).toContain("M286 125 L440 70 L590 70");
+      expect(html).toContain(`d="${geometry.lossStroke}"`);
+      expect(html).toContain(`d="${geometry.profitStroke}"`);
       expect(html).toContain("MAX PROFIT · CAPPED");
     }
 
@@ -303,5 +339,76 @@ describe("Public SEO metadata (Workstream 5)", () => {
     }
     expect(paperTradingMetadata.description).toContain("paper-only");
     expect(paperTradingMetadata.description).toContain("no real broker orders");
+  });
+
+  it("gives every public child route page-specific Open Graph and Twitter metadata", () => {
+    const childRoutes = [
+      ["/features", featuresMetadata],
+      ["/about", aboutMetadata],
+      ["/how-it-works", howItWorksMetadata],
+      ["/market-intelligence", marketIntelligenceMetadata],
+      ["/paper-trading", paperTradingMetadata],
+      ["/strategy-lab", strategyLabMetadata],
+    ];
+
+    for (const [route, meta] of childRoutes) {
+      expect(meta.openGraph, route).toBeTruthy();
+      expect(meta.openGraph.type, route).toBe("website");
+      expect(meta.openGraph.siteName, route).toBe("StrikeNova");
+      expect(meta.openGraph.locale, route).toBe("en_IN");
+      expect(meta.openGraph.title, route).toBe(meta.title);
+      expect(meta.openGraph.description, route).toBe(meta.description);
+
+      expect(meta.twitter, route).toBeTruthy();
+      expect(meta.twitter.card, route).toBe("summary");
+      expect(meta.twitter.title, route).toBe(meta.title);
+      expect(meta.twitter.description, route).toBe(meta.description);
+
+      expect(meta.openGraph.images, route).toBeUndefined();
+      expect(meta.twitter.images, route).toBeUndefined();
+      expect(meta.alternates, route).toBeUndefined();
+      expect(meta.metadataBase, route).toBeUndefined();
+
+      const serialized = JSON.stringify(meta);
+      expect(serialized, route).not.toMatch(/https?:\/\//);
+      expect(serialized, route).not.toContain("vercel.app");
+
+      expect(meta.openGraph.title, route).not.toBe(publicMetadata.openGraph.title);
+      expect(meta.openGraph.description, route).not.toBe(publicMetadata.openGraph.description);
+      expect(meta.twitter.title, route).not.toBe(publicMetadata.twitter.title);
+      expect(meta.twitter.description, route).not.toBe(publicMetadata.twitter.description);
+    }
+  });
+
+  it("resolves homepage and child metadata without inheriting homepage preview copy", () => {
+    // Next.js merges metadata from the layout segment and page segment at the
+    // top level, so a page's openGraph/twitter object replaces the layout's.
+    const resolvedHome = { ...publicMetadata };
+    expect(resolvedHome.title.absolute).toBe("StrikeNova — Options Intelligence & Paper Trading");
+    expect(resolvedHome.openGraph.title).toBe(resolvedHome.title.absolute);
+    expect(resolvedHome.twitter.title).toBe(resolvedHome.title.absolute);
+    expect(resolvedHome.openGraph.description).toBe(resolvedHome.description);
+    expect(resolvedHome.twitter.description).toBe(resolvedHome.description);
+
+    const childRoutes = [
+      ["/features", featuresMetadata, "Features | StrikeNova"],
+      ["/about", aboutMetadata, `${aboutMetadata.title} | StrikeNova`],
+      ["/how-it-works", howItWorksMetadata, "How It Works | StrikeNova"],
+      ["/market-intelligence", marketIntelligenceMetadata, "Market Intelligence | StrikeNova"],
+      ["/paper-trading", paperTradingMetadata, "Paper Trading | StrikeNova"],
+      ["/strategy-lab", strategyLabMetadata, "Strategy Lab | StrikeNova"],
+    ];
+
+    for (const [route, pageMetadata, expectedTitle] of childRoutes) {
+      const resolved = { ...publicMetadata, ...pageMetadata };
+      expect(`${resolved.title} | StrikeNova`, route).toBe(expectedTitle);
+      expect(resolved.description, route).toBe(pageMetadata.description);
+      expect(resolved.openGraph.title, route).toBe(pageMetadata.title);
+      expect(resolved.openGraph.description, route).toBe(pageMetadata.description);
+      expect(resolved.twitter.title, route).toBe(pageMetadata.title);
+      expect(resolved.twitter.description, route).toBe(pageMetadata.description);
+      expect(resolved.openGraph.title, route).not.toBe(publicMetadata.openGraph.title);
+      expect(resolved.twitter.description, route).not.toBe(publicMetadata.twitter.description);
+    }
   });
 });

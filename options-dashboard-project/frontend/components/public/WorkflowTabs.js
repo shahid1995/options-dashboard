@@ -196,12 +196,15 @@ export default function WorkflowTabs({ steps, defaultStep, ariaLabel }) {
   const orientation = isMobile ? "vertical" : "horizontal";
   const [activeStep, setActiveStep] = useState(defaultStep || steps[0]?.id);
   const tabRefs = useRef([]);
-  const activeContent = steps.find((s) => s.id === activeStep)?.content;
   const strategyIds = ["market", "strategy", "payoff", "risk"];
   const isStrategyWorkflow = strategyIds.every((id) => steps.some((step) => step.id === id));
-  const displayedContent = isStrategyWorkflow
-    ? { market: <StrategyMarketPanel />, strategy: <StrategyStructurePanel />, payoff: <StrategyPayoffPanel />, risk: <StrategyRiskPanel /> }[activeStep]
-    : activeContent;
+  const strategyPanels = {
+    market: <StrategyMarketPanel />,
+    strategy: <StrategyStructurePanel />,
+    payoff: <StrategyPayoffPanel />,
+    risk: <StrategyRiskPanel />,
+  };
+  const panelContentFor = (step) => (isStrategyWorkflow ? strategyPanels[step.id] : step.content);
 
   const selectAndFocus = (index) => {
     const next = steps[index];
@@ -280,9 +283,21 @@ export default function WorkflowTabs({ steps, defaultStep, ariaLabel }) {
           );
         })}
       </div>
-      <div role="tabpanel" id={`tabpanel-${activeStep}`} aria-labelledby={`tab-${activeStep}`} tabIndex={0}>
-        {displayedContent}
-      </div>
+      {steps.map((step) => {
+        const isActive = step.id === activeStep;
+        return (
+          <div
+            key={step.id}
+            role="tabpanel"
+            id={`tabpanel-${step.id}`}
+            aria-labelledby={`tab-${step.id}`}
+            hidden={!isActive}
+            tabIndex={isActive ? 0 : -1}
+          >
+            {panelContentFor(step)}
+          </div>
+        );
+      })}
       <div style={{ textAlign: "center", marginTop: SPACE.cardLg }}><DemoLabel style={{ fontSize: "0.625rem" }} /></div>
     </div>
   );
