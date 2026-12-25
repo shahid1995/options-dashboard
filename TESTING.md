@@ -112,6 +112,8 @@ GitHub Actions currently verifies:
 
 The workflow is defined in `.github/workflows/ci.yml`.
 
+Backend CI installs the hash-locked `options-dashboard-project/backend/requirements-dev.txt` set, which includes the test runner and its plugins.
+
 ---
 
 ## 3. Frontend verification
@@ -310,7 +312,7 @@ GitHub Actions is the repository's automated verification layer.
 ### Backend CI
 
 - Python 3.13 setup;
-- dependency installation;
+- hash-locked dependency installation from `requirements-dev.txt` (including pytest and its plugins);
 - application import verification;
 - selected GEX tests;
 - selected candle tests.
