@@ -24,6 +24,9 @@ jobs:
         # upstox-python-sdk==2.23.0 and its uuid==1.30 dependency publish no
         # wheels; every other package must be a hash-verified wheel.
         pip install --only-binary :all: --no-binary upstox-python-sdk,uuid --require-hashes -r requirements-dev.txt
+    - name: Run workflow script unit tests
+      run: |
+        python -m unittest discover -s .github/scripts -p 'test_*.py' -v
     - name: Analysing the code with pylint
       working-directory: options-dashboard-project/backend
       run: |
