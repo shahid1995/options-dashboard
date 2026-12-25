@@ -179,7 +179,7 @@ export function LinkButton({
     <a
       href={href}
       data-testid={testId}
-      className="ds-focus-ring"
+      className="od-link-btn ds-focus-ring"
       style={{
         ...BASE_BUTTON,
         ...v.base,

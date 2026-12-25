@@ -5,6 +5,13 @@
 import React from "react";
 import { COLOR, TYPE, SPACE, RADIUS } from "@/components/public/tokens";
 import { useIsMobile } from "@/lib/ui";
+import { DemoLabel } from "@/components/public/truth";
+import { STRATEGY_SCENARIO } from "./landingScenarios";
+
+// Micro-visual values come from the same illustrative bullish snapshot used by
+// the strategy workflow so the landing page never shows a stale fourth snapshot.
+const GREEKS = STRATEGY_SCENARIO.greeks;
+const greekValue = (name) => GREEKS.find((g) => g.name === name)?.value ?? "—";
 
 const PANELS = [
   {
@@ -36,10 +43,10 @@ const PANELS = [
     visual: (
       <div style={{ display: "flex", gap: "0.5rem", justifyContent: "center" }}>
         {[
-          { l: "Δ", v: "-0.02" },
-          { l: "Γ", v: "0.0003" },
-          { l: "Θ", v: "+42" },
-          { l: "V", v: "-18" },
+          { l: "Δ", v: greekValue("Delta") },
+          { l: "Γ", v: greekValue("Gamma") },
+          { l: "Θ", v: greekValue("Theta") },
+          { l: "V", v: greekValue("Vega") },
         ].map((g) => (
           <div key={g.l} style={{ textAlign: "center" }}>
             <div style={{ fontSize: "0.75rem", color: COLOR.textFaint }}>{g.l}</div>
@@ -56,9 +63,9 @@ const PANELS = [
     visual: (
       <div style={{ display: "flex", flexDirection: "column", gap: "0.25rem" }}>
         {[
-          { l: "R", v: "25,700", c: COLOR.negative },
-          { l: "P", v: "25,500", c: COLOR.strategy },
-          { l: "S", v: "25,300", c: COLOR.positive },
+          { l: "R", v: STRATEGY_SCENARIO.structure.resistance, c: COLOR.negative },
+          { l: "P", v: STRATEGY_SCENARIO.structure.pivot, c: COLOR.strategy },
+          { l: "S", v: STRATEGY_SCENARIO.structure.support, c: COLOR.positive },
         ].map((level) => (
           <div key={level.l} style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
             <span style={{ fontSize: "0.625rem", color: level.c, fontWeight: 700, width: 12 }}>{level.l}</span>
@@ -75,48 +82,54 @@ export default function MarketIntelligenceGrid() {
   const isMobile = useIsMobile();
 
   return (
-    <div
-      style={{
-        display: "grid",
-        gridTemplateColumns: isMobile ? "1fr" : "repeat(2, 1fr)",
-        gap: SPACE.cardLg,
-      }}
-    >
-      {PANELS.map((panel) => (
-        <div
-          key={panel.label}
-          style={{
-            background: COLOR.surface,
-            border: `1px solid ${COLOR.border}`,
-            borderRadius: RADIUS.lg,
-            padding: SPACE.cardLg,
-            transition: "transform 0.18s, border-color 0.18s",
-          }}
-          className="od-card"
-        >
+    <div>
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: isMobile ? "1fr" : "repeat(2, 1fr)",
+          gap: SPACE.cardLg,
+        }}
+      >
+        {PANELS.map((panel) => (
           <div
+            key={panel.label}
             style={{
-              fontSize: TYPE.label.size,
-              fontWeight: 700,
-              color: panel.color,
-              marginBottom: SPACE.comp,
+              background: COLOR.surface,
+              border: `1px solid ${COLOR.border}`,
+              borderRadius: RADIUS.lg,
+              padding: SPACE.cardLg,
+              transition: "transform 0.18s, border-color 0.18s",
             }}
+            className="od-card"
           >
-            {panel.label}
+            <div
+              style={{
+                fontSize: TYPE.label.size,
+                fontWeight: 700,
+                color: panel.color,
+                marginBottom: SPACE.comp,
+              }}
+            >
+              {panel.label}
+            </div>
+            <div style={{ marginBottom: SPACE.comp }}>{panel.visual}</div>
+            <p
+              style={{
+                fontSize: TYPE.bodySmall.size,
+                color: COLOR.textMuted,
+                lineHeight: 1.6,
+                margin: 0,
+              }}
+            >
+              {panel.description}
+            </p>
           </div>
-          <div style={{ marginBottom: SPACE.comp }}>{panel.visual}</div>
-          <p
-            style={{
-              fontSize: TYPE.bodySmall.size,
-              color: COLOR.textMuted,
-              lineHeight: 1.6,
-              margin: 0,
-            }}
-          >
-            {panel.description}
-          </p>
-        </div>
-      ))}
+        ))}
+      </div>
+      {/* One Illustrative data pill for the whole 2×2 preview. */}
+      <div style={{ display: "flex", justifyContent: "flex-end", marginTop: SPACE.comp }}>
+        <DemoLabel />
+      </div>
     </div>
   );
 }

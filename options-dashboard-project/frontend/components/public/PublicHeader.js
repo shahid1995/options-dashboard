@@ -2,7 +2,7 @@
 import { useState, useEffect, useRef } from "react";
 import { usePathname } from "next/navigation";
 import { useIsMobile } from "@/lib/ui";
-import { COLOR, TYPE, SPACE, RADIUS } from "@/components/public/tokens";
+import { COLOR, TYPE, SPACE, RADIUS, BREAKPOINT } from "@/components/public/tokens";
 import { PAGE_MAX } from "./styles";
 import { useAuthModal } from "./AuthModalContext";
 
@@ -24,14 +24,19 @@ function isActive(currentPath, href) {
   return currentPath === href || currentPath.startsWith(href + "/");
 }
 
+// Public navigation switches to the mobile menu below the design-system `lg`
+// breakpoint. styles.js derives the matching media queries from BREAKPOINT.lg.
+const MOBILE_NAV_MAX_WIDTH = parseInt(BREAKPOINT.lg, 10) - 1;
+
 export default function PublicHeader() {
-  const isMobile = useIsMobile();
+  const isMobile = useIsMobile(MOBILE_NAV_MAX_WIDTH);
   const pathname = usePathname();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [expandedGroup, setExpandedGroup] = useState(null);
   const navRef = useRef(null);
   const mobileMenuRef = useRef(null);
   const mobileToggleRef = useRef(null);
+  const dropdownTriggerRef = useRef(null);
   const { open: openAuth } = useAuthModal();
 
   // Close dropdown on outside click
@@ -59,6 +64,26 @@ export default function PublicHeader() {
     return () => document.removeEventListener("keydown", handleKey);
   }, [mobileOpen]);
 
+  // Close the mobile menu and any open dropdown/accordion group when the
+  // viewport crosses the desktop breakpoint
+  useEffect(() => {
+    if (!isMobile) setMobileOpen(false);
+    setExpandedGroup(null);
+  }, [isMobile]);
+
+  // Close the open desktop dropdown on Escape and restore focus to its trigger
+  useEffect(() => {
+    if (!expandedGroup || isMobile) return;
+    const handleKey = (e) => {
+      if (e.key === "Escape") {
+        setExpandedGroup(null);
+        dropdownTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("keydown", handleKey);
+    return () => document.removeEventListener("keydown", handleKey);
+  }, [expandedGroup, isMobile]);
+
   // Close mobile menu on outside click
   useEffect(() => {
     if (!mobileOpen) return;
@@ -72,6 +97,9 @@ export default function PublicHeader() {
   }, [mobileOpen]);
 
   const toggleGroup = (label) => {
+    if (!isMobile && expandedGroup !== label && typeof document !== "undefined") {
+      dropdownTriggerRef.current = document.activeElement;
+    }
     setExpandedGroup((prev) => (prev === label ? null : label));
   };
 
@@ -91,6 +119,7 @@ export default function PublicHeader() {
         }}
       >
         <div
+          className="pub-nav-inner"
           style={{
             maxWidth: PAGE_MAX,
             margin: "0 auto",
@@ -135,10 +164,10 @@ export default function PublicHeader() {
               SN
             </span>
             <span>
-              <span style={{ display: "block", fontSize: 13.5, fontWeight: 800, letterSpacing: 1.2, color: COLOR.textPrimary, lineHeight: 1.2 }}>
+              <span className="pub-nav-brand" style={{ display: "block", fontSize: 13.5, fontWeight: 800, letterSpacing: 1.2, color: COLOR.textPrimary, lineHeight: 1.2 }}>
                 STRIKENOVA
               </span>
-              <span style={{ display: "block", fontSize: 11, color: COLOR.textMuted, letterSpacing: 1, lineHeight: 1.2 }}>
+              <span className="pub-nav-logo-sub" style={{ display: "block", fontSize: 11, color: COLOR.textMuted, letterSpacing: 1, lineHeight: 1.2 }}>
                 OPTIONS INTELLIGENCE
               </span>
             </span>
@@ -165,7 +194,9 @@ export default function PublicHeader() {
                         display: "flex",
                         alignItems: "center",
                         gap: SPACE.micro,
-                        padding: 0,
+                        // 6px vertical padding gives the trigger a ~28px tall target
+                        // (WCAG 2.5.8 minimum is 24px) instead of a 16px text line.
+                        padding: "6px 0",
                         fontFamily: "inherit",
                         fontWeight: groupActive ? 600 : 400,
                         borderRadius: RADIUS.sm,
@@ -175,7 +206,7 @@ export default function PublicHeader() {
                       <span aria-hidden="true" style={{ fontSize: 10, opacity: 0.6 }}>&#9662;</span>
                     </button>
                     {groupActive && (
-                      <div style={{ position: "absolute", bottom: -8, left: 0, right: 0, height: 2, background: COLOR.strategy, borderRadius: 1 }} />
+                      <div style={{ position: "absolute", bottom: -2, left: 0, right: 0, height: 2, background: COLOR.strategy, borderRadius: 1 }} />
                     )}
                     {expandedGroup === group.label && (
                       <div
@@ -226,11 +257,11 @@ export default function PublicHeader() {
           )}
 
           {/* Right side */}
-          <div style={{ display: "flex", alignItems: "center", gap: SPACE.small, flexShrink: 0 }}>
+          <div className="pub-nav-actions" style={{ display: "flex", alignItems: "center", gap: SPACE.small, flexShrink: 0 }}>
             <button
               onClick={openAuth}
               data-testid="header-login-btn"
-              className="ds-focus-ring"
+              className="ds-focus-ring pub-nav-login"
               style={{
                 fontSize: 14,
                 color: COLOR.textSecondary,
@@ -251,15 +282,16 @@ export default function PublicHeader() {
             <button
               onClick={openAuth}
               data-testid="header-get-started-btn"
-              className="od-btn-gold ds-focus-ring"
+              className="od-btn-gold ds-focus-ring pub-nav-cta"
               style={{ padding: `${SPACE.small} ${SPACE.compLg}`, fontSize: 14, cursor: "pointer", borderRadius: RADIUS.md, border: "none", fontFamily: "inherit" }}
             >
               Get Started
             </button>
 
-            {/* Mobile hamburger */}
+            {/* Mobile hamburger — hidden at lg and above via `.pub-nav-mobile-toggle` */}
             <button
               ref={mobileToggleRef}
+              data-testid="mobile-nav-toggle"
               className="pub-nav-mobile-toggle ds-focus-ring"
               onClick={() => setMobileOpen((v) => !v)}
               aria-label={mobileOpen ? "Close navigation" : "Open navigation"}
@@ -275,6 +307,7 @@ export default function PublicHeader() {
                 padding: `${SPACE.small} ${SPACE.comp}`,
                 alignItems: "center",
                 justifyContent: "center",
+                flexShrink: 0,
                 minWidth: 44,
                 minHeight: 44,
               }}

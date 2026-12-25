@@ -6,13 +6,20 @@ import { LinkButton } from "@/components/public/buttons";
 import { DemoLabel, Eyebrow, SectionTitle } from "@/components/public/truth";
 import { COLOR, TYPE, SPACE, RADIUS } from "@/components/public/tokens";
 import { CTASection } from "@/components/public";
+import { PaperDecision, PaperSimulation, PaperPosition, PaperReview } from "@/components/public/PaperWorkflowPanels";
 
 import HomeHero from "@/components/public/HomeHero";
 import SignalMetricOverview from "@/components/public/SignalMetricOverview";
 import MarketIntelligenceGrid from "@/components/public/MarketIntelligenceGrid";
 import EvidenceTrustSection from "@/components/public/EvidenceTrustSection";
 import WorkflowTabs from "@/components/public/WorkflowTabs";
-import PayoffMiniChart from "@/components/public/PayoffMiniChart";
+
+// Signup microcopy near the final CTA. Verified against AuthModal (email +
+// password + display name, or Google where NEXT_PUBLIC_GOOGLE_CLIENT_ID is
+// configured) and the absence of any billing or payment flow in the codebase:
+// no free-trial or pricing claim is made here.
+const SIGNUP_NOTE =
+  "Create an account with email and password, or with Google where Google Sign-In is configured. Sign-up asks for no payment details, and all execution in StrikeNova is paper-only — no real broker orders are placed.";
 
 function TransitionSection() {
   const steps = [
@@ -35,72 +42,6 @@ function TransitionSection() {
         </div>
       </Container>
     </Section>
-  );
-}
-
-function StrategyMarketView() {
-  return (
-    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: SPACE.cardLg }}>
-      <div>
-        <div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.xs }}>NIFTY</div>
-        <div style={{ fontSize: "2rem", fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data, lineHeight: 1.1 }}>25,500</div>
-        <div style={{ display: "flex", gap: SPACE.cardLg, marginTop: SPACE.comp }}>
-          <div><div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.xs }}>PCR</div><div style={{ fontSize: "1rem", fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>0.92</div></div>
-          <div><div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.xs }}>ATM IV</div><div style={{ fontSize: "1rem", fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>14.2%</div></div>
-        </div>
-      </div>
-      <div>
-        <div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.xs }}>MARKET STATE</div>
-        <div style={{ fontSize: "2rem", fontWeight: 700, color: COLOR.info, fontFamily: TYPE.data, lineHeight: 1.1 }}>BALANCED</div>
-        <div style={{ fontSize: "0.75rem", color: COLOR.textMuted, marginTop: SPACE.comp }}>Positioning is neutral with moderate volatility</div>
-      </div>
-    </div>
-  );
-}
-
-function StrategyLegs() {
-  const legs = [
-    { action: "SELL", strike: "25,600", type: "CE" },
-    { action: "BUY", strike: "25,700", type: "CE" },
-    { action: "SELL", strike: "25,400", type: "PE" },
-    { action: "BUY", strike: "25,300", type: "PE" },
-  ];
-  return (
-    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: SPACE.cardLg }}>
-      <div><div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.xs }}>STRATEGY</div><div style={{ fontSize: "1.5rem", fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data, lineHeight: 1.1 }}>IRON CONDOR</div><div style={{ fontSize: "0.75rem", color: COLOR.textMuted, marginTop: SPACE.small }}>Defined-risk, neutral strategy</div></div>
-      <div><div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.small }}>STRUCTURE</div><div style={{ display: "flex", flexDirection: "column", gap: SPACE.xs }}>{legs.map((leg, i) => <div key={i} style={{ display: "flex", justifyContent: "space-between", padding: `${SPACE.xs} ${SPACE.small}`, background: COLOR.baseElevated, borderRadius: RADIUS.sm, fontFamily: TYPE.data, fontSize: "0.75rem" }}><span style={{ fontWeight: 700, color: leg.action === "BUY" ? COLOR.positive : COLOR.negative }}>{leg.action}</span><span style={{ color: COLOR.textPrimary }}>{leg.strike}</span><span style={{ color: COLOR.textMuted }}>{leg.type}</span></div>)}</div></div>
-    </div>
-  );
-}
-
-function StrategyPayoff() {
-  return (
-    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: SPACE.cardLg, alignItems: "start" }}>
-      <div><Eyebrow>ILLUSTRATIVE PAYOFF</Eyebrow><PayoffMiniChart /></div>
-      <div style={{ display: "flex", flexDirection: "column", gap: SPACE.comp }}>
-        <div><div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.xs }}>MAX PROFIT</div><div style={{ fontSize: "1.5rem", fontWeight: 700, color: COLOR.positive, fontFamily: TYPE.data }}>₹3,250</div></div>
-        <div><div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.xs }}>MAX LOSS</div><div style={{ fontSize: "1.5rem", fontWeight: 700, color: COLOR.negative, fontFamily: TYPE.data }}>-₹9,750</div></div>
-        <div><div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.xs }}>BREAKEVENS</div><div style={{ fontSize: "1rem", fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>25,250 / 25,750</div></div>
-      </div>
-    </div>
-  );
-}
-
-function StrategyRisk() {
-  return (
-    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: SPACE.cardLg }}>
-      <div><div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.small }}>DECISION BOUNDARIES</div><div style={{ display: "flex", flexDirection: "column", gap: SPACE.comp }}>
-        <div><div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.xs }}>MAX PROFIT</div><div style={{ fontSize: "1.125rem", fontWeight: 700, color: COLOR.positive, fontFamily: TYPE.data }}>₹3,250</div></div>
-        <div><div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.xs }}>MAX LOSS</div><div style={{ fontSize: "1.125rem", fontWeight: 700, color: COLOR.negative, fontFamily: TYPE.data }}>-₹9,750</div></div>
-        <div><div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.xs }}>BREAKEVEN</div><div style={{ fontSize: "1.125rem", fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>25,250 / 25,750</div></div>
-      </div></div>
-      <div><div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.small }}>POSITION GREEKS</div><div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: SPACE.comp }}>
-        <div><div style={{ fontSize: "0.625rem", fontWeight: 600, color: COLOR.textFaint }}>DELTA</div><div style={{ fontSize: "1rem", fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>-0.02</div></div>
-        <div><div style={{ fontSize: "0.625rem", fontWeight: 600, color: COLOR.textFaint }}>GAMMA</div><div style={{ fontSize: "1rem", fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>0.0003</div></div>
-        <div><div style={{ fontSize: "0.625rem", fontWeight: 600, color: COLOR.textFaint }}>THETA</div><div style={{ fontSize: "1rem", fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>+42.15</div></div>
-        <div><div style={{ fontSize: "0.625rem", fontWeight: 600, color: COLOR.textFaint }}>VEGA</div><div style={{ fontSize: "1rem", fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>-18.40</div></div>
-      </div></div>
-    </div>
   );
 }
 
@@ -173,37 +114,24 @@ function RiskFirstSection() {
               <div><div style={{ fontFamily: TYPE.data, fontSize: TYPE.caption.size, color: COLOR.strategy }}>03 · PROFIT CAPPED</div><p style={{ margin: `${SPACE.xs} 0 0`, color: COLOR.textMuted, fontSize: "0.75rem", lineHeight: 1.6 }}>The short 25,550 call caps the payoff at 55 points.</p></div>
             </div>
           </div>
-          <div style={{ marginTop: SPACE.comp }}><DemoLabel style={{ fontSize: "0.625rem" }} /></div>
+          {/* One Illustrative data pill for this standalone payoff preview. */}
+          <div style={{ marginTop: SPACE.comp }}><DemoLabel /></div>
         </div>
       </Container>
     </Section>
   );
 }
 
-function PaperDecision() {
-  return <div><h4 style={{ margin: 0, marginBottom: SPACE.comp, color: COLOR.textPrimary }}>DECIDE</h4><div style={{ display: "grid", gridTemplateColumns: "1.25fr 0.75fr", gap: SPACE.comp, marginBottom: SPACE.compLg }}><div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>STRATEGY</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.strategy, fontFamily: TYPE.data }}>BULL CALL SPREAD</div><div style={{ fontSize: "0.75rem", color: COLOR.textMuted, marginTop: SPACE.xs }}>Buy 25,450 CE · Sell 25,550 CE</div></div><div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>SPOT</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>25,500</div></div></div><div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: SPACE.comp }}><div style={{ paddingTop: SPACE.small, borderTop: `1px solid ${COLOR.borderSubtle}` }}><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>MAX LOSS</div><div style={{ marginTop: SPACE.xs, fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.negative, fontFamily: TYPE.data }}>-45 pts</div></div><div style={{ paddingTop: SPACE.small, borderTop: `1px solid ${COLOR.borderSubtle}` }}><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>REWARD / RISK</div><div style={{ marginTop: SPACE.xs, fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.strategy, fontFamily: TYPE.data }}>1.22 : 1</div></div></div><div style={{ marginTop: SPACE.comp }}><DemoLabel style={{ fontSize: "0.625rem" }} /></div></div>;
-}
-
-function PaperSimulation() {
-  return <div><h4 style={{ margin: 0, marginBottom: SPACE.comp, color: COLOR.textPrimary }}>EXECUTE</h4><div style={{ display: "flex", flexDirection: "column", gap: SPACE.small, marginBottom: SPACE.compLg }}>{[["Order Status", "FILLED"], ["Entry", "45.0 pts"], ["Quantity", "1 Lot"], ["Environment", "PAPER"]].map(([label, value]) => <div key={label} style={{ display: "flex", justifyContent: "space-between", padding: `${SPACE.small} ${SPACE.comp}`, background: COLOR.baseElevated, borderRadius: RADIUS.sm }}><span style={{ color: COLOR.textMuted }}>{label}</span><span style={{ fontFamily: TYPE.data, fontWeight: 700, color: value === "FILLED" ? COLOR.strategy : COLOR.textPrimary }}>{value}</span></div>)}</div><div style={{ marginBottom: SPACE.comp }}><DemoLabel style={{ fontSize: "0.625rem" }} /></div><div style={{ paddingTop: SPACE.small, borderTop: `1px solid ${COLOR.borderSubtle}`, fontSize: TYPE.caption.size, color: COLOR.textFaint }}>SIMULATED EXECUTION · NO REAL BROKER ORDER</div></div>;
-}
-
-function PaperPosition() {
-  return <div><h4 style={{ margin: 0, marginBottom: SPACE.comp, color: COLOR.textPrimary }}>MANAGE</h4><div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: SPACE.comp, marginBottom: SPACE.compLg }}><div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>ENTRY</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>45.0</div></div><div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>CURRENT</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>58.5</div></div><div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>UNREALIZED P&L</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.positive, fontFamily: TYPE.data }}>+13.5 pts</div></div></div><div style={{ display: "flex", gap: SPACE.small, flexWrap: "wrap", marginBottom: SPACE.compLg }}>{["HOLD", "EXIT", "REVIEW"].map((action) => <span key={action} style={{ padding: `${SPACE.xs} ${SPACE.small}`, border: `1px solid ${COLOR.borderSubtle}`, borderRadius: RADIUS.sm, color: action === "EXIT" ? COLOR.strategy : COLOR.textSecondary, fontFamily: TYPE.data, fontSize: TYPE.caption.size, letterSpacing: "0.04em" }}>{action}</span>)}</div><DemoLabel style={{ fontSize: "0.625rem" }} /></div>;
-}
-
-function PaperReview() {
-  return <div><h4 style={{ margin: 0, marginBottom: SPACE.comp, color: COLOR.textPrimary }}>REVIEW</h4><div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: SPACE.comp, marginBottom: SPACE.compLg }}><div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>OUTCOME</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.positive, fontFamily: TYPE.data }}>+13.5 pts</div></div><div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>RESULT</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>POSITIVE</div></div></div><div style={{ paddingTop: SPACE.small, borderTop: `1px solid ${COLOR.borderSubtle}`, color: COLOR.textMuted, fontSize: "0.75rem", lineHeight: 1.6, marginBottom: SPACE.compLg }}>Record the thesis, market context, execution result and what changed before the next decision.</div><DemoLabel style={{ fontSize: "0.625rem" }} /></div>;
-}
-
 export default function HomePage() {
   const { open: openAuth } = useAuthModal();
 
+  // Strategy workflow panels are rendered by WorkflowTabs from the shared
+  // STRATEGY_SCENARIO, so these steps only carry their navigation metadata.
   const strategySteps = [
-    { id: "market", number: "01", label: "MARKET VIEW", sublabel: "Understand the environment", content: <StrategyMarketView /> },
-    { id: "strategy", number: "02", label: "STRATEGY", sublabel: "Choose the structure", content: <StrategyLegs /> },
-    { id: "payoff", number: "03", label: "PAYOFF", sublabel: "See how it behaves", content: <StrategyPayoff /> },
-    { id: "risk", number: "04", label: "RISK", sublabel: "Know the boundaries", content: <StrategyRisk /> },
+    { id: "market", number: "01", label: "MARKET VIEW", sublabel: "Understand the environment" },
+    { id: "strategy", number: "02", label: "STRATEGY", sublabel: "Choose the structure" },
+    { id: "payoff", number: "03", label: "PAYOFF", sublabel: "See how it behaves" },
+    { id: "risk", number: "04", label: "RISK", sublabel: "Know the boundaries" },
   ];
 
   const paperSteps = [
@@ -238,12 +166,12 @@ export default function HomePage() {
             <div><div style={{ fontFamily: TYPE.data, fontSize: TYPE.caption.size, color: COLOR.strategy }}>03 · LEARN</div><p style={{ margin: `${SPACE.xs} 0 0`, color: COLOR.textMuted, fontSize: "0.75rem", lineHeight: 1.6 }}>Turn each simulated outcome into evidence for the next decision.</p></div>
           </div>
           <div style={{ marginTop: SPACE.cardLg, paddingTop: SPACE.comp, borderTop: `1px solid ${COLOR.borderSubtle}`, display: "flex", justifyContent: "space-between", alignItems: "center", gap: SPACE.comp, flexWrap: "wrap" }}>
-            <div><div style={{ fontFamily: TYPE.data, fontSize: TYPE.caption.size, color: COLOR.textFaint }}>PAPER ENVIRONMENT</div><div style={{ marginTop: SPACE.xs, color: COLOR.textMuted, fontSize: "0.75rem" }}>Simulated capital. No real broker orders. Built to test decisions before capital is at risk.</div></div>
+            <div><div style={{ fontFamily: TYPE.data, fontSize: TYPE.caption.size, color: COLOR.textMuted }}>PAPER ENVIRONMENT</div><div style={{ marginTop: SPACE.xs, color: COLOR.textMuted, fontSize: "0.75rem" }}>Simulated capital. No real broker orders. Built to test decisions before capital is at risk.</div></div>
             <LinkButton variant="secondary" size="md" href="/paper-trading" className="ds-focus-ring">Explore Paper Trading <span aria-hidden="true">→</span></LinkButton>
           </div>
         </Container>
       </Section>
-      <CTASection headline={<><span style={{ color: COLOR.strategy }}>Trade with context.</span> Decide with structure.</>} body="Explore the StrikeNova workflow from market state to strategy, risk and paper execution." primaryLabel="Explore the Platform" primaryHref="/features" secondaryLabel="See How It Works" secondaryHref="/how-it-works" />
+      <CTASection headline={<><span style={{ color: COLOR.strategy }}>Trade with context.</span> Decide with structure.</>} body="Explore the StrikeNova workflow from market state to strategy, risk and paper execution." primaryLabel="Explore the Platform" primaryHref="/features" secondaryLabel="See How It Works" secondaryHref="/how-it-works" note={SIGNUP_NOTE} />
     </>
   );
 }

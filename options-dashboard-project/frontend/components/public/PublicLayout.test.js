@@ -2,31 +2,9 @@ import { describe, it, expect, vi } from "vitest";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-vi.mock("@/lib/ui", () => ({
-  useIsMobile: () => false,
-  usePathname: () => "/",
-  C: {},
-  SYMBOLS: [],
-  LOT_SIZES: {},
-  fmtIN: (n) => (n != null ? String(n) : "-"),
-}));
-
-vi.mock("next/navigation", () => ({
-  usePathname: () => "/",
-  useSearchParams: () => ({ get: () => null }),
-  useRouter: () => ({ push: () => {} }),
-}));
-
-vi.mock("@/components/public/AuthModalContext", () => {
-  const { createContext } = require("react");
-  const AuthModalContext = createContext({ open: () => {} });
-  return {
-    default: function AuthModalProvider({ children }) {
-      return React.createElement(AuthModalContext.Provider, { value: { open: () => {} } }, children);
-    },
-    useAuthModal: () => ({ open: () => {} }),
-  };
-});
+vi.mock("@/lib/ui", async () => (await import("@/test/publicPageTestUtils")).libUiMock());
+vi.mock("next/navigation", async () => (await import("@/test/publicPageTestUtils")).navigationMock({ pathname: true }));
+vi.mock("@/components/public/AuthModalContext", async () => (await import("@/test/publicPageTestUtils")).authModalMock());
 
 vi.mock("@/lib/session", () => ({
   captureGoogleIdTokenFromUrl: () => null,

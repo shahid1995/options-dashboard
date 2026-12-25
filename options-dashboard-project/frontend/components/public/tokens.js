@@ -30,10 +30,12 @@ export const COLOR = {
   borderStrong: "#3A4255",   // emphasized border (focus, active)
 
   // --- Text ---
-  textPrimary: "#E7E9EE",    // primary text — high emphasis
-  textSecondary: "#949CB0",  // secondary text — medium emphasis
-  textMuted: "#7B8398",      // muted text — low emphasis
-  textFaint: "#5A6376",      // faint text — lowest emphasis
+  // Text tones stay in the same slate hue family and are tuned so every
+  // emphasis level clears WCAG AA (>= 4.5:1) on all four dark surfaces above.
+  textPrimary: "#E7E9EE",    // primary text — high emphasis (14.0:1 on surfaceElevated)
+  textSecondary: "#A3ABBE",  // secondary text — medium emphasis (7.4:1 on surfaceElevated)
+  textMuted: "#98A1B6",      // muted text — low emphasis (6.6:1 on surfaceElevated)
+  textFaint: "#7C8599",      // faint text — lowest emphasis, still AA (4.6:1 on surfaceElevated)
 
   // --- Accent: Information / Live ---
   info: "#22D3EE",           // electric cyan — live data, information
@@ -55,8 +57,10 @@ export const COLOR = {
   positiveDim: "rgba(76, 175, 125, 0.15)",
 
   // --- Semantic: Negative / Risk ---
-  negative: "#E15252",       // red — risk, loss, negative result
-  negativeDim: "rgba(225, 82, 82, 0.15)",
+  // Red stays in the risk/loss hue family and clears WCAG AA (>= 4.5:1) for
+  // normal text on all dark surfaces, including surfaceElevated (4.80:1).
+  negative: "#E45A5A",       // red — risk, loss, negative result
+  negativeDim: "rgba(228, 90, 90, 0.15)",
 
   // --- Semantic: Warning ---
   warning: "#F59E0B",        // amber — warning, caution
@@ -126,6 +130,7 @@ export const SPACE = {
   group:  "2.5rem",    // 40px — between card groups
   section: "4rem",     // 64px — standard section vertical padding (replaces 72-96px)
   sectionLg: "5rem",   // 80px — large section vertical padding
+  heroCompact: "3.5rem", // 56px — compact desktop hero top padding
   hero:   "5.5rem",    // 88px — hero vertical padding
 };
 
