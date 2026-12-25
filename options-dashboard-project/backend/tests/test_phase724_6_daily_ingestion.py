@@ -58,6 +58,11 @@ def db():
     Base.metadata.create_all(bind=engine)
     Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
     session = Session()
+    from app.services.historical_data_governance import (
+        approve_catalog_for_private_tests, seed_governance_catalog,
+    )
+    seed_governance_catalog(session)
+    approve_catalog_for_private_tests(session)
     yield session
     session.close()
     engine.dispose()
@@ -372,6 +377,7 @@ class TestFullPipeline:
         client = _mock_client()
         pipeline = DailyIngestionPipeline(
             db, client, target_date=date(2026, 8, 24),  # Monday
+            skip_gex=True,
         )
         result = await pipeline.run()
 
@@ -404,6 +410,7 @@ class TestFullPipeline:
 
         pipeline = DailyIngestionPipeline(
             db, real_client, target_date=date(2026, 8, 24),  # Monday
+            skip_gex=True,
         )
         result = await pipeline.run()
 
@@ -417,6 +424,7 @@ class TestFullPipeline:
         pipeline = DailyIngestionPipeline(
             db, client, target_date=date(2026, 8, 24),  # Monday
             skip_nifty=True, skip_contracts=True,
+            skip_greeks=True, skip_gex=True,
         )
         result = await pipeline.run()
 
@@ -509,6 +517,7 @@ class TestIngestionLogging:
         client = _mock_client()
         pipeline = DailyIngestionPipeline(
             db, client, target_date=date(2026, 8, 24),  # Monday
+            skip_gex=True,
         )
         await pipeline.run()
 
@@ -523,6 +532,7 @@ class TestIngestionLogging:
         client = _mock_client()
         pipeline = DailyIngestionPipeline(
             db, client, target_date=date(2026, 8, 24),  # Monday
+            skip_gex=True,
         )
         await pipeline.run()
 

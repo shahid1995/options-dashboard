@@ -43,7 +43,7 @@ from sqlalchemy import create_engine, select, func
 from sqlalchemy.orm import sessionmaker
 
 from app.config import settings
-from app.db import Base, _DEFAULT_DB_PATH
+from app.db import _DEFAULT_DB_PATH, create_legacy_schema
 from app.models import NiftyCandle
 from app.services.candle_config import (
     CANDLE_INTERVAL,
@@ -131,7 +131,7 @@ def _make_db_session():
     url = settings.DATABASE_URL or f"sqlite:///{_DEFAULT_DB_PATH}"
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
     engine = create_engine(url, connect_args=connect_args)
-    Base.metadata.create_all(bind=engine)
+    create_legacy_schema(engine)
     Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
     return Session()
 

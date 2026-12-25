@@ -98,6 +98,7 @@ A broker account identifier, session transport value, or frontend object ID must
 | Derived market models | option Greeks | Product/system | Yes, where intentionally shared |
 | Historical analytics | historical GEX, IV observations | Product/system or explicitly scoped research owner | By design |
 | Operational ingestion | logs, checkpoints, completeness | System operations | Internal only |
+| Historical data governance | rights catalog, ingestion run manifests and per-run item evidence | System operations; `owner_id` where a dataset requires owner enforcement | Internal only; acquisition fails closed |
 
 The word “shared” means reusable application data, not public data exposure. Access controls still apply.
 
@@ -364,7 +365,9 @@ An empty historical dataset means collection has not occurred; it must not be fi
 - Expired historical option candles from Upstox require an Upstox Plus entitlement; an unentitled request returns `UDAPI1149` and is classified as an entitlement failure (no retry, fail closed).
 - A valid broker/Analytics token proves authentication, not entitlement.
 - Upstox market data is private personal use only. It may not be displayed to other StrikeNova users. A shared/global historical dataset requires a licensed, exchange-authorised vendor agreement.
-- Entitlement/ownership decisions are recorded in ADR-020 and `options-dashboard-project/docs/ISSUE_211_HISTORICAL_DATA_SOURCE_DECISION.md`.
+- Acquisition is governed fail-closed by the historical dataset catalog (ADR-021). Unresolved, missing, unknown or `REVIEW_REQUIRED` license status denies every purpose, including `INTERNAL_RESEARCH` and `BACKTEST`; missing/incomplete metadata, unverified required entitlement, disabled collection and invalid dependency graphs also deny.
+- Derived datasets transitively inherit the most restrictive ownership, purpose and redistribution rights of all upstream sources. `historical_gex` has no owner field, cannot enforce owner scoping and is therefore blocked until that boundary is explicitly resolved. `gex_snapshots` remain separate owner-scoped captures and are not governed as reconstructed history.
+- Entitlement/ownership decisions are recorded in ADR-020, ADR-021 and `options-dashboard-project/docs/ISSUE_211_HISTORICAL_DATA_SOURCE_DECISION.md`.
 
 ---
 
@@ -516,6 +519,17 @@ Historical option-candle collection is bounded and resumable:
 
 Operational detail: `options-dashboard-project/docs/ISSUE_211_HISTORICAL_INGESTION_RUNBOOK.md`.
 
+### 12.2 Acquisition-rights governance and run manifests
+
+Before any provider request and its corresponding write, the governed backfill and daily pipelines evaluate effective acquisition rights from a frozen policy snapshot stored in a per-invocation manifest (`historical_ingestion_runs`). A denied run is `BLOCKED` with zero provider calls. One top-level invocation owns one manifest shared by its stages; dry-run/no-provider paths do not start acquisition manifests, and setup/finalization failures never leave a manifest `RUNNING`.
+
+- The catalog (`historical_dataset_governance`) records dataset key/name, provider/dataset source, class, ownership scope/enforcement, license status, entitlement requirement/status, permitted purposes, redistribution status, dependency graph, collection enablement, retention metadata, policy version/provenance and timestamps.
+- Seed rows are conservatively `REVIEW_REQUIRED`, purposes `[]`, redistribution `PROHIBITED`, collection disabled. Verified rights are explicit catalog changes, never test-only assumptions.
+- Shared/public exposure requires effective redistribution `ALLOWED` and `SHARED_APPROVED` ownership; `OWNER_REQUIRED` requires owner enforcement and a supplied `owner_id`. Upstox tokens prove authentication, not entitlement.
+- Each run records durable work-item evidence in `historical_ingestion_run_items` keyed by `(run_id, dataset_key, pipeline, instrument_key)`. This ledger is separate from the mutable `ingestion_checkpoint`, is never overwritten by later runs, and preserves checkpoint resume behavior.
+- Run status (`PENDING`, `BLOCKED`, `RUNNING`, `SUCCESS`, `PARTIAL`, `FAILED`, `SKIPPED`) and completeness (`UNKNOWN`, `COMPLETE`, `PARTIAL`, `INCOMPLETE`) are independent. Completeness is calculated only from that run's declared population and item evidence: unknown expectations or no evidence yield `UNKNOWN`, zero rows/expectations never imply `COMPLETE`, and cumulative `data_completeness` is not run evidence.
+- Phase 1 captures retention metadata only; it introduces no retention/pruning/GEX-cleanup execution and does not alter raw upsert/correction/retry semantics or the GEX formula.
+
 ---
 
 ## 13. Ingestion and operational data
@@ -524,7 +538,12 @@ The ingestion infrastructure includes:
 
 - `ingestion_log`;
 - `data_completeness`;
-- `ingestion_checkpoint`.
+- `ingestion_checkpoint`;
+- `historical_dataset_governance`;
+- `historical_ingestion_runs`;
+- `historical_ingestion_run_items`.
+
+The three `historical_*` governance tables are owned exclusively by Alembic. Operational CLI schema setup uses `create_legacy_schema()` and cannot create them outside a migration.
 
 These records are operational metadata.
 

@@ -58,6 +58,7 @@ from app.services.upstox_client import (
     UpstoxEntitlementError,
 )
 from app.services.candle_range import build_contract_candle_plan
+from app.services import historical_data_governance as governance
 from app.utils.market_time import IST
 
 logger = logging.getLogger(__name__)
@@ -80,6 +81,49 @@ REQUEST_DELAY = 0.2
 # Pipeline name
 PIPELINE_DAILY_NIFTY = "daily_nifty"
 PIPELINE_DAILY_OPTIONS = "daily_options"
+PIPELINE_DAILY_CONTRACTS = "daily_contracts"
+PIPELINE_DAILY_GREEKS = "daily_greeks"
+PIPELINE_DAILY_GEX = "daily_gex"
+PIPELINE_DAILY_MANIFEST = "daily_ingestion"
+
+# Phase 1 governance (Issue #114): dataset requested by each daily stage.
+_STAGE_DATASETS = (
+    ("skip_nifty", "nifty_candles"),
+    ("skip_contracts", "contract_specs"),
+    ("skip_options", "option_candles"),
+    ("skip_greeks", "option_greeks"),
+    ("skip_gex", "historical_gex"),
+)
+
+
+def _record_stage_item(
+    db: Session,
+    evidence_run_id: str | None,
+    *,
+    dataset_key: str,
+    pipeline: str,
+    instrument_key: str,
+    status: str,
+    expected_count: int | None = 1,
+    actual_count: int = 0,
+    error_category: str | None = None,
+    error_message: str | None = None,
+) -> None:
+    """Record run-scoped evidence only when the invocation owns a manifest."""
+    if not evidence_run_id:
+        return
+    governance.record_run_item(
+        db,
+        run_id=evidence_run_id,
+        dataset_key=dataset_key,
+        pipeline=pipeline,
+        instrument_key=instrument_key,
+        status=status,
+        expected_count=expected_count,
+        actual_count=actual_count,
+        error_category=error_category,
+        error_message=error_message,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -162,6 +206,8 @@ async def _ingest_nifty_day(  # pylint: disable=unused-argument  # run_id is par
     client: UpstoxClient,
     target_date: date,
     run_id: str,
+    *,
+    evidence_run_id: str | None = None,
 ) -> tuple[int, list[str]]:
     """Fetch and persist NIFTY candles for a single trading day.
 
@@ -185,6 +231,11 @@ async def _ingest_nifty_day(  # pylint: disable=unused-argument  # run_id is par
 
     if existing_count > 0:
         logger.info("NIFTY candles for %s already exist (%d candles), skipping", date_str, existing_count)
+        _record_stage_item(
+            db, evidence_run_id,
+            dataset_key="nifty_candles", pipeline=PIPELINE_DAILY_NIFTY,
+            instrument_key=date_str, status="SUCCESS", actual_count=1,
+        )
         return 0, []
 
     try:
@@ -194,6 +245,11 @@ async def _ingest_nifty_day(  # pylint: disable=unused-argument  # run_id is par
         )
         if not candles:
             logger.info("No NIFTY candles returned for %s", date_str)
+            _record_stage_item(
+                db, evidence_run_id,
+                dataset_key="nifty_candles", pipeline=PIPELINE_DAILY_NIFTY,
+                instrument_key=date_str, status="SUCCESS", actual_count=1,
+            )
             return 0, []
 
         from app.services.candle_ingestion import normalize_candles
@@ -204,15 +260,38 @@ async def _ingest_nifty_day(  # pylint: disable=unused-argument  # run_id is par
         valid = [c for c in normalized if validate_candle(c, 0).is_valid]
         inserted = record_candles(db, valid)
 
+        _record_stage_item(
+            db, evidence_run_id,
+            dataset_key="nifty_candles", pipeline=PIPELINE_DAILY_NIFTY,
+            instrument_key=date_str, status="SUCCESS", actual_count=1,
+        )
         logger.info("NIFTY %s: %d candles fetched, %d inserted", date_str, len(candles), inserted)
         return inserted, []
 
     except UpstoxAuthenticationError as e:
+        _record_stage_item(
+            db, evidence_run_id,
+            dataset_key="nifty_candles", pipeline=PIPELINE_DAILY_NIFTY,
+            instrument_key=date_str, status="FAILED", actual_count=0,
+            error_category="AUTH_EXPIRED", error_message=e.message,
+        )
         errors.append(f"NIFTY auth failed: {e.message}")
         raise
     except UpstoxClientError as e:
+        _record_stage_item(
+            db, evidence_run_id,
+            dataset_key="nifty_candles", pipeline=PIPELINE_DAILY_NIFTY,
+            instrument_key=date_str, status="FAILED", actual_count=0,
+            error_category="CLIENT_ERROR", error_message=e.message,
+        )
         errors.append(f"NIFTY API error for {date_str}: {e.message}")
     except Exception as e:  # pylint: disable=broad-exception-caught  # per-day isolation: one bad day must not abort the backfill
+        _record_stage_item(
+            db, evidence_run_id,
+            dataset_key="nifty_candles", pipeline=PIPELINE_DAILY_NIFTY,
+            instrument_key=date_str, status="FAILED", actual_count=0,
+            error_category="UNKNOWN", error_message=str(e),
+        )
         errors.append(f"NIFTY error for {date_str}: {e}")
 
     return inserted, errors
@@ -228,6 +307,7 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
     run_id: str,
     *,
     sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+    evidence_run_id: str | None = None,
 ) -> tuple[int, list[str]]:
     """Refresh contract metadata for recent/expiring expiries.
 
@@ -264,6 +344,16 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
 
         from app.services.contract_metadata import upsert_contract_specs, SOURCE_UPSTOX_EXPIRED
 
+        if evidence_run_id:
+            governance.initialize_run_items(
+                db,
+                run_id=evidence_run_id,
+                dataset_key="contract_specs",
+                pipeline=PIPELINE_DAILY_CONTRACTS,
+                instrument_keys=active,
+                expected_count=1,
+            )
+
         for exp_date in active:
             try:
                 # Space requests without blocking the event loop.  This is
@@ -274,6 +364,12 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
                 requests_started += 1
                 raw_contracts = await client.get_contracts(NIFTY_INDEX_KEY, exp_date)
                 if not raw_contracts:
+                    _record_stage_item(
+                        db, evidence_run_id,
+                        dataset_key="contract_specs",
+                        pipeline=PIPELINE_DAILY_CONTRACTS,
+                        instrument_key=exp_date, status="SUCCESS", actual_count=1,
+                    )
                     continue
 
                 source_ref = f"DAILY_INGESTION/{NIFTY_SYMBOL}/{exp_date}"
@@ -284,12 +380,39 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
                 )
                 new_count = sum(1 for r in results if r.action == "inserted")
                 inserted += new_count
+                _record_stage_item(
+                    db, evidence_run_id,
+                    dataset_key="contract_specs",
+                    pipeline=PIPELINE_DAILY_CONTRACTS,
+                    instrument_key=exp_date, status="SUCCESS", actual_count=1,
+                )
 
             except UpstoxAuthenticationError:
+                _record_stage_item(
+                    db, evidence_run_id,
+                    dataset_key="contract_specs",
+                    pipeline=PIPELINE_DAILY_CONTRACTS,
+                    instrument_key=exp_date, status="FAILED", actual_count=0,
+                    error_category="AUTH_EXPIRED", error_message="Authentication expired",
+                )
                 raise
             except UpstoxClientError as e:
+                _record_stage_item(
+                    db, evidence_run_id,
+                    dataset_key="contract_specs",
+                    pipeline=PIPELINE_DAILY_CONTRACTS,
+                    instrument_key=exp_date, status="FAILED", actual_count=0,
+                    error_category="CLIENT_ERROR", error_message=e.message,
+                )
                 errors.append(f"Contracts for {exp_date}: {e.message}")
             except Exception as e:  # pylint: disable=broad-exception-caught  # per-expiry isolation: one bad expiry must not abort the refresh
+                _record_stage_item(
+                    db, evidence_run_id,
+                    dataset_key="contract_specs",
+                    pipeline=PIPELINE_DAILY_CONTRACTS,
+                    instrument_key=exp_date, status="FAILED", actual_count=0,
+                    error_category="UNKNOWN", error_message=str(e),
+                )
                 errors.append(f"Contracts for {exp_date}: {e}")
 
     except UpstoxAuthenticationError as e:
@@ -312,6 +435,7 @@ async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id i
     run_id: str,
     *,
     sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+    evidence_run_id: str | None = None,
 ) -> tuple[int, int, list[str]]:
     """Fetch option candles for instruments that are missing today's data.
 
@@ -367,6 +491,16 @@ async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id i
         len(remaining), len(instruments_with_data),
     )
 
+    if evidence_run_id:
+        governance.initialize_run_items(
+            db,
+            run_id=evidence_run_id,
+            dataset_key="option_candles",
+            pipeline=PIPELINE_DAILY_OPTIONS,
+            instrument_keys=[s.instrument_key for s in remaining],
+            expected_count=1,
+        )
+
     for spec in remaining:
         ik = spec.instrument_key
         processed += 1
@@ -405,19 +539,55 @@ async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id i
                 saved = record_option_candles(db, valid)
                 inserted += saved
 
+            _record_stage_item(
+                db, evidence_run_id,
+                dataset_key="option_candles",
+                pipeline=PIPELINE_DAILY_OPTIONS,
+                instrument_key=ik, status="SUCCESS", actual_count=1,
+            )
+
         except UpstoxEntitlementError as e:
             # Fail closed: missing plan entitlement (e.g. UDAPI1149) is not
             # a transient error and must not trigger further requests.
+            _record_stage_item(
+                db, evidence_run_id,
+                dataset_key="option_candles",
+                pipeline=PIPELINE_DAILY_OPTIONS,
+                instrument_key=ik, status="BLOCKED", actual_count=0,
+                error_category="ENTITLEMENT_REQUIRED",
+                error_message=str(e)[:300],
+            )
             errors.append(
                 f"Option {ik}: entitlement required "
                 f"({e.error_code or 'ENTITLEMENT_REQUIRED'})"
             )
             break
         except UpstoxAuthenticationError:
+            _record_stage_item(
+                db, evidence_run_id,
+                dataset_key="option_candles",
+                pipeline=PIPELINE_DAILY_OPTIONS,
+                instrument_key=ik, status="FAILED", actual_count=0,
+                error_category="AUTH_EXPIRED", error_message="Authentication expired",
+            )
             raise
         except UpstoxClientError as e:
+            _record_stage_item(
+                db, evidence_run_id,
+                dataset_key="option_candles",
+                pipeline=PIPELINE_DAILY_OPTIONS,
+                instrument_key=ik, status="FAILED", actual_count=0,
+                error_category="CLIENT_ERROR", error_message=e.message,
+            )
             errors.append(f"Option {ik}: {e.message}")
         except Exception as e:  # pylint: disable=broad-exception-caught  # per-instrument isolation: one bad instrument must not abort the stage
+            _record_stage_item(
+                db, evidence_run_id,
+                dataset_key="option_candles",
+                pipeline=PIPELINE_DAILY_OPTIONS,
+                instrument_key=ik, status="FAILED", actual_count=0,
+                error_category="UNKNOWN", error_message=str(e),
+            )
             errors.append(f"Option {ik}: {e}")
 
     return processed, inserted, errors
@@ -431,6 +601,8 @@ async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id i
 def _calculate_greeks(  # pylint: disable=unused-argument  # run_id is part of the stage signature used by callers and tests
     db: Session,
     run_id: str,
+    *,
+    evidence_run_id: str | None = None,
 ) -> tuple[int, int, int, list[str]]:
     """Calculate Greeks for option candles that are missing Greek records.
 
@@ -451,6 +623,13 @@ def _calculate_greeks(  # pylint: disable=unused-argument  # run_id is part of t
         if failed > 0:
             errors.append(f"Greeks: {failed} candles failed")
 
+        _record_stage_item(
+            db, evidence_run_id,
+            dataset_key="option_greeks", pipeline=PIPELINE_DAILY_GREEKS,
+            instrument_key="batch",
+            status="PARTIAL" if failed > 0 else "SUCCESS",
+            expected_count=None, actual_count=calculated,
+        )
         logger.info(
             "Greeks: %d instruments, %d calculated, %d skipped, %d failed",
             instruments, calculated, skipped, failed,
@@ -458,6 +637,13 @@ def _calculate_greeks(  # pylint: disable=unused-argument  # run_id is part of t
         return instruments, calculated, skipped, errors
 
     except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the pipeline
+        _record_stage_item(
+            db, evidence_run_id,
+            dataset_key="option_greeks", pipeline=PIPELINE_DAILY_GREEKS,
+            instrument_key="batch", status="FAILED",
+            expected_count=None, actual_count=0,
+            error_category="UNKNOWN", error_message=str(e),
+        )
         errors.append(f"Greek calculation error: {e}")
         logger.error("Greek calculation failed: %s", e, exc_info=True)
         return 0, 0, 0, errors
@@ -471,6 +657,8 @@ def _calculate_greeks(  # pylint: disable=unused-argument  # run_id is part of t
 def _calculate_gex(  # pylint: disable=unused-argument  # run_id is part of the stage signature used by callers and tests
     db: Session,
     run_id: str,
+    *,
+    evidence_run_id: str | None = None,
 ) -> tuple[int, int, int, list[str]]:
     """Calculate GEX for Greek records that are missing GEX.
 
@@ -490,6 +678,13 @@ def _calculate_gex(  # pylint: disable=unused-argument  # run_id is part of the 
         if failed > 0:
             errors.append(f"GEX: {failed} instruments failed")
 
+        _record_stage_item(
+            db, evidence_run_id,
+            dataset_key="historical_gex", pipeline=PIPELINE_DAILY_GEX,
+            instrument_key="batch",
+            status="PARTIAL" if failed > 0 else "SUCCESS",
+            expected_count=None, actual_count=calculated,
+        )
         logger.info(
             "GEX: %d instruments, %d calculated, %d skipped, %d failed",
             instruments, calculated, skipped, failed,
@@ -497,6 +692,13 @@ def _calculate_gex(  # pylint: disable=unused-argument  # run_id is part of the 
         return instruments, calculated, skipped, errors
 
     except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the pipeline
+        _record_stage_item(
+            db, evidence_run_id,
+            dataset_key="historical_gex", pipeline=PIPELINE_DAILY_GEX,
+            instrument_key="batch", status="FAILED",
+            expected_count=None, actual_count=0,
+            error_category="UNKNOWN", error_message=str(e),
+        )
         errors.append(f"GEX calculation error: {e}")
         logger.error("GEX calculation failed: %s", e, exc_info=True)
         return 0, 0, 0, errors
@@ -593,31 +795,196 @@ class DailyIngestionPipeline:
         self.skip_greeks = skip_greeks
         self.skip_gex = skip_gex
         self.run_id = f"daily_{uuid.uuid4().hex[:12]}"
+        # Phase 1 governance (Issue #114)
+        self._manifest_run_id: str | None = None
+        self._used_manifest_run_ids: set[str] = set()
+
+    def _requested_datasets(self) -> list[str]:
+        return [
+            dataset for skip_attr, dataset in _STAGE_DATASETS
+            if not getattr(self, skip_attr)
+        ]
+
+    def _next_manifest_run_id(self) -> str:
+        candidate = self.run_id
+        if candidate in self._used_manifest_run_ids:
+            candidate = f"{self.run_id}_{uuid.uuid4().hex[:8]}"
+        self._used_manifest_run_ids.add(candidate)
+        return candidate
+
+    def _record_manifest_failure(
+        self, result: DailyIngestionResult, message: str,
+    ) -> None:
+        result.status = "FAILED"
+        result.errors.append(message)
+        _log_daily_ingestion(
+            self.db, self.run_id, "FAILED",
+            error_category="GOVERNANCE_ERROR",
+            error_message=message,
+        )
+        self.db.commit()
+        result.completed_at = datetime.now(timezone.utc).isoformat()
 
     async def run(self) -> DailyIngestionResult:
-        """Execute the daily ingestion pipeline."""
+        """Execute the daily ingestion pipeline under one manifest."""
         result = DailyIngestionResult(
             run_id=self.run_id,
             started_at=datetime.now(timezone.utc).isoformat(),
         )
         start_time = time.time()
-
-        # Determine target date
-        if self.target_date is None:
-            target = _get_previous_trading_day()
-        else:
-            target = self.target_date
-
+        target = (
+            self.target_date
+            if self.target_date is not None
+            else _get_previous_trading_day()
+        )
         result.metadata["target_date"] = target.isoformat()
         result.metadata["is_weekday"] = _is_weekday(target)
 
         if not _is_weekday(target):
             result.status = "SKIPPED"
             result.metadata["reason"] = "Target date is not a weekday"
+            self._record_weekend_manifest(result)
             result.completed_at = datetime.now(timezone.utc).isoformat()
             result.elapsed_seconds = round(time.time() - start_time, 2)
             return result
 
+        datasets = self._requested_datasets()
+        if not datasets:
+            return await self._run_impl(target, result, start_time)
+
+        manifest_run_id = self._next_manifest_run_id()
+        try:
+            _run, decision = governance.start_governed_run(
+                self.db,
+                run_id=manifest_run_id,
+                pipeline=PIPELINE_DAILY_MANIFEST,
+                datasets=datasets,
+                purpose="PRIVATE_ANALYSIS",
+                owner_id=None,
+                exposure="PRIVATE",
+            )
+            self.db.commit()
+        except governance.GovernanceSchemaUnavailable as exc:
+            self.db.rollback()
+            self._record_manifest_failure(
+                result,
+                "Historical data governance schema unavailable; "
+                "run Alembic migrations before ingestion.",
+            )
+            result.metadata["governance_error"] = str(exc)[:300]
+            result.elapsed_seconds = round(time.time() - start_time, 2)
+            return result
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # fail closed on setup errors
+            self.db.rollback()
+            self._record_manifest_failure(
+                result, f"Governance manifest setup failed: {exc}",
+            )
+            result.metadata["governance_error"] = str(exc)[:300]
+            result.elapsed_seconds = round(time.time() - start_time, 2)
+            return result
+
+        if not decision.allowed:
+            self.db.commit()
+            result.status = "BLOCKED"
+            result.errors.append(
+                "Acquisition blocked by historical data governance: "
+                + "; ".join(decision.reasons)
+            )
+            result.metadata["governance_manifest_run_id"] = manifest_run_id
+            result.metadata["governance_reasons"] = list(decision.reasons)
+            _log_daily_ingestion(
+                self.db, self.run_id, "BLOCKED",
+                error_category="RIGHTS_DENIED",
+                error_message=result.errors[0],
+            )
+            self.db.commit()
+            result.completed_at = datetime.now(timezone.utc).isoformat()
+            result.elapsed_seconds = round(time.time() - start_time, 2)
+            return result
+
+        self._manifest_run_id = manifest_run_id
+        try:
+            result = await self._run_impl(target, result, start_time)
+            result.metadata["governance_manifest_run_id"] = manifest_run_id
+        except BaseException as exc:
+            try:
+                governance.force_fail_run(
+                    self.db, manifest_run_id,
+                    f"Unhandled exception: {exc}",
+                    category="UNHANDLED_EXCEPTION",
+                )
+                self.db.commit()
+            except Exception:  # pylint: disable=broad-exception-caught  # recovery must not mask original error
+                self.db.rollback()
+            raise
+        finally:
+            self._manifest_run_id = None
+
+        final_status = result.status if result.status in (
+            "SUCCESS", "PARTIAL", "FAILED", "BLOCKED", "SKIPPED",
+        ) else "FAILED"
+        error_category = None
+        if final_status == "FAILED":
+            error_category = "INGESTION_FAILED"
+        elif final_status == "BLOCKED":
+            error_category = "BLOCKED"
+        error_message = result.errors[0] if result.errors else None
+        try:
+            governance.finalize_ingestion_run(
+                self.db,
+                run_id=manifest_run_id,
+                status=final_status,
+                error_category=error_category,
+                error_message=error_message,
+            )
+            self.db.commit()
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # finalization must never strand RUNNING
+            try:
+                self.db.rollback()
+                governance.force_fail_run(
+                    self.db, manifest_run_id,
+                    f"Run finalization failed: {exc}",
+                    category="FINALIZATION_FAILED",
+                )
+                self.db.commit()
+            except Exception:  # pylint: disable=broad-exception-caught  # last-resort recovery
+                self.db.rollback()
+            result.status = "FAILED"
+            result.errors.append(f"Governance finalization failed: {exc}")
+        return result
+
+    def _record_weekend_manifest(self, result: DailyIngestionResult) -> None:
+        """Record a SKIPPED manifest for a non-trading day without gating."""
+        datasets = self._requested_datasets()
+        if not datasets:
+            return
+        try:
+            if not governance.governance_schema_available(self.db):
+                return
+            manifest_run_id = self._next_manifest_run_id()
+            governance.create_ingestion_run(
+                self.db,
+                run_id=manifest_run_id,
+                pipeline=PIPELINE_DAILY_MANIFEST,
+                datasets=datasets,
+                purpose="PRIVATE_ANALYSIS",
+                owner_id=None,
+            )
+            governance.finalize_ingestion_run(
+                self.db, run_id=manifest_run_id, status="SKIPPED",
+            )
+            self.db.commit()
+            result.metadata["governance_manifest_run_id"] = manifest_run_id
+        except Exception:  # pylint: disable=broad-exception-caught  # skip path must stay honest even without governance schema
+            self.db.rollback()
+            logger.exception("Failed to record SKIPPED weekend manifest")
+
+    async def _run_impl(
+        self,
+        target: date,
+        result: DailyIngestionResult,
+        start_time: float,
+    ) -> DailyIngestionResult:
         # Check token validity before any API calls
         token = self.client._token_provider.get_token()  # pylint: disable=protected-access  # the client exposes no public accessor; token validity is an internal pipeline concern
         if not token:
@@ -638,6 +1005,7 @@ class DailyIngestionPipeline:
                 logger.info("=== Stage 1: NIFTY candles for %s ===", target.isoformat())
                 nifty_inserted, nifty_errors = await _ingest_nifty_day(
                     self.db, self.client, target, self.run_id,
+                    evidence_run_id=self._manifest_run_id,
                 )
                 result.nifty_candles_inserted = nifty_inserted
                 result.errors.extend(nifty_errors)
@@ -648,6 +1016,7 @@ class DailyIngestionPipeline:
                 logger.info("=== Stage 2: Contract metadata refresh ===")
                 contracts_inserted, contract_errors = await _refresh_contracts(
                     self.db, self.client, self.run_id,
+                    evidence_run_id=self._manifest_run_id,
                 )
                 result.contracts_refreshed = contracts_inserted
                 result.errors.extend(contract_errors)
@@ -658,6 +1027,7 @@ class DailyIngestionPipeline:
                 logger.info("=== Stage 3: Option candles for %s ===", target.isoformat())
                 opts_processed, opts_inserted, opts_errors = await _ingest_option_candles(
                     self.db, self.client, target, self.run_id,
+                    evidence_run_id=self._manifest_run_id,
                 )
                 result.option_instruments_processed = opts_processed
                 result.option_candles_inserted = opts_inserted
@@ -669,6 +1039,7 @@ class DailyIngestionPipeline:
                 logger.info("=== Stage 4: Historical Greeks ===")
                 greek_instruments, greek_calc, greek_skip, greek_errors = _calculate_greeks(
                     self.db, self.run_id,
+                    evidence_run_id=self._manifest_run_id,
                 )
                 result.greek_instruments_processed = greek_instruments
                 result.greek_records_calculated = greek_calc
@@ -681,6 +1052,7 @@ class DailyIngestionPipeline:
                 logger.info("=== Stage 5: Historical GEX ===")
                 gex_instruments, gex_calc, gex_skip, gex_errors = _calculate_gex(
                     self.db, self.run_id,
+                    evidence_run_id=self._manifest_run_id,
                 )
                 result.gex_instruments_processed = gex_instruments
                 result.gex_records_calculated = gex_calc

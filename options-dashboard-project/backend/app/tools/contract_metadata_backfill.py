@@ -39,7 +39,7 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.config import settings
-from app.db import Base, _DEFAULT_DB_PATH
+from app.db import _DEFAULT_DB_PATH, create_legacy_schema
 from app.models import ContractSpec
 from app.services.contract_metadata import SOURCE_UPSTOX_EXPIRED
 from app.services.token_store import get_token
@@ -60,7 +60,7 @@ def _get_session():
     """
     db_url = settings.DATABASE_URL or f"sqlite:///{_DEFAULT_DB_PATH}"
     engine = create_engine(db_url, connect_args={"check_same_thread": False})
-    Base.metadata.create_all(engine)
+    create_legacy_schema(engine)
     return sessionmaker(bind=engine)()
 
 

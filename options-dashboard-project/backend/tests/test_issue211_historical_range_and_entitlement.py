@@ -227,6 +227,11 @@ def db():
     Base.metadata.create_all(bind=engine)
     Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
     session = Session()
+    from app.services.historical_data_governance import (
+        approve_catalog_for_private_tests, seed_governance_catalog,
+    )
+    seed_governance_catalog(session)
+    approve_catalog_for_private_tests(session)
     yield session
     session.close()
     engine.dispose()

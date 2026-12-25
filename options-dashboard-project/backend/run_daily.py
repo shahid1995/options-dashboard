@@ -43,7 +43,7 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.config import settings
-from app.db import Base, _DEFAULT_DB_PATH
+from app.db import _DEFAULT_DB_PATH, create_legacy_schema
 from app.models import (
     ContractSpec,
     IngestionLog,
@@ -64,7 +64,7 @@ def _get_db_session():
     url = settings.DATABASE_URL or f"sqlite:///{_DEFAULT_DB_PATH}"
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
     engine = create_engine(url, connect_args=connect_args)
-    Base.metadata.create_all(bind=engine)
+    create_legacy_schema(engine)
     return sessionmaker(bind=engine, autocommit=False, autoflush=False)()
 
 

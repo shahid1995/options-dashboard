@@ -128,13 +128,34 @@ def _run_alembic_migrations() -> None:
 #   - ensure_column()            — all 15 legacy columns are in baseline
 #   - _existing_columns()        — no longer needed
 #
-# CLI tools (candle_backfill, run_backfill, run_daily, etc.) may still
-# call Base.metadata.create_all() for their own database setup — those
-# are separate from the web application startup path.
+# CLI tools (candle_backfill, run_backfill, run_daily, etc.) use
+# create_legacy_schema() for their own database setup. They must never
+# create historical-data governance tables outside Alembic.
 #
 # greeks_checkpoint remains CLI-owned raw SQL, intentionally outside
 # Base.metadata and the Alembic baseline.
 # ---------------------------------------------------------------------------
+
+
+GOVERNANCE_TABLES = frozenset({
+    "historical_dataset_governance",
+    "historical_ingestion_runs",
+    "historical_ingestion_run_items",
+})
+
+
+def create_legacy_schema(bind) -> None:
+    """Create only non-governance tables for legacy CLI/tool startup.
+
+    Historical-data governance tables are owned exclusively by Alembic.
+    Operational ``create_all`` call sites must use this helper so they
+    cannot create governance tables outside a migration.
+    """
+    legacy_tables = [
+        table for name, table in Base.metadata.tables.items()
+        if name not in GOVERNANCE_TABLES
+    ]
+    Base.metadata.create_all(bind=bind, tables=legacy_tables)
 
 
 def init_db():

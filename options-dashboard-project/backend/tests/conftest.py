@@ -49,3 +49,11 @@ def reset_token_store():
     yield
     token_store.clear_token()
 
+
+@pytest.fixture(autouse=True)
+def fast_backfill_request_delay(monkeypatch):
+    """Avoid real 3-second pacing sleeps in orchestrator tests."""
+    from app.services import backfill_orchestrator
+
+    monkeypatch.setattr(backfill_orchestrator, "REQUEST_DELAY_SECONDS", 0.0)
+

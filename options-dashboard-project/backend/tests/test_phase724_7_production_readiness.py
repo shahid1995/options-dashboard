@@ -71,6 +71,11 @@ def db():
     Base.metadata.create_all(bind=engine)
     Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
     session = Session()
+    from app.services.historical_data_governance import (
+        approve_catalog_for_private_tests, seed_governance_catalog,
+    )
+    seed_governance_catalog(session)
+    approve_catalog_for_private_tests(session)
     yield session
     session.close()
     engine.dispose()
@@ -236,6 +241,8 @@ class TestDailyDryRun:
         pipeline.skip_nifty = True
         pipeline.skip_contracts = True
         pipeline.skip_options = True
+        pipeline.skip_greeks = True
+        pipeline.skip_gex = True
         result = await pipeline.run()
 
         client.get_historical_candles.assert_not_called()

@@ -62,6 +62,7 @@ from app.services.upstox_client import (
     UpstoxEntitlementError,
     UpstoxRateLimitError,
 )
+from app.services import historical_data_governance as governance
 from app.services.candle_range import build_contract_candle_plan
 from app.services.rate_limiter import GlobalRateLimiter
 
@@ -89,6 +90,13 @@ ADAPTIVE_COOLDOWN_SECONDS = 5.0
 PIPELINE_CONTRACTS = "backfill_contracts"
 PIPELINE_NIFTY = "backfill_nifty"
 PIPELINE_OPTIONS = "backfill_options"
+
+# Phase 1 governance (Issue #114): top-level dataset map per backfill stage.
+_DATASET_FOR_STAGE = {
+    "contracts": "contract_specs",
+    "nifty": "nifty_candles",
+    "options": "option_candles",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -285,6 +293,10 @@ class BackfillOrchestrator:
         self._current_concurrency = self._rate_limiter.concurrency
         self._recent_429_count = 0
         self._recent_request_count = 0
+        # Phase 1 governance (Issue #114)
+        self._governance_active = False
+        self._manifest_run_id: str | None = None
+        self._used_manifest_run_ids: set[str] = set()
 
     # ------------------------------------------------------------------
     # Public API
@@ -348,13 +360,173 @@ class BackfillOrchestrator:
 
         return plan
 
+    # ------------------------------------------------------------------
+    # Phase 1 governance helpers (Issue #114)
+    # ------------------------------------------------------------------
+
+    def _next_manifest_run_id(self) -> str:
+        """Return a fresh manifest run id; reuse self.run_id only once."""
+        candidate = self.run_id
+        if candidate in self._used_manifest_run_ids:
+            candidate = f"{self.run_id}_{uuid.uuid4().hex[:8]}"
+        self._used_manifest_run_ids.add(candidate)
+        return candidate
+
+    def _record_item(
+        self,
+        dataset_key: str,
+        pipeline: str,
+        instrument_key: str,
+        status: str,
+        *,
+        actual_count: int = 0,
+        expected_count: int | None = 1,
+        error_category: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        """Record run-scoped evidence when this invocation owns a manifest."""
+        run_id = self._manifest_run_id
+        if not run_id:
+            return
+        governance.record_run_item(
+            self.db,
+            run_id=run_id,
+            dataset_key=dataset_key,
+            pipeline=pipeline,
+            instrument_key=instrument_key,
+            status=status,
+            expected_count=expected_count,
+            actual_count=actual_count,
+            error_category=error_category,
+            error_message=error_message,
+        )
+
+    @staticmethod
+    def _map_run_status(result_status: str) -> str:
+        if result_status in ("SUCCESS", "PARTIAL", "FAILED", "BLOCKED", "SKIPPED"):
+            return result_status
+        if result_status == "DRY_RUN":
+            return "SKIPPED"
+        return "FAILED"
+
+    async def _run_governed(
+        self,
+        *,
+        pipeline: str,
+        datasets: list[str],
+        operation: str,
+        run_call,
+    ) -> BackfillResult:
+        """Create one manifest, gate acquisition, run, and finalize."""
+        manifest_run_id = self._next_manifest_run_id()
+        stub = BackfillResult(operation=operation)
+        try:
+            _run, decision = governance.start_governed_run(
+                self.db,
+                run_id=manifest_run_id,
+                pipeline=pipeline,
+                datasets=datasets,
+                purpose="PRIVATE_ANALYSIS",
+                owner_id=None,
+                exposure="PRIVATE",
+            )
+            self.db.commit()
+        except governance.GovernanceSchemaUnavailable as exc:
+            self.db.rollback()
+            stub.status = "FAILED"
+            stub.errors.append(
+                "Historical data governance schema unavailable; "
+                "run Alembic migrations before ingestion."
+            )
+            stub.metadata["governance_error"] = str(exc)[:300]
+            stub.completed_at = datetime.now(timezone.utc).isoformat()
+            return stub
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # fail closed on setup errors
+            self.db.rollback()
+            stub.status = "FAILED"
+            stub.errors.append(f"Governance manifest setup failed: {exc}")
+            stub.metadata["governance_error"] = str(exc)[:300]
+            stub.completed_at = datetime.now(timezone.utc).isoformat()
+            return stub
+
+        if not decision.allowed:
+            self.db.commit()
+            stub.status = "BLOCKED"
+            stub.errors.append(
+                "Acquisition blocked by historical data governance: "
+                + "; ".join(decision.reasons)
+            )
+            stub.metadata["governance_manifest_run_id"] = manifest_run_id
+            stub.metadata["governance_reasons"] = list(decision.reasons)
+            stub.completed_at = datetime.now(timezone.utc).isoformat()
+            return stub
+
+        self._governance_active = True
+        previous_manifest = self._manifest_run_id
+        self._manifest_run_id = manifest_run_id
+        result: BackfillResult | None = None
+        try:
+            result = await run_call()
+            result.metadata["governance_manifest_run_id"] = manifest_run_id
+        except BaseException as exc:
+            try:
+                governance.force_fail_run(
+                    self.db, manifest_run_id,
+                    f"Unhandled exception: {exc}",
+                    category="UNHANDLED_EXCEPTION",
+                )
+                self.db.commit()
+            except Exception:  # pylint: disable=broad-exception-caught  # recovery must not mask original error
+                self.db.rollback()
+            raise
+        finally:
+            self._governance_active = False
+            self._manifest_run_id = previous_manifest
+
+        if result is None:  # pragma: no cover - defensive
+            result = BackfillResult(operation=operation, status="FAILED")
+        final_status = self._map_run_status(result.status)
+        error_category = None
+        if final_status == "FAILED":
+            error_category = "INGESTION_FAILED"
+        elif final_status == "BLOCKED":
+            error_category = (
+                "ENTITLEMENT_REQUIRED"
+                if result.metadata.get("entitlement_required")
+                else "BLOCKED"
+            )
+        error_message = result.errors[0] if result.errors else None
+        try:
+            governance.finalize_ingestion_run(
+                self.db,
+                run_id=manifest_run_id,
+                status=final_status,
+                error_category=error_category,
+                error_message=error_message,
+            )
+            self.db.commit()
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # finalization must never strand RUNNING
+            try:
+                self.db.rollback()
+                governance.force_fail_run(
+                    self.db, manifest_run_id,
+                    f"Run finalization failed: {exc}",
+                    category="FINALIZATION_FAILED",
+                )
+                self.db.commit()
+            except Exception:  # pylint: disable=broad-exception-caught  # last-resort recovery
+                self.db.rollback()
+            result.status = "FAILED"
+            result.errors.append(f"Governance finalization failed: {exc}")
+        return result
+
     async def run_all(
         self,
         *,
         stages: list[str] | None = None,
         nifty_start_date: date | None = None,
     ) -> BackfillResult:
-        """Run the full backfill pipeline.
+        """Run the full backfill pipeline under one shared manifest.
 
         Parameters
         ----------
@@ -366,12 +538,41 @@ class BackfillOrchestrator:
         """
         if stages is None:
             stages = ["contracts", "nifty", "options"]
+        if self._governance_active or self.dry_run:
+            return await self._run_all_impl(
+                stages=stages, nifty_start_date=nifty_start_date,
+            )
+        datasets = [
+            _DATASET_FOR_STAGE[stage]
+            for stage in ("contracts", "nifty", "options")
+            if stage in stages
+        ]
+        if not datasets:
+            return await self._run_all_impl(
+                stages=stages, nifty_start_date=nifty_start_date,
+            )
+        return await self._run_governed(
+            pipeline="backfill_all",
+            datasets=datasets,
+            operation="backfill_all",
+            run_call=lambda: self._run_all_impl(
+                stages=stages, nifty_start_date=nifty_start_date,
+            ),
+        )
+
+    async def _run_all_impl(
+        self,
+        *,
+        stages: list[str],
+        nifty_start_date: date | None,
+    ) -> BackfillResult:
 
         result = BackfillResult(
             operation="backfill_all",
             started_at=datetime.now(timezone.utc).isoformat(),
         )
         start_time = time.time()
+        saw_blocked = False
 
         try:
             if "contracts" in stages:
@@ -380,6 +581,8 @@ class BackfillOrchestrator:
                 result.rows_fetched += contract_result.rows_fetched
                 result.rows_inserted += contract_result.rows_inserted
                 result.errors.extend(contract_result.errors)
+                if contract_result.status == "BLOCKED":
+                    saw_blocked = True
 
             if "nifty" in stages:
                 nifty_result = await self.run_nifty(start_date=nifty_start_date)
@@ -387,6 +590,8 @@ class BackfillOrchestrator:
                 result.rows_fetched += nifty_result.rows_fetched
                 result.rows_inserted += nifty_result.rows_inserted
                 result.errors.extend(nifty_result.errors)
+                if nifty_result.status == "BLOCKED":
+                    saw_blocked = True
 
             if "options" in stages:
                 options_result = await self.run_options()
@@ -395,8 +600,19 @@ class BackfillOrchestrator:
                 result.rows_inserted += options_result.rows_inserted
                 result.rows_skipped += options_result.rows_skipped
                 result.errors.extend(options_result.errors)
+                if options_result.status == "BLOCKED":
+                    saw_blocked = True
+                    if options_result.metadata.get("entitlement_required"):
+                        result.metadata["entitlement_required"] = True
+                    if options_result.metadata.get("entitlement_error_code"):
+                        result.metadata["entitlement_error_code"] = options_result.metadata[
+                            "entitlement_error_code"
+                        ]
 
-            result.status = "SUCCESS" if not result.errors else "PARTIAL"
+            if saw_blocked:
+                result.status = "BLOCKED"
+            else:
+                result.status = "SUCCESS" if not result.errors else "PARTIAL"
         except UpstoxAuthenticationError:
             result.status = "FAILED"
             result.errors.append("Authentication failed. Please re-authenticate.")
@@ -425,11 +641,32 @@ class BackfillOrchestrator:
     # ------------------------------------------------------------------
 
     async def run_contracts(self, expiry: str | None = None) -> BackfillResult:
-        """Discover and persist expired contract metadata from Upstox."""
+        """Discover and persist expired contract metadata from Upstox.
+
+        Top-level invocations are governed by one historical-ingestion
+        manifest; nested calls within ``run_all`` reuse its manifest.
+        """
+        if self._governance_active or self.dry_run:
+            return await self._run_contracts_impl(expiry=expiry)
+        return await self._run_governed(
+            pipeline=PIPELINE_CONTRACTS,
+            datasets=["contract_specs"],
+            operation="contract_metadata",
+            run_call=lambda: self._run_contracts_impl(expiry=expiry),
+        )
+
+    async def _run_contracts_impl(self, expiry: str | None = None) -> BackfillResult:
         result = BackfillResult(operation="contract_metadata")
         start_time = time.time()
 
         try:
+            if self.dry_run:
+                # Dry run must not touch the provider or start a manifest.
+                result.status = "DRY_RUN"
+                result.completed_at = datetime.now(timezone.utc).isoformat()
+                result.elapsed_seconds = round(time.time() - start_time, 2)
+                return result
+
             # Discover available expiries
             raw_expiries = await self.client.get_expiries(NIFTY_INDEX_KEY)
             result.api_calls += 1
@@ -447,12 +684,15 @@ class BackfillOrchestrator:
 
             result.metadata["expiries_discovered"] = len(expiries)
 
-            if self.dry_run:
-                result.status = "DRY_RUN"
-                result.metadata["expiries"] = expiries
-                result.completed_at = datetime.now(timezone.utc).isoformat()
-                result.elapsed_seconds = round(time.time() - start_time, 2)
-                return result
+            if self._manifest_run_id:
+                governance.initialize_run_items(
+                    self.db,
+                    run_id=self._manifest_run_id,
+                    dataset_key="contract_specs",
+                    pipeline=PIPELINE_CONTRACTS,
+                    instrument_keys=expiries,
+                    expected_count=1,
+                )
 
             for exp_date in expiries:
                 try:
@@ -464,6 +704,10 @@ class BackfillOrchestrator:
                     result.rows_fetched += len(raw_contracts)
 
                     if not raw_contracts:
+                        self._record_item(
+                            "contract_specs", PIPELINE_CONTRACTS, exp_date,
+                            "SUCCESS", actual_count=1,
+                        )
                         continue
 
                     # Upsert contracts
@@ -472,16 +716,36 @@ class BackfillOrchestrator:
                     )
                     result.rows_inserted += inserted
                     result.rows_skipped += idempotent
+                    self._record_item(
+                        "contract_specs", PIPELINE_CONTRACTS, exp_date,
+                        "SUCCESS", actual_count=1,
+                    )
 
                     time.sleep(REQUEST_DELAY_SECONDS)
 
                 except UpstoxAuthenticationError:
+                    self._record_item(
+                        "contract_specs", PIPELINE_CONTRACTS, exp_date,
+                        "FAILED", actual_count=0,
+                        error_category="AUTH_EXPIRED",
+                        error_message="Authentication expired",
+                    )
                     raise
                 except UpstoxClientError as e:
                     result.errors.append(f"Expiry {exp_date}: {e.message}")
+                    self._record_item(
+                        "contract_specs", PIPELINE_CONTRACTS, exp_date,
+                        "FAILED", actual_count=0,
+                        error_category="CLIENT_ERROR", error_message=e.message,
+                    )
                     logger.warning("Contract fetch failed for %s: %s", exp_date, e.message)
                 except Exception as e:  # pylint: disable=broad-exception-caught  # per-expiry isolation: one bad expiry must not abort the refresh
                     result.errors.append(f"Expiry {exp_date}: {e}")
+                    self._record_item(
+                        "contract_specs", PIPELINE_CONTRACTS, exp_date,
+                        "FAILED", actual_count=0,
+                        error_category="UNKNOWN", error_message=str(e),
+                    )
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
@@ -530,7 +794,25 @@ class BackfillOrchestrator:
         start_date: date | None = None,
         end_date: date | None = None,
     ) -> BackfillResult:
-        """Fetch and persist NIFTY index candles."""
+        """Fetch and persist NIFTY index candles under one manifest."""
+        if self._governance_active or self.dry_run:
+            return await self._run_nifty_impl(
+                start_date=start_date, end_date=end_date,
+            )
+        return await self._run_governed(
+            pipeline=PIPELINE_NIFTY,
+            datasets=["nifty_candles"],
+            operation="nifty_candles",
+            run_call=lambda: self._run_nifty_impl(
+                start_date=start_date, end_date=end_date,
+            ),
+        )
+
+    async def _run_nifty_impl(
+        self,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> BackfillResult:
         result = BackfillResult(operation="nifty_candles")
         start_time = time.time()
 
@@ -570,12 +852,30 @@ class BackfillOrchestrator:
                 result.elapsed_seconds = round(time.time() - start_time, 2)
                 return result
 
+            if self._manifest_run_id:
+                governance.initialize_run_items(
+                    self.db,
+                    run_id=self._manifest_run_id,
+                    dataset_key="nifty_candles",
+                    pipeline=PIPELINE_NIFTY,
+                    instrument_keys=[
+                        f"NIFTY:{cs.isoformat()}:{ce.isoformat()}"
+                        for cs, ce in chunks
+                    ],
+                    expected_count=1,
+                )
+
             for chunk_start, chunk_end in chunks:
+                item_key = f"NIFTY:{chunk_start.isoformat()}:{chunk_end.isoformat()}"
                 # Resume: check if this chunk has data
                 if not self.force and _chunk_has_data(
                     self.db, NIFTY_SYMBOL, chunk_start, chunk_end,
                 ):
                     result.rows_skipped += 1
+                    self._record_item(
+                        "nifty_candles", PIPELINE_NIFTY, item_key,
+                        "SUCCESS", actual_count=1,
+                    )
                     continue
 
                 try:
@@ -599,14 +899,35 @@ class BackfillOrchestrator:
                         inserted = record_candles(self.db, valid)
                         result.rows_inserted += inserted
 
+                    self._record_item(
+                        "nifty_candles", PIPELINE_NIFTY, item_key,
+                        "SUCCESS", actual_count=1,
+                    )
+
                     time.sleep(REQUEST_DELAY_SECONDS)
 
                 except UpstoxAuthenticationError:
+                    self._record_item(
+                        "nifty_candles", PIPELINE_NIFTY, item_key,
+                        "FAILED", actual_count=0,
+                        error_category="AUTH_EXPIRED",
+                        error_message="Authentication expired",
+                    )
                     raise
                 except UpstoxClientError as e:
                     result.errors.append(f"Chunk {chunk_start}: {e.message}")
+                    self._record_item(
+                        "nifty_candles", PIPELINE_NIFTY, item_key,
+                        "FAILED", actual_count=0,
+                        error_category="CLIENT_ERROR", error_message=e.message,
+                    )
                 except Exception as e:  # pylint: disable=broad-exception-caught  # per-chunk isolation: one bad chunk must not abort the backfill
                     result.errors.append(f"Chunk {chunk_start}: {e}")
+                    self._record_item(
+                        "nifty_candles", PIPELINE_NIFTY, item_key,
+                        "FAILED", actual_count=0,
+                        error_category="UNKNOWN", error_message=str(e),
+                    )
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
@@ -641,7 +962,7 @@ class BackfillOrchestrator:
         universe: str | None = None,
         concurrency: int = DEFAULT_CONCURRENCY,
     ) -> BackfillResult:
-        """Fetch and persist option candles for instruments in contract_specs.
+        """Fetch and persist option candles under one manifest.
 
         Processes instruments with bounded concurrency and independent checkpointing.
         Uses the global rate limiter for adaptive request pacing and 429 handling.
@@ -658,6 +979,28 @@ class BackfillOrchestrator:
             Number of concurrent workers (default 1, max 6).  The rate
             limiter may adjust this dynamically at runtime.
         """
+        if self._governance_active or self.dry_run:
+            return await self._run_options_impl(
+                expiry=expiry, max_instruments=max_instruments,
+                universe=universe, concurrency=concurrency,
+            )
+        return await self._run_governed(
+            pipeline=PIPELINE_OPTIONS,
+            datasets=["option_candles"],
+            operation="option_candles",
+            run_call=lambda: self._run_options_impl(
+                expiry=expiry, max_instruments=max_instruments,
+                universe=universe, concurrency=concurrency,
+            ),
+        )
+
+    async def _run_options_impl(
+        self,
+        expiry: str | None = None,
+        max_instruments: int | None = None,
+        universe: str | None = None,
+        concurrency: int = DEFAULT_CONCURRENCY,
+    ) -> BackfillResult:
         result = BackfillResult(operation="option_candles")
         start_time = time.time()
         concurrency = max(1, min(concurrency, MAX_CONCURRENCY))
@@ -726,6 +1069,16 @@ class BackfillOrchestrator:
                 result.completed_at = datetime.now(timezone.utc).isoformat()
                 result.elapsed_seconds = round(time.time() - start_time, 2)
                 return result
+
+            if self._manifest_run_id:
+                governance.initialize_run_items(
+                    self.db,
+                    run_id=self._manifest_run_id,
+                    dataset_key="option_candles",
+                    pipeline=PIPELINE_OPTIONS,
+                    instrument_keys=[s.instrument_key for s in remaining],
+                    expected_count=1,
+                )
 
             # Phase 7.24.8C: Process with global rate limiter
             # The rate limiter handles both concurrency and pacing
@@ -1024,6 +1377,10 @@ class BackfillOrchestrator:
                         items_total=0,
                     )
 
+                self._record_item(
+                    "option_candles", PIPELINE_OPTIONS, ik,
+                    "SUCCESS", actual_count=1,
+                )
                 self.db.commit()
                 await limiter.mark_instrument_done()
 
@@ -1032,6 +1389,12 @@ class BackfillOrchestrator:
                 _upsert_checkpoint(
                     self.db, PIPELINE_OPTIONS, ik,
                     status="FAILED", run_id=self.run_id,
+                    error_message="Authentication expired",
+                )
+                self._record_item(
+                    "option_candles", PIPELINE_OPTIONS, ik,
+                    "FAILED", actual_count=0,
+                    error_category="AUTH_EXPIRED",
                     error_message="Authentication expired",
                 )
                 self.db.commit()
@@ -1058,6 +1421,12 @@ class BackfillOrchestrator:
                     status="ENTITLEMENT_REQUIRED", run_id=self.run_id,
                     error_message=str(e)[:500],
                 )
+                self._record_item(
+                    "option_candles", PIPELINE_OPTIONS, ik,
+                    "BLOCKED", actual_count=0,
+                    error_category="ENTITLEMENT_REQUIRED",
+                    error_message=str(e)[:300],
+                )
                 self.db.commit()
                 logger.warning(
                     "Instrument %s blocked: Upstox entitlement required (%s)",
@@ -1080,6 +1449,11 @@ class BackfillOrchestrator:
                     status="PENDING", run_id=self.run_id,
                     error_message=f"Rate limited (will retry): {e.message}",
                 )
+                self._record_item(
+                    "option_candles", PIPELINE_OPTIONS, ik,
+                    "FAILED", actual_count=0,
+                    error_category="RATE_LIMITED", error_message=e.message,
+                )
                 self.db.commit()
                 logger.warning("Instrument %s rate-limited (will retry)", ik)
 
@@ -1093,6 +1467,11 @@ class BackfillOrchestrator:
                     self.db, PIPELINE_OPTIONS, ik,
                     status="FAILED", run_id=self.run_id,
                     error_message=str(e)[:500],
+                )
+                self._record_item(
+                    "option_candles", PIPELINE_OPTIONS, ik,
+                    "FAILED", actual_count=0,
+                    error_category="UNKNOWN", error_message=str(e),
                 )
                 self.db.commit()
                 logger.warning("Instrument %s failed: %s", ik, e)

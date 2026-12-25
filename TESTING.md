@@ -107,8 +107,11 @@ GitHub Actions currently verifies:
 - backend imports;
 - selected backend GEX tests;
 - selected backend candle tests;
+- historical-data governance tests, including a disposable PostgreSQL 16 migration rehearsal (`GOVERNANCE_POSTGRES_URL`, `postgres:16` service; never hosted Neon);
 - full frontend Vitest suite;
 - frontend Next.js production build.
+
+The governance PostgreSQL job only certifies the disposable CI database. It does not certify hosted Neon production.
 
 The workflow is defined in options-dashboard-project/.github/workflows/ci.yml.
 
@@ -313,7 +316,8 @@ GitHub Actions is the repository's automated verification layer.
 - dependency installation;
 - application import verification;
 - selected GEX tests;
-- selected candle tests.
+- selected candle tests;
+- historical-data governance tests and a disposable PostgreSQL 16 migration rehearsal in the `governance-postgres16` job (`GOVERNANCE_POSTGRES_URL`).
 
 ### Pylint CI
 

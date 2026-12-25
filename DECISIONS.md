@@ -62,6 +62,7 @@ Do not rewrite historical decisions to make the history look cleaner. When direc
 | ADR-010 | Keep the public website and authenticated application as separate application/deployment concerns | Active |
 | ADR-011 | Preserve GitHub as implementation/project authority and keep durable knowledge outside implementation state | Active |
 | ADR-020 | Historical market data is entitlement-gated, bounded and owner-scoped; captured snapshots are not reconstructed history | Active |
+| ADR-021 | Historical data acquisition is governed fail-closed by a versioned rights catalog, per-run manifests and run-scoped evidence | Active |
 | ADR-017 | PostgreSQL migration-lease protocol, versioned bootstrap/barrier and guarded operator migration path (see `docs/ADR-017-018-POSTGRES-LEASE-DESIGN.md`) | Approved |
 | ADR-018 | Dedicated migration identity and zero runtime privilege on migration infrastructure (see `docs/ADR-017-018-POSTGRES-LEASE-DESIGN.md`) | Approved |
 | ADR-019 | Clean-slate Neon PostgreSQL target; CockroachDB retired (`docs/ADR-019-NEON-CLEAN-SLATE.md`) | Active |
@@ -635,6 +636,85 @@ discrete uploaded captures, not reconstructed history.
 - `options-dashboard-project/backend/app/services/upstox_client.py`
 - `options-dashboard-project/backend/app/services/rate_limiter.py`
 - `options-dashboard-project/backend/tests/test_issue211_historical_range_and_entitlement.py`
+
+---
+
+## ADR-021 — Historical Data Acquisition is Governed Fail-Closed
+
+**Status:** Active
+**Date:** 2026-12 (Issue #114, Phase 1)
+**Category:** Data / Licensing / Security / Operations
+
+### Context
+
+ADR-020 established that Upstox historical data is private personal use and
+entitlement-gated, that tokens prove authentication rather than entitlement,
+and that captured GEX snapshots are distinct from reconstructed history.
+Those rules existed mostly as operational practice and scattered tests; there
+was no authoritative catalog of dataset rights, no pre-acquisition gate, and no
+durable per-run evidence separating completeness from mutable checkpoints.
+Derived datasets could silently outlive their upstream rights, and
+`historical_gex` has no owner column capable of enforcing owner scoping.
+
+### Decision
+
+1. Acquisition rights are governed by a catalog
+   (`historical_dataset_governance`) whose entries record source, class,
+   ownership scope/enforcement, license status, entitlement requirement/status,
+   permitted purposes, redistribution status, dependency graph, collection
+   enablement, retention metadata, policy version/provenance and timestamps.
+2. The gate fails closed. Missing catalog entries, incomplete/invalid metadata,
+   unresolved/missing/unknown/`REVIEW_REQUIRED` license status, unverified
+   required entitlement, disabled collection, and invalid or cyclic dependency
+   graphs deny all purposes, including `INTERNAL_RESEARCH` and `BACKTEST`.
+3. Shared/public exposure requires effective redistribution `ALLOWED` and
+   `SHARED_APPROVED` ownership; `OWNER_REQUIRED` requires owner enforcement and
+   a supplied `owner_id`. `historical_gex` is `OWNER_REQUIRED` but unenforced
+   and is therefore blocked until its ownership boundary is resolved.
+   `gex_snapshots` remain separate, owner-scoped captures.
+4. Derived datasets transitively inherit the most restrictive upstream
+   ownership, permitted purposes and redistribution rights.
+5. Each top-level governed invocation creates one manifest before rights
+   evaluation, persists a frozen policy snapshot, and shares it across nested
+   stages. Denial yields `BLOCKED` with zero provider calls; dry-run/no-provider
+   paths start no acquisition manifest; setup/finalization failures never leave
+   a run `RUNNING`.
+6. Durable work-item evidence lives in `historical_ingestion_run_items`, keyed
+   by `(run_id, dataset_key, pipeline, instrument_key)` and immutable after
+   finalization. It is separate from the mutable `ingestion_checkpoint` and
+   later runs never overwrite earlier evidence.
+7. Run status and completeness are independent. Completeness uses only the
+   run's declared population and item evidence: missing expectations or no
+   evidence yield `UNKNOWN`, and zero rows/expectations never imply `COMPLETE`.
+   Cumulative `data_completeness` is not run evidence.
+8. Alembic is the sole owner of the three governance tables. Operational CLI
+   setup uses `create_legacy_schema()` and cannot create them; seeded catalog
+   rows are conservatively `REVIEW_REQUIRED`, purposes `[]`, redistribution
+   `PROHIBITED`, collection disabled.
+9. Phase 1 records retention metadata only; it performs no retention, pruning
+   or GEX cleanup, and changes no raw upsert/correction/retry semantics or GEX
+   formula.
+
+### Consequences
+
+- Collection remains disabled by default and any attempt to acquire without
+  catalog-cleared rights fails before provider calls.
+- Test fixtures must explicitly approve rights for private tests; such approval
+  does not grant shared/public rights and `historical_gex` stays denied.
+- New governed datasets must be added with honest catalog metadata and
+  dependencies; adding a collector does not bypass the gate.
+- Hosted database migration, data acquisition, deployment and production
+  operations remain separate gates requiring founder authorization.
+
+### Evidence
+
+- `options-dashboard-project/backend/app/services/historical_data_governance.py`
+- `options-dashboard-project/backend/app/governance_models.py`
+- `options-dashboard-project/backend/alembic/versions/c3d4e5f6a7b8_add_historical_data_governance_phase1.py`
+- `options-dashboard-project/backend/app/db.py`
+- `options-dashboard-project/backend/app/services/backfill_orchestrator.py`
+- `options-dashboard-project/backend/app/services/daily_ingestion.py`
+- `options-dashboard-project/backend/tests/test_historical_data_governance.py`
 
 ---
 
