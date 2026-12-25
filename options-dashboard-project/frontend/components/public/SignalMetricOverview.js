@@ -11,19 +11,10 @@ import { MARKET_STATE_SCENARIO } from "./landingScenarios";
 
 // Bearish, elevated-volatility illustrative scenario — deliberately distinct
 // from the hero and strategy snapshots. Every value is fictional.
-const SCENARIO = MARKET_STATE_SCENARIO;
-
-// Market state metadata
-const MARKET_STATE = {
-  label: SCENARIO.regime,
-  strength: SCENARIO.strength,
-  direction: SCENARIO.direction,
-  volatility: SCENARIO.volatility,
-  positioning: SCENARIO.positioning,
-  risk: SCENARIO.risk,
+const GAMMA_MARK_COLOR = {
+  spot: COLOR.textPrimary,
+  flip: COLOR.strategy,
 };
-
-const MARKET_READ = SCENARIO.read;
 
 export default function SignalMetricOverview() {
   const isMobile = useIsMobile();
@@ -72,7 +63,7 @@ export default function SignalMetricOverview() {
               lineHeight: 1,
             }}
           >
-            {MARKET_STATE.label}
+            {MARKET_STATE_SCENARIO.regime}
           </span>
           <span
             style={{
@@ -81,7 +72,7 @@ export default function SignalMetricOverview() {
               fontFamily: TYPE.data,
             }}
           >
-            strength {MARKET_STATE.strength}/100
+            strength {MARKET_STATE_SCENARIO.strength}/100
           </span>
         </div>
         {/* Spectrum */}
@@ -113,7 +104,7 @@ export default function SignalMetricOverview() {
             <div
               style={{
                 position: "absolute",
-                left: `${MARKET_STATE.strength}%`,
+                left: `${MARKET_STATE_SCENARIO.strength}%`,
                 top: "50%",
                 transform: "translate(-50%, -50%)",
                 width: 10,
@@ -162,10 +153,10 @@ export default function SignalMetricOverview() {
           }}
         >
           {[
-            { label: "CALL OI", value: SCENARIO.callOi },
-            { label: "PUT OI", value: SCENARIO.putOi },
-            { label: "PCR", value: SCENARIO.pcr },
-            { label: "OI IMBALANCE", value: SCENARIO.oiImbalance, note: SCENARIO.oiBias },
+            { label: "CALL OI", value: MARKET_STATE_SCENARIO.callOi },
+            { label: "PUT OI", value: MARKET_STATE_SCENARIO.putOi },
+            { label: "PCR", value: MARKET_STATE_SCENARIO.pcr },
+            { label: "OI IMBALANCE", value: MARKET_STATE_SCENARIO.oiImbalance, note: MARKET_STATE_SCENARIO.oiBias },
           ].map((m, i) => (
             <div
               key={m.label}
@@ -248,7 +239,7 @@ export default function SignalMetricOverview() {
                 fontFamily: TYPE.data,
               }}
             >
-              {SCENARIO.atmIv}
+              {MARKET_STATE_SCENARIO.atmIv}
             </div>
           </div>
           <div>
@@ -271,7 +262,7 @@ export default function SignalMetricOverview() {
                 fontFamily: TYPE.data,
               }}
             >
-              {SCENARIO.indiaVix}
+              {MARKET_STATE_SCENARIO.indiaVix}
             </div>
           </div>
           <div>
@@ -294,7 +285,7 @@ export default function SignalMetricOverview() {
                 fontFamily: TYPE.data,
               }}
             >
-              {SCENARIO.ivRegime}
+              {MARKET_STATE_SCENARIO.ivRegime}
             </div>
           </div>
         </div>
@@ -327,7 +318,7 @@ export default function SignalMetricOverview() {
             <div
               style={{
                 position: "absolute",
-                left: `${SCENARIO.ivMarker}%`,
+                left: `${MARKET_STATE_SCENARIO.ivMarker}%`,
                 top: "50%",
                 transform: "translate(-50%, -50%)",
                 width: 8,
@@ -376,7 +367,7 @@ export default function SignalMetricOverview() {
             color: COLOR.textMuted,
           }}
         >
-          {SCENARIO.gammaScale.map((mark, index) => {
+          {(MARKET_STATE_SCENARIO.gammaScale || []).map((mark, index) => {
             const isSpot = mark.kind === "spot";
             const isFlip = mark.kind === "flip";
             return (
@@ -395,7 +386,7 @@ export default function SignalMetricOverview() {
                 )}
                 <span
                   style={{
-                    color: isSpot ? COLOR.textPrimary : isFlip ? COLOR.strategy : COLOR.textMuted,
+                    color: GAMMA_MARK_COLOR[mark.kind] || COLOR.textMuted,
                     fontWeight: isSpot || isFlip ? 700 : 400,
                   }}
                 >
@@ -417,8 +408,8 @@ export default function SignalMetricOverview() {
             letterSpacing: "0.04em",
           }}
         >
-          <span style={{ color: COLOR.textPrimary }}>● SPOT {SCENARIO.spot}</span>
-          <span style={{ color: COLOR.strategy }}>GAMMA FLIP {SCENARIO.gammaFlip}</span>
+          <span style={{ color: COLOR.textPrimary }}>● SPOT {MARKET_STATE_SCENARIO.spot}</span>
+          <span style={{ color: COLOR.strategy }}>GAMMA FLIP {MARKET_STATE_SCENARIO.gammaFlip}</span>
         </div>
       </div>
 
@@ -447,7 +438,7 @@ export default function SignalMetricOverview() {
             margin: 0,
           }}
         >
-          {MARKET_READ}
+          {MARKET_STATE_SCENARIO.read}
         </p>
       </div>
 
@@ -473,10 +464,10 @@ export default function SignalMetricOverview() {
           }}
         >
           {[
-            { label: "DIRECTION", value: MARKET_STATE.direction },
-            { label: "VOLATILITY", value: MARKET_STATE.volatility },
-            { label: "POSITIONING", value: MARKET_STATE.positioning },
-            { label: "RISK", value: MARKET_STATE.risk },
+            { label: "DIRECTION", value: MARKET_STATE_SCENARIO.direction },
+            { label: "VOLATILITY", value: MARKET_STATE_SCENARIO.volatility },
+            { label: "POSITIONING", value: MARKET_STATE_SCENARIO.positioning },
+            { label: "RISK", value: MARKET_STATE_SCENARIO.risk },
           ].map((d) => (
             <div
               key={d.label}
@@ -534,7 +525,7 @@ export default function SignalMetricOverview() {
             gap: SPACE.comp,
           }}
         >
-          {SCENARIO.greeks.map((g) => (
+          {(MARKET_STATE_SCENARIO.greeks || []).map((g) => (
             <div key={g.name}>
               <div
                 style={{

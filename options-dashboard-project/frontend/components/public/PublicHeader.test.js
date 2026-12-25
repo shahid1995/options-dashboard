@@ -1,10 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { missingFrom, presentFrom, mediaBlock, renderPublic } from "@/test/publicPageTestUtils";
 
-vi.mock("@/lib/ui", async () => {
-  const { libUiMock } = await import("@/test/publicPageTestUtils");
-  return libUiMock({ pathname: true });
-});
+vi.mock("@/lib/ui", async () => (await import("@/test/publicPageTestUtils")).libUiMock());
 vi.mock("next/navigation", async () => (await import("@/test/publicPageTestUtils")).navigationMock({ pathname: true }));
 vi.mock("@/components/public/AuthModalContext", async () => (await import("@/test/publicPageTestUtils")).authModalMock());
 
@@ -82,9 +79,11 @@ describe("PublicHeader — responsive navigation toggle", () => {
     expect(presentFrom(mediaBlock(PUBLIC_CSS, "min-width: 769px"), "pub-mobile-menu")).toEqual([]);
   });
 
-  it("renders the toggle with inline display:none and a test id", () => {
+  it("renders the toggle with a test id and no inline display override", () => {
     const html = renderHeader();
-    expect(html).toMatch(/data-testid="mobile-nav-toggle"[^>]*style="display:none;/);
+    const toggle = html.match(/<button[^>]*data-testid="mobile-nav-toggle"[^>]*>/);
+    expect(toggle).toBeTruthy();
+    expect(toggle[0]).not.toContain("display:none");
     expect(missingFrom(html, ['aria-controls="mobile-nav-menu"', 'aria-expanded="false"'])).toEqual([]);
   });
 
@@ -123,10 +122,12 @@ describe("PublicHeader — narrow-phone header fit", () => {
   });
 
   it("hides only the header Log in button below 360px and lets long CTA labels wrap", () => {
-    expect(missingFrom(mediaBlock(PUBLIC_CSS, "max-width: 359px"), [
+    const block = mediaBlock(PUBLIC_CSS, "max-width: 359px");
+    expect(missingFrom(block, [
       ".pub-nav-login { display: none !important; }",
-      "main a { max-width: 100% !important; white-space: normal !important; }",
+      ".sn-cta-primary, .sn-cta-secondary, .od-btn-gold, .od-btn-ghost, .od-link-btn { max-width: 100% !important; white-space: normal !important; }",
     ])).toEqual([]);
+    expect(presentFrom(block, "main a")).toEqual([]);
     // The mobile-menu login control is not affected by the header rule.
     expect(missingFrom(renderHeader(), 'data-testid="mobile-login-btn"')).toEqual([]);
   });

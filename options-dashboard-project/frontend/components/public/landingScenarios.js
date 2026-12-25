@@ -6,6 +6,16 @@
 // market data or a market observation. Do not connect this module to any
 // market-data provider or API.
 //
+// Shared fields: id, index, spot, regime, positioning, callOi, putOi, pcr,
+// oiImbalance, oiBias, gex, atmIv, ivRegime, ivMarker, indiaVix, gammaFlip,
+// callConcentration, putConcentration, direction, volatility, risk, read.
+//
+// Scenario-specific optional fields (consumers must guard them):
+//   strength  — MARKET_STATE_SCENARIO only
+//   greeks    — MARKET_STATE_SCENARIO and STRATEGY_SCENARIO
+//   gammaScale — MARKET_STATE_SCENARIO only
+//   structure, strategy, paper — STRATEGY_SCENARIO only
+//
 // Internal consistency conventions:
 //   PCR            = put OI / call OI
 //   OI imbalance   = (call OI - put OI) / (call OI + put OI), rounded to 0.1%
@@ -18,7 +28,7 @@ export const HERO_SCENARIO = {
   index: "NIFTY",
   spot: "25,500",
   regime: "BALANCED",
-  positioning: "BALANCED",
+  positioning: "CALL-HEAVY",
   callOi: "12.4M", // 12.4
   putOi: "11.1M", // 11.1
   pcr: "0.90", // 11.1 / 12.4 = 0.895
@@ -35,6 +45,8 @@ export const HERO_SCENARIO = {
   direction: "NEUTRAL",
   volatility: "MODERATE",
   risk: "CONTROLLED",
+  read:
+    "Balanced regime with call-heavy open interest and positive gamma. Spot trades above the gamma flip while implied volatility remains normal — an illustrative snapshot with controlled risk.",
 };
 
 export const MARKET_STATE_SCENARIO = {
@@ -125,6 +137,16 @@ export const STRATEGY_SCENARIO = {
     thesis:
       "Put-heavy positioning, positive gamma and spot above the gamma flip support a bullish bias. With moderate implied volatility, the example risks 45 points to target 55 points — a reward-to-risk ratio of 55 ÷ 45 = 1.22 : 1 before costs, slippage or early-exit effects.",
   },
+  paper: {
+    orderStatus: "FILLED",
+    entry: "45.0", // matches strategy.debit ("45 pts")
+    quantity: "1 Lot",
+    environment: "PAPER",
+    current: "58.5", // 45.0 + 13.5 unrealized
+    unrealizedPnl: "+13.5 pts",
+    outcome: "+13.5 pts",
+    result: "POSITIVE",
+  },
   read:
     "Put-heavy positioning with positive gamma and spot above the gamma flip. The bullish structure and moderate implied volatility favour a defined-risk debit spread such as the 25,450 / 25,550 bull call spread in this illustrative example.",
   direction: "BULLISH",
@@ -137,5 +159,3 @@ export const LANDING_SCENARIOS = {
   marketState: MARKET_STATE_SCENARIO,
   strategy: STRATEGY_SCENARIO,
 };
-
-export default LANDING_SCENARIOS;

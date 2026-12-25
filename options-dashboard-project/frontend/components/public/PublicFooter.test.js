@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { missingFrom, presentFrom, renderPublic } from "@/test/publicPageTestUtils";
 
-vi.mock("@/lib/ui", async () => (await import("@/test/publicPageTestUtils")).footerLibUiMock());
+vi.mock("@/lib/ui", async () => (await import("@/test/publicPageTestUtils")).libUiMock());
 vi.mock("@/components/public/AuthModalContext", async () => (await import("@/test/publicPageTestUtils")).authModalMock());
 
 import PublicFooter from "./PublicFooter";

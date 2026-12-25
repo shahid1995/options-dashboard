@@ -31,7 +31,20 @@ describe("Landing scenarios — three distinct, internally consistent snapshots"
   });
 
   it("each scenario has its own read text", () => {
+    expect(scenarios.every((s) => typeof s.read === "string" && s.read.length > 0)).toBe(true);
     expect(new Set(scenarios.map((s) => s.read)).size).toBe(3);
+  });
+
+  it("positioning labels match the OI bias labels", () => {
+    scenarios.forEach((s) => {
+      expect(s.positioning).toBe(s.oiBias.toUpperCase());
+    });
+  });
+
+  it("exports scenarios only as named exports", async () => {
+    const module = await import("./landingScenarios");
+    expect(module.default).toBeUndefined();
+    expect(module.LANDING_SCENARIOS).toBeDefined();
   });
 
   describe.each([
@@ -147,6 +160,15 @@ describe("Landing scenarios — three distinct, internally consistent snapshots"
       expect(strategy.fit).toContain("Bullish bias");
       expect(strategy.fit).toContain(`${strategy.rewardRisk} R/R`);
       expect(strategy.thesis).toContain("55 ÷ 45 = 1.22 : 1");
+    });
+
+    it("paper execution fields stay consistent with the strategy and P&L", () => {
+      const { paper } = STRATEGY_SCENARIO;
+      expect(Number(paper.entry)).toBe(debit);
+      expect(Number(paper.current) - Number(paper.entry)).toBeCloseTo(13.5, 1);
+      expect(paper.unrealizedPnl).toBe("+13.5 pts");
+      expect(paper.outcome).toBe(paper.unrealizedPnl);
+      expect(paper.result).toBe("POSITIVE");
     });
   });
 });

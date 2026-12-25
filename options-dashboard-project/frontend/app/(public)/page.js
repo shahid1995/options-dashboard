@@ -6,7 +6,6 @@ import { LinkButton } from "@/components/public/buttons";
 import { DemoLabel, Eyebrow, SectionTitle } from "@/components/public/truth";
 import { COLOR, TYPE, SPACE, RADIUS } from "@/components/public/tokens";
 import { CTASection } from "@/components/public";
-import { STRATEGY_SCENARIO } from "@/components/public/landingScenarios";
 import { PaperDecision, PaperSimulation, PaperPosition, PaperReview } from "@/components/public/PaperWorkflowPanels";
 
 import HomeHero from "@/components/public/HomeHero";
@@ -16,10 +15,11 @@ import EvidenceTrustSection from "@/components/public/EvidenceTrustSection";
 import WorkflowTabs from "@/components/public/WorkflowTabs";
 
 // Signup microcopy near the final CTA. Verified against AuthModal (email +
-// password + display name, or Google) and the absence of any billing or
-// payment flow in the codebase: no free-trial or pricing claim is made here.
+// password + display name, or Google where NEXT_PUBLIC_GOOGLE_CLIENT_ID is
+// configured) and the absence of any billing or payment flow in the codebase:
+// no free-trial or pricing claim is made here.
 const SIGNUP_NOTE =
-  "Create an account with email and password or Google. Sign-up asks for no payment details, and all execution in StrikeNova is paper-only — no real broker orders are placed.";
+  "Create an account with email and password, or with Google where Google Sign-In is configured. Sign-up asks for no payment details, and all execution in StrikeNova is paper-only — no real broker orders are placed.";
 
 function TransitionSection() {
   const steps = [

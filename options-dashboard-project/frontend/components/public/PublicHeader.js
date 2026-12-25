@@ -2,7 +2,7 @@
 import { useState, useEffect, useRef } from "react";
 import { usePathname } from "next/navigation";
 import { useIsMobile } from "@/lib/ui";
-import { COLOR, TYPE, SPACE, RADIUS } from "@/components/public/tokens";
+import { COLOR, TYPE, SPACE, RADIUS, BREAKPOINT } from "@/components/public/tokens";
 import { PAGE_MAX } from "./styles";
 import { useAuthModal } from "./AuthModalContext";
 
@@ -25,8 +25,8 @@ function isActive(currentPath, href) {
 }
 
 // Public navigation switches to the mobile menu below the design-system `lg`
-// breakpoint (1024px). Keep this in sync with the .pub-nav-* rules in styles.js.
-const MOBILE_NAV_MAX_WIDTH = 1023;
+// breakpoint. styles.js derives the matching media queries from BREAKPOINT.lg.
+const MOBILE_NAV_MAX_WIDTH = parseInt(BREAKPOINT.lg, 10) - 1;
 
 export default function PublicHeader() {
   const isMobile = useIsMobile(MOBILE_NAV_MAX_WIDTH);
@@ -36,6 +36,7 @@ export default function PublicHeader() {
   const navRef = useRef(null);
   const mobileMenuRef = useRef(null);
   const mobileToggleRef = useRef(null);
+  const dropdownTriggerRef = useRef(null);
   const { open: openAuth } = useAuthModal();
 
   // Close dropdown on outside click
@@ -63,20 +64,25 @@ export default function PublicHeader() {
     return () => document.removeEventListener("keydown", handleKey);
   }, [mobileOpen]);
 
-  // Close the mobile menu when the viewport grows to the desktop breakpoint
+  // Close the mobile menu and any open dropdown/accordion group when the
+  // viewport crosses the desktop breakpoint
   useEffect(() => {
     if (!isMobile) setMobileOpen(false);
+    setExpandedGroup(null);
   }, [isMobile]);
 
-  // Close the open desktop dropdown on Escape
+  // Close the open desktop dropdown on Escape and restore focus to its trigger
   useEffect(() => {
-    if (!expandedGroup) return;
+    if (!expandedGroup || isMobile) return;
     const handleKey = (e) => {
-      if (e.key === "Escape") setExpandedGroup(null);
+      if (e.key === "Escape") {
+        setExpandedGroup(null);
+        dropdownTriggerRef.current?.focus();
+      }
     };
     document.addEventListener("keydown", handleKey);
     return () => document.removeEventListener("keydown", handleKey);
-  }, [expandedGroup]);
+  }, [expandedGroup, isMobile]);
 
   // Close mobile menu on outside click
   useEffect(() => {
@@ -91,6 +97,9 @@ export default function PublicHeader() {
   }, [mobileOpen]);
 
   const toggleGroup = (label) => {
+    if (!isMobile && expandedGroup !== label && typeof document !== "undefined") {
+      dropdownTriggerRef.current = document.activeElement;
+    }
     setExpandedGroup((prev) => (prev === label ? null : label));
   };
 
@@ -128,7 +137,7 @@ export default function PublicHeader() {
           <a
             href="/"
             aria-label="StrikeNova — Home"
-            className="ds-focus-ring pub-nav-logo"
+            className="ds-focus-ring"
             style={{
               display: "flex",
               alignItems: "center",
@@ -289,7 +298,6 @@ export default function PublicHeader() {
               aria-expanded={mobileOpen}
               aria-controls="mobile-nav-menu"
               style={{
-                display: "none",
                 background: "none",
                 border: `1px solid ${COLOR.border}`,
                 borderRadius: RADIUS.md,

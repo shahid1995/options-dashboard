@@ -12,7 +12,7 @@ import {
   STRATEGY_SCENARIO,
 } from "@/components/public/landingScenarios";
 
-const PILL = ">Illustrative data</span>";
+const PILL = 'title="Illustrative data only — not live market data"';
 const renderPage = () => renderPublic(HomePage);
 
 /**
@@ -285,7 +285,7 @@ describe("HomePage — Landing", () => {
       const html = renderPage();
       expect(missingFrom(html, [
         'data-testid="cta-note"',
-        "Create an account with email and password or Google.",
+        "Create an account with email and password, or with Google where Google Sign-In is configured.",
         "Sign-up asks for no payment details",
         "paper-only",
         "no real broker orders are placed",

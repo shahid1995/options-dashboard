@@ -9,14 +9,9 @@ import PrimaryCTA from "./PrimaryCTA";
 import SecondaryCTA from "./SecondaryCTA";
 import { DemoLabel } from "./truth";
 import { HERO_SCENARIO } from "./landingScenarios";
+import { DATA_TRANSPARENCY } from "./landingCopy";
 
 const WORKFLOW_STAGES = ["Market State", "Market Structure", "Strategy", "Risk", "Paper Execution"];
-
-// Verified against SYMBOLS (lib/ui.js) and the Upstox instrument mapping
-// (backend/app/brokers/adapters/upstox/mapper.py). Kept qualified: market data
-// is sourced through Upstox and depends on the user's broker connection.
-const DATA_TRANSPARENCY =
-  "Built for NSE and BSE index options — NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, NIFTYNXT50, SENSEX, BANKEX and SENSEX50. Market data is sourced through Upstox and depends on your broker connection and data availability.";
 
 function HeroSignal({ label, value, detail, emphasis }) {
   return (
@@ -82,7 +77,7 @@ export default function HomeHero({ onGetStarted }) {
           position: "relative",
           maxWidth: 1200,
           margin: "0 auto",
-          padding: isMobile ? `${SPACE.sectionLg} ${SPACE.compLg}` : `3.5rem ${SPACE.compLg} 2.5rem`,
+          padding: isMobile ? `${SPACE.sectionLg} ${SPACE.compLg}` : `${SPACE.heroCompact} ${SPACE.compLg} ${SPACE.group}`,
           display: "grid",
           gridTemplateColumns: isMobile ? "1fr" : "minmax(0, 1.05fr) minmax(360px, 0.95fr)",
           gap: isMobile ? SPACE.sectionLg : SPACE.group,

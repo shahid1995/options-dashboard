@@ -34,8 +34,8 @@ export const COLOR = {
   // emphasis level clears WCAG AA (>= 4.5:1) on all four dark surfaces above.
   textPrimary: "#E7E9EE",    // primary text — high emphasis (14.0:1 on surfaceElevated)
   textSecondary: "#A3ABBE",  // secondary text — medium emphasis (7.4:1 on surfaceElevated)
-  textMuted: "#8A93A8",      // muted text — low emphasis (5.5:1 on surfaceElevated)
-  textFaint: "#7F889C",      // faint text — lowest emphasis, still AA (4.8:1 on surfaceElevated)
+  textMuted: "#98A1B6",      // muted text — low emphasis (6.6:1 on surfaceElevated)
+  textFaint: "#7C8599",      // faint text — lowest emphasis, still AA (4.6:1 on surfaceElevated)
 
   // --- Accent: Information / Live ---
   info: "#22D3EE",           // electric cyan — live data, information
@@ -130,6 +130,7 @@ export const SPACE = {
   group:  "2.5rem",    // 40px — between card groups
   section: "4rem",     // 64px — standard section vertical padding (replaces 72-96px)
   sectionLg: "5rem",   // 80px — large section vertical padding
+  heroCompact: "3.5rem", // 56px — compact desktop hero top padding
   hero:   "5.5rem",    // 88px — hero vertical padding
 };
 

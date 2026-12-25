@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { missingFrom, presentFrom, renderPublic } from "@/test/publicPageTestUtils";
 
-vi.mock("@/lib/ui", async () => (await import("@/test/publicPageTestUtils")).libUiMock({ pathname: true }));
+vi.mock("@/lib/ui", async () => (await import("@/test/publicPageTestUtils")).libUiMock());
 vi.mock("next/navigation", async () => {
   const { navigationMock } = await import("@/test/publicPageTestUtils");
   return navigationMock({ pathname: true });
@@ -117,7 +117,7 @@ describe("Context to Strategy Workflow", () => {
   it("renders every strategy tab with a single Illustrative data pill", () => {
     for (const step of ["market", "strategy", "payoff", "risk"]) {
       const html = renderPanel(step);
-      const count = html.split(">Illustrative data</span>").length - 1;
+      const count = html.split('title="Illustrative data only — not live market data"').length - 1;
       expect(count).toBe(1);
       expect(presentFrom(html, "Demo Data")).toEqual([]);
     }
@@ -164,8 +164,8 @@ describe("Context to Strategy Workflow", () => {
     expect(missingFrom(renderPage(), [
       "/strategy-lab",
       "Open Strategy Lab",
-      ">Illustrative data</span>",
       'title="Illustrative data only — not live market data"',
+      "not live market data",
     ])).toEqual([]);
   });
 

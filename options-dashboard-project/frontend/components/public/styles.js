@@ -2,6 +2,18 @@
 // Uses the same design tokens as the main app (C from lib/ui).
 
 import { C } from "@/lib/ui";
+import { BREAKPOINT } from "./tokens";
+
+// Public navigation switches to the mobile menu below the design-system `lg`
+// breakpoint; PublicHeader derives its matchMedia threshold from the same token.
+const NAV_MOBILE_MAX = parseInt(BREAKPOINT.lg, 10) - 1;
+const NAV_DESKTOP_MIN = parseInt(BREAKPOINT.lg, 10);
+// Narrow-phone thresholds: header fit at 360px+ keeps Log in visible; below
+// 360px it moves into the mobile menu only. The strategy metric grid needs
+// ~392px of panel width before its four columns fit, so it stacks below 600px.
+const NARROW_PHONE_MAX = 479;
+const COMPACT_PHONE_MAX = 359;
+const WF_METRIC_STACK_MAX = 599;
 
 // Global CSS injected once per public page via <style>
 export const PUBLIC_CSS = `
@@ -60,20 +72,20 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
    default inline-block button at desktop widths: hide it unless the viewport
    is below the lg breakpoint (1024px), where the mobile menu takes over. */
 .pub-nav-mobile-toggle { display: none; }
-@media (max-width: 1023px) {
+@media (max-width: ${NAV_MOBILE_MAX}px) {
   .pub-nav-links { display: none !important; }
   .pub-nav-mobile-toggle { display: flex !important; }
 }
-@media (min-width: 1024px) {
+@media (min-width: ${NAV_DESKTOP_MIN}px) {
   .pub-mobile-menu { display: none !important; }
 }
 
 /* Narrow phones (<= 479px): the brand wordmark + Log in + Get Started +
    44px hamburger must fit inside the viewport without horizontal scroll.
    The "OPTIONS INTELLIGENCE" subtitle is hidden and controls are tightened
-   so the header fits at 360px; below 340px the header Log in button is
+   so the header fits at 360px; below 360px the header Log in button is
    hidden (Log in stays available in the mobile nav menu). */
-@media (max-width: 479px) {
+@media (max-width: ${NARROW_PHONE_MAX}px) {
   .pub-nav-inner { padding-left: 12px !important; padding-right: 12px !important; gap: 8px !important; }
   .pub-nav-brand { font-size: 12.5px !important; letter-spacing: 0.5px !important; }
   .pub-nav-logo-sub { display: none !important; }
@@ -81,15 +93,15 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .pub-nav-login { padding: 6px 4px !important; font-size: 12.5px !important; }
   .pub-nav-cta { padding: 8px 8px !important; font-size: 12.5px !important; }
 }
-@media (max-width: 359px) {
+@media (max-width: ${COMPACT_PHONE_MAX}px) {
   .pub-nav-login { display: none !important; }
   /* Long single-line CTA labels wrap instead of forcing horizontal scroll. */
-  main a { max-width: 100% !important; white-space: normal !important; }
+  .sn-cta-primary, .sn-cta-secondary, .od-btn-gold, .od-btn-ghost, .od-link-btn { max-width: 100% !important; white-space: normal !important; }
 }
 /* Strategy MARKET VIEW metrics: four columns need ~392px of panel width before
    values such as "MODERATE" (86px) fit; below 600px viewport they collapse to
    two columns so nothing clips or overlaps. */
-@media (max-width: 599px) {
+@media (max-width: ${WF_METRIC_STACK_MAX}px) {
   .wf-metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
 }
 `;

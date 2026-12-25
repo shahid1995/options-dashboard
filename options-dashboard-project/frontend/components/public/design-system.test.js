@@ -79,6 +79,26 @@ describe("Design System — Tokens", () => {
         expect(val).toMatch(/^#|rgba\(/);
       });
     });
+
+    it("textMuted and textFaint keep visible hierarchy while clearing AA on surfaceElevated", () => {
+      const luminance = (hex) => {
+        const channels = hex.replace("#", "").match(/.{2}/g).map((part) => {
+          const value = parseInt(part, 16) / 255;
+          return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+      };
+      const contrast = (foreground, background) => {
+        const first = luminance(foreground);
+        const second = luminance(background);
+        return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
+      };
+      const muted = contrast(COLOR.textMuted, COLOR.surfaceElevated);
+      const faint = contrast(COLOR.textFaint, COLOR.surfaceElevated);
+      expect(muted).toBeGreaterThanOrEqual(4.5);
+      expect(faint).toBeGreaterThanOrEqual(4.5);
+      expect(muted - faint).toBeGreaterThanOrEqual(1);
+    });
   });
 
   describe("TYPE", () => {
@@ -121,7 +141,7 @@ describe("Design System — Tokens", () => {
 
   describe("SPACE", () => {
     it("has all required spacing tokens", () => {
-      const required = ["micro", "xs", "small", "sm", "medium", "comp", "compLg", "card", "cardLg", "group", "section", "sectionLg", "hero"];
+      const required = ["micro", "xs", "small", "sm", "medium", "comp", "compLg", "card", "cardLg", "group", "section", "sectionLg", "hero", "heroCompact"];
       required.forEach((key) => {
         expect(SPACE[key]).toBeDefined();
       });
@@ -415,6 +435,7 @@ describe("Design System — Buttons", () => {
     );
     expect(html).toContain('href="/test"');
     expect(html).toContain("Link");
+    expect(html).toContain("od-link-btn");
   });
 
   it("TextLink renders as anchor", () => {
@@ -754,6 +775,7 @@ describe("Design System — Truth Primitives", () => {
     );
     expect(html).toContain("Illustrative data");
     expect(html).toContain('title="Illustrative data only — not live market data"');
+    expect(html).toContain("not live market data");
     expect(html).not.toContain("Demo Data");
     expect(html).not.toContain("Illustrative Values Only");
   });

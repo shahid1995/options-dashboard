@@ -11,6 +11,7 @@ import { STRATEGY_SCENARIO } from "./landingScenarios";
 // Micro-visual values come from the same illustrative bullish snapshot used by
 // the strategy workflow so the landing page never shows a stale fourth snapshot.
 const GREEKS = STRATEGY_SCENARIO.greeks;
+const greekValue = (name) => GREEKS.find((g) => g.name === name)?.value ?? "—";
 
 const PANELS = [
   {
@@ -42,10 +43,10 @@ const PANELS = [
     visual: (
       <div style={{ display: "flex", gap: "0.5rem", justifyContent: "center" }}>
         {[
-          { l: "Δ", v: GREEKS[0].value },
-          { l: "Γ", v: GREEKS[1].value },
-          { l: "Θ", v: GREEKS[2].value },
-          { l: "V", v: GREEKS[3].value },
+          { l: "Δ", v: greekValue("Delta") },
+          { l: "Γ", v: greekValue("Gamma") },
+          { l: "Θ", v: greekValue("Theta") },
+          { l: "V", v: greekValue("Vega") },
         ].map((g) => (
           <div key={g.l} style={{ textAlign: "center" }}>
             <div style={{ fontSize: "0.75rem", color: COLOR.textFaint }}>{g.l}</div>
@@ -90,39 +91,39 @@ export default function MarketIntelligenceGrid() {
         }}
       >
         {PANELS.map((panel) => (
-        <div
-          key={panel.label}
-          style={{
-            background: COLOR.surface,
-            border: `1px solid ${COLOR.border}`,
-            borderRadius: RADIUS.lg,
-            padding: SPACE.cardLg,
-            transition: "transform 0.18s, border-color 0.18s",
-          }}
-          className="od-card"
-        >
           <div
+            key={panel.label}
             style={{
-              fontSize: TYPE.label.size,
-              fontWeight: 700,
-              color: panel.color,
-              marginBottom: SPACE.comp,
+              background: COLOR.surface,
+              border: `1px solid ${COLOR.border}`,
+              borderRadius: RADIUS.lg,
+              padding: SPACE.cardLg,
+              transition: "transform 0.18s, border-color 0.18s",
             }}
+            className="od-card"
           >
-            {panel.label}
+            <div
+              style={{
+                fontSize: TYPE.label.size,
+                fontWeight: 700,
+                color: panel.color,
+                marginBottom: SPACE.comp,
+              }}
+            >
+              {panel.label}
+            </div>
+            <div style={{ marginBottom: SPACE.comp }}>{panel.visual}</div>
+            <p
+              style={{
+                fontSize: TYPE.bodySmall.size,
+                color: COLOR.textMuted,
+                lineHeight: 1.6,
+                margin: 0,
+              }}
+            >
+              {panel.description}
+            </p>
           </div>
-          <div style={{ marginBottom: SPACE.comp }}>{panel.visual}</div>
-          <p
-            style={{
-              fontSize: TYPE.bodySmall.size,
-              color: COLOR.textMuted,
-              lineHeight: 1.6,
-              margin: 0,
-            }}
-          >
-            {panel.description}
-          </p>
-        </div>
         ))}
       </div>
       {/* One Illustrative data pill for the whole 2×2 preview. */}

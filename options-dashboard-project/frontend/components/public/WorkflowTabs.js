@@ -9,6 +9,15 @@ import { useIsMobile } from "@/lib/ui";
 import { DemoLabel } from "@/components/public/truth";
 import { STRATEGY_SCENARIO } from "./landingScenarios";
 
+const DIRECTION_LABEL = { BULLISH: "Bullish", BEARISH: "Bearish", NEUTRAL: "Neutral" };
+const STRATEGY_GREEKS = STRATEGY_SCENARIO.greeks;
+const toNumber = (value) => Number(String(value).replace(/,/g, ""));
+const formatIndian = (value) => Number(value).toLocaleString("en-IN");
+const greekValue = (name) => STRATEGY_GREEKS.find((g) => g.name === name)?.value ?? "—";
+const pointsValue = (value) => String(value).replace(" pts", "");
+const signedWord = (value) =>
+  pointsValue(value).replace("+", "positive ").replace("-", "negative ");
+
 function Metric({ label, value, accent = false, note }) {
   return (
     <div>
@@ -24,18 +33,20 @@ const PANEL_HEADLINE_STYLE = { fontSize: "clamp(1.75rem, 4vw, 2.25rem)", fontWei
 
 function StrategyMarketPanel() {
   const s = STRATEGY_SCENARIO;
+  const aboveFlip = toNumber(s.spot) > toNumber(s.gammaFlip);
+  const directionLabel = DIRECTION_LABEL[s.direction] || s.direction;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: SPACE.cardLg }}>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: SPACE.cardLg }}>
         <div>
           <div style={PANEL_LABEL_STYLE}>{s.index} SPOT</div>
           <div style={{ ...PANEL_HEADLINE_STYLE, color: COLOR.textPrimary }}>{s.spot}</div>
-          <div style={{ marginTop: SPACE.small, color: COLOR.textMuted, fontSize: "0.75rem" }}>{s.oiBias} positioning · spot above gamma flip</div>
+          <div style={{ marginTop: SPACE.small, color: COLOR.textMuted, fontSize: "0.75rem" }}>{`${s.oiBias} positioning · spot ${aboveFlip ? "above" : "below"} gamma flip`}</div>
         </div>
         <div>
           <div style={PANEL_LABEL_STYLE}>MARKET STATE</div>
-          <div style={{ ...PANEL_HEADLINE_STYLE, color: COLOR.positive }}>{s.regime}</div>
-          <div style={{ marginTop: SPACE.small, color: COLOR.textMuted, fontSize: "0.75rem" }}>Directional bias with moderate volatility</div>
+          <div style={{ ...PANEL_HEADLINE_STYLE, color: s.direction === "BEARISH" ? COLOR.negative : COLOR.positive }}>{s.regime}</div>
+          <div style={{ marginTop: SPACE.small, color: COLOR.textMuted, fontSize: "0.75rem" }}>{`${directionLabel} bias with ${String(s.volatility).toLowerCase()} volatility`}</div>
         </div>
       </div>
       <div style={{ height: 1, background: COLOR.borderSubtle }} />
@@ -62,6 +73,7 @@ function StrategyMarketPanel() {
 function StrategyStructurePanel() {
   const { strategy } = STRATEGY_SCENARIO;
   const legs = strategy.legs;
+  const accentChip = `${strategy.rewardRisk} R/R`;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: SPACE.cardLg }}>
       <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: SPACE.cardLg }}>
@@ -73,8 +85,8 @@ function StrategyStructurePanel() {
         <div>
           <div style={{ ...PANEL_LABEL_STYLE, marginBottom: SPACE.small }}>MARKET FIT</div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: SPACE.xs }}>
-            {strategy.fit.map((item, i) => (
-              <span key={item} style={{ display: "inline-flex", padding: `${SPACE.xs} ${SPACE.small}`, border: `1px solid ${COLOR.borderSubtle}`, color: i === strategy.fit.length - 1 ? COLOR.strategy : COLOR.textSecondary, fontFamily: TYPE.data, fontSize: "0.6875rem", borderRadius: RADIUS.sm }}>{item}</span>
+            {strategy.fit.map((item) => (
+              <span key={item} style={{ display: "inline-flex", padding: `${SPACE.xs} ${SPACE.small}`, border: `1px solid ${COLOR.borderSubtle}`, color: item === accentChip ? COLOR.strategy : COLOR.textSecondary, fontFamily: TYPE.data, fontSize: "0.6875rem", borderRadius: RADIUS.sm }}>{item}</span>
             ))}
           </div>
         </div>
@@ -85,7 +97,7 @@ function StrategyStructurePanel() {
           <div style={{ ...PANEL_LABEL_STYLE, marginBottom: SPACE.small }}>OPTION LEGS</div>
           <div style={{ display: "flex", flexDirection: "column", gap: SPACE.xs }}>
             {legs.map((leg) => (
-              <div key={`${leg.action}-${leg.strike}`} style={{ display: "grid", gridTemplateColumns: "60px 1fr 40px", alignItems: "center", gap: SPACE.small, padding: `${SPACE.small} ${SPACE.comp}`, borderTop: `1px solid ${COLOR.borderSubtle}` }}>
+              <div key={`${leg.action}-${leg.strike}-${leg.type}`} style={{ display: "grid", gridTemplateColumns: "60px 1fr 40px", alignItems: "center", gap: SPACE.small, padding: `${SPACE.small} ${SPACE.comp}`, borderTop: `1px solid ${COLOR.borderSubtle}` }}>
                 <span style={{ fontWeight: 700, color: leg.action === "BUY" ? COLOR.strategy : COLOR.textMuted, fontFamily: TYPE.data, fontSize: "0.75rem" }}>{leg.action}</span>
                 <span style={{ color: COLOR.textPrimary, fontFamily: TYPE.data }}>{leg.strike}</span>
                 <span style={{ color: COLOR.textMuted, fontFamily: TYPE.data }}>{leg.type}</span>
@@ -111,13 +123,16 @@ function StrategyStructurePanel() {
 }
 
 function StrategyPayoffPanel() {
+  const { strategy, spot } = STRATEGY_SCENARIO;
+  const [longLeg, shortLeg] = strategy.legs;
+  const axisMax = formatIndian(toNumber(shortLeg.strike) + parseInt(strategy.width, 10));
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: SPACE.cardLg }}>
       <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.65fr) minmax(240px, 0.7fr)", gap: SPACE.cardLg, alignItems: "start" }}>
         <div>
-          <div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.08em", color: COLOR.textFaint, marginBottom: SPACE.small }}>ILLUSTRATIVE EXPIRY PAYOFF · BULL CALL SPREAD</div>
+          <div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.08em", color: COLOR.textFaint, marginBottom: SPACE.small }}>{`ILLUSTRATIVE EXPIRY PAYOFF · ${strategy.name}`}</div>
           <div style={{ width: "100%", overflow: "hidden" }}>
-            <svg viewBox="0 0 620 250" width="100%" height="250" role="img" aria-label="Illustrative bull call spread payoff. Maximum loss is negative 45 points, breakeven is 25,495, short strike is 25,550, and maximum profit is positive 55 points.">
+            <svg viewBox="0 0 620 250" width="100%" height="250" role="img" aria-label={`Illustrative ${strategy.name.toLowerCase()} payoff. Maximum loss is ${signedWord(strategy.maxLoss)} points, breakeven is ${strategy.breakeven}, short strike is ${shortLeg.strike}, and maximum profit is ${signedWord(strategy.maxProfit)} points.`}>
               <line x1="48" y1="125" x2="590" y2="125" stroke={COLOR.border} strokeWidth="1.5" />
               <line x1="48" y1="70" x2="590" y2="70" stroke={COLOR.borderSubtle} strokeWidth="1" strokeDasharray="3 4" />
               <line x1="48" y1="170" x2="590" y2="170" stroke={COLOR.borderSubtle} strokeWidth="1" strokeDasharray="3 4" />
@@ -133,15 +148,15 @@ function StrategyPayoffPanel() {
               <line x1="440" y1="38" x2="440" y2="210" stroke={COLOR.strategy} strokeWidth="1" strokeDasharray="4 4" opacity="0.65" />
               <circle cx="300" cy="120" r="4" fill={COLOR.textPrimary} />
 
-              <text x="44" y="63" fill={COLOR.textFaint} fontSize="10" textAnchor="end" fontFamily="monospace">+55</text>
+              <text x="44" y="63" fill={COLOR.textFaint} fontSize="10" textAnchor="end" fontFamily="monospace">{pointsValue(strategy.maxProfit)}</text>
               <text x="44" y="129" fill={COLOR.textFaint} fontSize="10" textAnchor="end" fontFamily="monospace">0</text>
-              <text x="44" y="174" fill={COLOR.textFaint} fontSize="10" textAnchor="end" fontFamily="monospace">-45</text>
+              <text x="44" y="174" fill={COLOR.textFaint} fontSize="10" textAnchor="end" fontFamily="monospace">{pointsValue(strategy.maxLoss)}</text>
 
-              <text x="160" y="216" fill={COLOR.textFaint} fontSize="10" textAnchor="middle" fontFamily="monospace">25,450</text>
-              <text x="286" y="232" fill={COLOR.strategy} fontSize="9" textAnchor="middle" fontFamily="monospace">BREAKEVEN 25,495</text>
-              <text x="300" y="216" fill={COLOR.textPrimary} fontSize="10" textAnchor="middle" fontFamily="monospace">SPOT 25,500</text>
-              <text x="440" y="232" fill={COLOR.strategy} fontSize="9" textAnchor="middle" fontFamily="monospace">SHORT 25,550</text>
-              <text x="590" y="216" fill={COLOR.textFaint} fontSize="10" textAnchor="end" fontFamily="monospace">25,650</text>
+              <text x="160" y="216" fill={COLOR.textFaint} fontSize="10" textAnchor="middle" fontFamily="monospace">{longLeg.strike}</text>
+              <text x="286" y="232" fill={COLOR.strategy} fontSize="9" textAnchor="middle" fontFamily="monospace">{`BREAKEVEN ${strategy.breakeven}`}</text>
+              <text x="300" y="216" fill={COLOR.textPrimary} fontSize="10" textAnchor="middle" fontFamily="monospace">{`SPOT ${spot}`}</text>
+              <text x="440" y="232" fill={COLOR.strategy} fontSize="9" textAnchor="middle" fontFamily="monospace">{`SHORT ${shortLeg.strike}`}</text>
+              <text x="590" y="216" fill={COLOR.textFaint} fontSize="10" textAnchor="end" fontFamily="monospace">{axisMax}</text>
 
               <text x="82" y="158" fill={COLOR.negative} fontSize="9" fontWeight="700">MAX LOSS</text>
               <text x="475" y="63" fill={COLOR.positive} fontSize="9" fontWeight="700">MAX PROFIT · CAPPED</text>
@@ -149,41 +164,45 @@ function StrategyPayoffPanel() {
           </div>
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: SPACE.comp }}>
-          <Metric label="MAX PROFIT" value="+55 pts" accent />
-          <Metric label="MAX LOSS" value="-45 pts" />
-          <Metric label="BREAKEVEN" value="25,495" />
-          <Metric label="REWARD / RISK" value="1.22 : 1" accent />
+          <Metric label="MAX PROFIT" value={strategy.maxProfit} accent />
+          <Metric label="MAX LOSS" value={strategy.maxLoss} />
+          <Metric label="BREAKEVEN" value={strategy.breakeven} />
+          <Metric label="REWARD / RISK" value={strategy.rewardRisk} accent />
         </div>
       </div>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: SPACE.comp, borderTop: `1px solid ${COLOR.borderSubtle}`, paddingTop: SPACE.comp }}>
-        <Metric label="BELOW 25,450" value="-45 pts" note="Maximum defined loss at expiry" />
-        <Metric label="25,495 BREAKEVEN" value="0 pts" note="Profit begins above this level" />
-        <Metric label="ABOVE 25,550" value="+55 pts" note="Maximum profit at expiry" accent />
+        <Metric label={`BELOW ${longLeg.strike}`} value={strategy.maxLoss} note="Maximum defined loss at expiry" />
+        <Metric label={`${strategy.breakeven} BREAKEVEN`} value="0 pts" note="Profit begins above this level" />
+        <Metric label={`ABOVE ${shortLeg.strike}`} value={strategy.maxProfit} note="Maximum profit at expiry" accent />
       </div>
     </div>
   );
 }
 
 function StrategyRiskPanel() {
+  const { strategy } = STRATEGY_SCENARIO;
+  const riskReward = strategy.rewardRisk.split(" : ").reverse().join(" : ");
+  const profitPts = Math.abs(parseInt(strategy.maxProfit, 10));
+  const lossPts = Math.abs(parseInt(strategy.maxLoss, 10));
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: SPACE.cardLg }}>
       <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: SPACE.cardLg }}>
         <div>
           <div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.08em", color: COLOR.textFaint, marginBottom: SPACE.small }}>DECISION BOUNDARIES</div>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: SPACE.cardLg }}>
-            <Metric label="MAX LOSS" value="-45 pts" />
-            <Metric label="MAX PROFIT" value="+55 pts" accent />
-            <Metric label="BREAKEVEN" value="25,495" />
-            <Metric label="RISK / REWARD" value="1 : 1.22" accent />
+            <Metric label="MAX LOSS" value={strategy.maxLoss} />
+            <Metric label="MAX PROFIT" value={strategy.maxProfit} accent />
+            <Metric label="BREAKEVEN" value={strategy.breakeven} />
+            <Metric label="RISK / REWARD" value={riskReward} accent />
           </div>
         </div>
         <div>
           <div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.08em", color: COLOR.textFaint, marginBottom: SPACE.small }}>POSITION GREEKS</div>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: SPACE.cardLg }}>
-            <Metric label="DELTA" value="+0.18" />
-            <Metric label="GAMMA" value="0.0003" />
-            <Metric label="THETA" value="-7.15" />
-            <Metric label="VEGA" value="+10.40" />
+            <Metric label="DELTA" value={greekValue("Delta")} />
+            <Metric label="GAMMA" value={greekValue("Gamma")} />
+            <Metric label="THETA" value={greekValue("Theta")} />
+            <Metric label="VEGA" value={greekValue("Vega")} />
           </div>
         </div>
       </div>
@@ -194,7 +213,7 @@ function StrategyRiskPanel() {
           {[
             ["LOSS IS CAPPED", "The long call limits downside to the initial debit at expiry."],
             ["PROFIT IS CAPPED", "The short call limits upside once the spread reaches full width."],
-            ["R/R IS EXPLICIT", "55 points of upside are targeted against 45 points of defined risk."],
+            ["R/R IS EXPLICIT", `${profitPts} points of upside are targeted against ${lossPts} points of defined risk.`],
           ].map(([title, body]) => (
             <div key={title} style={{ paddingTop: SPACE.comp, borderTop: `1px solid ${COLOR.borderSubtle}` }}>
               <div style={{ fontSize: "0.625rem", fontWeight: 700, letterSpacing: "0.06em", color: COLOR.textSecondary, marginBottom: SPACE.xs }}>{title}</div>
