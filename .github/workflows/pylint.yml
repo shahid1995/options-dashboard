@@ -14,13 +14,19 @@ jobs:
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.13"
+    - name: Bootstrap pip
+      run: |
+        # Bootstrap pip itself as a pinned, wheel-only, hash-verified install.
+        python -m pip install --upgrade --only-binary :all: --require-hashes -r .github/requirements-pip.txt
     - name: Install dependencies
       working-directory: options-dashboard-project/backend
       run: |
-        python -m pip install --upgrade pip
         # upstox-python-sdk==2.23.0 and its uuid==1.30 dependency publish no
         # wheels; every other package must be a hash-verified wheel.
         pip install --only-binary :all: --no-binary upstox-python-sdk,uuid --require-hashes -r requirements-dev.txt
+    - name: Run workflow script unit tests
+      run: |
+        python -m unittest discover -s .github/scripts -p 'test_*.py' -v
     - name: Analysing the code with pylint
       working-directory: options-dashboard-project/backend
       run: |
