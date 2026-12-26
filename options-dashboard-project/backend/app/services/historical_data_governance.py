@@ -856,6 +856,10 @@ def evaluate_effective_rights(
         if depends_on is None:
             deny(f"{key}: invalid depends_on metadata")
             depends_on = []
+        for field_name in ("source_provider", "source_dataset", "policy_version"):
+            value = getattr(row, field_name, None)
+            if not isinstance(value, str) or not value.strip():
+                deny(f"{key}: missing or blank {field_name}")
         if row.dataset_class not in DATASET_CLASSES:
             deny(f"{key}: invalid dataset_class {row.dataset_class!r}")
         if row.dataset_class == "derived" and not depends_on:
@@ -887,7 +891,7 @@ def evaluate_effective_rights(
 
         dep_results = []
         for dep in depends_on:
-            dep_result = resolve(dep, chain + (key,))
+            dep_result = resolve(dep, (*chain, key))
             if dep_result is None:
                 deny(f"{key}: unresolved dependency {dep}")
             else:
@@ -966,7 +970,7 @@ def evaluate_effective_rights(
                 mechanism_ok, mechanism_reason = verify_owner_enforcement(key)
                 if not mechanism_ok:
                     deny(f"{key}: {mechanism_reason}")
-            if not owner_id:
+            if not isinstance(owner_id, str) or not owner_id.strip():
                 deny(
                     f"effective ownership is {eff_scope} and no owner_id was supplied"
                 )
@@ -992,7 +996,7 @@ def evaluate_effective_rights(
     allowed = not reasons
     effective = {
         "purpose": purpose,
-        "owner_id_present": bool(owner_id),
+        "owner_id_present": isinstance(owner_id, str) and bool(owner_id.strip()),
         "exposure": exposure,
         "ownership_scope": eff_scope,
         "ownership_enforced": eff_enforced,
@@ -1054,7 +1058,7 @@ def _get_run(
         HistoricalIngestionRun.run_id == run_id
     )
     if for_update:
-        stmt = stmt.with_for_update()
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
     return db.execute(stmt).scalar_one_or_none()
 
 
@@ -1414,6 +1418,97 @@ def force_fail_run(
             db.flush()
     except SQLAlchemyError:
         logger.exception("Failed to force-fail run manifest %s", run_id)
+
+
+def recover_failed_run(
+    db: Session,
+    run_id: str,
+    message: str,
+    *,
+    category: str = "UNHANDLED_EXCEPTION",
+) -> None:
+    """Reset a failed transaction, then best-effort mark the manifest FAILED.
+
+    A flush/commit failure leaves the session in a pending-rollback state;
+    calling :func:`force_fail_run` without rolling back first would make its
+    locking query fail and strand the previously committed RUNNING manifest.
+    """
+    try:
+        db.rollback()
+        force_fail_run(db, run_id, message, category=category)
+        db.commit()
+    except Exception:  # pylint: disable=broad-exception-caught  # recovery must not mask original error
+        try:
+            db.rollback()
+        except Exception:  # pylint: disable=broad-exception-caught  # last-resort cleanup
+            logger.exception("Failed to roll back session after recovery error for %s", run_id)
+
+
+def finalize_run_safely(
+    db: Session,
+    run_id: str,
+    *,
+    status: str,
+    error_category: str | None = None,
+    error_message: str | None = None,
+) -> str | None:
+    """Finalize a manifest and commit, force-failing it on any error.
+
+    Returns a short error message when finalization failed, else ``None``.
+    """
+    try:
+        finalize_ingestion_run(
+            db,
+            run_id=run_id,
+            status=status,
+            error_category=error_category,
+            error_message=error_message,
+        )
+        db.commit()
+        return None
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # finalization must never strand RUNNING
+        recover_failed_run(
+            db,
+            run_id,
+            f"Run finalization failed: {exc}",
+            category="FINALIZATION_FAILED",
+        )
+        return f"Governance finalization failed: {exc}"
+
+
+def prepare_standalone_run(
+    db: Session,
+    *,
+    run_id: str,
+    pipeline: str,
+    datasets: Iterable[str],
+) -> tuple[HistoricalIngestionRun | None, EffectiveRightsDecision | None, str | None]:
+    """Start a governed manifest for a standalone CLI tool, fail closed.
+
+    Returns ``(run, decision, setup_error)``. On schema or setup failure the
+    session is rolled back and no provider call or data write may proceed.
+    """
+    try:
+        run, decision = start_governed_run(
+            db,
+            run_id=run_id,
+            pipeline=pipeline,
+            datasets=datasets,
+            purpose="PRIVATE_ANALYSIS",
+            owner_id=None,
+            exposure="PRIVATE",
+        )
+        db.commit()
+        return run, decision, None
+    except GovernanceSchemaUnavailable:
+        db.rollback()
+        return None, None, (
+            "Historical data governance schema unavailable; "
+            "run Alembic migrations before ingestion."
+        )
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # fail closed on setup errors
+        db.rollback()
+        return None, None, f"Governance manifest setup failed: {exc}"
 
 
 def governance_schema_available(db: Session) -> bool:

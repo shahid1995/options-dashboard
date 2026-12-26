@@ -146,13 +146,26 @@ def _print_result(result):
     print("=" * 60)
 
 
+def _exit_code_for_status(status: str) -> int:
+    """Map a pipeline outcome to the process exit status.
+
+    ``SUCCESS`` and intentional weekend ``SKIPPED`` runs are clean completion.
+    ``BLOCKED`` (governance denial), ``PARTIAL``, ``FAILED`` and unexpected
+    statuses return non-zero so schedulers can detect denied/incomplete
+    ingestion instead of treating them as completed work.
+    """
+    if status in ("SUCCESS", "SKIPPED"):
+        return 0
+    return 1
+
+
 async def _run(args):
     db = _get_db_session()
 
     if args.status:
         _print_status(db)
         db.close()
-        return
+        return 0
 
     token_bridge = TokenBridge(args.session_id)
     client = UpstoxClient(token_provider=token_bridge)
@@ -184,7 +197,7 @@ async def _run(args):
         print(f"  Skip greeks:   {args.skip_greeks}")
         print(f"  Skip gex:      {args.skip_gex}")
         db.close()
-        return
+        return 0
 
     # Warn if market is still open
     if not _is_after_market_close() and target is None:
@@ -203,6 +216,7 @@ async def _run(args):
     print()
     _print_status(db)
     db.close()
+    return _exit_code_for_status(result.status)
 
 
 def main():
@@ -240,7 +254,7 @@ CRITICAL: This script must NEVER be called automatically by the server.
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
-    asyncio.run(_run(args))
+    sys.exit(asyncio.run(_run(args)))
 
 
 if __name__ == "__main__":

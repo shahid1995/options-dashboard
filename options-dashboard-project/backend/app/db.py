@@ -137,11 +137,18 @@ def _run_alembic_migrations() -> None:
 # ---------------------------------------------------------------------------
 
 
-GOVERNANCE_TABLES = frozenset({
-    "historical_dataset_governance",
-    "historical_ingestion_runs",
-    "historical_ingestion_run_items",
-})
+def __getattr__(name: str):
+    """Lazily expose ``GOVERNANCE_TABLES`` from the model definitions.
+
+    Importing ``app.governance_models`` at module load time would create a
+    circular import (``governance_models`` imports ``Base`` from here), so
+    the authoritative table set is derived there and resolved on access.
+    """
+    if name == "GOVERNANCE_TABLES":
+        from app.governance_models import GOVERNANCE_TABLES as tables
+        globals()["GOVERNANCE_TABLES"] = tables
+        return tables
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def create_legacy_schema(bind) -> None:
@@ -151,6 +158,9 @@ def create_legacy_schema(bind) -> None:
     Operational ``create_all`` call sites must use this helper so they
     cannot create governance tables outside a migration.
     """
+    from app import models  # noqa: F401  # pylint: disable=unused-import
+    from app.governance_models import GOVERNANCE_TABLES
+
     legacy_tables = [
         table for name, table in Base.metadata.tables.items()
         if name not in GOVERNANCE_TABLES

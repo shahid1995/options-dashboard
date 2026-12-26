@@ -16,13 +16,16 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.routers.deps import AuthenticatedUser, CurrentUser
-from app.services import historical_data_governance as governance
+from app.routers.deps import (
+    AuthenticatedUser,
+    CurrentUser,
+    require_dataset_read_access,
+)
 from app.services.historical_gex_analytics import GexAnalyticsEngine
 
 router = APIRouter()
@@ -177,15 +180,9 @@ def _require_historical_gex_access(db: Session, user: AuthenticatedUser) -> None
     a verified owner-scoped storage/read mechanism or an approved shared
     exposure.
     """
-    decision = governance.authorize_read_access(
-        db, ["historical_gex"], owner_id=user.user_id,
+    require_dataset_read_access(
+        db, user, ["historical_gex"], resource_label="Historical GEX",
     )
-    if not decision.allowed:
-        reason = "; ".join(decision.reasons) or "dataset access denied"
-        raise HTTPException(
-            status_code=403,
-            detail=f"Historical GEX reads are blocked by data governance: {reason}",
-        )
 
 
 # ---------------------------------------------------------------------------

@@ -94,6 +94,33 @@ def get_current_user(
         own_db.close()
 
 
+def require_dataset_read_access(
+    db: Session,
+    user: AuthenticatedUser,
+    datasets: list[str],
+    *,
+    resource_label: str,
+) -> None:
+    """Fail closed unless the caller may read every requested dataset.
+
+    Authentication supplies an owner candidate only; it never substitutes for
+    a verified owner-scoped storage/read mechanism or an approved shared
+    exposure.  Centralising the check keeps the governance gate consistent
+    across read routers.
+    """
+    from app.services import historical_data_governance as governance
+
+    decision = governance.authorize_read_access(
+        db, datasets, owner_id=user.user_id,
+    )
+    if not decision.allowed:
+        reason = "; ".join(decision.reasons) or "dataset access denied"
+        raise HTTPException(
+            status_code=403,
+            detail=f"{resource_label} reads are blocked by data governance: {reason}",
+        )
+
+
 class CurrentUser:
     """FastAPI dependency class that shares the request's DB session.
 

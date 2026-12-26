@@ -9,9 +9,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: governance-postgres16-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   governance-postgres16:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: options-dashboard-project/backend
@@ -19,8 +24,10 @@ jobs:
       postgres:
         image: postgres:16
         env:
+          # Disposable CI-only database; trust auth on the isolated runner
+          # avoids embedding a password literal in the workflow.
           POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: governance_test
         ports:
           - 5432:5432
@@ -30,12 +37,18 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      GOVERNANCE_POSTGRES_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/governance_test
+      GOVERNANCE_POSTGRES_URL: postgresql+psycopg2://postgres@localhost:5432/governance_test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements-dev.txt
+            requirements-governance-postgres16.txt
       - name: Install dependencies
         run: |
           pip install --only-binary :all: --no-binary upstox-python-sdk,uuid --require-hashes -r requirements-dev.txt

@@ -354,7 +354,7 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
         # (including the ones that just expired, which might have new data)
         active = recent_expiries[-ACTIVE_EXPIRY_COUNT:] if len(recent_expiries) > ACTIVE_EXPIRY_COUNT else recent_expiries
 
-        from app.services.contract_metadata import upsert_contract_specs, SOURCE_UPSTOX_EXPIRED
+        from app.services.contract_metadata import upsert_contract_spec, SOURCE_UPSTOX_EXPIRED
 
         if evidence_run_id:
             governance.initialize_run_items(
@@ -367,6 +367,8 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
             )
 
         for exp_date in active:
+            batch_expected: int | None = None
+            batch_actual = 0
             try:
                 # Space requests without blocking the event loop.  This is
                 # awaited before each subsequent request, including retries of
@@ -386,24 +388,48 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
                     continue
 
                 source_ref = f"DAILY_INGESTION/{NIFTY_SYMBOL}/{exp_date}"
-                results = upsert_contract_specs(
-                    db, raw_contracts,
-                    source=SOURCE_UPSTOX_EXPIRED,
-                    source_reference=source_ref,
-                )
-                new_count = sum(1 for r in results if r.action == "inserted")
-                processed = sum(
-                    1 for r in results
-                    if r.action in ("inserted", "idempotent", "filled_lot_size")
-                )
+                # Upsert one by one so a mid-batch failure can report the
+                # contracts already processed honestly.
+                batch_expected = len(raw_contracts)
+                new_count = 0
+                try:
+                    for contract in raw_contracts:
+                        r = upsert_contract_spec(
+                            db, contract,
+                            source=SOURCE_UPSTOX_EXPIRED,
+                            source_reference=source_ref,
+                        )
+                        if r.action == "inserted":
+                            new_count += 1
+                            batch_actual += 1
+                        elif r.action in ("idempotent", "filled_lot_size"):
+                            batch_actual += 1
+                    db.commit()
+                except governance.RunEvidenceError:
+                    raise
+                except Exception:  # pylint: disable=broad-exception-caught  # per-expiry upsert failure must preserve partial progress and record honest evidence
+                    # Preserve contract rows that were already flushed when
+                    # the failing statement did not poison the transaction;
+                    # otherwise roll back and report zero actual rows.
+                    if batch_actual > 0:
+                        try:
+                            db.commit()
+                        except Exception:  # pylint: disable=broad-exception-caught  # commit fallback must roll back to a clean session before recovery
+                            db.rollback()
+                            batch_actual = 0
+                            new_count = 0
+                    else:
+                        db.rollback()
+                    inserted += new_count
+                    raise
                 inserted += new_count
                 _record_stage_item(
                     db, evidence_run_id,
                     dataset_key="contract_specs",
                     pipeline=PIPELINE_DAILY_CONTRACTS,
                     instrument_key=exp_date, status="SUCCESS",
-                    expected_count=len(raw_contracts),
-                    actual_count=processed,
+                    expected_count=batch_expected,
+                    actual_count=batch_actual,
                 )
 
             except governance.RunEvidenceError:
@@ -414,7 +440,7 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
                     dataset_key="contract_specs",
                     pipeline=PIPELINE_DAILY_CONTRACTS,
                     instrument_key=exp_date, status="FAILED",
-                    expected_count=None, actual_count=0,
+                    expected_count=batch_expected, actual_count=batch_actual,
                     error_category="AUTH_EXPIRED", error_message="Authentication expired",
                 )
                 raise
@@ -424,7 +450,7 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
                     dataset_key="contract_specs",
                     pipeline=PIPELINE_DAILY_CONTRACTS,
                     instrument_key=exp_date, status="FAILED",
-                    expected_count=None, actual_count=0,
+                    expected_count=batch_expected, actual_count=batch_actual,
                     error_category="CLIENT_ERROR", error_message=e.message,
                 )
                 errors.append(f"Contracts for {exp_date}: {e.message}")
@@ -434,7 +460,7 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
                     dataset_key="contract_specs",
                     pipeline=PIPELINE_DAILY_CONTRACTS,
                     instrument_key=exp_date, status="FAILED",
-                    expected_count=None, actual_count=0,
+                    expected_count=batch_expected, actual_count=batch_actual,
                     error_category="UNKNOWN", error_message=str(e),
                 )
                 errors.append(f"Contracts for {exp_date}: {e}")
@@ -944,15 +970,11 @@ class DailyIngestionPipeline:
             result = await self._run_impl(target, result, start_time)
             result.metadata["governance_manifest_run_id"] = manifest_run_id
         except BaseException as exc:
-            try:
-                governance.force_fail_run(
-                    self.db, manifest_run_id,
-                    f"Unhandled exception: {exc}",
-                    category="UNHANDLED_EXCEPTION",
-                )
-                self.db.commit()
-            except Exception:  # pylint: disable=broad-exception-caught  # recovery must not mask original error
-                self.db.rollback()
+            governance.recover_failed_run(
+                self.db, manifest_run_id,
+                f"Unhandled exception: {exc}",
+                category="UNHANDLED_EXCEPTION",
+            )
             raise
         finally:
             self._manifest_run_id = None
@@ -976,16 +998,11 @@ class DailyIngestionPipeline:
             )
             self.db.commit()
         except Exception as exc:  # pylint: disable=broad-exception-caught  # finalization must never strand RUNNING
-            try:
-                self.db.rollback()
-                governance.force_fail_run(
-                    self.db, manifest_run_id,
-                    f"Run finalization failed: {exc}",
-                    category="FINALIZATION_FAILED",
-                )
-                self.db.commit()
-            except Exception:  # pylint: disable=broad-exception-caught  # last-resort recovery
-                self.db.rollback()
+            governance.recover_failed_run(
+                self.db, manifest_run_id,
+                f"Run finalization failed: {exc}",
+                category="FINALIZATION_FAILED",
+            )
             result.status = "FAILED"
             result.errors.append(f"Governance finalization failed: {exc}")
         return result

@@ -108,7 +108,7 @@ class HistoricalIngestionRunItem(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     run_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     dataset_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
-    pipeline: Mapped[str] = mapped_column(String(32), nullable=False)
+    pipeline: Mapped[str] = mapped_column(String(64), nullable=False)
     instrument_key: Mapped[str] = mapped_column(String(128), nullable=False)
 
     expected_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -131,3 +131,12 @@ class HistoricalIngestionRunItem(Base):
             name="uq_historical_run_item_identity",
         ),
     )
+
+
+# Single source of truth for the Alembic-owned governance tables; operational
+# ``create_legacy_schema`` excludes these by class ``__tablename__``.
+GOVERNANCE_TABLES = frozenset({
+    HistoricalDatasetGovernance.__tablename__,
+    HistoricalIngestionRun.__tablename__,
+    HistoricalIngestionRunItem.__tablename__,
+})

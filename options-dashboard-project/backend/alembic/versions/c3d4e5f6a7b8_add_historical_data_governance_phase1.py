@@ -10,10 +10,13 @@ Create Date: 2026-12-25 18:00:00.000000
 """
 
 import json
+import os
 from datetime import datetime, timezone
 
 from alembic import op
 import sqlalchemy as sa
+
+DESTRUCTIVE_DOWNGRADE_ENV = "GOVERNANCE_ALLOW_DESTRUCTIVE_DOWNGRADE"
 
 
 revision = "c3d4e5f6a7b8"
@@ -50,7 +53,6 @@ def upgrade() -> None:
         sa.Column("provenance_metadata", sa.Text(), nullable=True),
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
-        sa.UniqueConstraint("dataset_key", name="uq_historical_dataset_governance_key"),
     )
     op.create_index(
         "ix_historical_dataset_governance_dataset_key",
@@ -79,7 +81,6 @@ def upgrade() -> None:
         sa.Column("started_at", sa.DateTime(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
         sa.Column("completed_at", sa.DateTime(), nullable=True),
-        sa.UniqueConstraint("run_id", name="uq_historical_ingestion_runs_run_id"),
     )
     op.create_index(
         "ix_historical_ingestion_runs_run_id",
@@ -99,7 +100,7 @@ def upgrade() -> None:
         sa.Column("id", sa.Integer(), primary_key=True),
         sa.Column("run_id", sa.String(64), nullable=False),
         sa.Column("dataset_key", sa.String(64), nullable=False),
-        sa.Column("pipeline", sa.String(32), nullable=False),
+        sa.Column("pipeline", sa.String(64), nullable=False),
         sa.Column("instrument_key", sa.String(128), nullable=False),
         sa.Column("expected_count", sa.Integer(), nullable=True),
         sa.Column("actual_count", sa.Integer(), nullable=False, server_default="0"),
@@ -195,7 +196,48 @@ def upgrade() -> None:
     ])
 
 
+def _destructive_downgrade_allowed() -> bool:
+    return os.environ.get(DESTRUCTIVE_DOWNGRADE_ENV, "").strip().lower() in {
+        "1", "true", "yes",
+    }
+
+
+def _governance_row_count(bind) -> int:
+    inspector = sa.inspect(bind)
+    existing = set(inspector.get_table_names())
+    total = 0
+    for table_name in (
+        "historical_dataset_governance",
+        "historical_ingestion_runs",
+        "historical_ingestion_run_items",
+    ):
+        if table_name in existing:
+            total += int(
+                bind.execute(
+                    sa.text(f'SELECT COUNT(*) FROM "{table_name}"')
+                ).scalar_one()
+            )
+    return total
+
+
 def downgrade() -> None:
+    """Drop governance tables unless explicitly approved for disposable data.
+
+    Governance rows are the rights catalog and acquisition evidence ledger.
+    A blind downgrade destroys them, so fail closed by default whenever any
+    governance data exists. Approved disposable/test contexts may opt in by
+    setting ``GOVERNANCE_ALLOW_DESTRUCTIVE_DOWNGRADE=1``.
+    """
+    bind = op.get_bind()
+    existing_rows = _governance_row_count(bind)
+    if existing_rows and not _destructive_downgrade_allowed():
+        raise RuntimeError(
+            "Refusing destructive governance downgrade: "
+            f"{existing_rows} governance row(s) exist across the catalog and "
+            "run-evidence tables. Archive the data in an approved context or "
+            f"set {DESTRUCTIVE_DOWNGRADE_ENV}=1 only for an approved "
+            "disposable database."
+        )
     op.drop_index("ix_historical_ingestion_run_items_dataset_key", table_name="historical_ingestion_run_items")
     op.drop_index("ix_historical_ingestion_run_items_run_id", table_name="historical_ingestion_run_items")
     op.drop_table("historical_ingestion_run_items")

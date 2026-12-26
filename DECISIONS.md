@@ -748,17 +748,28 @@ Derived datasets could silently outlive their upstream rights, and
    evaluation, persists a frozen policy snapshot, and shares it across nested
    stages. Denial yields `BLOCKED` with zero provider calls; dry-run/no-provider
    paths start no acquisition manifest; setup/finalization failures never leave
-   a run `RUNNING`.
+   a run `RUNNING` while the database is available. Supported standalone tools
+   (`app/tools/candle_backfill.py`, `contract_metadata_backfill.py`,
+   `option_candle_backfill.py`) pass through the same pre-fetch gate and record
+   their own manifests/evidence; a denied or unavailable gate stops before
+   token retrieval, provider calls or writes. `run_daily.py` propagates
+   `BLOCKED`, `PARTIAL`, `FAILED` and unexpected outcomes as non-zero exit codes
+   and returns 0 for `SUCCESS`, intentional weekend `SKIPPED`, `--status` and
+   `--dry-run`.
 6. Durable work-item evidence lives in `historical_ingestion_run_items`, keyed
    by `(run_id, dataset_key, pipeline, instrument_key)`. Evidence writes for an
    unknown `run_id` or any terminal run are rejected with `RunEvidenceError`
    (including new item identities); terminal status, completeness, policy
    snapshot and evidence are immutable. Active-run evidence updates remain
    allowed. Finalization and evidence writes serialize through the run row's
-   database transaction lock (`SELECT ... FOR UPDATE` on PostgreSQL), and
-   callers propagate rejection rather than swallow it. It is separate from the
-   mutable `ingestion_checkpoint` and later runs never overwrite or delete
-   earlier evidence.
+   database transaction lock (`SELECT ... FOR UPDATE` on PostgreSQL) and
+   refresh stale identity-map state before enforcing terminal immutability, and
+   callers propagate rejection rather than swallow it. Failed flushes roll back
+   before recovery so a committed manifest is not left `RUNNING`; contract
+   batches preserve already-flushed partial rows on mid-batch failure and record
+   honest processed/missing counts. This ledger is separate from the mutable
+   `ingestion_checkpoint` and later runs never overwrite or delete earlier
+   evidence.
 7. Run status and completeness are independent. `expected_count`,
    `actual_count` and `missing_count` describe observed data records, not
    work-item status markers. Unknown expectations persist as `None`; a
@@ -773,11 +784,19 @@ Derived datasets could silently outlive their upstream rights, and
 8. Alembic is the sole owner of the three governance tables. Operational CLI
    setup uses `create_legacy_schema()` and cannot create them; seeded catalog
    rows are conservatively `REVIEW_REQUIRED`, purposes `[]`, redistribution
-   `PROHIBITED`, collection disabled.
+   `PROHIBITED`, collection disabled. Downgrade of this revision fails closed
+   while any governance catalog, manifest or evidence row exists;
+   `GOVERNANCE_ALLOW_DESTRUCTIVE_DOWNGRADE=1` is the explicit operator opt-in
+   required to drop populated governance tables, while empty tables downgrade
+   without it.
 9. Phase 1 records retention metadata only; it adds no retention engine,
    scheduler or pruning policy and changes no raw upsert/correction/retry
    semantics or GEX formula. Existing opt-in GEX snapshot cleanup follows the
-   owner-scoped pruning contract in point 3.
+   owner-scoped pruning contract in point 3. Known Phase 1 limitations for
+   separate follow-up: option-candle batches commit before checkpoint/evidence
+   (process loss can leave durable candles without original-run completion
+   evidence), and a manifest can remain `RUNNING` if both finalization and
+   recovery fail while the database is unavailable.
 
 ### Consequences
 
@@ -800,8 +819,15 @@ Derived datasets could silently outlive their upstream rights, and
 - `options-dashboard-project/backend/app/services/daily_ingestion.py`
 - `options-dashboard-project/backend/app/routers/candles.py`
 - `options-dashboard-project/backend/app/routers/historical_gex.py`
+- `options-dashboard-project/backend/app/routers/deps.py`
+- `options-dashboard-project/backend/app/tools/candle_backfill.py`
+- `options-dashboard-project/backend/app/tools/contract_metadata_backfill.py`
+- `options-dashboard-project/backend/app/tools/option_candle_backfill.py`
+- `options-dashboard-project/backend/run_daily.py`
 - `options-dashboard-project/backend/tests/test_historical_data_governance.py`
+- `options-dashboard-project/backend/tests/test_standalone_tool_governance.py`
 - `options-dashboard-project/backend/tests/test_helpers.py`
+- `.github/workflows/governance-postgres16.yml`
 
 ---
 

@@ -91,8 +91,8 @@ def _approved(db):
 
 
 class _TokenProvider:
-    def __init__(self, token: str | None = "valid-token"):
-        self.token = token
+    def __init__(self, value: str | None = "valid-token"):
+        self.token = value
 
     def get_token(self):
         return self.token
@@ -1514,6 +1514,74 @@ class TestManifestAndRunEvidence:
         ).status == "UNKNOWN"
         assert len(_items(seeded_db, manifests[1].run_id)) == 1
 
+    def test_evidence_and_finalization_recheck_terminal_status_despite_stale_identity_map(
+        self, tmp_path,
+    ):
+        from app.governance_models import HistoricalIngestionRun
+
+        engine = create_engine(
+            f"sqlite:///{tmp_path / 'stale-identity.db'}",
+            connect_args={"check_same_thread": False},
+        )
+        Base.metadata.create_all(bind=engine)
+        Session = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+        writer = Session()
+        finalizer = Session()
+        run_ids = ("stale-evidence", "stale-finalize")
+        try:
+            gov.seed_governance_catalog(finalizer)
+            finalizer.commit()
+            for run_id in run_ids:
+                gov.create_ingestion_run(
+                    finalizer, run_id=run_id, pipeline="test",
+                    datasets=["nifty_candles"], owner_id="owner-1",
+                )
+                gov.mark_run_running(finalizer, run_id)
+            finalizer.commit()
+
+            cached = {
+                r.run_id: r for r in writer.scalars(
+                    select(HistoricalIngestionRun)
+                ).all()
+            }
+            assert {r.status for r in cached.values()} == {"RUNNING"}
+
+            for run_id in run_ids:
+                gov.finalize_ingestion_run(
+                    finalizer, run_id=run_id, status="FAILED",
+                )
+            finalizer.commit()
+
+            with pytest.raises(gov.RunEvidenceError, match="terminal run"):
+                gov.record_run_item(
+                    writer, run_id="stale-evidence",
+                    dataset_key="nifty_candles", pipeline="test",
+                    instrument_key="k", status="FAILED",
+                )
+            # The locking read refreshed the stale identity-map instance.
+            assert cached["stale-evidence"].status == "FAILED"
+
+            late = gov.finalize_ingestion_run(
+                writer, run_id="stale-finalize", status="SUCCESS",
+            )
+            assert late.status == "FAILED"
+            writer.commit()
+
+            fresh = Session()
+            try:
+                persisted = fresh.scalar(
+                    select(HistoricalIngestionRun).where(
+                        HistoricalIngestionRun.run_id == "stale-finalize"
+                    )
+                )
+                assert persisted.status == "FAILED"
+            finally:
+                fresh.close()
+        finally:
+            writer.close()
+            finalizer.close()
+            engine.dispose()
+
 
 # ---------------------------------------------------------------------------
 # Orchestrator and daily pipeline integration
@@ -1576,6 +1644,37 @@ class TestOrchestratorGovernance:
         # persisted/processed contract spec per expiry.
         assert all(i.expected_count == 1 for i in items)
         assert all(i.actual_count == 1 for i in items)
+
+    def test_mid_batch_contract_failure_records_partial_progress(self, seeded_db):
+        client = _mock_client(expiries=["2026-07-28"])
+        valid = client.get_contracts.return_value[0]
+        invalid = dict(
+            valid,
+            instrument_key="NSE_FO|63936|28-07-2026",
+            strike_price="bad",
+        )
+        client.get_contracts = AsyncMock(return_value=[valid, invalid])
+        orch = BackfillOrchestrator(seeded_db, client)
+        with authorized_pipeline_gate():
+            result = asyncio.run(orch.run_contracts())
+
+        assert result.status == "PARTIAL"
+        assert result.rows_inserted == 1
+        assert result.rows_fetched == 2
+        seeded_db.expire_all()
+        persisted = seeded_db.scalars(select(ContractSpec)).all()
+        assert [c.instrument_key for c in persisted] == [
+            "NSE_FO|63935|28-07-2026",
+        ]
+        manifest = _runs(seeded_db)[0]
+        item = next(
+            i for i in _items(seeded_db, manifest.run_id)
+            if i.instrument_key == "2026-07-28"
+        )
+        assert item.status == "FAILED"
+        assert item.expected_count == 2
+        assert item.actual_count == 1
+        assert item.missing_count == 1
 
     def test_dry_run_creates_no_manifest_and_makes_no_provider_calls(self, seeded_db):
         client = _mock_client()
@@ -1708,6 +1807,40 @@ class TestOrchestratorGovernance:
         manifest = _runs(seeded_db)[0]
         assert manifest.status == "FAILED"
         assert manifest.error_category == "FINALIZATION_FAILED"
+
+    def test_failed_flush_finalization_recovers_manifest_in_fresh_session(
+        self, seeded_db, monkeypatch,
+    ):
+        from app.governance_models import HistoricalIngestionRunItem
+
+        def poison_finalize(db, *, run_id, status, **_kwargs):
+            db.add(HistoricalIngestionRunItem(
+                run_id=run_id, dataset_key="nifty_candles", pipeline="dup",
+                instrument_key="k", status="SUCCESS",
+            ))
+            db.flush()
+            db.add(HistoricalIngestionRunItem(
+                run_id=run_id, dataset_key="nifty_candles", pipeline="dup",
+                instrument_key="k", status="SUCCESS",
+            ))
+            db.flush()  # IntegrityError leaves the session pending rollback.
+
+        monkeypatch.setattr(gov, "finalize_ingestion_run", poison_finalize)
+        orch = BackfillOrchestrator(seeded_db, _mock_client(expiries=[]))
+        with authorized_pipeline_gate():
+            result = asyncio.run(orch.run_contracts())
+
+        assert result.status == "FAILED"
+        manifest_id = result.metadata["governance_manifest_run_id"]
+        fresh = sessionmaker(bind=seeded_db.get_bind())()
+        try:
+            manifest = next(r for r in _runs(fresh) if r.run_id == manifest_id)
+            assert manifest.status == "FAILED"
+            assert manifest.error_category == "FINALIZATION_FAILED"
+            assert manifest.completeness_status == "UNKNOWN"
+            assert _items(fresh, manifest_id) == []
+        finally:
+            fresh.close()
 
     def test_run_evidence_rejection_is_not_swallowed(
         self, seeded_db, monkeypatch,
@@ -1985,6 +2118,87 @@ class TestDailyGovernance:
         ][0]
         assert manifest.status == "FAILED"
         assert manifest.error_category == "FINALIZATION_FAILED"
+
+    def test_daily_contracts_mid_batch_failure_records_partial_progress(
+        self, seeded_db,
+    ):
+        from datetime import timedelta
+
+        today = date.today()
+        client = _mock_client(expiries=[(today + timedelta(days=7)).isoformat()])
+        valid = client.get_contracts.return_value[0]
+        invalid = dict(
+            valid,
+            instrument_key="NSE_FO|63936|28-07-2026",
+            strike_price="bad",
+        )
+        client.get_contracts = AsyncMock(return_value=[valid, invalid])
+        pipeline = DailyIngestionPipeline(
+            seeded_db, client, target_date=date(2026, 8, 24),
+            skip_nifty=True, skip_options=True,
+            skip_greeks=True, skip_gex=True,
+        )
+        with authorized_pipeline_gate():
+            result = asyncio.run(pipeline.run())
+
+        assert result.status == "PARTIAL"
+        assert result.contracts_refreshed == 1
+        seeded_db.expire_all()
+        persisted = seeded_db.scalars(select(ContractSpec)).all()
+        assert [c.instrument_key for c in persisted] == [
+            "NSE_FO|63935|28-07-2026",
+        ]
+        manifest = [
+            r for r in _runs(seeded_db) if r.pipeline == "daily_ingestion"
+        ][0]
+        items = _items(seeded_db, manifest.run_id)
+        assert len(items) == 1
+        item = items[0]
+        assert item.status == "FAILED"
+        assert item.expected_count == 2
+        assert item.actual_count == 1
+        assert item.missing_count == 1
+
+    def test_daily_failed_flush_finalization_recovers_manifest_in_fresh_session(
+        self, seeded_db, monkeypatch,
+    ):
+        from app.governance_models import HistoricalIngestionRunItem
+
+        def poison_finalize(db, *, run_id, status, **_kwargs):
+            db.add(HistoricalIngestionRunItem(
+                run_id=run_id, dataset_key="nifty_candles", pipeline="dup",
+                instrument_key="k", status="SUCCESS",
+            ))
+            db.flush()
+            db.add(HistoricalIngestionRunItem(
+                run_id=run_id, dataset_key="nifty_candles", pipeline="dup",
+                instrument_key="k", status="SUCCESS",
+            ))
+            db.flush()
+
+        monkeypatch.setattr(gov, "finalize_ingestion_run", poison_finalize)
+        pipeline = DailyIngestionPipeline(
+            seeded_db, _mock_client(expiries=[]),
+            target_date=date(2026, 8, 24),
+            skip_greeks=True, skip_gex=True,
+        )
+        with authorized_pipeline_gate():
+            result = asyncio.run(pipeline.run())
+
+        assert result.status == "FAILED"
+        manifest_id = result.metadata["governance_manifest_run_id"]
+        fresh = sessionmaker(bind=seeded_db.get_bind())()
+        try:
+            manifest = next(r for r in _runs(fresh) if r.run_id == manifest_id)
+            assert manifest.status == "FAILED"
+            assert manifest.error_category == "FINALIZATION_FAILED"
+            assert manifest.completeness_status == "UNKNOWN"
+            # The poisoned flush rolled back; only genuine stage evidence remains.
+            assert all(
+                i.pipeline != "dup" for i in _items(fresh, manifest_id)
+            )
+        finally:
+            fresh.close()
 
     def test_daily_evidence_rejection_is_not_swallowed(
         self, seeded_db, monkeypatch,
@@ -2501,6 +2715,24 @@ def test_alembic_creates_governance_schema_and_fail_closed_seed(tmp_path):
             )
         }
         assert "uq_historical_run_item_identity" in unique_names
+        # Single unique mechanism per identity, matching ORM unique indexes.
+        gov_unique = {
+            u["name"] for u in inspector.get_unique_constraints(
+                "historical_dataset_governance"
+            )
+        }
+        assert "uq_historical_dataset_governance_key" not in gov_unique
+        run_unique = {
+            u["name"] for u in inspector.get_unique_constraints(
+                "historical_ingestion_runs"
+            )
+        }
+        assert "uq_historical_ingestion_runs_run_id" not in run_unique
+        pipeline_col = next(
+            c for c in inspector.get_columns("historical_ingestion_run_items")
+            if c["name"] == "pipeline"
+        )
+        assert pipeline_col["type"].length == 64
 
         with engine.connect() as conn:
             rows = conn.execute(text(
@@ -2575,6 +2807,100 @@ def test_alembic_upgrade_is_idempotent_and_has_single_head(tmp_path):
         engine.dispose()
 
 
+def test_governance_tables_constant_matches_model_tablenames():
+    from app import db as app_db
+    from app.governance_models import (
+        HistoricalDatasetGovernance,
+        HistoricalIngestionRun,
+        HistoricalIngestionRunItem,
+    )
+
+    expected = frozenset({
+        HistoricalDatasetGovernance.__tablename__,
+        HistoricalIngestionRun.__tablename__,
+        HistoricalIngestionRunItem.__tablename__,
+    })
+    assert app_db.GOVERNANCE_TABLES == expected
+    assert GOVERNANCE_TABLES == expected
+
+
+def test_alembic_downgrade_refuses_with_governance_data_and_requires_opt_in(
+    tmp_path, monkeypatch,
+):
+    from alembic import command
+
+    monkeypatch.delenv("GOVERNANCE_ALLOW_DESTRUCTIVE_DOWNGRADE", raising=False)
+    _, url = _sqlite_url(tmp_path)
+    cfg = _alembic_config(url)
+    command.upgrade(cfg, "head")
+
+    with pytest.raises(RuntimeError, match="Refusing destructive governance downgrade"):
+        command.downgrade(cfg, "b2c3d4e5f6a7")
+
+    engine = create_engine(url, connect_args={"check_same_thread": False})
+    try:
+        tables = set(inspect(engine).get_table_names())
+        for table in GOVERNANCE_TABLES:
+            assert table in tables
+        with engine.connect() as conn:
+            assert conn.execute(text(
+                "SELECT COUNT(*) FROM historical_dataset_governance"
+            )).scalar_one() == 7
+            assert conn.execute(text(
+                "SELECT version_num FROM alembic_version"
+            )).scalar_one() == "c3d4e5f6a7b8"
+    finally:
+        engine.dispose()
+
+    monkeypatch.setenv("GOVERNANCE_ALLOW_DESTRUCTIVE_DOWNGRADE", "1")
+    command.downgrade(cfg, "b2c3d4e5f6a7")
+    engine = create_engine(url, connect_args={"check_same_thread": False})
+    try:
+        tables = set(inspect(engine).get_table_names())
+        assert GOVERNANCE_TABLES.isdisjoint(tables)
+        with engine.connect() as conn:
+            assert conn.execute(text(
+                "SELECT version_num FROM alembic_version"
+            )).scalar_one() == "b2c3d4e5f6a7"
+    finally:
+        engine.dispose()
+
+    monkeypatch.delenv("GOVERNANCE_ALLOW_DESTRUCTIVE_DOWNGRADE", raising=False)
+    command.upgrade(cfg, "head")
+    engine = create_engine(url, connect_args={"check_same_thread": False})
+    try:
+        with engine.connect() as conn:
+            assert conn.execute(text(
+                "SELECT COUNT(*) FROM historical_dataset_governance"
+            )).scalar_one() == 7
+    finally:
+        engine.dispose()
+
+
+def test_alembic_downgrade_allows_empty_governance_tables_without_opt_in(
+    tmp_path, monkeypatch,
+):
+    from alembic import command
+
+    monkeypatch.delenv("GOVERNANCE_ALLOW_DESTRUCTIVE_DOWNGRADE", raising=False)
+    _, url = _sqlite_url(tmp_path)
+    cfg = _alembic_config(url)
+    command.upgrade(cfg, "head")
+    engine = create_engine(url, connect_args={"check_same_thread": False})
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM historical_dataset_governance"))
+    finally:
+        engine.dispose()
+
+    command.downgrade(cfg, "b2c3d4e5f6a7")
+    engine = create_engine(url, connect_args={"check_same_thread": False})
+    try:
+        assert GOVERNANCE_TABLES.isdisjoint(set(inspect(engine).get_table_names()))
+    finally:
+        engine.dispose()
+
+
 def test_legacy_schema_never_creates_governance_tables_and_cli_setup_uses_it(
     tmp_path, monkeypatch,
 ):
@@ -2620,12 +2946,13 @@ def test_legacy_schema_never_creates_governance_tables_and_cli_setup_uses_it(
     not os.environ.get("GOVERNANCE_POSTGRES_URL"),
     reason="PostgreSQL 16 rehearsal URL not configured",
 )
-def test_alembic_governance_migration_on_postgresql_16():
+def test_alembic_governance_migration_on_postgresql_16(monkeypatch):
     """Disposable PostgreSQL 16 rehearsal (never hosted Neon).
 
     CI provides a local postgres:16 service via GOVERNANCE_POSTGRES_URL.
     The database must be disposable: the test upgrades, verifies seed rows,
-    downgrades, and re-upgrades.
+    proves the default downgrade fails closed while preserving schema/data,
+    then opts in to a destructive downgrade and re-upgrades.
     """
     from alembic import command
     from sqlalchemy import create_engine
@@ -2658,7 +2985,25 @@ def test_alembic_governance_migration_on_postgresql_16():
     finally:
         engine.dispose()
 
+    monkeypatch.delenv("GOVERNANCE_ALLOW_DESTRUCTIVE_DOWNGRADE", raising=False)
+    with pytest.raises(RuntimeError, match="Refusing destructive governance downgrade"):
+        command.downgrade(cfg, "b2c3d4e5f6a7")
+    engine = create_engine(url)
+    try:
+        assert not GOVERNANCE_TABLES.isdisjoint(set(inspect(engine).get_table_names()))
+        with engine.connect() as conn:
+            assert conn.execute(text(
+                "SELECT COUNT(*) FROM historical_dataset_governance"
+            )).scalar_one() == 7
+            assert conn.execute(text(
+                "SELECT version_num FROM alembic_version"
+            )).scalar_one() == "c3d4e5f6a7b8"
+    finally:
+        engine.dispose()
+
+    monkeypatch.setenv("GOVERNANCE_ALLOW_DESTRUCTIVE_DOWNGRADE", "1")
     command.downgrade(cfg, "b2c3d4e5f6a7")
+    monkeypatch.delenv("GOVERNANCE_ALLOW_DESTRUCTIVE_DOWNGRADE", raising=False)
     command.upgrade(cfg, "head")
     engine = create_engine(url)
     try:

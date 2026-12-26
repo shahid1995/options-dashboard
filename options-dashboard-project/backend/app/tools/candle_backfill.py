@@ -38,6 +38,7 @@ import asyncio
 import logging
 import sys
 from datetime import date, datetime, timedelta, timezone
+from uuid import uuid4
 
 from sqlalchemy import create_engine, select, func
 from sqlalchemy.orm import sessionmaker
@@ -45,6 +46,7 @@ from sqlalchemy.orm import sessionmaker
 from app.config import settings
 from app.db import _DEFAULT_DB_PATH, create_legacy_schema
 from app.models import NiftyCandle
+from app.services import historical_data_governance as governance
 from app.services.candle_config import (
     CANDLE_INTERVAL,
     CANDLE_UNIT,
@@ -61,6 +63,8 @@ from app.services.nifty_candles import record_candles
 from app.services.upstox import get_historical_candles, UpstoxError
 
 logger = logging.getLogger(__name__)
+
+PIPELINE_TOOL_CANDLES = "tool_candle_backfill"
 
 # ---------------------------------------------------------------------------
 # Chunk generation (§7.1)
@@ -269,31 +273,114 @@ async def run_backfill(
         return []
 
     db = _make_db_session()
+    manifest_run_id = f"tool_candle_{uuid4().hex}"
     results: list[dict] = []
 
     try:
-        for i, (cs, ce) in enumerate(chunks):
-            chunk_label = f"[{i + 1}/{len(chunks)}] {_date_to_str(cs)} → {_date_to_str(ce)}"
+        run, decision, setup_error = governance.prepare_standalone_run(
+            db,
+            run_id=manifest_run_id,
+            pipeline=PIPELINE_TOOL_CANDLES,
+            datasets=["nifty_candles"],
+        )
+        if setup_error or run is None or decision is None:
+            logger.error("Governance gate unavailable: %s", setup_error)
+            return [{
+                "chunk": "governance",
+                "status": "error",
+                "message": setup_error or "Governance manifest setup failed",
+                "governance_manifest_run_id": manifest_run_id,
+            }]
+        if not decision.allowed:
+            message = (
+                "Acquisition blocked by historical data governance: "
+                + "; ".join(decision.reasons)
+            )
+            logger.error("%s", message)
+            return [{
+                "chunk": "governance",
+                "status": "blocked",
+                "message": message,
+                "reasons": list(decision.reasons),
+                "governance_manifest_run_id": manifest_run_id,
+            }]
 
-            # Resume: skip chunks with existing data
-            if skip_existing_chunks and _has_candles_for_date_range(db, symbol, cs, ce):
-                logger.info("  %s — skipping (data exists)", chunk_label)
-                results.append({"chunk": chunk_label, "status": "skipped"})
-                continue
+        try:
+            for i, (cs, ce) in enumerate(chunks):
+                chunk_label = f"[{i + 1}/{len(chunks)}] {_date_to_str(cs)} → {_date_to_str(ce)}"
 
-            logger.info("  %s — fetching…", chunk_label)
-            try:
-                result = await _fetch_and_persist_chunk(
-                    db, token, instrument_key, cs, ce, symbol=symbol,
-                )
-                results.append({"chunk": chunk_label, "status": "ok", **result})
-                logger.info(
-                    "    fetched=%d valid=%d persisted=%d",
-                    result["fetched"], result["valid"], result["persisted"],
-                )
-            except UpstoxError as exc:
-                logger.error("  %s — FAILED: %s", chunk_label, exc.message)
-                results.append({"chunk": chunk_label, "status": "error", "message": exc.message})
+                # Resume: skip chunks with existing data
+                if skip_existing_chunks and _has_candles_for_date_range(db, symbol, cs, ce):
+                    logger.info("  %s — skipping (data exists)", chunk_label)
+                    results.append({"chunk": chunk_label, "status": "skipped"})
+                    governance.record_run_item(
+                        db, run_id=manifest_run_id, dataset_key="nifty_candles",
+                        pipeline=PIPELINE_TOOL_CANDLES, instrument_key=chunk_label,
+                        status="SKIPPED", expected_count=None, actual_count=0,
+                    )
+                    db.commit()
+                    continue
+
+                logger.info("  %s — fetching…", chunk_label)
+                try:
+                    result = await _fetch_and_persist_chunk(
+                        db, token, instrument_key, cs, ce, symbol=symbol,
+                    )
+                    results.append({"chunk": chunk_label, "status": "ok", **result})
+                    governance.record_run_item(
+                        db, run_id=manifest_run_id, dataset_key="nifty_candles",
+                        pipeline=PIPELINE_TOOL_CANDLES, instrument_key=chunk_label,
+                        status="SUCCESS", expected_count=None,
+                        actual_count=result["persisted"],
+                    )
+                    db.commit()
+                    logger.info(
+                        "    fetched=%d valid=%d persisted=%d",
+                        result["fetched"], result["valid"], result["persisted"],
+                    )
+                except UpstoxError as exc:
+                    logger.error("  %s — FAILED: %s", chunk_label, exc.message)
+                    results.append({"chunk": chunk_label, "status": "error", "message": exc.message})
+                    db.rollback()
+                    governance.record_run_item(
+                        db, run_id=manifest_run_id, dataset_key="nifty_candles",
+                        pipeline=PIPELINE_TOOL_CANDLES, instrument_key=chunk_label,
+                        status="FAILED", expected_count=None, actual_count=0,
+                        error_category="PROVIDER_ERROR", error_message=exc.message,
+                    )
+                    db.commit()
+        except BaseException as exc:
+            governance.recover_failed_run(
+                db, manifest_run_id, f"Unhandled exception: {exc}",
+                category="UNHANDLED_EXCEPTION",
+            )
+            raise
+
+        error_count = sum(1 for r in results if r.get("status") == "error")
+        success_count = sum(1 for r in results if r.get("status") in {"ok", "skipped"})
+        if error_count and not success_count:
+            final_status = "FAILED"
+            error_category = "INGESTION_FAILED"
+        elif error_count:
+            final_status = "PARTIAL"
+            error_category = None
+        else:
+            final_status = "SUCCESS"
+            error_category = None
+        first_error = next(
+            (r.get("message") for r in results if r.get("status") == "error"), None,
+        )
+        finalization_error = governance.finalize_run_safely(
+            db, manifest_run_id,
+            status=final_status,
+            error_category=error_category,
+            error_message=first_error,
+        )
+        if finalization_error:
+            results.append({
+                "chunk": "governance", "status": "error",
+                "message": finalization_error,
+            })
     finally:
         db.close()
 

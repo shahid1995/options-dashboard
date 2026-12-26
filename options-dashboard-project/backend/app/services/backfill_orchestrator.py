@@ -473,15 +473,11 @@ class BackfillOrchestrator:
             result = await run_call()
             result.metadata["governance_manifest_run_id"] = manifest_run_id
         except BaseException as exc:
-            try:
-                governance.force_fail_run(
-                    self.db, manifest_run_id,
-                    f"Unhandled exception: {exc}",
-                    category="UNHANDLED_EXCEPTION",
-                )
-                self.db.commit()
-            except Exception:  # pylint: disable=broad-exception-caught  # recovery must not mask original error
-                self.db.rollback()
+            governance.recover_failed_run(
+                self.db, manifest_run_id,
+                f"Unhandled exception: {exc}",
+                category="UNHANDLED_EXCEPTION",
+            )
             raise
         finally:
             self._governance_active = False
@@ -510,16 +506,11 @@ class BackfillOrchestrator:
             )
             self.db.commit()
         except Exception as exc:  # pylint: disable=broad-exception-caught  # finalization must never strand RUNNING
-            try:
-                self.db.rollback()
-                governance.force_fail_run(
-                    self.db, manifest_run_id,
-                    f"Run finalization failed: {exc}",
-                    category="FINALIZATION_FAILED",
-                )
-                self.db.commit()
-            except Exception:  # pylint: disable=broad-exception-caught  # last-resort recovery
-                self.db.rollback()
+            governance.recover_failed_run(
+                self.db, manifest_run_id,
+                f"Run finalization failed: {exc}",
+                category="FINALIZATION_FAILED",
+            )
             result.status = "FAILED"
             result.errors.append(f"Governance finalization failed: {exc}")
         return result
@@ -701,6 +692,8 @@ class BackfillOrchestrator:
                 )
 
             for exp_date in expiries:
+                batch_expected: int | None = None
+                batch_actual = 0
                 try:
                     raw_contracts = await self.client.get_contracts(
                         NIFTY_INDEX_KEY, exp_date
@@ -716,17 +709,55 @@ class BackfillOrchestrator:
                         )
                         continue
 
-                    # Upsert contracts
-                    inserted, idempotent = self._upsert_contracts(
-                        raw_contracts, exp_date,
+                    # Upsert contracts one by one so a mid-batch failure can
+                    # report the contracts already processed honestly.
+                    from app.services.contract_metadata import (
+                        upsert_contract_spec, SOURCE_UPSTOX_EXPIRED,
                     )
+                    batch_expected = len(raw_contracts)
+                    source_ref = f"BACKFILL_ORCHESTRATOR/{NIFTY_SYMBOL}/{exp_date}"
+                    inserted = 0
+                    idempotent = 0
+                    try:
+                        for contract in raw_contracts:
+                            r = upsert_contract_spec(
+                                self.db, contract,
+                                source=SOURCE_UPSTOX_EXPIRED,
+                                source_reference=source_ref,
+                            )
+                            if r.action == "inserted":
+                                inserted += 1
+                                batch_actual += 1
+                            elif r.action in ("idempotent", "filled_lot_size"):
+                                idempotent += 1
+                                batch_actual += 1
+                        self.db.commit()
+                    except governance.RunEvidenceError:
+                        raise
+                    except Exception:  # pylint: disable=broad-exception-caught  # per-batch upsert failure must preserve partial progress and record honest evidence
+                        # Preserve contract rows that were already flushed when
+                        # the failing statement did not poison the transaction;
+                        # otherwise roll back and report zero actual rows.
+                        if batch_actual > 0:
+                            try:
+                                self.db.commit()
+                            except Exception:  # pylint: disable=broad-exception-caught  # commit fallback must roll back to a clean session before recovery
+                                self.db.rollback()
+                                batch_actual = 0
+                                inserted = 0
+                                idempotent = 0
+                        else:
+                            self.db.rollback()
+                        result.rows_inserted += inserted
+                        result.rows_skipped += idempotent
+                        raise
                     result.rows_inserted += inserted
                     result.rows_skipped += idempotent
                     self._record_item(
                         "contract_specs", PIPELINE_CONTRACTS, exp_date,
                         "SUCCESS",
-                        expected_count=len(raw_contracts),
-                        actual_count=inserted + idempotent,
+                        expected_count=batch_expected,
+                        actual_count=batch_actual,
                     )
 
                     time.sleep(REQUEST_DELAY_SECONDS)
@@ -736,7 +767,8 @@ class BackfillOrchestrator:
                 except UpstoxAuthenticationError:
                     self._record_item(
                         "contract_specs", PIPELINE_CONTRACTS, exp_date,
-                        "FAILED", actual_count=0,
+                        "FAILED", expected_count=batch_expected,
+                        actual_count=batch_actual,
                         error_category="AUTH_EXPIRED",
                         error_message="Authentication expired",
                     )
@@ -745,7 +777,8 @@ class BackfillOrchestrator:
                     result.errors.append(f"Expiry {exp_date}: {e.message}")
                     self._record_item(
                         "contract_specs", PIPELINE_CONTRACTS, exp_date,
-                        "FAILED", expected_count=None, actual_count=0,
+                        "FAILED", expected_count=batch_expected,
+                        actual_count=batch_actual,
                         error_category="CLIENT_ERROR", error_message=e.message,
                     )
                     logger.warning("Contract fetch failed for %s: %s", exp_date, e.message)
@@ -753,7 +786,8 @@ class BackfillOrchestrator:
                     result.errors.append(f"Expiry {exp_date}: {e}")
                     self._record_item(
                         "contract_specs", PIPELINE_CONTRACTS, exp_date,
-                        "FAILED", expected_count=None, actual_count=0,
+                        "FAILED", expected_count=batch_expected,
+                        actual_count=batch_actual,
                         error_category="UNKNOWN", error_message=str(e),
                     )
 
@@ -780,22 +814,6 @@ class BackfillOrchestrator:
         result.completed_at = datetime.now(timezone.utc).isoformat()
         result.elapsed_seconds = round(time.time() - start_time, 2)
         return result
-
-    def _upsert_contracts(
-        self, raw_contracts: list[dict], expiry: str,
-    ) -> tuple[int, int]:
-        """Upsert contracts into contract_specs. Returns (inserted, idempotent)."""
-        from app.services.contract_metadata import upsert_contract_specs, SOURCE_UPSTOX_EXPIRED
-
-        source_ref = f"BACKFILL_ORCHESTRATOR/{NIFTY_SYMBOL}/{expiry}"
-        results = upsert_contract_specs(
-            self.db, raw_contracts,
-            source=SOURCE_UPSTOX_EXPIRED,
-            source_reference=source_ref,
-        )
-        inserted = sum(1 for r in results if r.action == "inserted")
-        idempotent = sum(1 for r in results if r.action in ("idempotent", "filled_lot_size"))
-        return inserted, idempotent
 
     # ------------------------------------------------------------------
     # Stage 2: NIFTY index candles

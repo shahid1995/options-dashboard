@@ -224,7 +224,7 @@ class TestCaptureLoopRetentionOwnership:
             return "conn-1"
 
         def fake_analytics_token(user_id, connection_id=None):
-            recorded["token_user"] = user_id
+            recorded["analytics_user"] = user_id
             recorded["token_connection"] = connection_id
             return "token-1"
 
@@ -257,7 +257,7 @@ class TestCaptureLoopRetentionOwnership:
             loop.close()
 
         assert recorded["connection_user"] == "user-retention-1"
-        assert recorded["token_user"] == "user-retention-1"
+        assert recorded["analytics_user"] == "user-retention-1"
         assert recorded["capture_owner"] == "user-retention-1"
         assert recorded["cleanup_owner"] == "user-retention-1"
         assert recorded["capture_db"] is recorded["cleanup_db"]

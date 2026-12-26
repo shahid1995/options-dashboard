@@ -26,8 +26,11 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.routers.deps import AuthenticatedUser, CurrentUser
-from app.services import historical_data_governance as governance
+from app.routers.deps import (
+    AuthenticatedUser,
+    CurrentUser,
+    require_dataset_read_access,
+)
 from app.services.candle_coverage import generate_coverage_report
 from app.services.nifty_candles import count_candles, get_candles
 
@@ -50,15 +53,9 @@ def _require_candle_access(db: Session, user: AuthenticatedUser) -> None:
     Authentication supplies an owner candidate only; it is never treated as
     proof of ownership and never bypasses missing enforcement.
     """
-    decision = governance.authorize_read_access(
-        db, ["nifty_candles"], owner_id=user.user_id,
+    require_dataset_read_access(
+        db, user, ["nifty_candles"], resource_label="Historical candle",
     )
-    if not decision.allowed:
-        reason = "; ".join(decision.reasons) or "dataset access denied"
-        raise HTTPException(
-            status_code=403,
-            detail=f"Historical candle reads are blocked by data governance: {reason}",
-        )
 
 
 # ---------------------------------------------------------------------------
