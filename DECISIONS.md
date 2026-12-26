@@ -65,7 +65,7 @@ Do not rewrite historical decisions to make the history look cleaner. When direc
 | ADR-017 | PostgreSQL migration-lease protocol, versioned bootstrap/barrier and guarded operator migration path (see `docs/ADR-017-018-POSTGRES-LEASE-DESIGN.md`) | Approved |
 | ADR-018 | Dedicated migration identity and zero runtime privilege on migration infrastructure (see `docs/ADR-017-018-POSTGRES-LEASE-DESIGN.md`) | Approved |
 | ADR-019 | Clean-slate Neon PostgreSQL target; CockroachDB retired (`docs/ADR-019-NEON-CLEAN-SLATE.md`) | Active |
-| ADR-021 | Staging-first develop-to-main release workflow and SHA policy | Active |
+| ADR-021 | Staging-first develop-to-main release workflow and SHA policy | Partially superseded by ADR-022 (production deployment branch) |
 
 **Founder approval note (2026-11-21):** ADR-017/018 decisions D-2 through D-7 are approved for implementation. This does not authorize Neon production provisioning, live role/grant changes, production migrations, deployment or cutover. The application implementation and integration verification remain incomplete.
 
@@ -641,7 +641,7 @@ discrete uploaded captures, not reconstructed history.
 
 ## ADR-021 — Staging-First Develop-to-Main Release Workflow and SHA Policy
 
-**Status:** Active  
+**Status:** Partially superseded by ADR-022 (production deployment branch)  
 **Date:** 2026-12-25  
 **Category:** Release / Deployment / Governance
 
@@ -681,6 +681,55 @@ The two Vercel projects are linked to the same GitHub repository. Both initially
 - `CONTEXT.md` — current GitHub Actions location.
 - GitHub Docs, "Pull request merges" (https://docs.github.com/en/pull-requests/reference/pull-request-merges).
 - Vercel Docs, "Deploying Git Repositories with Vercel" (https://vercel.com/docs/git).
+
+---
+
+## ADR-022 — Dedicated Production Release Branch
+
+**Status:** Active  
+**Date:** 2026-12-26  
+**Category:** Release / Deployment / Governance  
+**Supersedes:** The primary Vercel Production Branch assignment in ADR-021. ADR-021's staging-first `develop` integration and `develop` → `main` review flow remain in force.
+
+### Context
+
+The primary `options-dashboard` Vercel project was deploying from `main`. A merge to `main` could therefore become a production deployment before a distinct production-release approval step. The staging project is already observed deploying `develop` as its project Production deployment, while deployments from `main` in that project are previews.
+
+The founder authorized a dedicated production release branch to separate reviewed integration from the branch that Vercel treats as production.
+
+### Decision
+
+1. Keep `develop` as the normal integration branch and staging channel. The `strikenova-frontend-staging` project remains on `develop`; do not create another staging branch or change this project as part of production-branch work.
+2. Keep `main` as GitHub's default branch and as the reviewed integration/release-candidate branch. A staging-verified `develop` → `main` pull request remains the normal integration step.
+3. Configure the primary `options-dashboard` Vercel project's Production Branch as `release-production`. This is a Vercel project setting, separate from GitHub's default branch.
+4. Promote an accepted `main` candidate to production through a separate `main` → `release-production` pull request. The founder's explicit acceptance/merge authorization for that PR is the production-release authorization because Vercel automatically deploys changes to its configured Production Branch.
+5. Keep the production release branch content traceable to the accepted `main` candidate. Record both source and deployment commit SHAs, verify the Vercel deployment was built from `release-production`, and verify source-tree equivalence before accepting the release.
+6. Do not treat a merge to `main`, a successful build, or a Vercel preview as authorization to deploy production. Do not directly push to `release-production` as a shortcut around the release PR.
+7. Protect `develop`, `main`, and `release-production` with suitable GitHub rules once the repository connection exposes the required write capability and actual successful check names are confirmed. Do not require a second-person review while the founder remains the sole maintainer. Until enforcement is verified, the founder must retain the release gate manually and must not describe the branches as protected.
+8. The initial `release-production` branch was created at `6587fd03bc76fd43f910cf230b734ce16db68514`, the verified `main` tip at creation time. Creating the branch does not by itself change Vercel settings, promote a deployment, or authorize future production releases.
+9. This decision does not authorize changes to staging, Render, Neon, databases, broker/provider credentials, OAuth configuration, market-data ingestion, or trading behavior.
+
+### Rollout state
+
+- GitHub branch `release-production`: created and verified at the same commit as `main` at creation time.
+- Staging project: observed successful `develop` production-target deployment; keep unchanged.
+- Primary Vercel Production Branch: **not yet changed**; it must be explicitly set to `release-production` before this workflow is effective. Until then, `main` may still trigger production deployment.
+- GitHub branch protection/rulesets: **not configured**. The connected GitHub tool supports repository reads and branch creation/PR operations but does not expose branch-protection/ruleset write operations. Do not claim enforcement until verified in GitHub.
+
+### Consequences
+
+- Normal feature work continues to target `develop`.
+- Staging acceptance remains separate from production release approval.
+- Merging `develop` into `main` no longer serves as the production deployment trigger after the Vercel Production Branch setting is changed.
+- A separate founder-approved `main` → `release-production` PR becomes the production deployment gate.
+- Until the Vercel setting is changed and GitHub protections are verified, the new branch is a release-control preparation step, not an active technical block on production deployment.
+
+### Evidence
+
+- Issue #216 and PR #217 — staging-first `develop` integration and SHA policy.
+- PR #218 — current `main` merge commit `6587fd03bc76fd43f910cf230b734ce16db68514`.
+- GitHub branch `release-production` — created at the same SHA as `main`.
+- Vercel deployment records for `strikenova-frontend-staging` — successful deployment from `develop` and preview deployment from `main`.
 
 ---
 
