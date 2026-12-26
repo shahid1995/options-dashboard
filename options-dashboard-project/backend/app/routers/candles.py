@@ -5,8 +5,10 @@ Endpoints:
   GET /candles/count        — count stored candles
   GET /candles/coverage     — coverage report
 
-All endpoints require session authentication (X-Session-Id header or
-session_id cookie).  Candle data is market-data only — no broker
+All endpoints require canonical session authentication (X-Session-Id header
+or session_id cookie).  Reads are fail-closed behind the historical data
+governance read gate; authentication alone never grants access to global or
+unverified-ownership datasets.  Candle data is market-data only — no broker
 credentials, no trading logic, no BUY/SELL signals.
 
 Lot-size rule:
@@ -24,8 +26,11 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.routers.deps import get_session_id
-from app.services import token_store
+from app.routers.deps import (
+    AuthenticatedUser,
+    CurrentUser,
+    require_dataset_read_access,
+)
 from app.services.candle_coverage import generate_coverage_report
 from app.services.nifty_candles import count_candles, get_candles
 
@@ -39,15 +44,18 @@ MAX_QUERY_RANGE_DAYS = 365
 
 
 # ---------------------------------------------------------------------------
-# Auth helper
+# Governance read gate
 # ---------------------------------------------------------------------------
 
-def _require_session(session_id: str | None) -> str:
-    """Validate the session and return the session_id."""
-    token = token_store.get_token(session_id) if session_id else None
-    if not token:
-        raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
-    return session_id
+def _require_candle_access(db: Session, user: AuthenticatedUser) -> None:
+    """Fail closed unless the caller may read ``nifty_candles``.
+
+    Authentication supplies an owner candidate only; it is never treated as
+    proof of ownership and never bypasses missing enforcement.
+    """
+    require_dataset_read_access(
+        db, user, ["nifty_candles"], resource_label="Historical candle",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -86,19 +94,18 @@ def list_candles(
     limit: int = Query(500, ge=1, le=10000, description="Max candles"),
     since: str | None = Query(None, description="Start time (ISO-8601)"),
     until: str | None = Query(None, description="End time (ISO-8601)"),
-    session_id: str | None = Depends(get_session_id),
+    user: AuthenticatedUser = Depends(CurrentUser()),
     db: Session = Depends(get_db),
 ):
     """GET /candles — Query stored candles (oldest-first)."""
-    _require_session(session_id)
-
-    # Validate interval
+    # Validate interval and timestamps before any data access
     if interval not in VALID_INTERVALS:
         raise HTTPException(status_code=400, detail=f"Invalid interval '{interval}'. Valid: {sorted(VALID_INTERVALS)}")
 
-    # Parse optional timestamps
     since_dt = _parse_timestamp(since, "since")
     until_dt = _parse_timestamp(until, "until")
+
+    _require_candle_access(db, user)
 
     candles = get_candles(
         db,
@@ -121,14 +128,14 @@ def list_candles(
 def candle_count(
     symbol: str = Query("NIFTY", description="Underlying symbol"),
     interval: str = Query("3min", description="Candle interval"),
-    session_id: str | None = Depends(get_session_id),
+    user: AuthenticatedUser = Depends(CurrentUser()),
     db: Session = Depends(get_db),
 ):
     """GET /candles/count — Count stored candles."""
-    _require_session(session_id)
-
     if interval not in VALID_INTERVALS:
         raise HTTPException(status_code=400, detail=f"Invalid interval '{interval}'. Valid: {sorted(VALID_INTERVALS)}")
+
+    _require_candle_access(db, user)
 
     return {"count": count_candles(db, symbol=symbol.upper(), interval=interval)}
 
@@ -137,14 +144,14 @@ def candle_count(
 def candle_coverage(
     symbol: str = Query("NIFTY", description="Underlying symbol"),
     interval: str = Query("3min", description="Candle interval"),
-    session_id: str | None = Depends(get_session_id),
+    user: AuthenticatedUser = Depends(CurrentUser()),
     db: Session = Depends(get_db),
 ):
     """GET /candles/coverage — Data coverage report."""
-    _require_session(session_id)
-
     if interval not in VALID_INTERVALS:
         raise HTTPException(status_code=400, detail=f"Invalid interval '{interval}'. Valid: {sorted(VALID_INTERVALS)}")
+
+    _require_candle_access(db, user)
 
     return generate_coverage_report(db, symbol=symbol.upper(), interval=interval)
 

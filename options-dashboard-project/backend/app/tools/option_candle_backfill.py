@@ -41,13 +41,15 @@ import logging
 import sys
 import time
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.config import settings
-from app.db import Base, _DEFAULT_DB_PATH
+from app.db import _DEFAULT_DB_PATH, create_legacy_schema
 from app.models import ContractSpec, OptionCandle
+from app.services import historical_data_governance as governance
 from app.services.candle_retry import fetch_with_retry
 from app.services.candle_validation import validate_candle
 from app.services.option_candles import (
@@ -60,6 +62,8 @@ from app.services.upstox import (
 )
 
 logger = logging.getLogger(__name__)
+
+PIPELINE_TOOL_OPTION_CANDLES = "tool_option_candles"
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -91,7 +95,7 @@ def _make_db_session():
     url = settings.DATABASE_URL or f"sqlite:///{_DEFAULT_DB_PATH}"
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
     engine = create_engine(url, connect_args=connect_args)
-    Base.metadata.create_all(bind=engine)
+    create_legacy_schema(engine)
     Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
     return Session()
 
@@ -253,6 +257,7 @@ async def run_backfill(
         Summary of the backfill run.
     """
     db = _make_db_session()
+    manifest_run_id = f"tool_option_candles_{uuid4().hex}"
 
     stats = {
         "contracts_discovered": 0,
@@ -263,6 +268,8 @@ async def run_backfill(
         "total_candles_persisted": 0,
         "elapsed_seconds": 0,
         "errors": [],
+        "status": "SUCCESS",
+        "governance_manifest_run_id": manifest_run_id,
     }
 
     start_time = time.time()
@@ -297,38 +304,128 @@ async def run_backfill(
             stats["elapsed_seconds"] = round(time.time() - start_time, 2)
             return stats
 
-        # 3. Process each contract
-        for i, contract in enumerate(contracts, 1):
-            ik = contract["instrument_key"]
-            logger.info(
-                "[%d/%d] %s (strike=%s, type=%s, lot=%s)",
-                i, len(contracts), ik, contract["strike_price"],
-                contract["instrument_type"], contract["lot_size"],
-            )
+        if not contracts:
+            stats["elapsed_seconds"] = round(time.time() - start_time, 2)
+            return stats
 
-            result = await backfill_contract(
-                db, token, contract,
-                interval=interval,
+        run, decision, setup_error = governance.prepare_standalone_run(
+            db,
+            run_id=manifest_run_id,
+            pipeline=PIPELINE_TOOL_OPTION_CANDLES,
+            datasets=["option_candles"],
+        )
+        if setup_error or run is None or decision is None:
+            message = setup_error or "Governance manifest setup failed"
+            logger.error("Governance gate unavailable: %s", message)
+            stats["status"] = "FAILED"
+            stats["errors"].append(message)
+            stats["elapsed_seconds"] = round(time.time() - start_time, 2)
+            return stats
+        if not decision.allowed:
+            message = (
+                "Acquisition blocked by historical data governance: "
+                + "; ".join(decision.reasons)
             )
+            logger.error("%s", message)
+            stats["status"] = "BLOCKED"
+            stats["errors"].append(message)
+            stats["elapsed_seconds"] = round(time.time() - start_time, 2)
+            return stats
 
-            if result["status"] == "ok":
-                stats["contracts_fetched"] += 1
-                stats["total_candles_persisted"] += result["candles_persisted"]
+        try:
+            governance.initialize_run_items(
+                db,
+                run_id=manifest_run_id,
+                dataset_key="option_candles",
+                pipeline=PIPELINE_TOOL_OPTION_CANDLES,
+                instrument_keys=[c["instrument_key"] for c in contracts],
+                expected_count=None,
+            )
+            db.commit()
+
+            # 3. Process each contract
+            for i, contract in enumerate(contracts, 1):
+                ik = contract["instrument_key"]
                 logger.info(
-                    "  -> %d candles fetched, %d persisted",
-                    result["candles_fetched"], result["candles_persisted"],
+                    "[%d/%d] %s (strike=%s, type=%s, lot=%s)",
+                    i, len(contracts), ik, contract["strike_price"],
+                    contract["instrument_type"], contract["lot_size"],
                 )
-            elif result["status"] == "empty":
-                stats["contracts_empty"] += 1
-                logger.info("  -> no candle data available")
-            elif result["status"] == "error":
-                stats["contracts_error"] += 1
-                stats["errors"].append(result["error"])
-                logger.warning("  -> ERROR: %s", result["error"])
 
-            # Rate limiting: delay between requests
-            if i < len(contracts):
-                time.sleep(REQUEST_DELAY_SECONDS)
+                result = await backfill_contract(
+                    db, token, contract,
+                    interval=interval,
+                )
+
+                if result["status"] == "ok":
+                    stats["contracts_fetched"] += 1
+                    stats["total_candles_persisted"] += result["candles_persisted"]
+                    item_status = "SUCCESS"
+                    item_actual = result["candles_persisted"]
+                    logger.info(
+                        "  -> %d candles fetched, %d persisted",
+                        result["candles_fetched"], result["candles_persisted"],
+                    )
+                elif result["status"] == "empty":
+                    stats["contracts_empty"] += 1
+                    item_status = "SKIPPED"
+                    item_actual = 0
+                    logger.info("  -> no candle data available")
+                elif result["status"] == "error":
+                    db.rollback()
+                    stats["contracts_error"] += 1
+                    stats["errors"].append(result["error"])
+                    item_status = "FAILED"
+                    item_actual = 0
+                    logger.warning("  -> ERROR: %s", result["error"])
+                else:
+                    item_status = "SKIPPED"
+                    item_actual = 0
+
+                governance.record_run_item(
+                    db,
+                    run_id=manifest_run_id,
+                    dataset_key="option_candles",
+                    pipeline=PIPELINE_TOOL_OPTION_CANDLES,
+                    instrument_key=ik,
+                    status=item_status,
+                    expected_count=None,
+                    actual_count=item_actual,
+                    error_category="INGESTION_FAILED" if item_status == "FAILED" else None,
+                    error_message=result.get("error") if item_status == "FAILED" else None,
+                )
+                db.commit()
+
+                # Rate limiting: delay between requests
+                if i < len(contracts):
+                    time.sleep(REQUEST_DELAY_SECONDS)
+
+        except BaseException as exc:
+            governance.recover_failed_run(
+                db, manifest_run_id, f"Unhandled exception: {exc}",
+                category="UNHANDLED_EXCEPTION",
+            )
+            raise
+
+        if stats["contracts_error"] and not (
+            stats["contracts_fetched"] or stats["contracts_empty"]
+        ):
+            final_status = "FAILED"
+        elif stats["contracts_error"]:
+            final_status = "PARTIAL"
+        else:
+            final_status = "SUCCESS"
+
+        first_error = stats["errors"][0] if stats["errors"] else None
+        finalization_error = governance.finalize_run_safely(
+            db, manifest_run_id,
+            status=final_status,
+            error_category="INGESTION_FAILED" if final_status == "FAILED" else None,
+            error_message=first_error,
+        )
+        if finalization_error:
+            stats["errors"].append(finalization_error)
+        stats["status"] = final_status
 
     finally:
         db.close()

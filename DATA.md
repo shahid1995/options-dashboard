@@ -98,6 +98,7 @@ A broker account identifier, session transport value, or frontend object ID must
 | Derived market models | option Greeks | Product/system | Yes, where intentionally shared |
 | Historical analytics | historical GEX, IV observations | Product/system or explicitly scoped research owner | By design |
 | Operational ingestion | logs, checkpoints, completeness | System operations | Internal only |
+| Historical data governance | rights catalog, ingestion run manifests and per-run item evidence | System operations; `owner_id` where a dataset requires owner enforcement | Internal only; acquisition fails closed |
 
 The word “shared” means reusable application data, not public data exposure. Access controls still apply.
 
@@ -364,7 +365,13 @@ An empty historical dataset means collection has not occurred; it must not be fi
 - Expired historical option candles from Upstox require an Upstox Plus entitlement; an unentitled request returns `UDAPI1149` and is classified as an entitlement failure (no retry, fail closed).
 - A valid broker/Analytics token proves authentication, not entitlement.
 - Upstox market data is private personal use only. It may not be displayed to other StrikeNova users. A shared/global historical dataset requires a licensed, exchange-authorised vendor agreement.
-- Entitlement/ownership decisions are recorded in ADR-020 and `options-dashboard-project/docs/ISSUE_211_HISTORICAL_DATA_SOURCE_DECISION.md`.
+- Acquisition and read access are governed fail-closed by the historical dataset catalog (ADR-022). Unresolved, missing, unknown or `REVIEW_REQUIRED` license status denies every purpose, including `INTERNAL_RESEARCH` and `BACKTEST`; missing/incomplete metadata, unverified required entitlement, disabled collection and invalid dependency graphs also deny. Every supported ingestion entrypoint, including the standalone candle, contract-metadata and option-candle backfill tools, passes through this gate before token retrieval, provider access or writes.
+- Ownership is not a catalog boolean alone. `PRIVATE_PERSONAL` / `OWNER_REQUIRED` datasets require a verified owner-scoped storage and read path plus an explicit `owner_id`; authentication, session or token context never proves ownership or entitlement, an owner identity is never inferred or manufactured, and existing global rows are never retrofitted to an owner. Cross-owner access is denied.
+- `gex_snapshots` service operations fail closed directly: reads, latest lookup, counts, direct writes, capture and retention pruning reject a missing, empty or whitespace-only `owner_id` before any query, calculation, deduplication, persistence or deletion. Every successful read/count is filtered by the explicit owner, and pruning deletes only rows matching both the retention cutoff and that owner; other owners' snapshots and ownerless legacy rows are never touched, with no all-owner fallback. The background capture loop prunes only its configured capture user. The registered verifier inspects SQLAlchemy expression structure and proves the canonical mapped `GexSnapshot.__table__` and its `owner_id` storage column, mandatory non-optional owner parameters, ownerless rejection, owner-filtered queries, owner-persisting writes, and that the complete WHERE predicate mandates the exact owner equality (an AND conjunct must require it and every OR branch must require the same owner; `OR 1=1` bypasses, other-owner branches, nested non-mandatory equalities, missing/mismatched/hardcoded owners, unfiltered deletes, and same-named or wrong-schema non-canonical tables/aliases/expressions are rejected); inspection/import/verification errors fail closed and catalog flags alone are never proof. Disposable PostgreSQL 16 tests verify actual owner-isolated pruning and wrapper behavior.
+- Shared/public exposure requires effective redistribution `ALLOWED`, effective `SHARED_APPROVED` ownership and effective permission for `SHARED_ANALYSIS`.
+- Derived datasets transitively inherit the most restrictive ownership, purpose and redistribution rights of all upstream sources. `historical_gex` has no owner field, cannot enforce owner scoping and is therefore blocked until that boundary is explicitly resolved. `gex_snapshots` remain separate owner-scoped captures and are not governed as reconstructed history.
+- Until separately approved owner-scoped storage/read-path designs exist, the Upstox/global-table datasets (`nifty_candles`, `contract_specs`, `option_candles`, `option_greeks`, `iv_observations`, `historical_gex`) remain blocked for acquisition and API read access; candle and historical-GEX analytics routes fail closed after authentication and input validation.
+- Entitlement/ownership decisions are recorded in ADR-020, ADR-022 and `options-dashboard-project/docs/ISSUE_211_HISTORICAL_DATA_SOURCE_DECISION.md`.
 
 ---
 
@@ -516,6 +523,21 @@ Historical option-candle collection is bounded and resumable:
 
 Operational detail: `options-dashboard-project/docs/ISSUE_211_HISTORICAL_INGESTION_RUNBOOK.md`.
 
+### 12.2 Acquisition-rights governance and run manifests
+
+Before any provider request and its corresponding write, the governed backfill and daily pipelines evaluate effective acquisition rights from a frozen policy snapshot stored in a per-invocation manifest (`historical_ingestion_runs`). A denied run is `BLOCKED` with zero provider calls. One top-level invocation owns one manifest shared by its stages; dry-run/no-provider paths do not start acquisition manifests, and setup/finalization failures never leave a manifest `RUNNING`.
+
+- The catalog (`historical_dataset_governance`) records dataset key/name, provider/dataset source, class, ownership scope/enforcement, license status, entitlement requirement/status, permitted purposes, redistribution status, dependency graph, collection enablement, retention metadata, policy version/provenance and timestamps.
+- Seed rows are conservatively `REVIEW_REQUIRED`, purposes `[]`, redistribution `PROHIBITED`, collection disabled. Verified rights are explicit catalog changes, never test-only assumptions.
+- `ownership_enforced = true` in the catalog is not proof of enforcement. Every `PRIVATE_PERSONAL` / `OWNER_REQUIRED` dataset must have a verified owner-scoped storage/read mechanism and an explicit `owner_id`; a missing mechanism, missing owner, or catalog boolean alone is denied. Authentication is not ownership; owner identity is never inferred or manufactured and existing global rows are never retrofitted. Cross-owner reads/writes are denied. `gex_snapshots` operations reject ownerless calls before any DB/calculation/deletion work and its verifier structurally proves the canonical mapped table and its storage column, that its DELETE targets that canonical mapped table (rejecting same-named/wrong-schema tables, aliases and expressions), the required owner parameter, owner-filtered reads, owner-persisting writes, and mandatory owner restriction in the complete DELETE predicate (rejecting OR bypasses and non-mandatory nesting); verification errors fail closed. Disposable PostgreSQL 16 tests cover owner-isolated pruning and wrapper behavior. Shared/public exposure requires effective redistribution `ALLOWED`, `SHARED_APPROVED` ownership and effective permission for `SHARED_ANALYSIS`. Upstox tokens prove authentication, not entitlement.
+- Each run records durable work-item evidence in `historical_ingestion_run_items` keyed by `(run_id, dataset_key, pipeline, instrument_key)`. Evidence writes are rejected with `RunEvidenceError` for an unknown `run_id` or any terminal run (including new item identities); terminal status, completeness, policy snapshot and evidence cannot change. Active-run evidence updates remain allowed. Finalization and evidence writes serialize through the run row's database transaction lock (`SELECT ... FOR UPDATE` on PostgreSQL) and refresh already-loaded manifest state before enforcing terminal immutability, so a concurrent writer holding stale state cannot accept late evidence or overwrite terminal facts. Callers propagate `RunEvidenceError` rather than swallowing it. This ledger is separate from the mutable `ingestion_checkpoint`, is never overwritten or deleted by later runs, and preserves checkpoint resume behavior.
+- Manifest lifecycle recovery fails closed: a wrapper/finalization error rolls back the failed transaction, attempts to record the manifest `FAILED` (returning the failure to the caller even if recovery also fails), and uses a fresh transaction/session check where needed. Contract refresh records per-contract evidence and, on a mid-batch failure, preserves already-flushed contract rows while reporting honest `expected_count`, `actual_count` and `missing_count` values instead of zero. Standalone tool invocations create the same manifest/evidence and refuse acquisition before token/provider/write when the gate is denied or unavailable.
+- `run_daily.py` maps `SUCCESS` and intentional weekend `SKIPPED` outcomes to process exit code `0` and `BLOCKED`, `PARTIAL`, `FAILED` and unexpected statuses to non-zero, so schedulers can distinguish denial or incomplete ingestion from completed work. `--status` and `--dry-run` return `0`.
+- Alembic downgrade of the governance revision fails closed while any governance catalog, manifest or evidence row exists. `GOVERNANCE_ALLOW_DESTRUCTIVE_DOWNGRADE=1` is the explicit operator opt-in that permits dropping populated governance tables; empty tables downgrade without it.
+- Run status (`PENDING`, `BLOCKED`, `RUNNING`, `SUCCESS`, `PARTIAL`, `FAILED`, `SKIPPED`) and completeness (`UNKNOWN`, `COMPLETE`, `PARTIAL`, `INCOMPLETE`) are independent. `expected_count`, `actual_count` and `missing_count` describe observed data records, not work-item status markers. Unknown expectations persist as `None`; a successful empty provider response, failed unknown-expectation item or skipped item never implies coverage; no counts are fabricated and known zero actual records against a known positive expectation is `INCOMPLETE`. Counts are grouped by `(dataset_key, pipeline)` stage and never summed across stages; multi-stage runs leave top-level counts unset and report per-stage facts. A requested dataset with no item evidence yields `UNKNOWN`; evidence from other runs is ignored; derived Greeks/GEX counts never imply raw-source completeness; cumulative `data_completeness` is never run evidence.
+- Phase 1 captures retention metadata only; it introduces no retention engine, scheduler or pruning policy and does not alter raw upsert/correction/retry semantics or the GEX formula. Existing opt-in GEX snapshot cleanup follows the owner-scoped pruning contract above.
+- Known Phase 1 limitations (separate follow-up): option-candle batches commit before checkpoint/evidence, so process loss between those commits can leave durable candles without the original run's completion evidence; and if the database is unavailable during both finalization and recovery, a previously committed manifest can remain `RUNNING` until reconciled.
+
 ---
 
 ## 13. Ingestion and operational data
@@ -524,7 +546,12 @@ The ingestion infrastructure includes:
 
 - `ingestion_log`;
 - `data_completeness`;
-- `ingestion_checkpoint`.
+- `ingestion_checkpoint`;
+- `historical_dataset_governance`;
+- `historical_ingestion_runs`;
+- `historical_ingestion_run_items`.
+
+The three `historical_*` governance tables are owned exclusively by Alembic. Operational CLI schema setup uses `create_legacy_schema()` and cannot create them outside a migration.
 
 These records are operational metadata.
 

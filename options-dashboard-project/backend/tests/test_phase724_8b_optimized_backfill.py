@@ -65,7 +65,14 @@ def db():
     Base.metadata.create_all(bind=engine)
     Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
     session = Session()
-    yield session
+    from app.services.historical_data_governance import (
+        approve_catalog_for_private_tests, seed_governance_catalog,
+    )
+    from tests.test_helpers import authorized_pipeline_gate
+    seed_governance_catalog(session)
+    approve_catalog_for_private_tests(session)
+    with authorized_pipeline_gate():
+        yield session
     session.close()
     engine.dispose()
 

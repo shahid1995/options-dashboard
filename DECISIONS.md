@@ -66,6 +66,7 @@ Do not rewrite historical decisions to make the history look cleaner. When direc
 | ADR-018 | Dedicated migration identity and zero runtime privilege on migration infrastructure (see `docs/ADR-017-018-POSTGRES-LEASE-DESIGN.md`) | Approved |
 | ADR-019 | Clean-slate Neon PostgreSQL target; CockroachDB retired (`docs/ADR-019-NEON-CLEAN-SLATE.md`) | Active |
 | ADR-021 | Staging-first develop-to-main release workflow and SHA policy | Active |
+| ADR-022 | Historical data acquisition is governed fail-closed by a versioned rights catalog, per-run manifests and run-scoped evidence | Active |
 
 **Founder approval note (2026-11-21):** ADR-017/018 decisions D-2 through D-7 are approved for implementation. This does not authorize Neon production provisioning, live role/grant changes, production migrations, deployment or cutover. The application implementation and integration verification remain incomplete.
 
@@ -681,6 +682,152 @@ The two Vercel projects are linked to the same GitHub repository. Both initially
 - `CONTEXT.md` — current GitHub Actions location.
 - GitHub Docs, "Pull request merges" (https://docs.github.com/en/pull-requests/reference/pull-request-merges).
 - Vercel Docs, "Deploying Git Repositories with Vercel" (https://vercel.com/docs/git).
+
+---
+
+## ADR-022 — Historical Data Acquisition is Governed Fail-Closed
+
+**Status:** Active
+**Date:** 2026-12 (Issue #114, Phase 1)
+**Category:** Data / Licensing / Security / Operations
+
+### Context
+
+ADR-020 established that Upstox historical data is private personal use and
+entitlement-gated, that tokens prove authentication rather than entitlement,
+and that captured GEX snapshots are distinct from reconstructed history.
+Those rules existed mostly as operational practice and scattered tests; there
+was no authoritative catalog of dataset rights, no pre-acquisition gate, and no
+durable per-run evidence separating completeness from mutable checkpoints.
+Derived datasets could silently outlive their upstream rights, and
+`historical_gex` has no owner column capable of enforcing owner scoping.
+
+### Decision
+
+1. Acquisition rights are governed by a catalog
+   (`historical_dataset_governance`) whose entries record source, class,
+   ownership scope/enforcement, license status, entitlement requirement/status,
+   permitted purposes, redistribution status, dependency graph, collection
+   enablement, retention metadata, policy version/provenance and timestamps.
+2. The gate fails closed. Missing catalog entries, incomplete/invalid metadata,
+   unresolved/missing/unknown/`REVIEW_REQUIRED` license status, unverified
+   required entitlement, disabled collection, and invalid or cyclic dependency
+   graphs deny all purposes, including `INTERNAL_RESEARCH` and `BACKTEST`.
+3. Ownership requires a verified mechanism, not a catalog boolean.
+   `PRIVATE_PERSONAL` / `OWNER_REQUIRED` datasets require a verified
+   owner-scoped storage and read/write mechanism and an explicit `owner_id`;
+   missing owner, missing mechanism, or a catalog `ownership_enforced` flag
+   alone is denied. Authentication/session/token context is not ownership;
+   owner identity is never inferred or manufactured, existing global rows are
+   never retrofitted to an owner, and cross-owner access is denied.
+   Shared/public exposure requires effective redistribution `ALLOWED`,
+   effective `SHARED_APPROVED` ownership and effective permission for
+   `SHARED_ANALYSIS`. `historical_gex` is `OWNER_REQUIRED` but unenforced and
+   remains blocked until its ownership boundary is resolved. Unverified
+   Upstox/global-table datasets stay blocked for acquisition and read access;
+   candle and historical-GEX routes fail closed. `gex_snapshots` remain
+   separate, verified owner-scoped captures: service reads/counts/writes,
+   capture and retention pruning reject ownerless calls before any
+   DB/calculation/deletion work; pruning is constrained to both the retention
+   cutoff and the explicit owner (never deleting other owners' snapshots or
+   ownerless legacy rows), and the background capture loop prunes only its
+   configured capture user. The registered verifier structurally proves the
+   canonical mapped `GexSnapshot.__table__` and its `owner_id` storage column,
+   that DELETE targets only that canonical mapped table (rejecting same-named
+   or wrong-schema tables, aliases and expressions), mandatory owner
+   parameters, owner-filtered queries, owner-persisting writes, and that the
+   complete DELETE predicate mandates the exact owner equality: AND requires
+   at least one mandatory conjunct while every OR branch must require the same
+   owner, so `OR 1=1`, other-owner branches, non-mandatory nesting,
+   missing/mismatched/hardcoded owners, and inspection failures fail closed.
+   Disposable PostgreSQL 16 tests verify actual owner-isolated pruning and
+   wrapper pass-through and rejection behavior.
+4. Derived datasets transitively inherit the most restrictive upstream
+   ownership, permitted purposes and redistribution rights.
+5. Each top-level governed invocation creates one manifest before rights
+   evaluation, persists a frozen policy snapshot, and shares it across nested
+   stages. Denial yields `BLOCKED` with zero provider calls; dry-run/no-provider
+   paths start no acquisition manifest; setup/finalization failures never leave
+   a run `RUNNING` while the database is available. Supported standalone tools
+   (`app/tools/candle_backfill.py`, `contract_metadata_backfill.py`,
+   `option_candle_backfill.py`) pass through the same pre-fetch gate and record
+   their own manifests/evidence; a denied or unavailable gate stops before
+   token retrieval, provider calls or writes. `run_daily.py` propagates
+   `BLOCKED`, `PARTIAL`, `FAILED` and unexpected outcomes as non-zero exit codes
+   and returns 0 for `SUCCESS`, intentional weekend `SKIPPED`, `--status` and
+   `--dry-run`.
+6. Durable work-item evidence lives in `historical_ingestion_run_items`, keyed
+   by `(run_id, dataset_key, pipeline, instrument_key)`. Evidence writes for an
+   unknown `run_id` or any terminal run are rejected with `RunEvidenceError`
+   (including new item identities); terminal status, completeness, policy
+   snapshot and evidence are immutable. Active-run evidence updates remain
+   allowed. Finalization and evidence writes serialize through the run row's
+   database transaction lock (`SELECT ... FOR UPDATE` on PostgreSQL) and
+   refresh stale identity-map state before enforcing terminal immutability, and
+   callers propagate rejection rather than swallow it. Failed flushes roll back
+   before recovery so a committed manifest is not left `RUNNING`; contract
+   batches preserve already-flushed partial rows on mid-batch failure and record
+   honest processed/missing counts. This ledger is separate from the mutable
+   `ingestion_checkpoint` and later runs never overwrite or delete earlier
+   evidence.
+7. Run status and completeness are independent. `expected_count`,
+   `actual_count` and `missing_count` describe observed data records, not
+   work-item status markers. Unknown expectations persist as `None`; a
+   successful empty provider response, failed unknown-expectation item or
+   skipped item never implies coverage; known positive expectation with zero
+   actual records is `INCOMPLETE`; counts are grouped by
+   `(dataset_key, pipeline)` stage and never summed across stages (multi-stage
+   top-level counts stay unset); requested datasets without item evidence are
+   `UNKNOWN`; evidence from other runs is ignored; derived Greeks/GEX counts
+   never imply raw-source completeness; `BLOCKED` is independent of
+   completeness; cumulative `data_completeness` is not run evidence.
+8. Alembic is the sole owner of the three governance tables. Operational CLI
+   setup uses `create_legacy_schema()` and cannot create them; seeded catalog
+   rows are conservatively `REVIEW_REQUIRED`, purposes `[]`, redistribution
+   `PROHIBITED`, collection disabled. Downgrade of this revision fails closed
+   while any governance catalog, manifest or evidence row exists;
+   `GOVERNANCE_ALLOW_DESTRUCTIVE_DOWNGRADE=1` is the explicit operator opt-in
+   required to drop populated governance tables, while empty tables downgrade
+   without it.
+9. Phase 1 records retention metadata only; it adds no retention engine,
+   scheduler or pruning policy and changes no raw upsert/correction/retry
+   semantics or GEX formula. Existing opt-in GEX snapshot cleanup follows the
+   owner-scoped pruning contract in point 3. Known Phase 1 limitations for
+   separate follow-up: option-candle batches commit before checkpoint/evidence
+   (process loss can leave durable candles without original-run completion
+   evidence), and a manifest can remain `RUNNING` if both finalization and
+   recovery fail while the database is unavailable.
+
+### Consequences
+
+- Collection remains disabled by default and any attempt to acquire without
+  catalog-cleared rights fails before provider calls.
+- Test fixtures must explicitly approve rights for private tests; such approval
+  does not grant shared/public rights and `historical_gex` stays denied.
+- New governed datasets must be added with honest catalog metadata and
+  dependencies; adding a collector does not bypass the gate.
+- Hosted database migration, data acquisition, deployment and production
+  operations remain separate gates requiring founder authorization.
+
+### Evidence
+
+- `options-dashboard-project/backend/app/services/historical_data_governance.py`
+- `options-dashboard-project/backend/app/governance_models.py`
+- `options-dashboard-project/backend/alembic/versions/c3d4e5f6a7b8_add_historical_data_governance_phase1.py`
+- `options-dashboard-project/backend/app/db.py`
+- `options-dashboard-project/backend/app/services/backfill_orchestrator.py`
+- `options-dashboard-project/backend/app/services/daily_ingestion.py`
+- `options-dashboard-project/backend/app/routers/candles.py`
+- `options-dashboard-project/backend/app/routers/historical_gex.py`
+- `options-dashboard-project/backend/app/routers/deps.py`
+- `options-dashboard-project/backend/app/tools/candle_backfill.py`
+- `options-dashboard-project/backend/app/tools/contract_metadata_backfill.py`
+- `options-dashboard-project/backend/app/tools/option_candle_backfill.py`
+- `options-dashboard-project/backend/run_daily.py`
+- `options-dashboard-project/backend/tests/test_historical_data_governance.py`
+- `options-dashboard-project/backend/tests/test_standalone_tool_governance.py`
+- `options-dashboard-project/backend/tests/test_helpers.py`
+- `.github/workflows/governance-postgres16.yml`
 
 ---
 

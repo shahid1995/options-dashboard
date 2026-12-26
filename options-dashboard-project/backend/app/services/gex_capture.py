@@ -42,6 +42,7 @@ from app.services.gex_history import (
     get_gex_snapshots,
     record_gex_snapshot,
     prune_gex_snapshots,
+    require_owner_id,
 )
 from app.services.live_gex import (
     GexCalculationResult,
@@ -136,17 +137,19 @@ def _is_duplicate(
     expiry: str | None,
     captured_at: datetime,
     tolerance_seconds: int = 60,
-    owner_id: str | None = None,
+    *,
+    owner_id: str,
 ) -> Optional[int]:
     """Check whether a snapshot with similar identity already exists.
 
-    Phase 8F: deduplication is scoped to the same owner_id.
+    Phase 8F: deduplication is scoped to the same explicit owner_id.
 
     Returns the existing snapshot ID if duplicate, None otherwise.
 
     Deduplication criteria: same symbol + expiry + owner + captured_at within
     tolerance_seconds.
     """
+    owner_id = require_owner_id(owner_id)
     cutoff = captured_at - timedelta(seconds=tolerance_seconds)
     # limit=1 now returns the newest match in the window (oldest-first by
     # contract, so the single row is the latest capture after ``since``).
@@ -183,7 +186,9 @@ class GexCaptureService:
     Usage::
 
         service = GexCaptureService()
-        result = service.capture_once(db, chain_data, expiry="2026-08-28")
+        result = service.capture_once(
+            db, chain_data, expiry="2026-08-28", owner_id="user-id",
+        )
     """
 
     _CIRCUIT_BREAKER_THRESHOLD = 5
@@ -200,11 +205,15 @@ class GexCaptureService:
         *,
         expiry: str | None = None,
         symbol: str | None = None,
-        owner_id: str | None = None,
+        owner_id: str,
         connection_id: str | None = None,
         data_source: str | None = None,
     ) -> dict:
         """Capture one GEX snapshot from the provided chain data.
+
+        Requires an explicit non-blank ``owner_id`` before chain validation,
+        calculation, deduplication, or persistence. Missing/blank owners raise
+        ``ValueError`` and never create ownerless snapshots.
 
         Provenance:
           - owner_id: StrikeNova user ID that owns this snapshot
@@ -214,6 +223,7 @@ class GexCaptureService:
         Returns:
             dict with keys: status, snapshot_id, symbol, expiry, net_gex, etc.
         """
+        owner_id = require_owner_id(owner_id)
         now = datetime.now(timezone.utc)
 
         # Validate chain has usable data
@@ -369,13 +379,18 @@ class GexCaptureService:
 # Retention cleanup
 # ---------------------------------------------------------------------------
 
-def run_retention_cleanup(db: Session) -> int:
-    """Prune old GEX snapshots based on configured retention.
+def run_retention_cleanup(db: Session, *, owner_id: str) -> int:
+    """Prune one owner's old GEX snapshots based on configured retention.
 
-    Returns the number of snapshots deleted.
+    Requires an explicit non-blank ``owner_id`` before calling pruning and
+    passes that exact owner through; there is no global fallback. Returns the
+    number of snapshots deleted.
     """
+    owner_id = require_owner_id(owner_id)
     days = get_retention_days()
-    deleted = prune_gex_snapshots(db, retention_days=days)
+    deleted = prune_gex_snapshots(
+        db, retention_days=days, owner_id=owner_id,
+    )
     if deleted > 0:
         logger.info("GEX snapshot retention cleanup", extra={"retention_days": days, "deleted": deleted})
     return deleted

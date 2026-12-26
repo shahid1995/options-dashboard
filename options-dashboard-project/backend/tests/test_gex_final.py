@@ -6,6 +6,7 @@ Invariants:
 3. owner_id is always user_id (never session_hash)
 4. End-to-end: User A/B cannot cross-use connections
 """
+import asyncio
 import inspect
 import pathlib
 import secrets
@@ -175,6 +176,133 @@ class TestNormalizedOwnership:
         source = pathlib.Path("app/main.py").read_text(encoding="utf-8")
         loop_section = source.split("def _gex_capture_loop")[1].split("\ndef ")[0]
         assert "owner_id = None" not in loop_section
+
+
+# ===========================================================================
+# Capture loop retention ownership
+# ===========================================================================
+
+class TestCaptureLoopRetentionOwnership:
+    def test_loop_passes_same_user_to_capture_and_retention_cleanup(self, monkeypatch):
+        import app.main as main
+
+        recorded = {}
+
+        class FakeService:
+            def capture_once(self, db, chain, **kwargs):
+                recorded["capture_owner"] = kwargs.get("owner_id")
+                recorded["capture_db"] = db
+                return {
+                    "status": "captured",
+                    "symbol": "NIFTY",
+                    "expiry": "2026-08-28",
+                }
+
+        class FakeAdapter:
+            async def get_option_contracts(self, symbol):
+                return {"expiries": ["2026-08-28"]}
+
+            async def get_option_chain(self, symbol, expiry):
+                return {
+                    "symbol": symbol,
+                    "expiry_date": expiry,
+                    "underlying_spot_price": 24000.0,
+                    "chain": [],
+                }
+
+        class FakeGateway:
+            def create(self, broker_id, access_token=None):
+                recorded["token"] = access_token
+                return FakeAdapter()
+
+        class FakeSession:
+            def close(self):
+                recorded["closed"] = True
+
+        def fake_find_connection(user_id):
+            recorded["connection_user"] = user_id
+            return "conn-1"
+
+        def fake_analytics_token(user_id, connection_id=None):
+            recorded["analytics_user"] = user_id
+            recorded["token_connection"] = connection_id
+            return "token-1"
+
+        def fake_cleanup(db, *, owner_id):
+            recorded["cleanup_owner"] = owner_id
+            recorded["cleanup_db"] = db
+            main._stop_event.set()
+            return 0
+
+        async def run_loop():
+            import importlib
+
+            gateway_module = importlib.import_module("app.brokers.gateway")
+            monkeypatch.setattr(main, "_stop_event", asyncio.Event())
+            monkeypatch.setattr(main.settings, "GEX_HISTORY_SAMPLE_SECONDS", 0)
+            monkeypatch.setattr(main, "_find_default_connection_id", fake_find_connection)
+            monkeypatch.setattr(main, "_get_analytics_token_for_gex", fake_analytics_token)
+            monkeypatch.setattr("app.services.gex_capture.GexCaptureService", FakeService)
+            monkeypatch.setattr(
+                "app.services.gex_capture.run_retention_cleanup", fake_cleanup,
+            )
+            monkeypatch.setattr(gateway_module, "gateway", FakeGateway())
+            monkeypatch.setattr(main, "SessionLocal", FakeSession)
+            await main._gex_capture_loop("user-retention-1")
+
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(run_loop())
+        finally:
+            loop.close()
+
+        assert recorded["connection_user"] == "user-retention-1"
+        assert recorded["analytics_user"] == "user-retention-1"
+        assert recorded["capture_owner"] == "user-retention-1"
+        assert recorded["cleanup_owner"] == "user-retention-1"
+        assert recorded["capture_db"] is recorded["cleanup_db"]
+        assert recorded["closed"] is True
+
+    @pytest.mark.parametrize("user_id", [None, "", "   "])
+    def test_loop_without_owner_never_calls_retention_cleanup(
+        self, monkeypatch, user_id,
+    ):
+        import app.main as main
+
+        cleanup_calls = []
+        connection_calls = []
+
+        class FakeSession:
+            def close(self):
+                pass
+
+        async def fake_sleep(_seconds):
+            main._stop_event.set()
+
+        async def run_loop():
+            monkeypatch.setattr(main, "_stop_event", asyncio.Event())
+            monkeypatch.setattr(main.settings, "GEX_HISTORY_SAMPLE_SECONDS", 0)
+            monkeypatch.setattr(main, "_interruptible_sleep", fake_sleep)
+            monkeypatch.setattr(
+                main,
+                "_find_default_connection_id",
+                lambda uid: connection_calls.append(uid) or None,
+            )
+            monkeypatch.setattr(
+                "app.services.gex_capture.run_retention_cleanup",
+                lambda db, *, owner_id: cleanup_calls.append(owner_id) or 0,
+            )
+            monkeypatch.setattr(main, "SessionLocal", FakeSession)
+            await main._gex_capture_loop(user_id)
+
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(run_loop())
+        finally:
+            loop.close()
+
+        assert cleanup_calls == []
+        assert all(not uid.strip() for uid in connection_calls)
 
 
 # ===========================================================================

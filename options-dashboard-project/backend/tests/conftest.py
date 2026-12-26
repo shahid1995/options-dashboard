@@ -49,3 +49,23 @@ def reset_token_store():
     yield
     token_store.clear_token()
 
+
+@pytest.fixture(autouse=True)
+def fast_backfill_request_delay():
+    """Avoid real 3-second pacing sleeps in orchestrator tests.
+
+    Uses a fixture-local MonkeyPatch rather than pytest's shared
+    ``monkeypatch`` fixture. Sharing ``monkeypatch`` from an autouse fixture
+    changes fixture teardown order: the shared instance is restored after
+    ``reset_token_store`` teardown, so a test's mocked ``app.db.SessionLocal``
+    would still be active during token-store DB cleanup.
+    """
+    from app.services import backfill_orchestrator
+
+    patcher = pytest.MonkeyPatch()
+    patcher.setattr(backfill_orchestrator, "REQUEST_DELAY_SECONDS", 0.0)
+    try:
+        yield
+    finally:
+        patcher.undo()
+

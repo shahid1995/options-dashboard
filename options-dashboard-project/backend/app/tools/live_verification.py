@@ -116,7 +116,7 @@ from app.services.contract_metadata import (
     upsert_contract_spec,
     get_contract_specification,
 )
-from app.db import Base
+from app.db import Base, create_legacy_schema
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -553,7 +553,7 @@ async def verify_db_roundtrip(token: str, candle_date: str, dry_run: bool = Fals
         "sqlite://",
         connect_args={"check_same_thread": False},
     )
-    Base.metadata.create_all(engine)
+    create_legacy_schema(engine)
     TestSession = sessionmaker(bind=engine)
     db = TestSession()
 
