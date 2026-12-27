@@ -12,6 +12,7 @@ const h = vi.hoisted(() => {
     chainSessionExpired: false,
     chainNoBrokerToken: false,
     expiryReject: null,
+    expiryHandler: null,
     matrix: null,
     matrixLoading: false,
     matrixError: null,
@@ -35,11 +36,11 @@ vi.mock("next/navigation", () => ({
 
 vi.mock("@/lib/api", () => ({
   getStatus: vi.fn(() => Promise.resolve({ logged_in: h.state.loggedIn })),
-  getExpiries: vi.fn(() =>
-    h.state.expiryReject
-      ? Promise.reject(h.state.expiryReject)
-      : Promise.resolve({ expiries: ["2026-12-29"] })
-  ),
+  getExpiries: vi.fn((symbol) => {
+    if (h.state.expiryHandler) return h.state.expiryHandler(symbol);
+    if (h.state.expiryReject) return Promise.reject(h.state.expiryReject);
+    return Promise.resolve({ expiries: ["2026-12-29"] });
+  }),
   isAuthError: (e) => e?.response?.status === 401,
 }));
 
@@ -132,6 +133,7 @@ function resetState(overrides = {}) {
       chainSessionExpired: false,
       chainNoBrokerToken: false,
       expiryReject: null,
+      expiryHandler: null,
       matrix: null,
       matrixLoading: false,
       matrixError: null,
@@ -325,6 +327,42 @@ describe("Dashboard chain/expiry state transitions", () => {
     await flush();
     // Once the new symbol's expiries resolve, the first expiry is used again.
     expect(h.state.chainCalls.at(-1)).toEqual(["BANKNIFTY", "2026-12-29", true]);
+  });
+
+  it("ignores expiry responses from a previous symbol", async () => {
+    const pending = {};
+    h.state.expiryHandler = (symbol) =>
+      new Promise((resolve, reject) => {
+        pending[symbol] = { resolve, reject };
+      });
+    const { container } = mount();
+    await flush();
+    expect(pending.NIFTY).toBeDefined();
+
+    click(findSymbolButton(container, "BANKNIFTY"));
+    await flush();
+    expect(pending.BANKNIFTY).toBeDefined();
+    expect(h.state.chainCalls.at(-1)).toEqual(["BANKNIFTY", null, true]);
+
+    await act(async () => {
+      pending.BANKNIFTY.resolve({ expiries: ["2027-01-28"] });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(h.state.chainCalls.at(-1)).toEqual(["BANKNIFTY", "2027-01-28", true]);
+
+    await act(async () => {
+      pending.NIFTY.resolve({ expiries: ["2026-12-29"] });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(h.state.chainCalls.at(-1)).toEqual(["BANKNIFTY", "2027-01-28", true]);
+    expect(
+      h.state.chainCalls.some(
+        ([sym, exp]) => sym === "BANKNIFTY" && exp === "2026-12-29"
+      )
+    ).toBe(false);
+    expect(container.querySelector("select").value).toBe("2027-01-28");
   });
 
   it("re-centers the ATM strike when returning to the chain view", async () => {

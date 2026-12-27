@@ -59,18 +59,24 @@ export default function Dashboard() {
   const [expiryNoBrokerToken, setExpiryNoBrokerToken] = useState(false);
   useEffect(() => {
     if (!loggedIn) return;
+    let cancelled = false;
     setExpiry(null);
     setExpiries([]);
     getExpiries(symbol)
       .then((d) => {
+        if (cancelled) return;
         setExpiries(d.expiries);
         if (d.expiries.length) setExpiry(d.expiries[0]);
       })
       .catch((e) => {
+        if (cancelled) return;
         if (isAuthError(e)) setExpirySessionExpired(true);
         else if (e?.response?.status === 403) setExpiryNoBrokerToken(true);
         else setExpiryError(e.message);
       });
+    return () => {
+      cancelled = true;
+    };
   }, [loggedIn, symbol]);
 
   const changeSymbol = (nextSymbol) => {
