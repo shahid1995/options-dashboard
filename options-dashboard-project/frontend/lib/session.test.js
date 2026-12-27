@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as session from "./session";
 
 const setUrl = (path) => {
@@ -12,6 +12,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   window.localStorage.clear();
   window.sessionStorage.clear();
   setUrl("/");
@@ -53,11 +54,13 @@ describe("session — cookie-only transport", () => {
     });
   });
 
-  it("stores a pending MFA challenge per-tab and consumes it once", () => {
+  it("keeps a pending MFA challenge in memory and consumes it once", () => {
     session.setPendingMfaChallenge({
       challengeToken: "challenge-1",
       redirectPath: "/portfolio",
     });
+    expect(window.sessionStorage.length).toBe(0);
+    expect(window.localStorage.length).toBe(0);
     expect(session.consumePendingMfaChallenge()).toEqual({
       challengeToken: "challenge-1",
       redirectPath: "/portfolio",
@@ -66,14 +69,13 @@ describe("session — cookie-only transport", () => {
   });
 
   it("rejects an expired pending MFA challenge", () => {
-    window.sessionStorage.setItem(
-      "options_dashboard_mfa_challenge",
-      JSON.stringify({
-        challenge_token: "expired",
-        redirect_path: "/dashboard",
-        expires_at: Date.now() - 1000,
-      })
-    );
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    session.setPendingMfaChallenge({
+      challengeToken: "expired",
+      redirectPath: "/dashboard",
+    });
+    vi.setSystemTime(new Date("2026-01-01T00:11:00Z"));
     expect(session.consumePendingMfaChallenge()).toBeNull();
   });
 });

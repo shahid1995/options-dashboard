@@ -52,7 +52,7 @@ function GoogleRedirectHandler() {
       .then((data) => {
         if (data?.mfa_required) {
           // F-07: account requires a second factor. Keep the single-use
-          // challenge briefly in sessionStorage and let the auth modal open.
+          // challenge briefly in memory and let the auth modal open.
           setPendingMfaChallenge({
             challengeToken: data.challenge_token,
             redirectPath: destination,

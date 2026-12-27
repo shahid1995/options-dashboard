@@ -83,47 +83,35 @@ export const consumeGoogleLinkResult = () => {
 
 // ---- F-07: pending MFA login challenge -------------------------------------
 // When Google sign-in returns an MFA challenge, the single-use challenge
-// token is kept briefly in sessionStorage (per-tab, short TTL) so the auth
-// modal can complete verification. It is removed as soon as it is consumed.
-const MFA_CHALLENGE_KEY = "options_dashboard_mfa_challenge";
+// token is kept in memory only (never persisted to web storage) with a short
+// TTL so the auth modal can complete verification. It is removed as soon as
+// it is consumed.
 const MFA_CHALLENGE_TTL_MS = 10 * 60 * 1000;
 export const MFA_REQUIRED_EVENT = "striknova:mfa-required";
+let pendingMfaChallenge = null;
 
 export const setPendingMfaChallenge = ({ challengeToken, redirectPath } = {}) => {
   if (!challengeToken) return;
-  try {
-    window.sessionStorage.setItem(
-      MFA_CHALLENGE_KEY,
-      JSON.stringify({
-        challenge_token: challengeToken,
-        redirect_path: redirectPath || "/dashboard",
-        expires_at: Date.now() + MFA_CHALLENGE_TTL_MS,
-      })
-    );
-  } catch (e) {}
+  pendingMfaChallenge = {
+    challengeToken,
+    redirectPath: redirectPath || "/dashboard",
+    expiresAt: Date.now() + MFA_CHALLENGE_TTL_MS,
+  };
 };
 
 export const consumePendingMfaChallenge = () => {
-  try {
-    const raw = window.sessionStorage.getItem(MFA_CHALLENGE_KEY);
-    if (!raw) return null;
-    window.sessionStorage.removeItem(MFA_CHALLENGE_KEY);
-    const parsed = JSON.parse(raw);
-    if (!parsed?.challenge_token) return null;
-    if (parsed.expires_at && parsed.expires_at < Date.now()) return null;
-    return {
-      challengeToken: parsed.challenge_token,
-      redirectPath: parsed.redirect_path || "/dashboard",
-    };
-  } catch (e) {
-    return null;
-  }
+  const pending = pendingMfaChallenge;
+  pendingMfaChallenge = null;
+  if (!pending || !pending.challengeToken) return null;
+  if (pending.expiresAt && pending.expiresAt < Date.now()) return null;
+  return {
+    challengeToken: pending.challengeToken,
+    redirectPath: pending.redirectPath || "/dashboard",
+  };
 };
 
 export const clearPendingMfaChallenge = () => {
-  try {
-    window.sessionStorage.removeItem(MFA_CHALLENGE_KEY);
-  } catch (e) {}
+  pendingMfaChallenge = null;
 };
 
 // Reads #id_token=... left by Google OAuth redirect flow.

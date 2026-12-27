@@ -12,7 +12,12 @@ import {
   resendVerification,
   requestClaim,
 } from "@/lib/api";
-import { consumeGoogleLinkResult, setGoogleLinkIntent } from "@/lib/session";
+import {
+  consumeGoogleLinkResult,
+  setGoogleLinkIntent,
+  setPendingMfaChallenge,
+  MFA_REQUIRED_EVENT,
+} from "@/lib/session";
 
 const GOOGLE_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID || "";
 
@@ -226,7 +231,17 @@ function AuthForm({ authLogin, authRegister }) {
         setMode("login");
         setPassword("");
       } else {
-        await authLogin(email, password);
+        const result = await authLogin(email, password);
+        if (result?.mfa_required) {
+          setPendingMfaChallenge({
+            challengeToken: result.challenge_token,
+            redirectPath: "/dashboard",
+          });
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new Event(MFA_REQUIRED_EVENT));
+          }
+          return;
+        }
       }
     } catch (err) {
       setMessage(err.message);

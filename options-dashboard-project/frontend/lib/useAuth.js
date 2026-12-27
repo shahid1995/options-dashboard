@@ -6,6 +6,7 @@ import {
   consumeGoogleLinkIntent,
   setGoogleLinkResult,
   setPendingMfaChallenge,
+  MFA_REQUIRED_EVENT,
 } from "./session";
 import {
   getStatus,
@@ -117,6 +118,9 @@ export function useAuth() {
           challengeToken: result.challenge_token,
           redirectPath: "/dashboard",
         });
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new Event(MFA_REQUIRED_EVENT));
+        }
         return result;
       }
       setUser(result.user || null);
@@ -155,8 +159,9 @@ export function useAuth() {
     loginWithGoogle(googleResult.idToken, googleResult.state)
       .then((result) => {
         if (result?.mfa_required) {
-          // Surface the MFA challenge where the auth modal is mounted.
-          window.location.assign("/");
+          // The challenge is surfaced in memory via MFA_REQUIRED_EVENT; do not
+          // navigate, which would discard the pending challenge.
+          return;
         }
       })
       .catch(() => {
