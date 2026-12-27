@@ -825,9 +825,10 @@ entitlement-gated (ADR-020) and fails closed.
    stored as keys. The budget is bounded in memory and shared across matrix
    services in one backend process only: when the tracker is full it prunes
    expired buckets and otherwise denies new buckets (fail closed) rather
-   than evicting live windows. Retry waits on the async matrix path suspend
-   the coroutine instead of blocking the event loop, and a server-supplied
-   `Retry-After` is clamped to `RetryPolicy.max_delay`.
+   than evicting live windows. Retry waits suspend the coroutine by default
+   instead of blocking the event loop, a zero or absent `Retry-After` uses
+   normal backoff, and a server-supplied `Retry-After` is clamped to
+   `RetryPolicy.max_delay`.
 7. **Payload and failures.** Auth/session failures remain 401/403; unknown
    symbol/expiry format remain 404/422. Otherwise HTTP 200 payload:
    `status = ok | unavailable`, `reason` (`unsupported_symbol`,
