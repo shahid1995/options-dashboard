@@ -25,10 +25,15 @@ from app.services.scenario_matrix import (
 )
 from app.services.upstox_client import (
     UpstoxAuthenticationError,
+    UpstoxBudgetExhaustedError,
     UpstoxClient,
     UpstoxClientError,
     UpstoxEntitlementError,
     UpstoxResponseError,
+)
+from app.services.upstream_budget import (
+    UpstreamRequestBudget,
+    matrix_upstream_budget,
 )
 
 CONTRACT_FETCH_CONCURRENCY = 4
@@ -42,8 +47,14 @@ class _StaticTokenProvider:
         return self._token
 
 
-def _default_client_factory(token: str) -> UpstoxClient:
-    return UpstoxClient(token_provider=_StaticTokenProvider(token))
+def _default_client_factory(
+    token: str,
+    request_budget: UpstreamRequestBudget | None = None,
+) -> UpstoxClient:
+    return UpstoxClient(
+        token_provider=_StaticTokenProvider(token),
+        request_budget=request_budget or matrix_upstream_budget,
+    )
 
 
 def _ist_now() -> datetime:
@@ -55,8 +66,12 @@ class ScenarioMatrixService:
         self,
         client_factory: Callable[[str], Any] | None = None,
         now: Callable[[], datetime] | None = None,
+        request_budget: UpstreamRequestBudget | None = None,
     ):
-        self._client_factory = client_factory or _default_client_factory
+        self._request_budget = request_budget or matrix_upstream_budget
+        self._client_factory = client_factory or (
+            lambda token: _default_client_factory(token, self._request_budget)
+        )
         self._now = now or _ist_now
 
     async def get_matrix(
@@ -113,6 +128,10 @@ class ScenarioMatrixService:
             return unavailable_payload(
                 symbol.upper(), expiry_date, "entitlement_required"
             )
+        except UpstoxBudgetExhaustedError:
+            return unavailable_payload(
+                symbol.upper(), expiry_date, "upstream_budget_exhausted"
+            )
         except UpstoxResponseError:
             return unavailable_payload(symbol.upper(), expiry_date, "invalid_data")
         except UpstoxClientError:
@@ -131,7 +150,19 @@ class ScenarioMatrixService:
             async with semaphore:
                 return key, await self._fetch_series(client, key, from_date, to_date)
 
-        pairs = await asyncio.gather(*(fetch_one(key) for key in keys))
+        tasks = [asyncio.create_task(fetch_one(key)) for key in keys]
+        try:
+            pairs = await asyncio.gather(*tasks)
+        except BaseException:
+            # A sibling failure or parent cancellation must stop every
+            # outstanding fetch.  Gather alone does not cancel siblings, so
+            # cancel explicitly, drain them, then re-raise the original error
+            # (including asyncio.CancelledError) unchanged.
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         return dict(pairs)
 
     async def _fetch_series(

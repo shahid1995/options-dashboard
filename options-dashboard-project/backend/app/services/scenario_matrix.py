@@ -49,6 +49,7 @@ UNAVAILABLE_MESSAGES: dict[str, str] = {
     "entitlement_required": "The connected Upstox plan does not include the required historical option candles.",
     "upstream_error": "Market data is temporarily unavailable. Try again shortly.",
     "invalid_data": "Market data could not be interpreted for the scenario matrix.",
+    "upstream_budget_exhausted": "Market-data request budget reached for the connected broker account. Try again later.",
 }
 
 
@@ -145,9 +146,8 @@ def parse_contracts(
     """Return CE/PE strike -> instrument_key maps for one expiry."""
     ce: dict[Decimal, str] = {}
     pe: dict[Decimal, str] = {}
-    if not isinstance(contracts, list):
-        return ce, pe
-    for item in contracts:
+    items = contracts if isinstance(contracts, list) else ()
+    for item in items:
         if not isinstance(item, dict):
             continue
         if item.get("expiry") != expiry_date:
@@ -223,6 +223,9 @@ def build_aligned_bars(
         spot = spot_series[stamp]
         ce_values = [option_series[key][stamp] for key in universe.ce_keys]
         pe_values = [option_series[key][stamp] for key in universe.pe_keys]
+        # Defense in depth: build_series already rejects non-positive closes,
+        # but compute_matrix is pure/public and may receive series assembled
+        # directly by a caller, so never align a bar with invalid values.
         if any(value <= 0 for value in [vix, spot, *ce_values, *pe_values]):
             continue
         bars.append(

@@ -157,6 +157,20 @@ class UpstoxResponseError(UpstoxClientError):
         super().__init__(ErrorCategory.MALFORMED_RESPONSE, message, status_code=status_code)
 
 
+class UpstoxBudgetExhaustedError(UpstoxClientError):
+    """Local outbound budget reached before an HTTP attempt was made.
+
+    The request was never sent to Upstox; callers should surface an explicit
+    temporary-unavailability state instead of a partial result.
+    """
+
+    def __init__(
+        self,
+        message: str = "Market-data request budget reached for the connected broker account",
+    ):
+        super().__init__(ErrorCategory.RATE_LIMIT, message, status_code=429)
+
+
 # ---------------------------------------------------------------------------
 # Retry policy
 # ---------------------------------------------------------------------------
@@ -310,12 +324,14 @@ class UpstoxClient:
         connect_timeout: float = 10.0,
         read_timeout: float = 30.0,
         sleep_fn: Callable[[float], None] | None = None,
+        request_budget: Any | None = None,
     ):
         self._token_provider = token_provider
         self._retry = retry_policy or RetryPolicy()
         self._connect_timeout = connect_timeout
         self._read_timeout = read_timeout
         self._sleep = sleep_fn or time.sleep
+        self._request_budget = request_budget
         self.metrics = ApiMetrics()
 
     # ------------------------------------------------------------------
@@ -330,6 +346,7 @@ class UpstoxClient:
         params: dict | None = None,
         json_body: dict | None = None,
         extra_headers: dict | None = None,
+        budget_category: str | None = None,
     ) -> dict:
         """Make an HTTP request with centralized retry and error handling.
 
@@ -351,6 +368,15 @@ class UpstoxClient:
         last_exception: Exception | None = None
 
         for attempt in range(1, self._retry.max_attempts + 1):
+            if self._request_budget is not None and budget_category:
+                # Reserve every outbound attempt (including retries) before
+                # touching the network.  Raised outside the try block so the
+                # guard error propagates untouched as a structured error.
+                if not self._request_budget.try_acquire(token, budget_category):
+                    raise UpstoxBudgetExhaustedError(
+                        "Market-data request budget reached for the connected "
+                        "broker account"
+                    )
             self.metrics.total_requests += 1
             attempt_start = time.monotonic()
 
@@ -647,6 +673,7 @@ class UpstoxClient:
             "GET",
             "/option/contract",
             params={"instrument_key": instrument_key},
+            budget_category="option_contracts",
         )
         if isinstance(data, list):
             return data
@@ -684,7 +711,9 @@ class UpstoxClient:
         if from_date:
             path += f"/{from_date}"
 
-        data = await self._request("GET", path, base_url=V3_BASE)
+        data = await self._request(
+            "GET", path, base_url=V3_BASE, budget_category="historical_candles"
+        )
         if isinstance(data, dict):
             candles = data.get("candles", [])
             return candles if isinstance(candles, list) else []
@@ -740,7 +769,9 @@ class UpstoxClient:
         Returns empty list when no data is available.
         """
         path = f"/historical-candle/intraday/{instrument_key}/{unit}/{interval}"
-        data = await self._request("GET", path, base_url=V3_BASE)
+        data = await self._request(
+            "GET", path, base_url=V3_BASE, budget_category="intraday_candles"
+        )
         if isinstance(data, dict):
             candles = data.get("candles", [])
             return candles if isinstance(candles, list) else []

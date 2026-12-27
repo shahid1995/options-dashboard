@@ -50,6 +50,32 @@ def test_parse_contracts_filters_expiry_and_invalid_rows():
     assert pe == {Decimal("25000"): "pe-25000"}
 
 
+def test_parse_contracts_returns_empty_maps_for_non_list_input():
+    for value in (None, {}, "not-a-list", ({"expiry": EXPIRY},)):
+        ce, pe = sm.parse_contracts(value, EXPIRY)
+        assert ce == {}
+        assert pe == {}
+
+
+def test_aligned_bars_reject_directly_supplied_non_positive_values():
+    rows = [
+        ("2026-12-24T09:15:00+05:30", "13.0", "101", [104] * 5, [64] * 5),
+        ("2026-12-24T09:18:00+05:30", "13.1", "101", [105] * 5, [63] * 5),
+    ]
+    # compute_matrix accepts caller-assembled series, so invalid values must
+    # still be excluded after build_series has been bypassed.
+    for key, value in (
+        (sm.INDIA_VIX_KEY, Decimal("-1")),
+        (sm.NIFTY_SPOT_KEY, Decimal("0")),
+        (CE_KEYS[0], Decimal("-0.01")),
+        (PE_KEYS[0], Decimal("0")),
+    ):
+        series = make_bars_input(rows)
+        series[key][ts("2026-12-24T09:18:00+05:30")] = value
+        bars = sm.build_aligned_bars(series, make_universe())
+        assert [b.ts for b in bars] == [ts("2026-12-24T09:15:00+05:30")]
+
+
 def test_select_universe_includes_atm_and_four_each_side():
     ce, pe = sm.parse_contracts(contracts_grid(), EXPIRY)
 
