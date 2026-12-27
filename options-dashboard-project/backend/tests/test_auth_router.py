@@ -121,7 +121,7 @@ def test_callback_with_forged_state_returns_400(client):
 
 
 def test_callback_without_code_returns_400(client):
-    state = token_store.create_oauth_state()
+    state = token_store.create_broker_state()
     resp = client.get("/auth/callback", params={"state": state}, follow_redirects=False)
     assert resp.status_code == 400
     assert resp.json()["detail"] == "Missing authorization code"
@@ -147,7 +147,7 @@ def test_callback_with_code_sets_session_cookie_and_redirects(client, monkeypatc
     mock_gw.create.return_value = mock_adapter
     monkeypatch.setattr("app.routers.auth.gateway", mock_gw)
 
-    state = token_store.create_oauth_state()
+    state = token_store.create_broker_state()
     resp = client.get(
         "/auth/callback", params={"code": "auth-code", "state": state}, follow_redirects=False
     )
@@ -581,7 +581,7 @@ def test_blocked_password_link_leaves_oauth_sign_in_working(client, db_session, 
 
     first = client.post(
         "/auth/google",
-        json={"credential": "fake", "state": token_store.create_google_oauth_state()},
+        json={"credential": "fake", "state": token_store.create_google_signin_state()},
     )
     assert first.status_code == 200
     user_id = first.json()["user"]["user_id"]
@@ -593,7 +593,7 @@ def test_blocked_password_link_leaves_oauth_sign_in_working(client, db_session, 
 
     second = client.post(
         "/auth/google",
-        json={"credential": "fake", "state": token_store.create_google_oauth_state()},
+        json={"credential": "fake", "state": token_store.create_google_signin_state()},
     )
     assert second.status_code == 200
     assert second.json()["user"]["user_id"] == user_id

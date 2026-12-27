@@ -289,7 +289,7 @@ def startup_db_check() -> int:
 # ---------------------------------------------------------------------------
 
 
-def create_oauth_state(
+def create_broker_state(
     session_id: str | None = None,
     broker: str = "UPSTOX",
     browser_nonce: str | None = None,
@@ -334,7 +334,7 @@ def create_oauth_state(
     return state
 
 
-def consume_oauth_state(state: str | None) -> dict | None:
+def consume_broker_state(state: str | None) -> dict | None:
     """Validate and extract session_id + broker from signed OAuth state.
 
     Returns {"session_id": "...", "broker": "UPSTOX"} on success.
@@ -404,7 +404,7 @@ _pending_states: dict[str, float] = {}
 #
 # This prevents replay of Google ID tokens from unrelated auth attempts.
 
-def peek_google_oauth_nonce(state: str) -> str | None:
+def peek_google_nonce(state: str) -> str | None:
     """Read the nonce from a signed Google OAuth state WITHOUT consuming it.
 
     Used by POST /auth/google/state to return the nonce to the frontend.
@@ -427,11 +427,14 @@ def peek_google_oauth_nonce(state: str) -> str | None:
         return None
 
 
-def create_google_oauth_state(nonce: str | None = None) -> str:
-    """Create an HMAC-signed state for Google OAuth nonce binding.
+def create_google_signin_state(
+    nonce: str | None = None,
+    browser_binding: str | None = None,
+) -> str:
+    """Create an HMAC-signed state for Google sign-in nonce/browser binding.
 
     Generates a random nonce if not provided.  The state carries
-    {nonce, ts} and is HMAC-signed with the same key as broker OAuth state.
+    {nonce, ts, bn} and is HMAC-signed with the same key as broker state.
 
     Returns the signed state string (base64.signature format).
     """
@@ -439,7 +442,7 @@ def create_google_oauth_state(nonce: str | None = None) -> str:
     if nonce is None:
         nonce = secrets.token_urlsafe(32)
     payload = json.dumps(
-        {"nonce": nonce, "ts": int(now)},
+        {"nonce": nonce, "ts": int(now), "bn": browser_binding or ""},
         separators=(",", ":"),
     )
     b64 = base64.urlsafe_b64encode(payload.encode()).decode()
@@ -449,10 +452,10 @@ def create_google_oauth_state(nonce: str | None = None) -> str:
     return state
 
 
-def consume_google_oauth_state(state: str | None) -> str | None:
-    """Validate and extract the expected nonce from a signed Google OAuth state.
+def consume_google_signin_state(state: str | None) -> dict | None:
+    """Validate and extract nonce + browser binding from a signed Google state.
 
-    Returns the nonce string on success.
+    Returns {"nonce": ..., "browser_binding": ...} on success.
     Returns None if state is invalid, expired, or already consumed.
     """
     if not state or "." not in state:
@@ -472,7 +475,10 @@ def consume_google_oauth_state(state: str | None) -> str | None:
         created_at = _pending_states.pop(state, None)
         if created_at is None:
             return None  # Already consumed or not from us
-        return payload.get("nonce")
+        return {
+            "nonce": payload.get("nonce"),
+            "browser_binding": payload.get("bn", ""),
+        }
     except (AttributeError, binascii.Error, TypeError, ValueError):
         return None
 

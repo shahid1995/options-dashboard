@@ -711,19 +711,19 @@ class TestMfa:
 
 class TestOAuthStateBinding:
     def test_oauth_state_embeds_browser_nonce(self):
-        state = token_store.create_oauth_state(
+        state = token_store.create_broker_state(
             session_id="sess-1", broker="UPSTOX", browser_nonce="nonce-abc"
         )
-        consumed = token_store.consume_oauth_state(state)
+        consumed = token_store.consume_broker_state(state)
         assert consumed is not None
         assert consumed["session_id"] == "sess-1"
         assert consumed["browser_nonce"] == "nonce-abc"
         # Single-use.
-        assert token_store.consume_oauth_state(state) is None
+        assert token_store.consume_broker_state(state) is None
 
     def test_legacy_oauth_state_has_empty_browser_nonce(self):
-        state = token_store.create_oauth_state(session_id="sess-1", broker="UPSTOX")
-        consumed = token_store.consume_oauth_state(state)
+        state = token_store.create_broker_state(session_id="sess-1", broker="UPSTOX")
+        consumed = token_store.consume_broker_state(state)
         assert consumed is not None
         assert consumed["browser_nonce"] == ""
 
@@ -736,6 +736,17 @@ class TestOAuthStateBinding:
         assert "google_oauth_nonce=" in cookies
         assert "httponly" in cookies
         assert "path=/auth" in cookies
+        # The browser-binding cookie is an independent value, not the OAuth
+        # JWT nonce that was sent through the Google redirect URL.
+        assert f"google_oauth_nonce={body['nonce'].lower()}" not in cookies
+
+    def test_google_state_embeds_browser_binding(self):
+        state = token_store.create_google_signin_state(browser_binding="bind-1")
+        consumed = token_store.consume_google_signin_state(state)
+        assert consumed is not None
+        assert consumed["browser_binding"] == "bind-1"
+        assert consumed["nonce"]
+        assert token_store.consume_google_signin_state(state) is None
 
     def test_google_login_rejects_state_from_another_browser(self, env):
         initiator = env.make_client()

@@ -100,7 +100,9 @@ def totp_code(
         timestamp = time.time()
     counter = int(timestamp // period)
     key = _decode_secret(secret)
-    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    digest = hmac.new(
+        key, struct.pack(">Q", counter), hashlib.sha1  # NOSONAR (RFC 6238 TOTP)
+    ).digest()
     offset = digest[-1] & 0x0F
     binary = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
     return str(binary % (10**digits)).zfill(digits)

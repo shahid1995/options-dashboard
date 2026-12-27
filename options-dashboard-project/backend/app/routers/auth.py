@@ -361,11 +361,11 @@ def login(
     # This eliminates the race condition where the callback couldn't identify
     # which user initiated the OAuth flow.
     if authenticated and session_id:
-        state = token_store.create_oauth_state(
+        state = token_store.create_broker_state(
             session_id=session_id, broker=broker_id, browser_nonce=browser_nonce
         )
     else:
-        state = token_store.create_oauth_state(
+        state = token_store.create_broker_state(
             broker=broker_id, browser_nonce=browser_nonce
         )
 
@@ -398,7 +398,7 @@ async def callback(
         return RedirectResponse(f"{settings.FRONTEND_ORIGIN}?login_error={quote(error)}")
     # Phase 10.2B-3: Extract session_id + broker from signed OAuth state.
     # This eliminates the race condition — we know EXACTLY which user initiated OAuth.
-    state_data = token_store.consume_oauth_state(state)
+    state_data = token_store.consume_broker_state(state)
     if state_data is None:
         raise HTTPException(status_code=400, detail="Invalid or expired OAuth state")
     if settings.REQUIRE_BROWSER_STATE_BINDING:
@@ -1265,26 +1265,32 @@ def google_oauth_state(request: Request):
     the id_token to POST /auth/google.
     """
     enforce_auth_rate_limit("/auth/google/state", request)
-    state = token_store.create_google_oauth_state()
+    browser_binding = (
+        secrets.token_urlsafe(32) if settings.REQUIRE_BROWSER_STATE_BINDING else None
+    )
+    state = token_store.create_google_signin_state(browser_binding=browser_binding)
     # Return both state and nonce.  The frontend must use the nonce value
     # (not generate its own) as the Google OAuth nonce parameter, so the
     # backend can later compare it against the JWT nonce claim.
-    nonce = token_store.peek_google_oauth_nonce(state)
+    nonce = token_store.peek_google_nonce(state)
     response = JSONResponse({"state": state, "nonce": nonce})
-    if settings.REQUIRE_BROWSER_STATE_BINDING and nonce:
-        # Bind the Google state/nonce to the browser that requested it.
-        _set_short_cookie(response, GOOGLE_BROWSER_NONCE_COOKIE, nonce)
+    if browser_binding:
+        # Bind the Google state to the browser that requested it using an
+        # independent random value (never the OAuth JWT nonce itself).
+        _set_short_cookie(response, GOOGLE_BROWSER_NONCE_COOKIE, browser_binding)
     return response
 
 
-def _require_google_browser_binding(request: Request, expected_nonce: str | None) -> None:
+def _require_google_browser_binding(
+    request: Request, expected_binding: str | None
+) -> None:
     if not settings.REQUIRE_BROWSER_STATE_BINDING:
         return
     presented = request.cookies.get(GOOGLE_BROWSER_NONCE_COOKIE) or ""
     if (
-        not expected_nonce
+        not expected_binding
         or not presented
-        or not secrets.compare_digest(expected_nonce, presented)
+        or not secrets.compare_digest(expected_binding, presented)
     ):
         raise HTTPException(
             status_code=401,
@@ -1331,13 +1337,16 @@ def google_auth(
             detail="Google OAuth state is required. Please restart the sign-in flow.",
         )
 
-    expected_nonce = token_store.consume_google_oauth_state(state)
-    if expected_nonce is None:
+    state_data = token_store.consume_google_signin_state(state)
+    expected_nonce = state_data.get("nonce") if state_data else None
+    if not expected_nonce:
         raise HTTPException(
             status_code=401,
             detail="Invalid or expired Google OAuth state",
         )
-    _require_google_browser_binding(request, expected_nonce)
+    _require_google_browser_binding(
+        request, state_data.get("browser_binding") if state_data else None
+    )
 
     # Verify the Google ID token
     google_user = _verify_google_token(credential, expected_nonce=expected_nonce)
@@ -1425,10 +1434,13 @@ def google_link(
             status_code=401,
             detail="Google OAuth state is required. Please restart the link flow.",
         )
-    expected_nonce = token_store.consume_google_oauth_state(state)
-    if expected_nonce is None:
+    state_data = token_store.consume_google_signin_state(state)
+    expected_nonce = state_data.get("nonce") if state_data else None
+    if not expected_nonce:
         raise HTTPException(status_code=401, detail="Invalid or expired Google OAuth state")
-    _require_google_browser_binding(request, expected_nonce)
+    _require_google_browser_binding(
+        request, state_data.get("browser_binding") if state_data else None
+    )
     google_user = _verify_google_token(credential, expected_nonce=expected_nonce)
     if google_user is None or google_user.get("email_verified") is not True:
         raise HTTPException(status_code=401, detail="Invalid or expired Google credential")

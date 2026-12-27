@@ -487,75 +487,75 @@ class TestSignedOAuthState:
     """Verify HMAC-signed OAuth state."""
 
     def test_signed_state_round_trip(self):
-        """create_oauth_state(sid, broker) -> consume_oauth_state() returns same values."""
-        state = token_store.create_oauth_state(
+        """create_broker_state(sid, broker) -> consume_broker_state() returns same values."""
+        state = token_store.create_broker_state(
             session_id="test-session-123",
             broker="UPSTOX",
         )
-        result = token_store.consume_oauth_state(state)
+        result = token_store.consume_broker_state(state)
         assert result is not None
         assert result["session_id"] == "test-session-123"
         assert result["broker"] == "UPSTOX"
 
     def test_signed_state_tampered_fails(self):
         """Tampered state returns None."""
-        state = token_store.create_oauth_state(
+        state = token_store.create_broker_state(
             session_id="test-session-456",
             broker="UPSTOX",
         )
         # Tamper with the signature
         b64, sig = state.rsplit(".", 1)
         tampered = f"{b64}.{'0' * 32}"
-        result = token_store.consume_oauth_state(tampered)
+        result = token_store.consume_broker_state(tampered)
         assert result is None
 
     def test_signed_state_already_consumed_fails(self):
         """State consumed once cannot be consumed again (replay protection)."""
-        state = token_store.create_oauth_state(
+        state = token_store.create_broker_state(
             session_id="test-session-789",
             broker="UPSTOX",
         )
-        result1 = token_store.consume_oauth_state(state)
+        result1 = token_store.consume_broker_state(state)
         assert result1 is not None
         # Second consumption fails
-        result2 = token_store.consume_oauth_state(state)
+        result2 = token_store.consume_broker_state(state)
         assert result2 is None
 
     def test_signed_state_replay_fails(self):
         """Same state consumed twice returns None second time."""
-        state = token_store.create_oauth_state(
+        state = token_store.create_broker_state(
             session_id="test-session-replay",
             broker="FYERS",
         )
-        result1 = token_store.consume_oauth_state(state)
+        result1 = token_store.consume_broker_state(state)
         assert result1 is not None
         assert result1["session_id"] == "test-session-replay"
         assert result1["broker"] == "FYERS"
 
         # Second consumption should fail
-        result2 = token_store.consume_oauth_state(state)
+        result2 = token_store.consume_broker_state(state)
         assert result2 is None
 
     def test_backward_compat_old_state_format(self):
         """Old CSRF-only state still works."""
-        state = token_store.create_oauth_state()  # No session_id
-        result = token_store.consume_oauth_state(state)
+        state = token_store.create_broker_state()  # No session_id
+        result = token_store.consume_broker_state(state)
         assert result is not None
         assert result["session_id"] == ""  # No session binding
         assert result["broker"] == "UPSTOX"
 
     def test_empty_state_returns_none(self):
         """Empty or None state returns None."""
-        assert token_store.consume_oauth_state(None) is None
-        assert token_store.consume_oauth_state("") is None
+        assert token_store.consume_broker_state(None) is None
+        assert token_store.consume_broker_state("") is None
 
     def test_signed_state_with_different_broker(self):
         """State carries the correct broker value."""
-        state = token_store.create_oauth_state(
+        state = token_store.create_broker_state(
             session_id="broker-test",
             broker="FYERS",
         )
-        result = token_store.consume_oauth_state(state)
+        result = token_store.consume_broker_state(state)
         assert result["broker"] == "FYERS"
 
     def test_corrupted_signed_state_does_not_downgrade(self):
@@ -563,7 +563,7 @@ class TestSignedOAuthState:
         to the unsigned legacy path.  This prevents session-binding bypass.
         """
         # Create a valid signed state
-        state = token_store.create_oauth_state(
+        state = token_store.create_broker_state(
             session_id="corruption-test",
             broker="UPSTOX",
         )
@@ -574,7 +574,7 @@ class TestSignedOAuthState:
         corrupted = f"{b64}.00000000000000000000000000000000"
 
         # Must reject — NOT downgrade to legacy unsigned path
-        result = token_store.consume_oauth_state(corrupted)
+        result = token_store.consume_broker_state(corrupted)
         assert result is None
 
     def test_corrupted_base64_in_signed_state_rejects(self):
@@ -583,23 +583,23 @@ class TestSignedOAuthState:
         bad_b64 = "!!!invalid-base64!!!"
         state_with_dot = f"{bad_b64}.00000000000000000000000000000000"
 
-        result = token_store.consume_oauth_state(state_with_dot)
+        result = token_store.consume_broker_state(state_with_dot)
         assert result is None
 
     def test_dot_in_unsigned_state_not_created(self):
-        """create_oauth_state() without session_id must NOT produce dots."""
-        state = token_store.create_oauth_state()  # No session_id
+        """create_broker_state() without session_id must NOT produce dots."""
+        state = token_store.create_broker_state()  # No session_id
         assert "." not in state, "Unsigned state must not contain dots"
 
 
     @pytest.mark.parametrize(
         "state_func",
         [
-            token_store.consume_oauth_state,
-            token_store.peek_google_oauth_nonce,
-            token_store.consume_google_oauth_state,
+            token_store.consume_broker_state,
+            token_store.peek_google_nonce,
+            token_store.consume_google_signin_state,
         ],
-        ids=["consume_oauth_state", "peek_google_oauth_nonce", "consume_google_oauth_state"],
+        ids=["consume_broker_state", "peek_google_nonce", "consume_google_signin_state"],
     )
     def test_signed_state_config_error_is_not_swallowed(self, state_func, monkeypatch):
         """Missing state-signing config must propagate ValueError for every state decoder."""
@@ -617,16 +617,16 @@ class TestSignedOAuthState:
         monkeypatch.setattr(token_store, "_state_hmac_key", None)
         monkeypatch.setattr(settings, "TOKEN_ENCRYPTION_KEY", "")
         with pytest.raises(ValueError, match="TOKEN_ENCRYPTION_KEY"):
-            token_store.consume_oauth_state("not-a-real-payload.signature")
+            token_store.consume_broker_state("not-a-real-payload.signature")
 
     @pytest.mark.parametrize(
         "state_func",
         [
-            token_store.consume_oauth_state,
-            token_store.peek_google_oauth_nonce,
-            token_store.consume_google_oauth_state,
+            token_store.consume_broker_state,
+            token_store.peek_google_nonce,
+            token_store.consume_google_signin_state,
         ],
-        ids=["consume_oauth_state", "peek_google_oauth_nonce", "consume_google_oauth_state"],
+        ids=["consume_broker_state", "peek_google_nonce", "consume_google_signin_state"],
     )
     def test_correctly_signed_malformed_payload_still_returns_none(self, state_func, monkeypatch):
         """A validly signed but non-JSON payload stays a malformed state and returns None."""

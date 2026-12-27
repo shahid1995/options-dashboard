@@ -741,7 +741,7 @@ class TestF01LegacyClaimFlow:
 
 class TestF01GoogleStrictLinking:
     def _state(self):
-        return token_store.create_google_oauth_state()
+        return token_store.create_google_signin_state()
 
     def test_google_existing_email_requires_authenticated_link(self, env, monkeypatch):
         existing = _seed_user(env.db, email="taken@example.com", email_verified=True)
@@ -1284,7 +1284,7 @@ class TestF02AuthRateLimiter:
             return original(endpoint, ip=ip, account_identifier=account_identifier)
 
         monkeypatch.setattr(auth_rate_limiter, "check", spy)
-        state = token_store.create_google_oauth_state()
+        state = token_store.create_google_signin_state()
 
         # Each listed endpoint must invoke the limiter before doing work.
         env.client.get("/auth/login", follow_redirects=False)

@@ -57,7 +57,7 @@ def client():
 
 def _make_valid_state() -> str:
     """Create a valid HMAC-signed Google OAuth state for tests."""
-    return token_store.create_google_oauth_state()
+    return token_store.create_google_signin_state()
 
 
 def _fake_google_credential(sub="google-user-123", email="test@gmail.com", name="Test User"):
@@ -585,8 +585,8 @@ class TestGoogleNonceValidation:
     def test_google_auth_with_valid_nonce_state(self, mock_verify, client, db):
         """POST /auth/google with valid signed state and matching nonce succeeds."""
         from app.services import token_store
-        state = token_store.create_google_oauth_state()
-        nonce = token_store.peek_google_oauth_nonce(state)
+        state = token_store.create_google_signin_state()
+        nonce = token_store.peek_google_nonce(state)
 
         mock_verify.return_value = {
             "sub": "google-nonce-test",
@@ -647,8 +647,8 @@ class TestGoogleNonceValidation:
         from app.routers.auth import _verify_google_token
         import base64
 
-        state = token_store.create_google_oauth_state()
-        nonce_a = token_store.peek_google_oauth_nonce(state)
+        state = token_store.create_google_signin_state()
+        nonce_a = token_store.peek_google_nonce(state)
 
         header = {"alg": "RS256", "typ": "JWT", "kid": "test"}
         payload = {
@@ -709,7 +709,7 @@ class TestGoogleMandatoryNonceBinding:
         import hmac as _hmac
 
         # Create a valid state, then tamper with the signature
-        state = token_store.create_google_oauth_state()
+        state = token_store.create_google_signin_state()
         b64, _sig = state.rsplit(".", 1)
         tampered_sig = "0000000000000000"  # Wrong signature
         tampered_state = f"{b64}.{tampered_sig}"
@@ -750,8 +750,8 @@ class TestGoogleMandatoryNonceBinding:
         """POST /auth/google rejects reuse of an already-consumed state."""
         from app.services import token_store
 
-        state = token_store.create_google_oauth_state()
-        nonce = token_store.peek_google_oauth_nonce(state)
+        state = token_store.create_google_signin_state()
+        nonce = token_store.peek_google_nonce(state)
 
         mock_verify.return_value = {
             "sub": "google-reuse-test",
@@ -783,8 +783,8 @@ class TestGoogleMandatoryNonceBinding:
         from app.routers.auth import _verify_google_token
         import base64
 
-        state = token_store.create_google_oauth_state()
-        nonce_a = token_store.peek_google_oauth_nonce(state)
+        state = token_store.create_google_signin_state()
+        nonce_a = token_store.peek_google_nonce(state)
 
         header = {"alg": "RS256", "typ": "JWT", "kid": "test"}
         payload = {
@@ -810,8 +810,8 @@ class TestGoogleMandatoryNonceBinding:
         """POST /auth/google accepts token when JWT nonce matches state."""
         from app.services import token_store
 
-        state = token_store.create_google_oauth_state()
-        nonce = token_store.peek_google_oauth_nonce(state)
+        state = token_store.create_google_signin_state()
+        nonce = token_store.peek_google_nonce(state)
 
         mock_verify.return_value = {
             "sub": "google-nonce-match",
@@ -835,8 +835,8 @@ class TestGoogleMandatoryNonceBinding:
         from app.routers.auth import _verify_google_token
         from app.services import token_store
 
-        state = token_store.create_google_oauth_state()
-        nonce = token_store.peek_google_oauth_nonce(state)
+        state = token_store.create_google_signin_state()
+        nonce = token_store.peek_google_nonce(state)
 
         header = {"alg": "RS256", "typ": "JWT", "kid": "test"}
         payload = {
