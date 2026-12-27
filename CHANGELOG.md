@@ -61,9 +61,11 @@ Do not add entries for:
   fetches Upstox V3 3-minute candles (India VIX, Nifty spot, and option
   contracts resolved to the requested expiry via live `/option/contract`);
   `NIFTY` only initially, other symbols return `unavailable` with
-  `unsupported_symbol`. Platform-only `email:`/`google:` session identity
-  markers are rejected with 403 before matrix rate limiting, service, Upstox,
-  or budget work, without clearing the platform session.
+  `unsupported_symbol`. The route requires an active platform session and
+  active user before broker access, so suspended accounts are denied. Platform-
+  only `email:`/`google:` session identity markers are rejected with 403 before
+  matrix rate limiting, service, Upstox, or budget work, without clearing the
+  platform session.
 - Implements the approved two-row (`previous`, `reference` — last two aligned
   bars) × six-column scenario-count contract: VIX-vs-summed-CE/PE comparisons
   use decimal arithmetic; CE/PE use strict `>`/`<` (equal CE/PE values do not
@@ -87,8 +89,9 @@ Do not add entries for:
   fails closed as `upstream_budget_exhausted` with no partial rows. A full
   tracker prunes expired buckets and denies new buckets rather than evicting
   live windows, async retry waits default to a non-blocking sleep, a zero or
-  absent `Retry-After` uses normal backoff, and `Retry-After` is clamped to
-  `RetryPolicy.max_delay`. Matrix
+  absent `Retry-After` uses normal backoff, and the client's own retry wait is
+  clamped to `RetryPolicy.max_delay` while the raised rate-limit error retains
+  the provider value for callers such as the backfill limiter. Matrix
   auth failures stay scoped to the analytics panel, and failed sibling
   fetches are cancelled and drained without swallowing cancellation.
 - Dashboard summary aggregates (Call/Put OI, PCR, max pain) require complete
