@@ -218,6 +218,17 @@ Account security hardening (F-05..F-15) verification additionally covers:
 
 Regression suite: `options-dashboard-project/backend/tests/test_account_security_hardening.py` (plus frontend `lib/session.test.js` and expanded `lib/api.test.js`/`components/public/AuthModal.test.js`).
 
+P0 account security remediation follow-up verification additionally covers:
+
+- dedicated `platform_login_oauth_states` / `broker_connect_oauth_states` tables: CSPRNG state stored as hash only, protected browser nonce cookie, short expiry, atomic single-use consumption, replay/expiry/browser-mismatch/concurrent-callback rejection, safe relative return paths, no raw state/code/token logging; migration chain `e1f2a3b4c5d6` → `f2a3b4c5d6e7` on an isolated local SQLite database with conservative downgrade refusal when state rows or TOTP counters exist;
+- anonymous platform Upstox login is identity/session-only (no broker connection, credential, token store entry, or market-data/trading capability; no email-based account linking); authenticated BYO broker connect uses only the user's own stored credentials, fails closed when missing/invalid, and binds callback completion to the initiating user/session/connection;
+- TOTP replay prevention via persisted `users.last_totp_counter`, rejection of counters `<=` the stored value, atomic updates, and no consumption on failure; account-level rate limiting on login verification, enrollment, enablement, disablement, and recovery-code use;
+- recovery codes with 128-bit CSPRNG entropy, hash-only storage, atomic single-use consumption, one-time display, legacy 8-hex verification compatibility, and invalidation on regeneration/disable; password minimum 15 / maximum 128, local blocklist, no composition rules, no trimming/logging, legacy hashes still valid, policy enforced on registration/reset/change;
+- step-up proofs bound to user/session/purpose with `<=5` minute expiry, hash-only storage, atomic single-use consumption, header-only transport, primary + second factor for MFA-enabled accounts and required combined confirmation for disable, plus missing/invalid/expired/replayed/wrong-purpose/wrong-user/wrong-session rejection and frontend settings flows;
+- email readiness reporting `not_configured`/`unavailable` with overall readiness degraded, sanitized OAuth callback error codes, and production CSP using a per-request script nonce with no `'unsafe-inline'`/`'unsafe-eval'` for scripts (development retains `'unsafe-eval'` only; inline styles remain documented). Live checks against the built production server confirm the CSP header nonce matches all inline script nonces; the dev server CSP includes `'unsafe-eval'` and still omits `'unsafe-inline'` from `script-src`.
+
+Regression suites: `options-dashboard-project/backend/tests/test_p0_account_security_remediation.py`, `options-dashboard-project/backend/tests/test_p0_migrations.py`, plus frontend `lib/csp.test.js`, `lib/api.test.js`, `app/(app)/settings/page.test.js`, and `app/(app)/settings/stepUpFlow.test.js`.
+
 ### Broker integration
 
 Verify provider registration, adapter creation, capability mapping, provider error mapping, authentication failure behavior, token isolation, and unsupported capability behavior.

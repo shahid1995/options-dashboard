@@ -51,6 +51,20 @@ def _get_db():
     return SessionLocal()
 
 
+def _step_up_headers(db, user_id, session_id):
+    """Issue a valid single-use analytics_token step-up proof for tests."""
+    from app.identity import create_session_record
+    from app.services.step_up import issue_step_up_proof
+
+    raw, _ttl = issue_step_up_proof(
+        db,
+        user_id=user_id,
+        session_id=session_id,
+        purpose="analytics_token",
+    )
+    return {"X-Session-Id": session_id, "X-Step-Up-Token": raw}
+
+
 @pytest.fixture()
 def user_a():
     """Create test user A."""
@@ -301,11 +315,12 @@ class TestAnalyticsTokenEndpoints:
 
         session_id = set_token("fake-broker-token")
 
-        # Create session record
+        # Create session record + step-up proof
         db = _get_db()
         try:
             from app.identity import create_session_record
             create_session_record(db, user_a.id, session_id, broker_connection_id=connection_a.id)
+            step_up_headers = _step_up_headers(db, user_a.id, session_id)
             db.commit()
         finally:
             db.close()
@@ -314,7 +329,7 @@ class TestAnalyticsTokenEndpoints:
         response = client.post(
             "/auth/connect-analytics-token",
             json={"broker": "UPSTOX", "analytics_token": "my-analytics-token"},
-            headers={"X-Session-Id": session_id},
+            headers=step_up_headers,
         )
         assert response.status_code == 200
         data = response.json()
@@ -363,6 +378,7 @@ class TestAnalyticsTokenEndpoints:
         try:
             from app.identity import create_session_record
             create_session_record(db, user_a.id, session_id)
+            step_up_headers = _step_up_headers(db, user_a.id, session_id)
             db.commit()
         finally:
             db.close()
@@ -371,7 +387,7 @@ class TestAnalyticsTokenEndpoints:
         response = client.post(
             "/auth/connect-analytics-token",
             json={"broker": "UPSTOX", "analytics_token": "token"},
-            headers={"X-Session-Id": session_id},
+            headers=step_up_headers,
         )
         # Phase 10.2B-6: Creates data-only connection instead of 404
         assert response.status_code == 200
@@ -434,6 +450,7 @@ class TestAnalyticsTokenEndpoints:
             from app.identity import create_session_record
             create_session_record(db, user_a.id, session_id, broker_connection_id=connection_a.id)
             store_analytics_token(db, user_a.id, "UPSTOX", "to-delete")
+            step_up_headers = _step_up_headers(db, user_a.id, session_id)
             db.commit()
         finally:
             db.close()
@@ -441,7 +458,7 @@ class TestAnalyticsTokenEndpoints:
         client = TestClient(app)
         response = client.delete(
             "/auth/analytics-token?broker=UPSTOX",
-            headers={"X-Session-Id": session_id},
+            headers=step_up_headers,
         )
         assert response.status_code == 200
         assert response.json()["ok"] is True
@@ -464,6 +481,7 @@ class TestAnalyticsTokenEndpoints:
         try:
             from app.identity import create_session_record
             create_session_record(db, user_a.id, session_id, broker_connection_id=connection_a.id)
+            step_up_headers = _step_up_headers(db, user_a.id, session_id)
             db.commit()
         finally:
             db.close()
@@ -471,7 +489,7 @@ class TestAnalyticsTokenEndpoints:
         client = TestClient(app)
         response = client.delete(
             "/auth/analytics-token?broker=UPSTOX",
-            headers={"X-Session-Id": session_id},
+            headers=step_up_headers,
         )
         assert response.status_code == 404
 

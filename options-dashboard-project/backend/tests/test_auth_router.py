@@ -8,10 +8,11 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import re
+from urllib.parse import parse_qs, urlparse
 
 from app.config import settings
 from app.db import Base, get_db
-from app.identity import User, UserSession, hash_password
+from app.identity import BrokerConnection, User, UserSession, hash_password
 from app.main import app
 from app.routers.auth import GENERIC_REGISTER_RESPONSE
 from app.services import token_store, upstox
@@ -99,10 +100,29 @@ def test_login_redirects_to_upstox_with_state(client):
     assert "state=" in location
 
 
+def _platform_state(client) -> str:
+    """Start anonymous platform login and extract the generated state."""
+    login = client.get("/auth/login", follow_redirects=False)
+    assert login.status_code == 307
+    state = parse_qs(urlparse(login.headers["location"]).query)["state"][0]
+    assert state
+    return state
+
+
 def test_callback_with_error_redirects_to_frontend(client):
-    resp = client.get("/auth/callback", params={"error": "access_denied"}, follow_redirects=False)
+    # Raw provider error strings are never reflected; a small internal code is
+    # used instead.
+    resp = client.get(
+        "/auth/callback",
+        params={"error": "access_denied; secret_provider_detail"},
+        follow_redirects=False,
+    )
     assert resp.status_code == 307
-    assert resp.headers["location"] == f"{settings.FRONTEND_URL}?login_error=access_denied"
+    assert (
+        resp.headers["location"]
+        == f"{settings.FRONTEND_ORIGIN}?login_error=authorization_denied"
+    )
+    assert "secret_provider_detail" not in resp.headers["location"]
     assert client.get("/auth/status").json() == {"logged_in": False}
 
 
@@ -121,14 +141,19 @@ def test_callback_with_forged_state_returns_400(client):
 
 
 def test_callback_without_code_returns_400(client):
-    state = token_store.create_broker_state()
+    state = _platform_state(client)
     resp = client.get("/auth/callback", params={"state": state}, follow_redirects=False)
     assert resp.status_code == 400
     assert resp.json()["detail"] == "Missing authorization code"
 
 
-def test_callback_with_code_sets_session_cookie_and_redirects(client, monkeypatch):
+def test_callback_with_code_sets_session_cookie_and_redirects(
+    client, db_session, monkeypatch
+):
     mock_adapter = AsyncMock()
+    mock_adapter.get_authorization_url = MagicMock(
+        side_effect=lambda state: f"{upstox.BASE_URL}/login/authorization/dialog?state={state}"
+    )
     mock_adapter.exchange_authorization_code = AsyncMock(return_value="tok-xyz")
     mock_adapter.get_profile = AsyncMock(
         return_value={
@@ -147,7 +172,7 @@ def test_callback_with_code_sets_session_cookie_and_redirects(client, monkeypatc
     mock_gw.create.return_value = mock_adapter
     monkeypatch.setattr("app.routers.auth.gateway", mock_gw)
 
-    state = token_store.create_broker_state()
+    state = _platform_state(client)
     resp = client.get(
         "/auth/callback", params={"code": "auth-code", "state": state}, follow_redirects=False
     )
@@ -157,8 +182,20 @@ def test_callback_with_code_sets_session_cookie_and_redirects(client, monkeypatc
     assert location.startswith(f"{settings.FRONTEND_URL}/dashboard#session_id=")
     session_id = resp.cookies.get("session_id")
     assert session_id
-    assert location == f"{settings.FRONTEND_URL}/dashboard#session_id={session_id}"
-    assert token_store.get_token(session_id) == "tok-xyz"
+    assert (
+        location
+        == f"{settings.FRONTEND_ORIGIN}/dashboard#session_id={session_id}"
+    )
+    # Identity-only platform login: no broker token, no BrokerConnection.
+    assert token_store.get_token(session_id) is None
+    assert db_session.query(BrokerConnection).count() == 0
+    assert db_session.query(UserSession).count() == 1
+    user = db_session.query(User).one()
+    assert user.identity_source == "upstox"
+    assert user.broker_provider == "UPSTOX"
+    assert user.broker_user_id == "broker-user-1"
+    # Broker-provided email is not treated as verified.
+    assert user.email_verified_at is None
 
 
 def test_status_logged_out(client):

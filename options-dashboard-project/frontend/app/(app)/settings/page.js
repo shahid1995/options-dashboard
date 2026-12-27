@@ -5,12 +5,19 @@ import { useAuth } from "@/lib/useAuth";
 import {
   loginUrl,
   connectBroker,
+  startBrokerConnect,
   connectAnalyticsToken,
   getAnalyticsTokenStatus,
   removeAnalyticsToken,
   getGoogleState,
   resendVerification,
   requestClaim,
+  stepUp,
+  getMfaStatus,
+  enrollMfa,
+  enableMfa,
+  disableMfa,
+  regenerateRecoveryCodes,
 } from "@/lib/api";
 import {
   consumeGoogleLinkResult,
@@ -199,6 +206,167 @@ function FlashMessage({ text, isError }) {
       }}
     >
       {text}
+    </div>
+  );
+}
+
+// ─── Step-up re-authentication (Priority D) ────────────────────────────────
+
+/**
+ * Sensitive actions (MFA changes, broker credentials/reconnection, analytics
+ * token changes) require a fresh, single-use step-up proof bound to the
+ * current user, session and purpose. The proof is fetched immediately before
+ * the action, kept only in memory, sent as the X-Step-Up-Token header, and
+ * never placed in a URL or browser storage.
+ */
+function useStepUp() {
+  const [request, setRequest] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+
+  const beginStepUp = (purpose, title, action, options = {}) => {
+    setError(null);
+    setRequest({
+      purpose,
+      title,
+      action,
+      requiresSecondFactor: !!options.requiresSecondFactor,
+    });
+  };
+
+  const cancelStepUp = () => {
+    if (busy) return;
+    setRequest(null);
+    setError(null);
+  };
+
+  const confirmStepUp = async (credentials) => {
+    if (!request) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const data = await stepUp(request.purpose, credentials);
+      const token = data?.step_up_token;
+      if (!token) throw new Error("Confirmation failed");
+      await request.action(token);
+      setRequest(null);
+    } catch (err) {
+      setError(err?.response?.data?.detail || err?.message || "Confirmation failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return {
+    request,
+    busy,
+    error,
+    beginStepUp,
+    cancelStepUp,
+    confirmStepUp,
+  };
+}
+
+function StepUpPanel({ step }) {
+  const [password, setPassword] = useState("");
+  const [factor, setFactor] = useState("totp");
+  const [code, setCode] = useState("");
+  const [recoveryCode, setRecoveryCode] = useState("");
+  if (!step.request) return null;
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    const credentials = { password };
+    if (step.request.requiresSecondFactor) {
+      if (factor === "recovery") credentials.recoveryCode = recoveryCode;
+      else credentials.code = code;
+    }
+    step.confirmStepUp(credentials);
+  };
+
+  return (
+    <div style={{ ...card, border: `1px solid ${C.gold}66` }} data-testid="step-up-panel">
+      <div style={{ ...sectionTitle, marginBottom: 8 }}>Confirm Your Identity</div>
+      <div style={{ fontSize: 12, color: C.muted, marginBottom: 10, lineHeight: 1.5 }}>
+        {step.request.title}
+      </div>
+      <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <input
+          type="password"
+          placeholder="Current password"
+          aria-label="Current password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          required
+          autoComplete="current-password"
+          style={inputBase}
+        />
+        {step.request.requiresSecondFactor && (
+          <>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button
+                type="button"
+                onClick={() => setFactor("totp")}
+                style={{ ...btnOutline, flex: 1, opacity: factor === "totp" ? 1 : 0.55 }}
+              >
+                Authenticator code
+              </button>
+              <button
+                type="button"
+                onClick={() => setFactor("recovery")}
+                style={{ ...btnOutline, flex: 1, opacity: factor === "recovery" ? 1 : 0.55 }}
+              >
+                Recovery code
+              </button>
+            </div>
+            {factor === "totp" ? (
+              <input
+                type="text"
+                inputMode="numeric"
+                placeholder="6-digit authenticator code"
+                aria-label="Authenticator code"
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
+                required
+                autoComplete="one-time-code"
+                style={inputBase}
+              />
+            ) : (
+              <input
+                type="text"
+                placeholder="Recovery code"
+                aria-label="Recovery code"
+                value={recoveryCode}
+                onChange={(e) => setRecoveryCode(e.target.value)}
+                required
+                autoComplete="off"
+                style={inputBase}
+              />
+            )}
+          </>
+        )}
+        <FlashMessage text={step.error} isError />
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+          <button
+            type="submit"
+            disabled={step.busy}
+            style={{ ...btnPrimary, flex: "1 1 140px", opacity: step.busy ? 0.6 : 1 }}
+          >
+            {step.busy ? "Verifying…" : "Confirm"}
+          </button>
+          <button
+            type="button"
+            onClick={step.cancelStepUp}
+            disabled={step.busy}
+            style={{ ...btnOutline, flex: "1 1 100px" }}
+          >
+            Cancel
+          </button>
+        </div>
+        <div style={{ fontSize: 9, color: C.faint, letterSpacing: 0.4 }}>
+          SINGLE-USE CONFIRMATION · VALID UP TO 5 MINUTES · NOT STORED OR PLACED IN URLS
+        </div>
+      </form>
     </div>
   );
 }
@@ -399,7 +567,7 @@ function AuthForm({ authLogin, authRegister }) {
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             required
-            minLength={8}
+            minLength={15}
             style={inputBase}
             onFocus={(e) => { e.target.style.borderColor = C.gold; }}
             onBlur={(e) => { e.target.style.borderColor = C.border; }}
@@ -633,31 +801,343 @@ function AccountSection({ user, onLogout }) {
   );
 }
 
+// ─── Two-factor authentication section (Priorities B, C, D) ────────────────
+
+function MfaSection({ mfaEnabled, onChange }) {
+  const step = useStepUp();
+  const [enrollment, setEnrollment] = useState(null);
+  const [code, setCode] = useState("");
+  const [recoveryCodes, setRecoveryCodes] = useState(null);
+  const [message, setMessage] = useState(null);
+  const [isError, setIsError] = useState(false);
+
+  const resetMessages = () => {
+    setMessage(null);
+    setIsError(false);
+  };
+
+  const startEnrollment = () => {
+    resetMessages();
+    setRecoveryCodes(null);
+    step.beginStepUp(
+      "mfa_enroll",
+      "Confirm your identity to begin authenticator setup.",
+      async (token) => {
+        const result = await enrollMfa(token);
+        setEnrollment({ secret: result.secret, otpauth_uri: result.otpauth_uri });
+        setCode("");
+      },
+      { requiresSecondFactor: mfaEnabled }
+    );
+  };
+
+  const handleEnable = (e) => {
+    e.preventDefault();
+    resetMessages();
+    const normalized = code.trim();
+    if (!normalized) {
+      setMessage("Enter the 6-digit code from your authenticator app.");
+      setIsError(true);
+      return;
+    }
+    step.beginStepUp(
+      "mfa_enable",
+      "Confirm your identity to enable two-factor authentication.",
+      async (token) => {
+        const result = await enableMfa(normalized, token);
+        setRecoveryCodes(result.recovery_codes || []);
+        setEnrollment(null);
+        setCode("");
+        onChange(true);
+        setMessage("Two-factor authentication is enabled.");
+      },
+      { requiresSecondFactor: mfaEnabled }
+    );
+  };
+
+  const handleRegenerate = () => {
+    resetMessages();
+    setEnrollment(null);
+    step.beginStepUp(
+      "mfa_recovery_regenerate",
+      "Confirm your identity to regenerate recovery codes. Existing codes will stop working.",
+      async (token) => {
+        const result = await regenerateRecoveryCodes(token);
+        setRecoveryCodes(result.recovery_codes || []);
+        setMessage("Recovery codes regenerated. Previous codes are no longer valid.");
+      },
+      { requiresSecondFactor: true }
+    );
+  };
+
+  const handleDisable = () => {
+    resetMessages();
+    setEnrollment(null);
+    step.beginStepUp(
+      "mfa_disable",
+      "Disabling two-factor authentication requires both your password and a second factor.",
+      async (token) => {
+        await disableMfa({}, token);
+        onChange(false);
+        setRecoveryCodes(null);
+        setMessage("Two-factor authentication is disabled.");
+      },
+      { requiresSecondFactor: true }
+    );
+  };
+
+  return (
+    <div style={card}>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          marginBottom: 14,
+        }}
+      >
+        <div style={sectionTitle}>Two-Factor Authentication</div>
+        <StatusChip active={mfaEnabled} label={mfaEnabled ? "ENABLED" : "DISABLED"} />
+      </div>
+
+      {recoveryCodes && (
+        <div
+          style={{
+            background: C.surface2,
+            border: `1px solid ${C.gold}55`,
+            borderRadius: 10,
+            padding: 14,
+            marginBottom: 12,
+          }}
+        >
+          <div style={{ fontSize: 12, fontWeight: 700, color: C.text, marginBottom: 6 }}>
+            Save these recovery codes now
+          </div>
+          <div style={{ fontSize: 11, color: C.muted, marginBottom: 8, lineHeight: 1.5 }}>
+            Each code can be used once. They will not be shown again.
+          </div>
+          <div
+            data-testid="recovery-codes"
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(120px, 1fr))",
+              gap: 6,
+              marginBottom: 10,
+            }}
+          >
+            {recoveryCodes.map((rc) => (
+              <code
+                key={rc}
+                style={{
+                  fontSize: 12,
+                  color: C.gold,
+                  background: "rgba(0,0,0,0.25)",
+                  borderRadius: 6,
+                  padding: "6px 8px",
+                  textAlign: "center",
+                  letterSpacing: 0.5,
+                }}
+              >
+                {rc}
+              </code>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => setRecoveryCodes(null)}
+            style={btnOutline}
+          >
+            I have saved these codes
+          </button>
+        </div>
+      )}
+
+      {!mfaEnabled && enrollment && (
+        <form onSubmit={handleEnable} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.5 }}>
+            Add this secret to your authenticator app, then enter the 6-digit code it shows.
+          </div>
+          <div style={{ fontSize: 11, color: C.faint, letterSpacing: 0.4 }}>
+            MANUAL SETUP KEY
+          </div>
+          <code
+            data-testid="totp-secret"
+            style={{
+              fontSize: 12,
+              color: C.gold,
+              background: C.surface2,
+              border: `1px solid ${C.border}`,
+              borderRadius: 8,
+              padding: "10px 12px",
+              wordBreak: "break-all",
+            }}
+          >
+            {enrollment.secret}
+          </code>
+          {enrollment.otpauth_uri && (
+            <div style={{ fontSize: 10, color: C.faint, wordBreak: "break-all", lineHeight: 1.4 }}>
+              {enrollment.otpauth_uri}
+            </div>
+          )}
+          <input
+            type="text"
+            inputMode="numeric"
+            placeholder="6-digit code"
+            aria-label="Authenticator code"
+            value={code}
+            onChange={(e) => setCode(e.target.value)}
+            required
+            autoComplete="one-time-code"
+            style={inputBase}
+          />
+          <button
+            type="submit"
+            disabled={step.busy}
+            style={{ ...btnPrimary, opacity: step.busy ? 0.6 : 1 }}
+          >
+            {step.busy ? "Verifying…" : "Verify & Enable"}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setEnrollment(null);
+              setCode("");
+            }}
+            disabled={step.busy}
+            style={btnOutline}
+          >
+            Cancel setup
+          </button>
+        </form>
+      )}
+
+      {(!mfaEnabled ? !enrollment : true) && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {!mfaEnabled ? (
+            <>
+              <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.5 }}>
+                Protect your account with an authenticator app and single-use recovery codes.
+              </div>
+              <button
+                type="button"
+                onClick={startEnrollment}
+                disabled={step.busy}
+                style={{ ...btnPrimary, opacity: step.busy ? 0.6 : 1 }}
+              >
+                Set Up Authenticator
+              </button>
+            </>
+          ) : (
+            <>
+              <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.5 }}>
+                Two-factor authentication is active. Sensitive actions require your password and a second factor.
+              </div>
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  onClick={handleRegenerate}
+                  disabled={step.busy}
+                  style={{ ...btnOutline, flex: "1 1 180px" }}
+                >
+                  Regenerate Recovery Codes
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDisable}
+                  disabled={step.busy}
+                  style={{ ...btnDanger, flex: "1 1 140px", padding: "10px 20px" }}
+                >
+                  Disable MFA
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      <div style={{ marginTop: 10 }}>
+        <FlashMessage text={message} isError={isError} />
+      </div>
+      <div style={{ marginTop: 10 }}>
+        <StepUpPanel step={step} />
+      </div>
+
+      <div style={{ fontSize: 9, color: C.faint, letterSpacing: 0.4, marginTop: 10 }}>
+        TOTP · SINGLE-USE RECOVERY CODES · STEP-UP PROTECTED
+      </div>
+    </div>
+  );
+}
+
 // ─── Broker connection section ─────────────────────────────────────────────
 
-function BrokerSection() {
+function BrokerSection({ mfaEnabled }) {
+  const step = useStepUp();
   const [apiKey, setApiKey] = useState("");
   const [apiSecret, setApiSecret] = useState("");
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState(null);
   const [isError, setIsError] = useState(false);
 
-  const handleConnect = async (e) => {
+  const handleConnect = (e) => {
     e.preventDefault();
     setLoading(true);
     setMessage(null);
     setIsError(false);
-    try {
-      const result = await connectBroker("UPSTOX", apiKey, apiSecret);
-      setMessage(`Credentials stored. Status: ${result.status}`);
-      setApiKey("");
-      setApiSecret("");
-    } catch (err) {
-      setMessage(err?.response?.data?.detail || err.message || "Failed to store credentials");
-      setIsError(true);
-    } finally {
-      setLoading(false);
-    }
+    step.beginStepUp(
+      "broker_credentials",
+      "Confirm your identity to store or replace your broker API credentials.",
+      async (token) => {
+        try {
+          const result = await connectBroker(
+            "UPSTOX",
+            apiKey,
+            apiSecret,
+            undefined,
+            undefined,
+            token
+          );
+          setMessage(`Credentials stored. Status: ${result.status}`);
+          setApiKey("");
+          setApiSecret("");
+        } catch (err) {
+          setMessage(
+            err?.response?.data?.detail || err.message || "Failed to store credentials"
+          );
+          setIsError(true);
+        } finally {
+          setLoading(false);
+        }
+      },
+      { requiresSecondFactor: mfaEnabled }
+    );
+  };
+
+  const handleOAuthConnect = () => {
+    setLoading(true);
+    setMessage(null);
+    setIsError(false);
+    step.beginStepUp(
+      "broker_reconnect",
+      "Confirm your identity to connect your broker account via OAuth.",
+      async (token) => {
+        try {
+          const result = await startBrokerConnect("UPSTOX", undefined, token);
+          if (result?.authorization_url) {
+            window.location.assign(result.authorization_url);
+          } else {
+            throw new Error("Failed to start broker authorization");
+          }
+        } catch (err) {
+          setMessage(
+            err?.response?.data?.detail || err.message || "Failed to start broker authorization"
+          );
+          setIsError(true);
+          setLoading(false);
+        }
+      },
+      { requiresSecondFactor: mfaEnabled }
+    );
   };
 
   return (
@@ -727,22 +1207,20 @@ function BrokerSection() {
           >
             {loading ? "Storing…" : "Store Credentials"}
           </button>
-          <a
-            href={loginUrl()}
-            style={{
-              ...btnOutline,
-              flex: "1 1 160px",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 6,
-              textDecoration: "none",
-            }}
+          <button
+            type="button"
+            onClick={handleOAuthConnect}
+            disabled={loading}
+            style={{ ...btnOutline, flex: "1 1 160px", opacity: loading ? 0.6 : 1 }}
           >
             Connect via OAuth →
-          </a>
+          </button>
         </div>
       </form>
+
+      <div style={{ marginTop: 10 }}>
+        <StepUpPanel step={step} />
+      </div>
 
       <div style={{ fontSize: 9, color: C.faint, letterSpacing: 0.4, marginTop: 10 }}>
         CREDENTIALS ENCRYPTED AT REST · NEVER LOGGED OR EXPOSED · BYOB ARCHITECTURE
@@ -753,7 +1231,8 @@ function BrokerSection() {
 
 // ─── Analytics Token section ───────────────────────────────────────────────
 
-function AnalyticsTokenSection() {
+function AnalyticsTokenSection({ mfaEnabled }) {
+  const step = useStepUp();
   const [hasToken, setHasToken] = useState(null);
   const [tokenInput, setTokenInput] = useState("");
   const [loading, setLoading] = useState(false);
@@ -773,38 +1252,52 @@ function AnalyticsTokenSection() {
     checkStatus();
   }, [checkStatus]);
 
-  const handleStore = async (e) => {
+  const handleStore = (e) => {
     e.preventDefault();
     setLoading(true);
     setMessage(null);
     setIsError(false);
-    try {
-      await connectAnalyticsToken(tokenInput);
-      setMessage("Analytics Token stored successfully.");
-      setTokenInput("");
-      checkStatus();
-    } catch (err) {
-      setMessage(err?.response?.data?.detail || err.message || "Failed to store token");
-      setIsError(true);
-    } finally {
-      setLoading(false);
-    }
+    step.beginStepUp(
+      "analytics_token",
+      "Confirm your identity to store or replace your Analytics Token.",
+      async (token) => {
+        try {
+          await connectAnalyticsToken(tokenInput, "UPSTOX", token);
+          setMessage("Analytics Token stored successfully.");
+          setTokenInput("");
+          checkStatus();
+        } catch (err) {
+          setMessage(err?.response?.data?.detail || err.message || "Failed to store token");
+          setIsError(true);
+        } finally {
+          setLoading(false);
+        }
+      },
+      { requiresSecondFactor: mfaEnabled }
+    );
   };
 
-  const handleRemove = async () => {
+  const handleRemove = () => {
     setLoading(true);
     setMessage(null);
     setIsError(false);
-    try {
-      await removeAnalyticsToken();
-      setMessage("Analytics Token removed.");
-      checkStatus();
-    } catch (err) {
-      setMessage(err?.response?.data?.detail || err.message || "Failed to remove token");
-      setIsError(true);
-    } finally {
-      setLoading(false);
-    }
+    step.beginStepUp(
+      "analytics_token",
+      "Confirm your identity to remove your Analytics Token.",
+      async (token) => {
+        try {
+          await removeAnalyticsToken("UPSTOX", token);
+          setMessage("Analytics Token removed.");
+          checkStatus();
+        } catch (err) {
+          setMessage(err?.response?.data?.detail || err.message || "Failed to remove token");
+          setIsError(true);
+        } finally {
+          setLoading(false);
+        }
+      },
+      { requiresSecondFactor: mfaEnabled }
+    );
   };
 
   return (
@@ -872,6 +1365,10 @@ function AnalyticsTokenSection() {
         </div>
       )}
 
+      <div style={{ marginTop: 10 }}>
+        <StepUpPanel step={step} />
+      </div>
+
       <div style={{ fontSize: 9, color: C.faint, letterSpacing: 0.4, marginTop: 10 }}>
         READ-ONLY · 1-YEAR VALIDITY · ENCRYPTED AT REST · NEVER EXPOSED IN UI/LOGS
       </div>
@@ -883,6 +1380,23 @@ function AnalyticsTokenSection() {
 
 export default function SettingsPage() {
   const { user, loading, isLoggedIn, login, register, logout } = useAuth();
+  const [mfaEnabled, setMfaEnabled] = useState(false);
+
+  useEffect(() => {
+    if (!isLoggedIn) {
+      setMfaEnabled(false);
+      return;
+    }
+    let active = true;
+    getMfaStatus()
+      .then((result) => {
+        if (active) setMfaEnabled(!!result?.enabled);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isLoggedIn, user?.user_id]);
 
   if (loading) {
     return (
@@ -901,8 +1415,9 @@ export default function SettingsPage() {
       ) : (
         <>
           <AccountSection user={user} onLogout={logout} />
-          <BrokerSection />
-          <AnalyticsTokenSection />
+          <MfaSection mfaEnabled={mfaEnabled} onChange={setMfaEnabled} />
+          <BrokerSection mfaEnabled={mfaEnabled} />
+          <AnalyticsTokenSection mfaEnabled={mfaEnabled} />
         </>
       )}
     </div>

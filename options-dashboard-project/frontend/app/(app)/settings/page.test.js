@@ -10,12 +10,19 @@ vi.mock("@/lib/useAuth", () => ({
 vi.mock("@/lib/api", () => ({
   loginUrl: () => "http://localhost:8000/auth/login",
   connectBroker: vi.fn(),
+  startBrokerConnect: vi.fn(),
   connectAnalyticsToken: vi.fn(),
-  getAnalyticsTokenStatus: vi.fn(),
+  getAnalyticsTokenStatus: vi.fn(() => Promise.resolve({ has_analytics_token: false })),
   removeAnalyticsToken: vi.fn(),
   getGoogleState: vi.fn(),
   resendVerification: vi.fn(),
   requestClaim: vi.fn(),
+  stepUp: vi.fn(),
+  getMfaStatus: vi.fn(() => Promise.resolve({ enabled: false })),
+  enrollMfa: vi.fn(),
+  enableMfa: vi.fn(),
+  disableMfa: vi.fn(),
+  regenerateRecoveryCodes: vi.fn(),
 }));
 
 import SettingsPage from "./page";
@@ -129,6 +136,14 @@ describe("SettingsPage — logged in state (polished sections)", () => {
   it("shows Sign Out button in Account header", () => {
     const html = renderToStaticMarkup(React.createElement(SettingsPage));
     expect(html).toContain("Sign Out");
+  });
+
+  it("shows Two-Factor Authentication section with setup action", () => {
+    const html = renderToStaticMarkup(React.createElement(SettingsPage));
+    expect(html).toContain("Two-Factor Authentication");
+    expect(html).toContain("DISABLED");
+    expect(html).toContain("Set Up Authenticator");
+    expect(html).toContain("STEP-UP PROTECTED");
   });
 
   it("shows Broker Connection section with Upstox card", () => {

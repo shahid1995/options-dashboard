@@ -104,7 +104,12 @@ def test_init_db_uses_alembic(monkeypatch, temp_engine):
     assert "paper_orders" in tables
     assert "alembic_version" in tables
     assert "email_verification_tokens" in tables
-    assert len(tables) == 28  # 27 app tables + alembic_version (F-01 added email_verification_tokens)
+    # 30 app tables + alembic_version (P0 added platform_login_oauth_states,
+    # broker_connect_oauth_states and step_up_proofs).
+    assert len(tables) == 31
+    assert "platform_login_oauth_states" in tables
+    assert "broker_connect_oauth_states" in tables
+    assert "step_up_proofs" in tables
 
 
 def test_init_db_creates_legacy_columns_via_baseline(monkeypatch, temp_engine):

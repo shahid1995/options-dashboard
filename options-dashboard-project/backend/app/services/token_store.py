@@ -45,7 +45,7 @@ _SESSION_TTL_SECONDS = 60 * 60 * 24
 # the session cache under their session_id for session creation bookkeeping,
 # but they are NEVER broker access tokens (F-03).  get_token() must reject
 # them so no endpoint can pass a marker to a broker adapter.
-PLATFORM_SESSION_MARKER_PREFIXES = ("email:", "google:")
+PLATFORM_SESSION_MARKER_PREFIXES = ("email:", "google:", "upstox:", "mfa:")
 
 
 def is_platform_session_marker(value: str | None) -> bool:

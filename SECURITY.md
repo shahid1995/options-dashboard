@@ -258,25 +258,55 @@ Do not rotate the production encryption key casually.
 
 StrikeNova has security-sensitive OAuth flows for broker and Google authentication.
 
-### 7.1 Broker OAuth state
+### 7.1 Dedicated OAuth state tables
 
-Broker OAuth state is HMAC-signed when it carries session binding information.
+OAuth state is persisted in dedicated, purpose-specific tables — never a generic
+`oauth_states` table and never signed payloads that can be downgraded:
 
-The signed payload can include:
+- `platform_login_oauth_states` for anonymous platform identity login;
+- `broker_connect_oauth_states` for authenticated BYO broker connection.
 
-- initiating session;
-- broker identifier;
-- timestamp.
+Both tables store only the SHA-256 hash of the raw CSPRNG state (the raw value
+is sent to the provider and returned in the callback URL, never stored) and the
+SHA-256 hash of a protected browser-binding nonce delivered in an `HttpOnly`
+short-lived cookie. Rows also record provider/broker identifier, creation
+timestamp, expiry, optional validated relative return path (sanitized against
+absolute URLs, protocol-relative URLs, backslashes, `%2f`/`%5c` encoding,
+control characters, `://`, and over-length values), and for broker connect the
+initiating user, session hash, and owned connection id. Platform-login state is
+not bound to an existing user or session.
 
-The server validates the signature, expiry, and pending-state presence before accepting the callback.
+State is consumed atomically with a conditional database update (single use),
+after validating expiry, browser nonce hash, and (for broker connect) the active
+session user and owned connection. Replay, expiry, browser mismatch, or a
+concurrent second callback fails closed with a generic error. Raw state, codes,
+tokens, nonces, and secrets are never logged.
 
-Consumed state is removed so it cannot be replayed through the same pending-state path.
+The migrations refuse to downgrade while either state table (or the TOTP
+replay counter) contains data, rather than silently discarding security state.
 
-### 7.2 Callback identity binding
+### 7.2 Callback identity binding and BYO broker connection
 
-The authenticated-first broker flow binds OAuth initiation to the initiating session.
+Anonymous platform login (`GET /auth/login`) establishes platform
+identity/session only: it never creates a `BrokerConnection`, `BrokerApiKey`, or
+`BrokerCredential`, never stores a broker token, and grants no market-data or
+trading capability. A broker-supplied email is attached only when creating a
+brand-new unowned account and is never used to link to an existing account or
+to mark email ownership verified.
 
-The callback must resolve the same user/connection context rather than guessing the owner from an arbitrary active session.
+Broker connection is a separate authenticated flow (`POST
+/auth/broker/connect/start`, requiring a step-up proof and an owned
+credential-bearing connection for that user). It resolves the user's own stored
+API key/secret only, fails closed when those credentials are missing or
+invalid, never falls back to platform-wide credentials, and binds state to
+user + session + connection. The callback validates the active session user and
+owned connection/broker, attaches the resulting broker token only to that
+connection and session, and can never attach a connection or token to another
+user.
+
+Platform login sessions carry a non-retrievable marker prefix
+(`email:`, `google:`, `upstox:`, `mfa:`); broker-token lookup rejects markers
+and returns tokens only for an active, owned, connected broker session.
 
 ### 7.3 Google OAuth nonce binding
 
@@ -294,7 +324,7 @@ Google ID-token verification additionally requires `email_verified === true` and
 - Legacy password accounts are never backfilled as verified; they require the owner-claim flow with a new password, which also revokes all existing sessions.
 - Verification and claim emails are sent through the pluggable `email_delivery` boundary. Senders must return an explicit `EmailDeliveryResult`; a missing/malformed result, an exception, or a non-accepted result is treated as failed delivery. The default no-op sender reports `not_configured` and is never treated as successful delivery, so a real provider must be configured before verification emails can leave the system.
 - Failed delivery must not leave a usable undelivered token: a failed registration deletes the just-created pending account and its tokens, and failed resend/claim delivery revokes the newly issued token. Raw tokens are never logged; failed-delivery logs contain only the error class. Generic responses never assert that delivery succeeded.
-- `/readiness` exposes non-sensitive email-delivery readiness (`configured` and `status`: `configured`, `not_configured`, or `unavailable`) and never exposes tokens, recipient addresses, credentials, or provider secrets.
+- `/readiness` exposes non-sensitive email-delivery readiness (`configured` and `status`: `configured`, `not_configured`, or `unavailable`) and never exposes tokens, recipient addresses, credentials, or provider secrets. When email delivery is not configured or unavailable, overall readiness reports degraded (`503`) because required authentication email operations cannot be performed. OAuth callback error redirects use only a small allowlist of safe internal codes (`authorization_denied`, `sign_in_failed`, `account_inactive`, `account_setup_failed`, `broker_connection_failed`), never raw provider or exception strings.
 
 ### 7.4 OAuth failure behavior
 
@@ -433,7 +463,7 @@ Where email/password authentication is used, passwords are not stored as plainte
 
 The current implementation:
 
-- requires 12–128 characters and rejects passwords containing the account's email local part (4+ characters), common denylist entries, and fewer than four distinct characters (`PASSWORD_MIN_LENGTH=12`, `PASSWORD_MAX_LENGTH=128`, `services/account_security.py:validate_password`);
+- requires 15–128 characters for password-only accounts, rejects a local blocklist of common/weak passwords (including email local-part matches), and imposes no composition rules (`PASSWORD_MIN_LENGTH=15`, `PASSWORD_MAX_LENGTH=128`, `services/account_security.py:validate_password`); passwords are not trimmed, transformed, or logged; the policy is enforced on registration, reset, and change but is not retroactively applied to existing legacy users;
 - generates a random 16-byte salt;
 - hashes with scrypt (`N=16384, r=8, p=1, dklen=32`) and stores the parameters, salt, and derived digest in a self-describing `scrypt$N$r$p$salt$digest` format;
 - verifies legacy PBKDF2-HMAC-SHA256 (480,000 iterations) hashes and rehashes them to scrypt on successful sign-in (`password_needs_rehash`, updated `password_changed_at`);
@@ -477,14 +507,40 @@ All unauthenticated auth entry points (`/auth/register`, `/auth/login-email`, `/
 - `POST /auth/change-password` requires an authenticated session, verifies the current password, validates the new password, revokes other sessions (keeping the current one), and reports the number of revoked sessions.
 - The frontend reset page (`/reset-password`) reads the token from the URL fragment into memory and scrubs it from the URL before submitting.
 
-### 12.4 Multi-factor authentication (F-07)
+### 12.4 Multi-factor authentication (F-07 / Priorities B, C)
 
 - TOTP (RFC 6238, SHA-1, 30-second step, 6 digits) with single-use recovery codes (`MFA_ENABLED=true` by default); no third-party dependency is introduced.
-- Enrollment (`POST /auth/mfa/enroll`) generates a secret bound to the account, returns an `otpauth://` URI, and requires a valid TOTP code before enabling (`POST /auth/mfa/enable`); the TOTP secret is stored encrypted (`users.mfa_secret_encrypted`) and recovery codes are stored only as salted hashes (`users.mfa_recovery_codes_hashed`).
-- Disabling MFA (`POST /auth/mfa/disable`) requires the current password and a valid TOTP or recovery code.
+- TOTP replay prevention: a matched code is tied to its time-step counter and the last accepted counter is persisted per user (`users.last_totp_counter`). A counter less than or equal to the stored value is rejected; the update is atomic and the counter is not consumed when verification fails. Migration `f2a3b4c5d6e7` adds this column and refuses to downgrade while any counter is set.
+- Recovery codes carry 128 bits of CSPRNG entropy (`secrets.token_hex(16)`, displayed as grouped hex) and are stored only as salted hashes. They are consumed atomically and single-use, never returned by status endpoints, and shown only once at enablement or regeneration. Regeneration and MFA disable invalidate prior codes; legacy 8-hex codes remain verifiable for compatibility.
+- Enrollment (`POST /auth/mfa/enroll`) generates a secret bound to the account, returns an `otpauth://` URI, and requires a valid TOTP code before enabling (`POST /auth/mfa/enable`); the TOTP secret is stored encrypted (`users.mfa_secret_encrypted`). Account-level rate limiting applies to login verification, enrollment, enablement, disablement, and recovery-code use.
+- Disabling MFA (`POST /auth/mfa/disable`) requires a step-up proof whose issuance itself requires the current password AND a valid TOTP or recovery code — neither password alone nor a TOTP code alone is sufficient.
 - A pending MFA challenge awaiting second-factor entry is held only in memory by the frontend (never `localStorage`/`sessionStorage`) and expires with a short TTL.
 - Login (`POST /auth/login-email`, `POST /auth/google`) for an MFA-enabled account returns `mfa_required: true` with a short-lived single-use challenge token (`MFA_LOGIN_PURPOSE`, 5-minute TTL) and no session cookie; `POST /auth/mfa/verify` accepts a TOTP code or a single-use recovery code and only then issues the session cookie and CSRF token. Recovery codes are consumed atomically.
 - Passkeys/WebAuthn are not implemented in the current baseline; TOTP + recovery codes are the supported second factor. Passkey support would be a separate approved change.
+
+### 12.5 Step-up re-authentication for sensitive actions (Priority D)
+
+Sensitive account-security actions require a fresh, short-lived proof issued by
+`POST /auth/step-up` immediately before the action:
+
+- protected actions: MFA enrollment, enablement, disablement, recovery-code
+  regeneration, broker API credential store/update, broker OAuth reconnection,
+  and Analytics Token connect/replace/revoke;
+- the proof is bound to the current user, session, and exact purpose; TTL is
+  clamped to at most 5 minutes; only its SHA-256 hash is stored; the raw value
+  is returned once in the JSON response and sent via `X-Step-Up-Token` (or body
+  field), never in a URL or log; ordinary login/MFA challenge tokens cannot
+  substitute;
+- consumption is an atomic single-use conditional update; missing, invalid,
+  expired, replayed, wrong-purpose, wrong-user, or wrong-session proofs fail
+  closed with `403`;
+- issuance requires the primary password; MFA-enabled accounts also require a
+  second factor (TOTP or recovery code), and `mfa_disable` always requires both;
+  failed second-factor checks do not consume the TOTP counter or a recovery
+  code; passwordless accounts fail closed until a password is configured.
+
+The frontend settings page collects re-authentication in memory in a step-up
+panel and sends the proof only as the `X-Step-Up-Token` header.
 
 ---
 
@@ -649,7 +705,11 @@ Do not put into browser-visible code:
 - server authorization decisions;
 - private provider tokens that do not need to reach the browser.
 
-The session identifier lives only in an `HttpOnly` cookie set by the backend; the frontend must not read it, persist it in `localStorage`/`sessionStorage`, place it in a URL fragment, or send it as a WebSocket subprotocol. The CSRF synchronizer token is held only in memory. The Next.js app emits security headers and a Content-Security-Policy (`next.config.js`): `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, restrictive `Permissions-Policy`, API/WS-origin allowlisting, `frame-ancestors 'none'`, and HSTS in production only.
+The session identifier lives only in an `HttpOnly` cookie set by the backend; the frontend must not read it, persist it in `localStorage`/`sessionStorage`, place it in a URL fragment, or send it as a WebSocket subprotocol. The CSRF synchronizer token is held only in memory. Step-up proofs are likewise held only in memory, sent only via `X-Step-Up-Token`, and never placed in URLs or storage.
+
+The Next.js app emits security headers (`nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, restrictive `Permissions-Policy`, production-only HSTS) from `next.config.js` and a Content-Security-Policy from `middleware.js` with a per-request CSPRNG nonce (`lib/csp.js`). Next.js only attaches the nonce to its inline bootstrap/streaming scripts during dynamic rendering, so the root layout sets `dynamic = "force-dynamic"` and all routes render per request. In production `script-src` is `'self' 'nonce-…' https://accounts.google.com` with no `'unsafe-inline'` and no `'unsafe-eval'`; development additionally allows `'unsafe-eval'` for framework tooling but still forbids inline scripts. `script-src-attr 'none'`, `frame-ancestors 'none'`, `base-uri 'self'`, `form-action 'self'`, `object-src 'none'`, and API/WS-origin `connect-src` are enforced in both modes.
+
+Known limitation: `style-src` retains `'self' 'unsafe-inline'` because existing components use React inline `style` props; migrating to a nonce/hash-based style pipeline is a follow-up and is not treated as a substitute for script protection.
 
 Backend authorization remains mandatory regardless of frontend route protection.
 
@@ -692,11 +752,12 @@ The architecture should explicitly defend against at least these classes of fail
 | Cross-site request forgery | Session-bound HMAC synchronizer token (`X-CSRF-Token`) enforced on unsafe cookie-auth requests |
 | Clickjacking / MIME sniffing | `X-Frame-Options: DENY`, CSP `frame-ancestors 'none'`, `nosniff` |
 | Credential stuffing / brute force | Progressive source-scoped account + IP rate limiting, fail-closed limiter |
-| MFA bypass / replay | TOTP + single-use recovery codes; short-lived single-use challenge token; encrypted secret, hashed recovery codes |
+| MFA bypass / replay | TOTP time-step counter persistence (`<=` replay rejection), 128-bit single-use recovery codes, short-lived single-use challenge token, step-up re-authentication; encrypted secret, hashed recovery codes |
+| Sensitive-action CSRF/session abuse | Purpose/user/session-bound single-use step-up proofs (<=5 min, hashed at rest, header transport) |
 | Password reset token abuse | Hashed single-use expiring token; generic responses; fail-safe delivery; revoke all sessions on reset |
 | Session mix-up | Canonical UserSession → User.id resolution |
-| OAuth CSRF/state tampering | HMAC-signed state and pending-state validation |
-| OAuth replay | Expiry + consume-on-use state handling |
+| OAuth CSRF/state tampering | CSPRNG state hashed at rest, protected browser-binding nonce, dedicated purpose tables, atomic consume |
+| OAuth replay | Short expiry + atomic single-use consumption; conservative downgrade refusal |
 | Google ID-token replay across auth attempts | Nonce binding |
 | Cross-user resource access | User-scoped authorization queries |
 | Broker credential disclosure | Encryption at rest + secret-safe logging |
@@ -758,11 +819,20 @@ A security-sensitive change should, where applicable, verify:
 
 ### OAuth
 
-- valid signed state succeeds;
-- tampered state fails;
+- valid state succeeds;
+- tampered/unknown state fails;
 - expired state fails;
-- replayed state fails;
-- incorrect nonce fails.
+- replayed state fails (including concurrent consumption);
+- incorrect browser-binding nonce fails;
+- wrong user/session/connection broker callback fails without attaching tokens;
+- migration upgrade/downgrade refusal preserves state.
+
+### Step-up re-authentication
+
+- missing, invalid, expired, replayed, wrong-purpose, wrong-user, and
+  wrong-session proofs are rejected with `403`;
+- MFA-enabled accounts require primary + second factor; disable requires both;
+- failed second-factor attempts do not consume TOTP counters or recovery codes.
 
 ### Secrets
 

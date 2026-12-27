@@ -88,8 +88,10 @@ class Settings(BaseSettings):
     CSRF_ENFORCED: bool = True
     # MFA (TOTP + single-use recovery codes).
     MFA_ENABLED: bool = True
-    # Password policy.
-    PASSWORD_MIN_LENGTH: int = 12
+    # Step-up re-authentication proof TTL (must be <= 300 seconds).
+    STEP_UP_TTL_SECONDS: int = 300
+    # Password policy (NIST-style length policy; no composition rules).
+    PASSWORD_MIN_LENGTH: int = 15
     PASSWORD_MAX_LENGTH: int = 128
 
     # F-02: auth anti-automation.  Process-local only (single-process honesty).

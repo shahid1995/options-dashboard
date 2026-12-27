@@ -36,6 +36,59 @@ Do not add entries for:
 
 ## Current baseline
 
+### 2026-12 - P0 Account Security Remediation follow-up (OAuth state, TOTP replay, recovery/password, step-up, CSP)
+
+- **Dedicated OAuth state schema:** anonymous platform login and authenticated
+  BYO broker connect now use `platform_login_oauth_states` and
+  `broker_connect_oauth_states` instead of signed generic state or a shared
+  table. State and browser-binding nonce are stored only as SHA-256 hashes;
+  raw state is CSPRNG, short-lived, atomically single-use, and never logged.
+  Platform Upstox login is identity/session-only (no broker connection,
+  credential, token, or market/trading capability; no email-based account
+  linking). Broker connect is a separate authenticated step-up-protected flow
+  using only the user's own stored API credentials, bound to user + session +
+  owned connection, failing closed on missing/invalid credentials.
+- **Migrations:** `e1f2a3b4c5d6_add_dedicated_oauth_state_and_step_up_tables`
+  (down from `d5e6f7a8b9c0`) adds the OAuth state tables and `step_up_proofs`;
+  `f2a3b4c5d6e7_add_totp_replay_counter_to_users` adds
+  `users.last_totp_counter`. Downgrades conservatively refuse while state or
+  counter data exists.
+- **TOTP replay prevention:** matched codes are tracked by time-step counter;
+  the last accepted counter is persisted per user and counters `<=` the stored
+  value are rejected via atomic update. Failed checks do not consume state.
+  Account-level rate limiting covers verify/enroll/enable/disable/recovery.
+- **Recovery codes and passwords:** recovery codes now carry 128-bit CSPRNG
+  entropy, stored as hashes, consumed atomically and shown once (legacy 8-hex
+  codes still verify); regenerating/disabling invalidates old codes. Password
+  policy is 15–128 chars with a local blocklist, no composition rules, no
+  trimming/logging; legacy hashes remain usable and policy applies to new
+  registration/reset/change only.
+- **Step-up re-authentication:** `POST /auth/step-up` issues purpose/user/
+  session-bound, hash-at-rest, single-use proofs (TTL <=5 minutes, header-only
+  `X-Step-Up-Token`), requiring password and, for MFA-enabled accounts or MFA
+  disable, a second factor. MFA enroll/enable/disable/regenerate, broker
+  credential changes/reconnect, and Analytics Token changes require step-up.
+  Frontend settings page implements in-memory step-up confirmation, MFA
+  management, recovery-code display, and broker OAuth start.
+- **Readiness and CSP:** email `not_configured`/`unavailable` degrades overall
+  readiness; OAuth error redirects use safe internal codes only. Production
+  CSP is emitted per-request from middleware with a script nonce, no
+  `'unsafe-inline'` or `'unsafe-eval'` in `script-src`; development allows
+  `'unsafe-eval'` only. Because Next.js attaches middleware nonces only during
+  dynamic rendering, the root layout sets `dynamic = "force-dynamic"` and
+  routes render per request; live checks confirmed the production header nonce
+  matches all inline script nonces. `style-src` retains `'unsafe-inline'` for
+  existing React inline styles (documented limitation).
+- Verification (local only): backend focused suites 229 passed; new focused
+  remediation tests 34 and isolated SQLite migration tests 8 passed; CI
+  account-security/auth/identity/OAuth/ownership subset 474 passed; Pylint
+  gate 10.00/10; full
+  backend suite 3338 passed / 25 failed (9 matched pre-existing failures on a
+  pristine HEAD export; the other 16 depend on full-suite ordering and pass in
+  isolation on pristine HEAD); frontend Vitest 1926 passed / 86 files and
+  `next build` succeeded. No shared/staging/production/Neon database, live
+  infrastructure, credentials, or deployment was touched.
+
 ### 2026-12 - Account Security Hardening (F-05..F-15)
 
 - **F-05 (cookie-only browser sessions):** browser authentication now uses an

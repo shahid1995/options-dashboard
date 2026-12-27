@@ -20,7 +20,16 @@ from uuid import uuid4
 logger = logging.getLogger(__name__)
 
 from cryptography.fernet import InvalidToken
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, UniqueConstraint, update
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    update,
+)
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -151,6 +160,8 @@ class User(Base):
     mfa_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     mfa_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     mfa_recovery_codes_hashed: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Highest accepted TOTP time-step counter (replay prevention).
+    last_totp_counter: Mapped[int | None] = mapped_column(Integer, nullable=True)
     password_changed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     __table_args__ = (
@@ -197,6 +208,73 @@ class EmailVerificationToken(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
     used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class PlatformLoginOAuthState(Base):
+    """Dedicated DB-backed OAuth state for anonymous platform login.
+
+    Identity-only flow: no user/session/connection ownership is stored.  Only
+    the SHA-256 hash of the raw CSPRNG state is persisted; the optional browser
+    binding nonce is stored hashed and compared against an HttpOnly cookie.
+    """
+
+    __tablename__ = "platform_login_oauth_states"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    state_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    broker: Mapped[str] = mapped_column(String(32), default="UPSTOX")
+    browser_nonce_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    return_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class BrokerConnectOAuthState(Base):
+    """Dedicated DB-backed OAuth state for authenticated BYO broker connect.
+
+    Bound to the initiating user, platform session, broker, and optional
+    protected browser nonce.  No shared/generic OAuth state table is used.
+    """
+
+    __tablename__ = "broker_connect_oauth_states"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    state_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    session_hash: Mapped[str] = mapped_column(String(64), index=True)
+    broker: Mapped[str] = mapped_column(String(32), default="UPSTOX")
+    # The owned BrokerConnection whose BYO credentials authorise this connect.
+    # Nullable only for defensive compatibility; the broker-connect route
+    # requires a credential-bearing owned connection and fails closed otherwise.
+    connection_id: Mapped[str | None] = mapped_column(
+        ForeignKey("broker_connections.id", ondelete="SET NULL"), nullable=True
+    )
+    browser_nonce_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    return_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class StepUpProof(Base):
+    """Single-use, short-lived step-up re-authentication proof.
+
+    Only the SHA-256 hash of the raw proof is stored.  Proofs are bound to
+    the exact user, session, and purpose and consumed with a conditional
+    UPDATE so concurrent requests can only use a proof once.
+    """
+
+    __tablename__ = "step_up_proofs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    session_hash: Mapped[str] = mapped_column(String(64), index=True)
+    purpose: Mapped[str] = mapped_column(String(32), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class BrokerConnection(Base):
@@ -431,7 +509,17 @@ def revoke_all_user_sessions(db: Session, user_id: str) -> int:
 
 
 def get_or_create_user_from_upstox(db: Session, profile: dict) -> User:
-    """Map the authenticated Upstox identity to one durable StrikeNova user."""
+    """Map the authenticated Upstox identity to one durable StrikeNova user.
+
+    Identity-only mapping (Priority A):
+    - Lookup is strictly by the stable verified provider subject
+      ``(broker_provider, broker_user_id)``.  Never link by email.
+    - A broker-supplied email is only attached to a NEW account when it is not
+      already owned by another StrikeNova account.  An existing account's email
+      is never overwritten by broker data.
+    - ``email_verified_at`` is never set from broker profile data.
+    - Platform-owned disabled/suspended states are never reactivated here.
+    """
     data = profile.get("data") if isinstance(profile, dict) else None
     data = data if isinstance(data, dict) else {}
 
@@ -439,7 +527,9 @@ def get_or_create_user_from_upstox(db: Session, profile: dict) -> User:
     if not broker_user_id:
         raise ValueError("Upstox profile did not contain a broker user_id")
 
-    provider = str(data.get("broker") or "UPSTOX").strip().upper()
+    # Provider identity is fixed for this adapter: the verified subject is the
+    # Upstox user_id, not a profile-supplied broker string.
+    provider = "UPSTOX"
     email = str(data.get("email") or "").strip().lower() or None
     display_name = str(data.get("user_name") or "").strip() or None
     broker_active = bool(data.get("is_active", True))
@@ -451,9 +541,15 @@ def get_or_create_user_from_upstox(db: Session, profile: dict) -> User:
     )
 
     if user is None:
+        # Never silently attach an email already owned by another account.
+        safe_email = None
+        if email:
+            owner = db.query(User).filter(User.email == email).one_or_none()
+            if owner is None:
+                safe_email = email
         user = User(
             id=str(uuid4()),
-            email=email,
+            email=safe_email,
             display_name=display_name,
             status="active" if broker_active else "suspended",
             identity_source="upstox",
@@ -463,7 +559,8 @@ def get_or_create_user_from_upstox(db: Session, profile: dict) -> User:
         )
         db.add(user)
     else:
-        user.email = email or user.email
+        # Never attach or overwrite an email on an existing account from broker
+        # profile data; email is only attached at initial account creation.
         user.display_name = display_name or user.display_name
         # Do not let broker login silently undo a future StrikeNova admin
         # suspension/disable action. Only an active account may be refreshed
@@ -628,12 +725,79 @@ def save_recovery_hashes(user: User, hashes: list[str]) -> None:
     user.mfa_recovery_codes_hashed = json.dumps(list(hashes)) if hashes else None
 
 
+def accept_totp_counter(db: Session, user_id: str, counter: int) -> bool:
+    """Atomically persist the highest accepted TOTP time-step for *user_id*.
+
+    Returns True only when *counter* is strictly newer than the stored counter
+    (or no counter has been accepted yet).  The conditional UPDATE makes
+    concurrent submissions of the same code resolve to exactly one winner.
+    """
+    if not isinstance(counter, int) or counter < 0:
+        return False
+    from sqlalchemy import or_
+
+    result = db.execute(
+        update(User)
+        .where(
+            User.id == user_id,
+            or_(User.last_totp_counter.is_(None), User.last_totp_counter < counter),
+        )
+        .values(last_totp_counter=counter)
+        .execution_options(synchronize_session=False)
+    )
+    return result.rowcount == 1
+
+
+def consume_recovery_code_atomic(
+    db: Session, user_id: str, matcher
+) -> bool:
+    """Atomically consume a single-use recovery code via compare-and-swap.
+
+    *matcher* receives the current list of stored hashes and returns
+    ``(matched, remaining_hashes)``.  The JSON column is updated with a
+    conditional ``UPDATE ... WHERE mfa_recovery_codes_hashed = <old>`` so two
+    concurrent consumers of the same code cannot both succeed.  Retries a few
+    times on a lost race, then fails closed.
+    """
+    import json
+
+    for _ in range(5):
+        row = (
+            db.query(User)
+            .filter(User.id == user_id)
+            .execution_options(populate_existing=True)
+            .one_or_none()
+        )
+        if row is None:
+            return False
+        old_raw = row.mfa_recovery_codes_hashed
+        hashes = load_recovery_hashes(row)
+        matched, remaining = matcher(hashes)
+        if not matched:
+            return False
+        new_raw = json.dumps(list(remaining)) if remaining else None
+        stmt = update(User).where(User.id == user_id)
+        if old_raw is None:
+            stmt = stmt.where(User.mfa_recovery_codes_hashed.is_(None))
+        else:
+            stmt = stmt.where(User.mfa_recovery_codes_hashed == old_raw)
+        result = db.execute(
+            stmt.values(mfa_recovery_codes_hashed=new_raw).execution_options(
+                synchronize_session=False
+            )
+        )
+        if result.rowcount == 1:
+            db.expire(row)
+            return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Platform session / broker token resolution
 # ---------------------------------------------------------------------------
 
 # Platform identity markers must never be interpreted as broker access tokens.
-PLATFORM_SESSION_MARKER_PREFIXES = ("email:", "google:")
+PLATFORM_SESSION_MARKER_PREFIXES = ("email:", "google:", "upstox:", "mfa:")
 
 
 def is_platform_session_marker(value: str | None) -> bool:
@@ -963,6 +1127,93 @@ def store_credentials(
     conn.updated_at = _utcnow()
     db.flush()
     return conn
+
+
+def find_credential_connection(
+    db: Session,
+    user_id: str,
+    broker: str,
+) -> BrokerConnection | None:
+    """Return an owned credential-bearing connection for BYO broker connect.
+
+    Requires BOTH an encrypted API key and API secret (fail closed if either is
+    missing).  Preference: pending (newest) → connected default → newest.
+    """
+    broker_upper = broker.upper()
+    rows = (
+        db.query(BrokerConnection)
+        .filter(
+            BrokerConnection.user_id == user_id,
+            BrokerConnection.broker == broker_upper,
+            BrokerConnection.broker_api_key_encrypted.isnot(None),
+            BrokerConnection.broker_api_secret_encrypted.isnot(None),
+        )
+        .order_by(BrokerConnection.created_at.desc())
+        .all()
+    )
+    if not rows:
+        return None
+    for row in rows:
+        if row.status == "pending":
+            return row
+    for row in rows:
+        if row.is_default:
+            return row
+    return rows[0]
+
+
+def resolve_connection_credentials(connection: BrokerConnection) -> dict:
+    """Resolve credentials from ONE specific owned connection, failing closed.
+
+    Never falls back to platform-level settings or another connection.
+    """
+    from app.crypto import decrypt
+
+    if not connection.broker_api_key_encrypted or not connection.broker_api_secret_encrypted:
+        raise ValueError("Broker connection has no stored API credentials")
+    try:
+        api_key = decrypt(connection.broker_api_key_encrypted)
+        api_secret = decrypt(connection.broker_api_secret_encrypted)
+    except (InvalidToken, ValueError, AttributeError, UnicodeError) as exc:
+        raise ValueError("Stored broker credentials could not be decrypted") from exc
+    if not api_key or not api_secret:
+        raise ValueError("Stored broker credentials are incomplete")
+    credentials = {"api_key": api_key, "api_secret": api_secret}
+    if connection.broker_redirect_uri:
+        credentials["redirect_uri"] = connection.broker_redirect_uri
+    return credentials
+
+
+def persist_broker_token_for_session(
+    db: Session,
+    *,
+    connection_id: str,
+    session_id: str,
+    access_token: str,
+    expires_at: datetime | None = None,
+) -> BrokerToken:
+    """Persist an encrypted broker token bound to an existing session."""
+    from app.crypto import encrypt
+
+    if not access_token or is_platform_session_marker(access_token):
+        raise ValueError("Refusing to persist an empty or platform-marker token")
+    session_hash = hash_session_id(session_id)
+    row = (
+        db.query(BrokerToken)
+        .filter(
+            BrokerToken.connection_id == connection_id,
+            BrokerToken.session_hash == session_hash,
+        )
+        .one_or_none()
+    )
+    if row is None:
+        row = BrokerToken(connection_id=connection_id, session_hash=session_hash)
+        db.add(row)
+    row.broker_token_encrypted = encrypt(access_token)
+    row.broker_token_expires_at = expires_at
+    row.created_at = _utcnow()
+    db.flush()
+    return row
 
 
 def get_or_create_connection(

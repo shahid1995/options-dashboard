@@ -1,10 +1,9 @@
 import logging
 import secrets
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -23,21 +22,14 @@ from app.identity import (
     GoogleAccountLinkRequiredError,
     GoogleLinkUntrustedError,
     User,
-    hash_session_id,
-    list_active_sessions,
-    load_recovery_hashes,
-    password_needs_rehash,
-    consume_email_token,
-    create_session_record,
-    get_active_session,
-    get_or_create_connection,
-    get_or_create_user_from_google,
-    get_or_create_user_from_upstox,
+    accept_totp_counter,
+    consume_recovery_code_atomic,
+    find_credential_connection,
+    hash_email_token,
     hash_password,
-    issue_email_token,
-    link_google_to_user,
-    remove_analytics_token,
-    resolve_user_credentials,
+    hash_session_id,
+    persist_broker_token_for_session,
+    resolve_connection_credentials,
     revoke_all_user_sessions,
     revoke_email_tokens,
     revoke_other_user_sessions,
@@ -47,6 +39,18 @@ from app.identity import (
     store_analytics_token,
     store_credentials,
     verify_password,
+)  # noqa: F401  (re-exports used by tests/helpers historically)
+from app.identity import (
+    consume_email_token,
+    create_session_record,
+    get_active_session,
+    get_or_create_user_from_google,
+    get_or_create_user_from_upstox,
+    issue_email_token,
+    link_google_to_user,
+    list_active_sessions,
+    password_needs_rehash,
+    remove_analytics_token,
 )
 from app.routers.deps import CurrentUser, AuthenticatedUser, get_session_id
 from app.services.account_security import (
@@ -56,15 +60,30 @@ from app.services.account_security import (
     generate_totp_secret,
     hash_client_ip,
     hash_recovery_code,
+    match_totp_counter,
     sanitize_user_agent,
     validate_password,
     verify_and_remove_recovery_code,
-    verify_totp,
 )
 from app.services import token_store
+from app.services.oauth_state import (
+    consume_broker_connect_state,
+    consume_platform_login_state,
+    create_broker_connect_state,
+    create_platform_login_state,
+    find_oauth_state_kind,
+    sanitize_return_path,
+)
 from app.services.rate_limiter import (
     enforce_auth_rate_limit,
     record_auth_success,
+)
+from app.services.step_up import (
+    STEP_UP_PURPOSES,
+    issue_step_up_proof,
+    pick_step_up_token,
+    require_step_up,
+    require_step_up_any,
 )
 
 logger = logging.getLogger(__name__)
@@ -144,7 +163,37 @@ def _deliver_action_email(email: str, raw_token: str, purpose: str, ttl_minutes:
 # Legacy alias retained for callers/tests that reference the cookie name.
 SESSION_COOKIE = settings.SESSION_COOKIE_NAME
 OAUTH_BROWSER_NONCE_COOKIE = "oauth_state_nonce"
+BROKER_CONNECT_NONCE_COOKIE = "broker_connect_nonce"
 GOOGLE_BROWSER_NONCE_COOKIE = "google_oauth_nonce"
+
+# Small allowlist of internal OAuth error codes used in redirects.  Raw
+# provider/exception strings are never placed in URLs.
+SAFE_OAUTH_ERROR_CODES = frozenset(
+    {
+        "authorization_denied",
+        "sign_in_failed",
+        "account_inactive",
+        "account_setup_failed",
+        "broker_connection_failed",
+    }
+)
+
+
+def _safe_error_redirect(
+    code: str,
+    *,
+    clear_platform_nonce: bool = False,
+    clear_broker_nonce: bool = False,
+) -> RedirectResponse:
+    safe_code = code if code in SAFE_OAUTH_ERROR_CODES else "sign_in_failed"
+    response = RedirectResponse(
+        f"{settings.FRONTEND_ORIGIN}?login_error={safe_code}"
+    )
+    if clear_platform_nonce:
+        _clear_short_cookie(response, OAUTH_BROWSER_NONCE_COOKIE)
+    if clear_broker_nonce:
+        _clear_short_cookie(response, BROKER_CONNECT_NONCE_COOKIE)
+    return response
 
 
 def _cookie_settings() -> dict:
@@ -210,14 +259,14 @@ def _issue_platform_session(
     *,
     prefix: str = "email",
 ) -> str:
-    """Create a platform session (no broker token) and its DB record."""
+    """Create a platform session identifier and its DB record only.
+
+    Platform sessions are NEVER broker tokens and are never registered in the
+    in-memory broker token cache (``token_store.set_token``).  The DB
+    ``UserSession`` row is the sole authority.
+    """
     user.last_login_at = datetime.now(timezone.utc)
-    session_token = f"{prefix}:{user.id}:{secrets.token_urlsafe(24)}"
-    session_id = token_store.set_token(
-        session_token,
-        expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
-        persist_to_db=False,  # Platform sessions use UserSession, not BrokerToken
-    )
+    session_id = f"{prefix}:{user.id}:{secrets.token_urlsafe(24)}"
     ua, ip_hash = _client_metadata(request)
     create_session_record(
         db, user.id, session_id, user_agent=ua, ip_hash=ip_hash
@@ -306,206 +355,98 @@ router = APIRouter()
 
 
 # ---------------------------------------------------------------------------
-# GET /auth/login — Phase 10.2B-2: BYOB-aware login
+# GET /auth/login — identity-only anonymous platform login (Priority A)
 # ---------------------------------------------------------------------------
 
 @router.get("/login")
 def login(
     request: Request,
     broker: str = Query(default="UPSTOX"),
-    session_id: str | None = Depends(get_session_id),
+    return_path: str | None = Query(default=None),
 ):
-    """Redirect the browser to the broker's OAuth login page.
+    """Start the anonymous, identity-only platform login flow.
 
-    BYOB path: if the user is authenticated and has stored credentials
-    for this broker, use their per-user API key for the OAuth URL.
-    Fallback: use platform-level settings.UPSTOX_API_KEY (backward compat).
-
-    The user MUST be authenticated (have a valid session) to initiate
-    BYOB OAuth.  This avoids the OAuth-state-to-user-identity problem
-    entirely (authenticated-first flow).
+    Platform login establishes ONLY a StrikeNova identity/session.  It never
+    reads BYO broker credentials, never stores a BrokerConnection/token and
+    never falls back to platform credentials for a BYO connection.  The state
+    is persisted (hashed) in the dedicated ``platform_login_oauth_states``
+    table and bound to this browser via a protected HttpOnly nonce cookie.
     """
     enforce_auth_rate_limit("/auth/login", request)
-    broker_id = broker.upper()
+    broker_id = (broker or "UPSTOX").upper()
 
-    # F-03: authentication for OAuth initiation is DB session validity, never
-    # the broker-token cache (a platform marker is not a broker token).
-    user_credentials: dict = {}
-    authenticated = False
-    if session_id:
-        db = SessionLocal()
-        try:
-            session = get_active_session(db, session_id)
-            if session is not None:
-                account = db.query(User).filter(User.id == session.user_id).one_or_none()
-                if account is not None and account.status == "active":
-                    authenticated = True
-                    try:
-                        user_credentials = resolve_user_credentials(
-                            session.user_id, broker_id, db
-                        )
-                    except ValueError:
-                        pass  # No stored credentials — fall back to platform key
-        finally:
-            db.close()
+    try:
+        # Platform-level OAuth app credentials only (no per-user fallback).
+        adapter = gateway.create(broker_id)
+    except BrokerError as exc:
+        logger.warning("Platform login broker unavailable: %s", type(exc).__name__)
+        raise HTTPException(status_code=400, detail="Unsupported broker") from exc
 
-    # Bind the OAuth state to the initiating browser via an HttpOnly nonce
-    # cookie so a callback started in one browser cannot be completed in
-    # another (login CSRF / account confusion).
-    browser_nonce = (
-        secrets.token_urlsafe(32)
-        if settings.REQUIRE_BROWSER_STATE_BINDING
-        else None
-    )
-    # Phase 10.2B-3: Embed session_id in signed OAuth state for callback binding.
-    # This eliminates the race condition where the callback couldn't identify
-    # which user initiated the OAuth flow.
-    if authenticated and session_id:
-        state = token_store.create_broker_state(
-            session_id=session_id, broker=broker_id, browser_nonce=browser_nonce
+    db = SessionLocal()
+    try:
+        raw_state, browser_nonce = create_platform_login_state(
+            db, broker_id, return_path=sanitize_return_path(return_path)
         )
-    else:
-        state = token_store.create_broker_state(
-            broker=broker_id, browser_nonce=browser_nonce
-        )
+        db.commit()
+    finally:
+        db.close()
 
-    adapter = gateway.create(broker_id, **user_credentials)
-    response = RedirectResponse(adapter.get_authorization_url(state))
-    if browser_nonce:
-        _set_short_cookie(response, OAUTH_BROWSER_NONCE_COOKIE, browser_nonce)
+    response = RedirectResponse(adapter.get_authorization_url(raw_state))
+    _set_short_cookie(response, OAUTH_BROWSER_NONCE_COOKIE, browser_nonce)
     return response
 
 
 # ---------------------------------------------------------------------------
-# GET /auth/callback — Phase 10.2B-2: BYOB-aware callback
+# GET /auth/callback — dispatch platform login vs authenticated broker connect
 # ---------------------------------------------------------------------------
 
-@router.get("/callback")
-async def callback(
+async def _complete_platform_login(
     request: Request,
-    code: str | None = None,
-    error: str | None = None,
-    state: str | None = None,
-    broker: str = Query(default="UPSTOX"),
-):
-    """Complete broker OAuth using USER's per-user credentials (BYOB).
-
-    Both the authorization-code exchange AND the profile fetch use the
-    SAME user's API key/secret.  No shared platform credentials in BYOB path.
-    """
-    enforce_auth_rate_limit("/auth/callback", request)
-    if error:
-        return RedirectResponse(f"{settings.FRONTEND_ORIGIN}?login_error={quote(error)}")
-    # Phase 10.2B-3: Extract session_id + broker from signed OAuth state.
-    # This eliminates the race condition — we know EXACTLY which user initiated OAuth.
-    state_data = token_store.consume_broker_state(state)
-    if state_data is None:
-        raise HTTPException(status_code=400, detail="Invalid or expired OAuth state")
-    if settings.REQUIRE_BROWSER_STATE_BINDING:
-        expected_nonce = state_data.get("browser_nonce") or ""
-        presented_nonce = request.cookies.get(OAUTH_BROWSER_NONCE_COOKIE) or ""
-        if (
-            not expected_nonce
-            or not presented_nonce
-            or not secrets.compare_digest(expected_nonce, presented_nonce)
-        ):
-            raise HTTPException(status_code=400, detail="Invalid or expired OAuth state")
-    if not code:
-        raise HTTPException(status_code=400, detail="Missing authorization code")
-
-    bound_session_id = state_data.get("session_id", "")
-    broker_id = state_data.get("broker", broker.upper())
-
-    # Resolve user's per-user credentials from the bound session.
-    # Deterministic: we know exactly which session initiated this OAuth flow.
-    user_credentials: dict = {}
-    user_id_for_connection: str | None = None
-
-    if bound_session_id:
-        pre_db = SessionLocal()
-        try:
-            session = get_active_session(pre_db, bound_session_id)
-            if session is not None:
-                user_id_for_connection = session.user_id
-                try:
-                    user_credentials = resolve_user_credentials(
-                        user_id_for_connection, broker_id, pre_db
-                    )
-                except ValueError:
-                    pass  # No stored credentials — will use platform key fallback
-        finally:
-            pre_db.close()
-
+    db: Session,
+    *,
+    code: str,
+    broker_id: str,
+    return_path: str | None,
+) -> RedirectResponse:
+    """Exchange the platform code and establish an identity-only session."""
     try:
-        # Create adapter with USER's credentials — both exchange and profile
-        # use the same user's API key (single adapter creation, no double-bug)
-        adapter = gateway.create(broker_id, **user_credentials)
+        adapter = gateway.create(broker_id)
         access_token = await adapter.exchange_authorization_code(code)
         profile = await gateway.create(
-            broker_id, access_token=access_token, **user_credentials
+            broker_id, access_token=access_token
         ).get_profile()
-    except BrokerError as e:
-        logger.error("Token/profile exchange failed: %s", e)
-        return RedirectResponse(f"{settings.FRONTEND_ORIGIN}?login_error={quote(e.message)}")
+    except BrokerError as exc:
+        # Never log raw provider messages/codes/tokens.
+        logger.error("Platform OAuth exchange failed: %s", type(exc).__name__)
+        return _safe_error_redirect("sign_in_failed", clear_platform_nonce=True)
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # OAuth callback boundary
+        logger.error("Platform OAuth login failed: %s", type(exc).__name__)
+        return _safe_error_redirect("sign_in_failed", clear_platform_nonce=True)
 
-    # Phase 10.1: persist StrikeNova identity and durable session ownership.
-    db = SessionLocal()
-    session_id = None
     try:
         user = get_or_create_user_from_upstox(db, profile)
         if user.status != "active":
             db.rollback()
-            raise HTTPException(status_code=403, detail="StrikeNova account is not active")
-
-        # Extract broker_account_id using adapter-specific logic (AD-6)
-        broker_account_id = adapter.extract_account_id(profile)
-        connection = None
-        if broker_account_id:
-            connection = get_or_create_connection(
-                db, user.id, broker_id, broker_account_id
+            return _safe_error_redirect(
+                "account_inactive", clear_platform_nonce=True
             )
-        else:
-            logger.warning(
-                "Could not extract broker account ID from %s profile", broker_id
-            )
-
-        session_id = token_store.set_token(
-            access_token,
-            connection_id=connection.id if connection else None,
-            expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+        session_id = _issue_platform_session(
+            db, user, request, prefix="upstox"
         )
-        ua, ip_hash = _client_metadata(request)
-        create_session_record(
-            db, user.id, session_id,
-            broker_connection_id=connection.id if connection else None,
-            user_agent=ua,
-            ip_hash=ip_hash,
-        )
-        db.commit()  # Commit all DB changes from this callback
-    except HTTPException:
-        if session_id:
-            token_store.clear_token(session_id)
-        raise
-    except Exception:  # pylint: disable=broad-exception-caught  # OAuth callback boundary: roll back and redirect with a login error instead of a 500
+        db.commit()
+    except ValueError:
         db.rollback()
-        if session_id:
-            token_store.clear_token(session_id)
-        logger.exception("Failed to persist StrikeNova identity/session")
-        return RedirectResponse(
-            f"{settings.FRONTEND_ORIGIN}?login_error=account_setup_failed"
+        logger.warning("Platform identity profile missing a verified subject")
+        return _safe_error_redirect("sign_in_failed", clear_platform_nonce=True)
+    except Exception:  # pylint: disable=broad-exception-caught  # OAuth callback boundary
+        db.rollback()
+        logger.error("Failed to persist platform identity/session")
+        return _safe_error_redirect(
+            "account_setup_failed", clear_platform_nonce=True
         )
-    finally:
-        db.close()
 
-    # Web OAuth must never write the shared global CLI token cache: that cache
-    # is a process-wide file, not scoped to the authenticated user, so writing
-    # a browser user's broker token there would cross user boundaries.  CLI
-    # authentication has its own explicit flow.
-
-    # Send the user back to the dashboard.  Production uses the HttpOnly
-    # session cookie only; a URL fragment session identifier is emitted only
-    # when the legacy header transport is explicitly enabled (tests/CLI).
-    target = f"{settings.FRONTEND_ORIGIN}/dashboard"
+    destination = sanitize_return_path(return_path) or "/dashboard"
+    target = f"{settings.FRONTEND_ORIGIN}{destination}"
     if settings.SESSION_HEADER_TRANSPORT_ENABLED and session_id:
         target = f"{target}#session_id={session_id}"
     response = RedirectResponse(target)
@@ -514,30 +455,333 @@ async def callback(
     return response
 
 
+async def _complete_broker_connect(
+    db: Session,
+    *,
+    code: str | None,
+    user_id: str,
+    session_id: str,
+    broker_id: str,
+    connection_id: str | None,
+    return_path: str | None,
+) -> RedirectResponse:
+    """Attach the broker OAuth token to the bound owned connection/session."""
+    if not code:
+        raise HTTPException(status_code=400, detail="Missing authorization code")
+
+    active = get_active_session(db, session_id)
+    if active is None or active.user_id != user_id:
+        return _safe_error_redirect(
+            "broker_connection_failed", clear_broker_nonce=True
+        )
+    user = db.query(User).filter(User.id == user_id).one_or_none()
+    if user is None or user.status != "active":
+        return _safe_error_redirect("account_inactive", clear_broker_nonce=True)
+    connection = None
+    if connection_id:
+        connection = (
+            db.query(BrokerConnection)
+            .filter(
+                BrokerConnection.id == connection_id,
+                BrokerConnection.user_id == user_id,
+            )
+            .one_or_none()
+        )
+    if connection is None or connection.broker != broker_id:
+        return _safe_error_redirect(
+            "broker_connection_failed", clear_broker_nonce=True
+        )
+
+    # Fail closed: resolve credentials ONLY from this owned connection.
+    try:
+        credentials = resolve_connection_credentials(connection)
+    except ValueError:
+        return _safe_error_redirect(
+            "broker_connection_failed", clear_broker_nonce=True
+        )
+
+    try:
+        adapter = gateway.create(broker_id, **credentials)
+        access_token = await adapter.exchange_authorization_code(code)
+        profile = await gateway.create(
+            broker_id, access_token=access_token, **credentials
+        ).get_profile()
+    except BrokerError as exc:
+        logger.error("Broker connect exchange failed: %s", type(exc).__name__)
+        return _safe_error_redirect(
+            "broker_connection_failed", clear_broker_nonce=True
+        )
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # OAuth callback boundary
+        logger.error("Broker connect failed: %s", type(exc).__name__)
+        return _safe_error_redirect(
+            "broker_connection_failed", clear_broker_nonce=True
+        )
+
+    try:
+        broker_account_id = adapter.extract_account_id(profile)
+        if not broker_account_id:
+            return _safe_error_redirect(
+                "broker_connection_failed", clear_broker_nonce=True
+            )
+        collision = (
+            db.query(BrokerConnection)
+            .filter(
+                BrokerConnection.user_id == user_id,
+                BrokerConnection.broker == broker_id,
+                BrokerConnection.broker_account_id == broker_account_id,
+                BrokerConnection.id != connection.id,
+            )
+            .one_or_none()
+        )
+        if collision is not None:
+            return _safe_error_redirect(
+                "broker_connection_failed", clear_broker_nonce=True
+            )
+        current_account_id = connection.broker_account_id
+        if current_account_id not in (None, "", "pending") and (
+            current_account_id != broker_account_id
+        ):
+            return _safe_error_redirect(
+                "broker_connection_failed", clear_broker_nonce=True
+            )
+
+        connection.broker_account_id = broker_account_id
+        connection.status = "connected"
+        connection.connected_at = datetime.now(timezone.utc)
+        connection.disconnected_at = None
+        persist_broker_token_for_session(
+            db,
+            connection_id=connection.id,
+            session_id=session_id,
+            access_token=access_token,
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+        )
+        active.broker_connection_id = connection.id
+        db.commit()
+    except Exception:  # pylint: disable=broad-exception-caught  # OAuth callback boundary
+        db.rollback()
+        logger.error("Failed to persist broker connection/token")
+        return _safe_error_redirect(
+            "broker_connection_failed", clear_broker_nonce=True
+        )
+
+    destination = sanitize_return_path(return_path) or "/settings"
+    response = RedirectResponse(f"{settings.FRONTEND_ORIGIN}{destination}")
+    _clear_short_cookie(response, BROKER_CONNECT_NONCE_COOKIE)
+    return response
+
+
+@router.get("/callback")
+async def callback(
+    request: Request,
+    code: str | None = None,
+    error: str | None = None,
+    state: str | None = None,
+    broker: str = Query(default="UPSTOX"),
+    x_session_id: str | None = Header(default=None),
+):
+    """Complete platform login or authenticated BYO broker connect.
+
+    Error redirects contain only a small internal allowlisted error code —
+    never raw provider or exception strings.  Raw state values and codes are
+    never logged.
+    """
+    enforce_auth_rate_limit("/auth/callback", request)
+
+    if error:
+        return _safe_error_redirect(
+            "authorization_denied",
+            clear_platform_nonce=True,
+            clear_broker_nonce=True,
+        )
+
+    if not state:
+        raise HTTPException(
+            status_code=400, detail="Invalid or expired OAuth state"
+        )
+
+    db = SessionLocal()
+    try:
+        kind = find_oauth_state_kind(db, state)
+        if kind is None:
+            raise HTTPException(
+                status_code=400, detail="Invalid or expired OAuth state"
+            )
+
+        require_binding = bool(
+            getattr(settings, "REQUIRE_BROWSER_STATE_BINDING", True)
+        )
+
+        if kind == "broker":
+            sid = get_session_id(request, x_session_id)
+            active = get_active_session(db, sid) if sid else None
+            if active is None or not sid:
+                raise HTTPException(
+                    status_code=400, detail="Invalid or expired OAuth state"
+                )
+            consumed = consume_broker_connect_state(
+                db,
+                state,
+                request.cookies.get(BROKER_CONNECT_NONCE_COOKIE),
+                user_id=active.user_id,
+                session_id=sid,
+                require_browser_binding=require_binding,
+            )
+            if consumed is None:
+                db.rollback()
+                raise HTTPException(
+                    status_code=400, detail="Invalid or expired OAuth state"
+                )
+            bound = {
+                "user_id": consumed.user_id,
+                "session_id": sid,
+                "broker": consumed.broker,
+                "connection_id": consumed.connection_id,
+                "return_path": sanitize_return_path(consumed.return_path),
+            }
+            # Persist single-use consumption before any external call.
+            db.commit()
+            return await _complete_broker_connect(
+                db,
+                code=code,
+                user_id=bound["user_id"],
+                session_id=bound["session_id"],
+                broker_id=bound["broker"],
+                connection_id=bound["connection_id"],
+                return_path=bound["return_path"],
+            )
+
+        consumed = consume_platform_login_state(
+            db,
+            state,
+            request.cookies.get(OAUTH_BROWSER_NONCE_COOKIE),
+            require_browser_binding=require_binding,
+        )
+        if consumed is None:
+            db.rollback()
+            raise HTTPException(
+                status_code=400, detail="Invalid or expired OAuth state"
+            )
+        broker_id = consumed.broker or (broker or "UPSTOX").upper()
+        return_path = sanitize_return_path(consumed.return_path)
+        db.commit()
+        if not code:
+            raise HTTPException(
+                status_code=400, detail="Missing authorization code"
+            )
+        return await _complete_platform_login(
+            request,
+            db,
+            code=code,
+            broker_id=broker_id,
+            return_path=return_path,
+        )
+    finally:
+        db.close()
+
+
 # ---------------------------------------------------------------------------
-# POST /auth/connect — Phase 10.2B-2: Store broker credentials (BYOB)
+# POST /auth/broker/connect/start — authenticated BYO broker connect
+# ---------------------------------------------------------------------------
+
+@router.post("/broker/connect/start")
+def broker_connect_start(
+    request: Request,
+    broker: str = Body(default="UPSTOX", embed=True),
+    return_path: str | None = Body(default=None, embed=True),
+    step_up_token: str | None = Body(default=None, embed=True),
+    x_step_up_token: str | None = Header(default=None, alias="X-Step-Up-Token"),
+    user: AuthenticatedUser = Depends(CurrentUser()),
+    session_id: str | None = Depends(get_session_id),
+    db: Session = Depends(get_db),
+):
+    """Begin authenticated BYO broker OAuth using the user's OWN credentials.
+
+    Requires a step-up proof bound to this user/session.  Fails closed when no
+    owned credential-bearing connection exists; platform-level credentials are
+    NEVER used as a fallback.  State is bound to user+session+connection and a
+    protected browser nonce cookie.
+    """
+    if not session_id:
+        raise HTTPException(status_code=401, detail="Not logged in.")
+    enforce_auth_rate_limit(
+        "/auth/broker/connect/start", request, account_identifier=user.user_id
+    )
+    broker_id = (broker or "UPSTOX").upper()
+
+    connection = find_credential_connection(db, user.user_id, broker_id)
+    if connection is None:
+        raise HTTPException(
+            status_code=409,
+            detail="No broker credentials are configured for this broker",
+        )
+    try:
+        credentials = resolve_connection_credentials(connection)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Stored broker credentials are invalid; update them first",
+        ) from exc
+
+    token = pick_step_up_token(step_up_token, x_step_up_token)
+    require_step_up_any(
+        db,
+        token,
+        user_id=user.user_id,
+        session_id=session_id,
+        purposes=("broker_credentials", "broker_reconnect"),
+    )
+
+    raw_state, browser_nonce = create_broker_connect_state(
+        db,
+        user_id=user.user_id,
+        session_id=session_id,
+        broker=broker_id,
+        connection_id=connection.id,
+        return_path=sanitize_return_path(return_path),
+    )
+    adapter = gateway.create(broker_id, **credentials)
+    authorization_url = adapter.get_authorization_url(raw_state)
+    db.commit()
+
+    response = JSONResponse(
+        {
+            "ok": True,
+            "broker": broker_id,
+            "connection_id": connection.id,
+            "authorization_url": authorization_url,
+        }
+    )
+    _set_short_cookie(response, BROKER_CONNECT_NONCE_COOKIE, browser_nonce)
+    return response
+
+
+# ---------------------------------------------------------------------------
+# POST /auth/connect — Store broker credentials (BYOB, step-up protected)
 # ---------------------------------------------------------------------------
 
 @router.post("/connect")
 def connect_broker(
+    request: Request,
     broker: str = Body(..., embed=True),
     api_key: str = Body(..., embed=True),
     api_secret: str = Body(..., embed=True),
     redirect_uri: str | None = Body(default=None, embed=True),
     display_label: str | None = Body(default=None, embed=True),
+    step_up_token: str | None = Body(default=None, embed=True),
+    x_step_up_token: str | None = Header(default=None, alias="X-Step-Up-Token"),
     user: AuthenticatedUser = Depends(CurrentUser()),
+    session_id: str | None = Depends(get_session_id),
     db: Session = Depends(get_db),
 ):
     """Store a user's broker Developer App credentials (BYOB onboarding).
 
-    The user must be authenticated to StrikeNova first.
-    Credentials are encrypted and stored in broker_connections.
-
-    Validation:
-    - api_key and api_secret must be non-empty strings
-    - Maximum length: 512 characters each
+    Sensitive credential change: requires a fresh, single-use step-up proof
+    bound to this user/session/purpose (``broker_credentials``).
     """
-    # Input validation
+    enforce_auth_rate_limit(
+        "/auth/connect", request, account_identifier=user.user_id
+    )
     api_key = api_key.strip()
     api_secret = api_secret.strip()
 
@@ -553,6 +797,15 @@ def connect_broker(
         raise HTTPException(
             status_code=422, detail="api_secret must be 512 characters or fewer"
         )
+
+    token = pick_step_up_token(step_up_token, x_step_up_token)
+    require_step_up(
+        db,
+        token,
+        user_id=user.user_id,
+        session_id=session_id,
+        purpose="broker_credentials",
+    )
 
     conn = store_credentials(
         db,
@@ -995,6 +1248,105 @@ def change_password(
 # ---------------------------------------------------------------------------
 # MFA — TOTP enrollment, verification, disable (F-07)
 # ---------------------------------------------------------------------------
+# Step-up re-authentication (Priority D)
+# ---------------------------------------------------------------------------
+
+@router.post("/step-up")
+def step_up(
+    request: Request,
+    purpose: str = Body(..., embed=True),
+    password: str | None = Body(default=None, embed=True),
+    code: str | None = Body(default=None, embed=True),
+    recovery_code: str | None = Body(default=None, embed=True),
+    user: AuthenticatedUser = Depends(CurrentUser()),
+    session_id: str | None = Depends(get_session_id),
+    db: Session = Depends(get_db),
+):
+    """Re-authenticate immediately before a sensitive account action.
+
+    Issues a short-lived (<= 5 minutes), single-use proof bound to the exact
+    user, session and purpose.  The raw proof is returned once in the JSON
+    body (never in a URL or log) and must be sent via ``X-Step-Up-Token`` or
+    the ``step_up_token`` body field on the protected action.
+
+    - Password accounts require the primary password.
+    - MFA-enabled accounts ALSO require a second factor (TOTP or one-time
+      recovery code); the primary password alone is never sufficient.
+    - ``mfa_disable`` always requires BOTH the password AND a second factor.
+    - Failed second-factor checks never consume the TOTP counter or a
+      recovery code.
+    - Passwordless accounts fail closed until a password is configured.
+    """
+    enforce_auth_rate_limit(
+        "/auth/step-up", request, account_identifier=user.user_id
+    )
+    if purpose not in STEP_UP_PURPOSES:
+        raise HTTPException(status_code=422, detail="Unsupported step-up purpose")
+    if not session_id:
+        raise HTTPException(status_code=401, detail="Not logged in.")
+
+    db_user = db.query(User).filter(User.id == user.user_id).one_or_none()
+    if db_user is None or db_user.status != "active":
+        raise HTTPException(status_code=403, detail="StrikeNova account is not active")
+
+    if not db_user.password_hash:
+        # No password set (e.g. anonymous OAuth-only identity): there is no
+        # primary factor to re-authenticate.  Fail closed.
+        raise HTTPException(
+            status_code=403,
+            detail="Step-up re-authentication is unavailable for this account",
+        )
+    if (
+        not password
+        or len(password) > int(settings.PASSWORD_MAX_LENGTH)
+        or not verify_password(password, db_user.password_hash)
+    ):
+        raise HTTPException(status_code=401, detail="Re-authentication failed")
+
+    require_second_factor = bool(db_user.mfa_enabled) or purpose == "mfa_disable"
+    if require_second_factor:
+        second_ok = False
+        if code:
+            secret = _mfa_decrypt_secret(db_user.mfa_secret_encrypted)
+            if secret:
+                counter = match_totp_counter(secret, code)
+                if counter is not None and accept_totp_counter(
+                    db, db_user.id, counter
+                ):
+                    second_ok = True
+        elif recovery_code:
+            second_ok = consume_recovery_code_atomic(
+                db,
+                db_user.id,
+                lambda hashes: verify_and_remove_recovery_code(
+                    hashes, recovery_code
+                ),
+            )
+        if not second_ok:
+            db.rollback()
+            raise HTTPException(status_code=401, detail="Re-authentication failed")
+
+    raw_token, ttl = issue_step_up_proof(
+        db,
+        user_id=db_user.id,
+        session_id=session_id,
+        purpose=purpose,
+    )
+    db.commit()
+    record_auth_success(
+        "/auth/step-up", request, account_identifier=user.user_id
+    )
+    return {
+        "ok": True,
+        "step_up_token": raw_token,
+        "purpose": purpose,
+        "expires_in": ttl,
+    }
+
+
+# ---------------------------------------------------------------------------
+# MFA — TOTP enrollment, verification, disable (F-07 / Priorities B, D)
+# ---------------------------------------------------------------------------
 
 def _mfa_decrypt_secret(encrypted: str | None) -> str | None:
     if not encrypted:
@@ -1020,10 +1372,25 @@ def mfa_status(
 
 @router.post("/mfa/enroll")
 def mfa_enroll(
+    request: Request,
+    step_up_token: str | None = Body(default=None, embed=True),
+    x_step_up_token: str | None = Header(default=None, alias="X-Step-Up-Token"),
     user: AuthenticatedUser = Depends(CurrentUser()),
+    session_id: str | None = Depends(get_session_id),
     db: Session = Depends(get_db),
 ):
-    """Start TOTP enrollment for the signed-in account (not yet enabled)."""
+    """Start TOTP enrollment (step-up protected; not yet enabled)."""
+    enforce_auth_rate_limit(
+        "/auth/mfa/enroll", request, account_identifier=user.user_id
+    )
+    token = pick_step_up_token(step_up_token, x_step_up_token)
+    require_step_up(
+        db,
+        token,
+        user_id=user.user_id,
+        session_id=session_id,
+        purpose="mfa_enroll",
+    )
     db_user = db.query(User).filter(User.id == user.user_id).one_or_none()
     if db_user is None or db_user.status != "active":
         raise HTTPException(status_code=403, detail="StrikeNova account is not active")
@@ -1034,8 +1401,12 @@ def mfa_enroll(
 
     secret = generate_totp_secret()
     db_user.mfa_secret_encrypted = encrypt(secret)
+    db_user.last_totp_counter = None
     save_recovery_hashes(db_user, [])
     db.commit()
+    record_auth_success(
+        "/auth/mfa/enroll", request, account_identifier=user.user_id
+    )
     return {
         "ok": True,
         "secret": secret,
@@ -1045,11 +1416,26 @@ def mfa_enroll(
 
 @router.post("/mfa/enable")
 def mfa_enable(
+    request: Request,
     code: str = Body(..., embed=True),
+    step_up_token: str | None = Body(default=None, embed=True),
+    x_step_up_token: str | None = Header(default=None, alias="X-Step-Up-Token"),
     user: AuthenticatedUser = Depends(CurrentUser()),
+    session_id: str | None = Depends(get_session_id),
     db: Session = Depends(get_db),
 ):
     """Verify an enrollment TOTP code and enable MFA with recovery codes."""
+    enforce_auth_rate_limit(
+        "/auth/mfa/enable", request, account_identifier=user.user_id
+    )
+    token = pick_step_up_token(step_up_token, x_step_up_token)
+    require_step_up(
+        db,
+        token,
+        user_id=user.user_id,
+        session_id=session_id,
+        purpose="mfa_enable",
+    )
     db_user = db.query(User).filter(User.id == user.user_id).one_or_none()
     if db_user is None or db_user.status != "active":
         raise HTTPException(status_code=403, detail="StrikeNova account is not active")
@@ -1061,7 +1447,9 @@ def mfa_enable(
             status_code=400,
             detail="MFA enrollment has not been started; call /auth/mfa/enroll first",
         )
-    if not verify_totp(secret, code):
+
+    counter = match_totp_counter(secret, code)
+    if counter is None or not accept_totp_counter(db, db_user.id, counter):
         raise HTTPException(status_code=400, detail="Invalid authentication code")
 
     recovery_codes = generate_recovery_codes()
@@ -1070,43 +1458,95 @@ def mfa_enable(
     )
     db_user.mfa_enabled = True
     db.commit()
+    record_auth_success(
+        "/auth/mfa/enable", request, account_identifier=user.user_id
+    )
     return {"ok": True, "enabled": True, "recovery_codes": recovery_codes}
 
 
 @router.post("/mfa/disable")
 def mfa_disable(
-    password: str | None = Body(default=None, embed=True),
-    code: str | None = Body(default=None, embed=True),
+    request: Request,
+    step_up_token: str | None = Body(default=None, embed=True),
+    x_step_up_token: str | None = Header(default=None, alias="X-Step-Up-Token"),
     user: AuthenticatedUser = Depends(CurrentUser()),
+    session_id: str | None = Depends(get_session_id),
     db: Session = Depends(get_db),
 ):
-    """Disable MFA after re-authentication with the password or a TOTP code."""
+    """Disable MFA.
+
+    Requires a step-up proof bound to purpose ``mfa_disable``.  That step-up
+    itself requires the combined primary password AND a second factor (TOTP or
+    recovery code), so neither password alone nor TOTP alone can disable MFA.
+    """
+    enforce_auth_rate_limit(
+        "/auth/mfa/disable", request, account_identifier=user.user_id
+    )
+    token = pick_step_up_token(step_up_token, x_step_up_token)
+    require_step_up(
+        db,
+        token,
+        user_id=user.user_id,
+        session_id=session_id,
+        purpose="mfa_disable",
+    )
     db_user = db.query(User).filter(User.id == user.user_id).one_or_none()
     if db_user is None or db_user.status != "active":
         raise HTTPException(status_code=403, detail="StrikeNova account is not active")
     if not db_user.mfa_enabled:
         raise HTTPException(status_code=409, detail="MFA is not enabled")
 
-    verified = bool(
-        password
-        and db_user.password_hash
-        and len(password) <= int(settings.PASSWORD_MAX_LENGTH)
-        and verify_password(password, db_user.password_hash)
-    )
-    if not verified and code:
-        secret = _mfa_decrypt_secret(db_user.mfa_secret_encrypted)
-        verified = bool(secret and verify_totp(secret, code))
-    if not verified:
-        raise HTTPException(
-            status_code=401,
-            detail="Password or authentication code is required to disable MFA",
-        )
-
     db_user.mfa_enabled = False
     db_user.mfa_secret_encrypted = None
+    db_user.last_totp_counter = None
     save_recovery_hashes(db_user, [])
     db.commit()
+    record_auth_success(
+        "/auth/mfa/disable", request, account_identifier=user.user_id
+    )
     return {"ok": True, "enabled": False}
+
+
+@router.post("/mfa/recovery-codes/regenerate")
+def mfa_regenerate_recovery_codes(
+    request: Request,
+    step_up_token: str | None = Body(default=None, embed=True),
+    x_step_up_token: str | None = Header(default=None, alias="X-Step-Up-Token"),
+    user: AuthenticatedUser = Depends(CurrentUser()),
+    session_id: str | None = Depends(get_session_id),
+    db: Session = Depends(get_db),
+):
+    """Regenerate recovery codes (step-up protected); invalidates old codes."""
+    enforce_auth_rate_limit(
+        "/auth/mfa/recovery-codes/regenerate",
+        request,
+        account_identifier=user.user_id,
+    )
+    token = pick_step_up_token(step_up_token, x_step_up_token)
+    require_step_up(
+        db,
+        token,
+        user_id=user.user_id,
+        session_id=session_id,
+        purpose="mfa_recovery_regenerate",
+    )
+    db_user = db.query(User).filter(User.id == user.user_id).one_or_none()
+    if db_user is None or db_user.status != "active":
+        raise HTTPException(status_code=403, detail="StrikeNova account is not active")
+    if not db_user.mfa_enabled:
+        raise HTTPException(status_code=409, detail="MFA is not enabled")
+
+    recovery_codes = generate_recovery_codes()
+    save_recovery_hashes(
+        db_user, [hash_recovery_code(c) for c in recovery_codes]
+    )
+    db.commit()
+    record_auth_success(
+        "/auth/mfa/recovery-codes/regenerate",
+        request,
+        account_identifier=user.user_id,
+    )
+    return {"ok": True, "recovery_codes": recovery_codes}
 
 
 @router.post("/mfa/verify")
@@ -1120,10 +1560,29 @@ def mfa_verify(
     """Complete an MFA-gated login with a TOTP or single-use recovery code.
 
     The challenge token is single-use: every verification attempt consumes
-    it (success or failure), so a failed code requires restarting sign-in.
+    it (success or failure).  Rate limiting is keyed by the stable account id
+    resolved from the challenge (not by the rotating challenge token).
+    TOTP replay is prevented by accepting only strictly newer time-step
+    counters; failed attempts never advance the counter or consume a recovery
+    code.  Recovery-code consumption is atomic.
     """
+    challenge_user_id = None
+    if challenge_token:
+        token_row = (
+            db.query(EmailVerificationToken)
+            .filter(
+                EmailVerificationToken.token_hash
+                == hash_email_token(challenge_token),
+                EmailVerificationToken.purpose == MFA_LOGIN_PURPOSE,
+            )
+            .one_or_none()
+        )
+        if token_row is not None:
+            challenge_user_id = token_row.user_id
     enforce_auth_rate_limit(
-        "/auth/mfa/verify", request, account_identifier=challenge_token or None
+        "/auth/mfa/verify",
+        request,
+        account_identifier=challenge_user_id or None,
     )
     if not challenge_token or (not code and not recovery_code):
         raise HTTPException(
@@ -1147,14 +1606,17 @@ def mfa_verify(
 
     verified = False
     if recovery_code:
-        verified, remaining = verify_and_remove_recovery_code(
-            load_recovery_hashes(user), recovery_code
+        verified = consume_recovery_code_atomic(
+            db,
+            user.id,
+            lambda hashes: verify_and_remove_recovery_code(hashes, recovery_code),
         )
-        if verified:
-            save_recovery_hashes(user, remaining)
     elif code:
         secret = _mfa_decrypt_secret(user.mfa_secret_encrypted)
-        verified = bool(secret and verify_totp(secret, code))
+        counter = match_totp_counter(secret, code) if secret else None
+        verified = bool(
+            counter is not None and accept_totp_counter(db, user.id, counter)
+        )
 
     if not verified:
         db.commit()  # consume the single-use challenge on failure too
@@ -1163,7 +1625,7 @@ def mfa_verify(
     session_id = _issue_platform_session(db, user, request, prefix="mfa")
     db.commit()
     record_auth_success(
-        "/auth/mfa/verify", request, account_identifier=user.email or None
+        "/auth/mfa/verify", request, account_identifier=user.id
     )
     return _session_json_response(user, session_id, include_identity_source=True)
 
@@ -1688,20 +2150,25 @@ def logout(session_id: str | None = Depends(get_session_id), db: Session = Depen
 
 @router.post("/connect-analytics-token")
 def connect_analytics_token(
+    request: Request,
     broker: str = Body(default="UPSTOX", embed=True),
     analytics_token: str = Body(..., embed=True),
+    step_up_token: str | None = Body(default=None, embed=True),
+    x_step_up_token: str | None = Header(default=None, alias="X-Step-Up-Token"),
     user: AuthenticatedUser = Depends(CurrentUser()),
+    session_id: str | None = Depends(get_session_id),
     db: Session = Depends(get_db),
 ):
-    """Store the user's Analytics Token for read-only market data access.
+    """Store/replace the user's Analytics Token (step-up protected).
 
-    The user must have an active broker connection for this broker.
-    The Analytics Token is encrypted and stored on the broker_connection row.
-
-    Validation:
-    - analytics_token must be non-empty
-    - Maximum length: 512 characters
+    The Analytics Token is encrypted at rest.  Requires a single-use step-up
+    proof bound to user/session/purpose ``analytics_token``.
     """
+    enforce_auth_rate_limit(
+        "/auth/connect-analytics-token",
+        request,
+        account_identifier=user.user_id,
+    )
     analytics_token = analytics_token.strip()
     if not analytics_token:
         raise HTTPException(status_code=422, detail="analytics_token must not be empty")
@@ -1709,6 +2176,15 @@ def connect_analytics_token(
         raise HTTPException(
             status_code=422, detail="analytics_token must be 512 characters or fewer"
         )
+
+    token = pick_step_up_token(step_up_token, x_step_up_token)
+    require_step_up(
+        db,
+        token,
+        user_id=user.user_id,
+        session_id=session_id,
+        purpose="analytics_token",
+    )
 
     try:
         store_analytics_token(db, user.user_id, broker, analytics_token)
@@ -1755,11 +2231,26 @@ def analytics_token_status(
 
 @router.delete("/analytics-token")
 def delete_analytics_token(
+    request: Request,
     broker: str = Query(default="UPSTOX"),
+    x_step_up_token: str | None = Header(default=None, alias="X-Step-Up-Token"),
     user: AuthenticatedUser = Depends(CurrentUser()),
+    session_id: str | None = Depends(get_session_id),
     db: Session = Depends(get_db),
 ):
-    """Remove the user's Analytics Token for this broker."""
+    """Remove the user's Analytics Token for this broker (step-up protected)."""
+    enforce_auth_rate_limit(
+        "/auth/delete-analytics-token",
+        request,
+        account_identifier=user.user_id,
+    )
+    require_step_up(
+        db,
+        x_step_up_token,
+        user_id=user.user_id,
+        session_id=session_id,
+        purpose="analytics_token",
+    )
     removed = remove_analytics_token(db, user.user_id, broker)
     db.commit()
 

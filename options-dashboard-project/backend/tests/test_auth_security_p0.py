@@ -182,7 +182,7 @@ def env(monkeypatch):
         engine.dispose()
 
 
-def _register(client, email="user@example.com", password="Password123!"):
+def _register(client, email="user@example.com", password="Password123!Long"):
     return client.post(
         "/auth/register",
         json={"email": email, "password": password, "display_name": "User"},
@@ -199,7 +199,7 @@ def _seed_user(
     db,
     *,
     email=None,
-    password="Password123!",
+    password="Password123!Long",
     status="active",
     email_verified=True,
     google_sub=None,
@@ -271,7 +271,7 @@ def _seed_broker_identity(db, *, token="broker-token-abc", status="active"):
     )
 
 
-def _verify_register(client, sender, email="user@example.com", password="Password123!"):
+def _verify_register(client, sender, email="user@example.com", password="Password123!Long"):
     resp = _register(client, email, password)
     assert resp.status_code == 200
     token = sender.last_token()
@@ -288,7 +288,7 @@ def _verify_register(client, sender, email="user@example.com", password="Passwor
 
 class TestF01RegistrationAndVerification:
     def test_register_generic_pending_hashed_token_no_session(self, env):
-        resp = _register(env.client, "new@example.com", "Password123!")
+        resp = _register(env.client, "new@example.com", "Password123!Long")
         assert resp.status_code == 200
         assert resp.json() == GENERIC_REGISTER_RESPONSE
         assert "session_id" not in resp.json()
@@ -298,8 +298,8 @@ class TestF01RegistrationAndVerification:
         user = env.db.query(User).filter(User.email == "new@example.com").one()
         assert user.status == "pending"
         assert user.email_verified_at is None
-        assert user.password_hash != "Password123!"
-        assert verify_password("Password123!", user.password_hash)
+        assert user.password_hash != "Password123!Long"
+        assert verify_password("Password123!Long", user.password_hash)
 
         raw_token = env.sender.last_token()
         assert raw_token
@@ -340,19 +340,19 @@ class TestF01RegistrationAndVerification:
             raise IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed"))
 
         monkeypatch.setattr(auth_mod, "issue_email_token", boom)
-        resp = _register(env.client, "race@example.com", "Password123!")
+        resp = _register(env.client, "race@example.com", "Password123!Long")
         assert resp.status_code == 200
         assert resp.json() == GENERIC_REGISTER_RESPONSE
         assert env.sender.messages == []
         assert env.db.query(User).filter(User.email == "race@example.com").one_or_none() is None
 
     def test_pending_login_checks_password_first(self, env):
-        _register(env.client, "pending@example.com", "Password123!")
+        _register(env.client, "pending@example.com", "Password123!Long")
         wrong = _login(env.client, "pending@example.com", "WrongPass123!")
         assert wrong.status_code == 401
         assert wrong.json()["detail"] == "Invalid email or password"
 
-        right = _login(env.client, "pending@example.com", "Password123!")
+        right = _login(env.client, "pending@example.com", "Password123!Long")
         assert right.status_code == 403
         assert "Email verification required" in right.json()["detail"]
         assert "session_id" not in right.json()
@@ -370,7 +370,7 @@ class TestF01RegistrationAndVerification:
         assert replay.status_code == 400
         assert env.db.query(EmailVerificationToken).one().used_at is not None
 
-        login = _login(env.client, "verify@example.com", "Password123!")
+        login = _login(env.client, "verify@example.com", "Password123!Long")
         assert login.status_code == 200
         session_id = login.json()["session_id"]
         me = env.client.get("/auth/me", headers={"X-Session-Id": session_id})
@@ -400,7 +400,7 @@ class TestF01RegistrationAndVerification:
         assert user.status == "pending"
 
     def test_resend_invalidates_previous_token_and_is_generic(self, env):
-        _register(env.client, "resend@example.com", "Password123!")
+        _register(env.client, "resend@example.com", "Password123!Long")
         old_token = env.sender.last_token()
         assert old_token
 
@@ -468,7 +468,7 @@ class TestF01EmailDeliveryContract:
 
     def test_register_with_noop_sender_leaves_no_token_or_pending_account(self, env):
         reset_email_sender()
-        resp = _register(env.client, "noop@example.com", "Password123!")
+        resp = _register(env.client, "noop@example.com", "Password123!Long")
         assert resp.status_code == 200
         assert resp.json() == GENERIC_REGISTER_RESPONSE
         assert (
@@ -480,7 +480,7 @@ class TestF01EmailDeliveryContract:
     def test_register_failed_delivery_leaves_no_token_or_pending_account(self, env):
         rejecting = _RejectingEmailSender(raise_error=True)
         set_email_sender(rejecting)
-        resp = _register(env.client, "failed@example.com", "Password123!")
+        resp = _register(env.client, "failed@example.com", "Password123!Long")
         assert resp.status_code == 200
         assert resp.json() == GENERIC_REGISTER_RESPONSE
         assert rejecting.last_token()  # a token was generated...
@@ -491,7 +491,7 @@ class TestF01EmailDeliveryContract:
         assert env.db.query(EmailVerificationToken).all() == []  # ...but not left usable
 
     def test_resend_failed_delivery_revokes_new_token(self, env):
-        _register(env.client, "resendfail@example.com", "Password123!")
+        _register(env.client, "resendfail@example.com", "Password123!Long")
         old_token = env.sender.last_token()
         assert old_token
 
@@ -604,7 +604,10 @@ class TestF01EmailDeliveryContract:
 
         reset_email_sender()
         resp = env.client.get("/readiness")
-        assert resp.status_code == 200
+        # Required auth operations depend on email delivery: not_configured
+        # must make the service report degraded (503).
+        assert resp.status_code == 503
+        assert resp.json()["status"] == "degraded"
         assert resp.json()["checks"]["email_delivery"] == {
             "configured": False,
             "status": "not_configured",
@@ -912,9 +915,9 @@ class TestF01GoogleStrictLinking:
         urlopen_mock.assert_not_called()
 
     def test_authenticated_google_link_flow(self, env, monkeypatch):
-        user = _seed_user(env.db, email="linkme@example.com", password="Password123!")
+        user = _seed_user(env.db, email="linkme@example.com", password="Password123!Long")
         env.db.commit()
-        login = _login(env.client, "linkme@example.com", "Password123!")
+        login = _login(env.client, "linkme@example.com", "Password123!Long")
         assert login.status_code == 200
         session_id = login.json()["session_id"]
         headers = {"X-Session-Id": session_id}
@@ -1262,14 +1265,14 @@ class TestF02AuthRateLimiter:
         assert resp.json()["detail"]["error"] == "rate_limit_exceeded"
 
     def test_successful_login_resets_source_account_failures(self, env, monkeypatch):
-        _seed_user(env.db, email="resetme@example.com", password="Password123!")
+        _seed_user(env.db, email="resetme@example.com", password="Password123!Long")
         env.db.commit()
         monkeypatch.setattr(settings, "AUTH_RATE_LIMIT_ACCOUNT_MAX", 2)
         monkeypatch.setattr(settings, "AUTH_RATE_LIMIT_IP_MAX", 100)
         auth_rate_limiter.reset()
 
         assert _login(env.client, "resetme@example.com", "WrongPass123!").status_code == 401
-        assert _login(env.client, "resetme@example.com", "Password123!").status_code == 200
+        assert _login(env.client, "resetme@example.com", "Password123!Long").status_code == 200
         # Success cleared the source-scoped account failure budget.
         assert _login(env.client, "resetme@example.com", "WrongPass123!").status_code == 401
         assert _login(env.client, "resetme@example.com", "WrongPass123!").status_code == 401
@@ -1289,12 +1292,12 @@ class TestF02AuthRateLimiter:
         # Each listed endpoint must invoke the limiter before doing work.
         env.client.get("/auth/login", follow_redirects=False)
         env.client.get("/auth/callback", params={"error": "access_denied"}, follow_redirects=False)
-        _register(env.client, "limiter1@example.com", "Password123!")
+        _register(env.client, "limiter1@example.com", "Password123!Long")
         env.client.post("/auth/verify-email", json={"token": "bogus"})
         env.client.post("/auth/resend-verification", json={"email": "x@example.com"})
         env.client.post("/auth/claim/request", json={"email": "x@example.com"})
-        env.client.post("/auth/claim/complete", json={"token": "bogus", "new_password": "Password123!"})
-        _login(env.client, "x@example.com", "Password123!")
+        env.client.post("/auth/claim/complete", json={"token": "bogus", "new_password": "Password123!Long"})
+        _login(env.client, "x@example.com", "Password123!Long")
         env.client.post("/auth/google/state")
         env.client.post("/auth/google", json={"credential": "x", "state": state})
 
@@ -1317,7 +1320,7 @@ class TestF02AuthRateLimiter:
             raise RuntimeError("limiter store unavailable")
 
         monkeypatch.setattr(auth_rate_limiter, "check", broken)
-        resp = _register(env.client, "failclosed@example.com", "Password123!")
+        resp = _register(env.client, "failclosed@example.com", "Password123!Long")
         assert resp.status_code == 503
         assert resp.headers["retry-after"] == "5"
         assert resp.json()["detail"]["error"] == "rate_limit_unavailable"
@@ -1656,10 +1659,10 @@ class TestF03SessionAndTokenResolution:
 class TestF04StatusMeLogout:
     def _email_session(self, env, email="f04@example.com"):
         user = _seed_user(
-            env.db, email=email, password="Password123!", email_verified=True
+            env.db, email=email, password="Password123!Long", email_verified=True
         )
         env.db.commit()
-        login = _login(env.client, email, "Password123!")
+        login = _login(env.client, email, "Password123!Long")
         assert login.status_code == 200
         return user, login.json()["session_id"]
 

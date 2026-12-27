@@ -173,16 +173,63 @@ export const changePassword = (currentPassword, newPassword) =>
 
 export const getCsrf = () => api.get("/auth/csrf").then((r) => r.data);
 
-// ---- F-07: TOTP MFA + single-use recovery codes ----
+// ---- Priority D: step-up re-authentication ----
+// A step-up proof is short-lived (<= 5 minutes), single-use and bound to the
+// current user, session and purpose. It is returned only in a JSON response
+// and sent back via the X-Step-Up-Token header — never placed in a URL,
+// persisted in storage, or logged.
+const withStepUpConfig = (stepUpToken, config = {}) =>
+  stepUpToken
+    ? {
+        ...config,
+        headers: { ...(config.headers || {}), "X-Step-Up-Token": stepUpToken },
+      }
+    : config;
+
+export const stepUp = (purpose, { password, code, recoveryCode } = {}) =>
+  api
+    .post("/auth/step-up", {
+      purpose,
+      ...(password !== undefined ? { password } : {}),
+      ...(code ? { code } : {}),
+      ...(recoveryCode ? { recovery_code: recoveryCode } : {}),
+    })
+    .then((r) => r.data);
+
+// ---- F-07: TOTP MFA + single-use recovery codes (step-up protected) ----
 export const getMfaStatus = () => api.get("/auth/mfa/status").then((r) => r.data);
 
-export const enrollMfa = () => api.post("/auth/mfa/enroll").then((r) => r.data);
+export const enrollMfa = (stepUpToken) =>
+  api
+    .post("/auth/mfa/enroll", null, withStepUpConfig(stepUpToken))
+    .then((r) => r.data);
 
-export const enableMfa = (code) =>
-  api.post("/auth/mfa/enable", { code }).then((r) => r.data);
+export const enableMfa = (code, stepUpToken) =>
+  api
+    .post("/auth/mfa/enable", { code }, withStepUpConfig(stepUpToken))
+    .then((r) => r.data);
 
-export const disableMfa = ({ password, code } = {}) =>
-  api.post("/auth/mfa/disable", { password, code }).then((r) => r.data);
+export const disableMfa = ({ password, code, recoveryCode } = {}, stepUpToken) =>
+  api
+    .post(
+      "/auth/mfa/disable",
+      {
+        password,
+        code,
+        ...(recoveryCode ? { recovery_code: recoveryCode } : {}),
+      },
+      withStepUpConfig(stepUpToken)
+    )
+    .then((r) => r.data);
+
+export const regenerateRecoveryCodes = (stepUpToken) =>
+  api
+    .post(
+      "/auth/mfa/recovery-codes/regenerate",
+      null,
+      withStepUpConfig(stepUpToken)
+    )
+    .then((r) => r.data);
 
 // Completes an MFA-gated login. The challenge token is single-use.
 export const verifyMfa = (challengeToken, { code, recoveryCode } = {}) =>
@@ -225,27 +272,62 @@ export const linkGoogle = (credential, state) =>
 
 // ---- Analytics Token (Phase 10.2B-4 frontend integration) ----
 
-export const connectBroker = (broker, apiKey, apiSecret, redirectUri, displayLabel) =>
+export const connectBroker = (
+  broker,
+  apiKey,
+  apiSecret,
+  redirectUri,
+  displayLabel,
+  stepUpToken
+) =>
   api
-    .post("/auth/connect", {
-      broker,
-      api_key: apiKey,
-      api_secret: apiSecret,
-      redirect_uri: redirectUri,
-      display_label: displayLabel,
-    })
+    .post(
+      "/auth/connect",
+      {
+        broker,
+        api_key: apiKey,
+        api_secret: apiSecret,
+        redirect_uri: redirectUri,
+        display_label: displayLabel,
+      },
+      withStepUpConfig(stepUpToken)
+    )
     .then((r) => r.data);
 
-export const connectAnalyticsToken = (analyticsToken, broker = "UPSTOX") =>
+// Authenticated BYO broker OAuth start: uses the user's own stored API
+// credentials and a user/session-bound state. Returns authorization_url.
+export const startBrokerConnect = (broker = "UPSTOX", returnPath, stepUpToken) =>
   api
-    .post("/auth/connect-analytics-token", { broker, analytics_token: analyticsToken })
+    .post(
+      "/auth/broker/connect/start",
+      {
+        broker,
+        ...(returnPath ? { return_path: returnPath } : {}),
+      },
+      withStepUpConfig(stepUpToken)
+    )
+    .then((r) => r.data);
+
+export const connectAnalyticsToken = (
+  analyticsToken,
+  broker = "UPSTOX",
+  stepUpToken
+) =>
+  api
+    .post(
+      "/auth/connect-analytics-token",
+      { broker, analytics_token: analyticsToken },
+      withStepUpConfig(stepUpToken)
+    )
     .then((r) => r.data);
 
 export const getAnalyticsTokenStatus = (broker = "UPSTOX") =>
   api.get("/auth/analytics-token/status", { params: { broker } }).then((r) => r.data);
 
-export const removeAnalyticsToken = (broker = "UPSTOX") =>
-  api.delete("/auth/analytics-token", { params: { broker } }).then((r) => r.data);
+export const removeAnalyticsToken = (broker = "UPSTOX", stepUpToken) =>
+  api
+    .delete("/auth/analytics-token", withStepUpConfig(stepUpToken, { params: { broker } }))
+    .then((r) => r.data);
 
 export const getExpiries = (symbol) =>
   api.get(`/chains/${symbol}/expiries`).then((r) => r.data);

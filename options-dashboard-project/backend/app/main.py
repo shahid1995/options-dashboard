@@ -443,7 +443,12 @@ app.add_middleware(
     allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Session-Id", "X-CSRF-Token"],
+    allow_headers=[
+        "Content-Type",
+        "X-Session-Id",
+        "X-CSRF-Token",
+        "X-Step-Up-Token",
+    ],
 )
 
 app.include_router(auth.router, prefix="/auth", tags=["auth"])
@@ -499,11 +504,16 @@ def readiness():
         from app.services.email_delivery import get_email_delivery_readiness
 
         email_readiness = get_email_delivery_readiness()
+        email_status = email_readiness.get("status", "unavailable")
         checks["email_delivery"] = {
             "configured": bool(email_readiness.get("configured", False)),
-            "status": email_readiness.get("status", "unavailable"),
+            "status": email_status,
         }
-        if email_readiness.get("status") == "unavailable":
+        # Required auth operations (verification, password reset, MFA recovery
+        # notice, etc.) depend on email delivery.  Any non-configured status
+        # (not_configured, unavailable, misconfigured) means the service
+        # cannot honestly serve production auth traffic.
+        if email_status != "configured":
             all_ok = False
     except Exception:  # pylint: disable=broad-exception-caught  # readiness probe reports failures instead of raising
         checks["email_delivery"] = {"configured": False, "status": "unavailable"}

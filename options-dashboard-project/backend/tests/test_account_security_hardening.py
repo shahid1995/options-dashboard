@@ -189,6 +189,24 @@ def _login(client, email="user@example.com", password=PASSWORD):
     return client.post("/auth/login-email", json={"email": email, "password": password})
 
 
+def _step_up(
+    client,
+    purpose,
+    headers,
+    *,
+    password=PASSWORD,
+    code=None,
+    recovery_code=None,
+):
+    """Request a single-use step-up proof right before a sensitive action."""
+    body = {"purpose": purpose, "password": password}
+    if code is not None:
+        body["code"] = code
+    if recovery_code is not None:
+        body["recovery_code"] = recovery_code
+    return client.post("/auth/step-up", json=body, headers=headers)
+
+
 def _seed_user(
     db,
     email="seed@example.com",
@@ -228,7 +246,7 @@ class TestSecureDefaults:
         assert fields["CSRF_ENFORCED"].default is True
         assert fields["REQUIRE_BROWSER_STATE_BINDING"].default is True
         assert fields["MFA_ENABLED"].default is True
-        assert fields["PASSWORD_MIN_LENGTH"].default == 12
+        assert fields["PASSWORD_MIN_LENGTH"].default == 15
         assert fields["PASSWORD_MAX_LENGTH"].default == 128
         assert fields["SESSION_COOKIE_SECURE"].default is True
         assert fields["SESSION_COOKIE_SAMESITE"].default == "none"
@@ -552,7 +570,15 @@ class TestChangePassword:
 class TestMfa:
     def _enable_mfa(self, env, client, login, email="mfa@example.com"):
         headers = _csrf(login)
-        enroll = client.post("/auth/mfa/enroll", headers=headers)
+        su_enroll = _step_up(client, "mfa_enroll", headers)
+        assert su_enroll.status_code == 200, su_enroll.text
+        enroll = client.post(
+            "/auth/mfa/enroll",
+            headers={
+                **headers,
+                "X-Step-Up-Token": su_enroll.json()["step_up_token"],
+            },
+        )
         assert enroll.status_code == 200, enroll.text
         body = enroll.json()
         secret = body["secret"]
@@ -560,15 +586,29 @@ class TestMfa:
         assert "secret=" in body["otpauth_uri"]
         assert build_otpauth_uri(secret, email) == body["otpauth_uri"]
 
+        su_bad = _step_up(client, "mfa_enable", headers)
+        assert su_bad.status_code == 200, su_bad.text
         bad = client.post(
-            "/auth/mfa/enable", json={"code": "000000"}, headers=headers
+            "/auth/mfa/enable",
+            json={"code": "000000"},
+            headers={
+                **headers,
+                "X-Step-Up-Token": su_bad.json()["step_up_token"],
+            },
         )
         # Either invalid code (400) or (astronomically unlikely) a match.
         if bad.status_code != 200:
             assert bad.status_code == 400
 
+        su_enable = _step_up(client, "mfa_enable", headers)
+        assert su_enable.status_code == 200, su_enable.text
         enable = client.post(
-            "/auth/mfa/enable", json={"code": totp_code(secret)}, headers=headers
+            "/auth/mfa/enable",
+            json={"code": totp_code(secret)},
+            headers={
+                **headers,
+                "X-Step-Up-Token": su_enable.json()["step_up_token"],
+            },
         )
         assert enable.status_code == 200, enable.text
         codes = enable.json()["recovery_codes"]
@@ -608,6 +648,14 @@ class TestMfa:
             json={"challenge_token": challenge_token, "code": totp_code(secret)},
         )
         assert retry.status_code == 401
+
+        # Simulate advancing to a later TOTP time step for the login check
+        # (replaying the exact code used for enablement is covered by the
+        # dedicated replay-prevention tests).
+        env.db.query(User).filter(User.email == "mfa@example.com").update(
+            {"last_totp_counter": None}
+        )
+        env.db.commit()
 
         # New challenge, valid TOTP → session cookie + csrf token.
         challenge2 = _login(client2, "mfa@example.com", PASSWORD).json()
@@ -657,18 +705,34 @@ class TestMfa:
         )
         assert rec2.status_code == 200, rec2.text
 
-        # Disable requires re-auth (password or TOTP).
+        # Disable requires a fresh combined step-up (password AND a second
+        # factor) and a step-up proof; neither password alone nor a direct
+        # call without a proof can disable MFA.
         headers = _csrf(rec2)
         bad_disable = client2.post(
             "/auth/mfa/disable",
-            json={"password": "WrongCurrentPass123!"},
-            headers=headers,
-        )
-        assert bad_disable.status_code == 401
-        disabled = client2.post(
-            "/auth/mfa/disable",
             json={"password": PASSWORD},
             headers=headers,
+        )
+        assert bad_disable.status_code == 403  # missing step-up proof
+
+        pw_only = _step_up(client2, "mfa_disable", headers, password=PASSWORD)
+        assert pw_only.status_code == 401  # second factor required
+        bad_pw = _step_up(
+            client2, "mfa_disable", headers, password="WrongCurrentPass123!"
+        )
+        assert bad_pw.status_code == 401
+
+        su_disable = _step_up(
+            client2, "mfa_disable", headers, recovery_code=codes[2]
+        )
+        assert su_disable.status_code == 200, su_disable.text
+        disabled = client2.post(
+            "/auth/mfa/disable",
+            headers={
+                **headers,
+                "X-Step-Up-Token": su_disable.json()["step_up_token"],
+            },
         )
         assert disabled.status_code == 200
         assert client2.get("/auth/mfa/status").json() == {"enabled": False}
@@ -933,13 +997,13 @@ class TestHeadersReadinessAndTransport:
 
     def test_readiness_exposes_no_session_count_or_error_details(self, env):
         # Unconfigured email delivery is reported honestly as not_configured
-        # (the existing accepted contract keeps the probe 200 so a missing
-        # email provider does not take the API out of rotation).
+        # and marks the service degraded (503): required auth operations
+        # depend on email delivery.
         reset_email_sender()
         resp = env.client.get("/readiness")
-        assert resp.status_code == 200
+        assert resp.status_code == 503
         data = resp.json()
-        assert data["status"] == "ready"
+        assert data["status"] == "degraded"
         checks = data["checks"]
         assert "active_sessions" not in checks
         assert checks["token_store"] == "ok"

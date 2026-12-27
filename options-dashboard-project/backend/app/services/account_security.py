@@ -20,21 +20,52 @@ import struct
 import time
 from urllib.parse import quote
 
-# A small denylist of extremely common passwords.  The primary control is the
-# length + account-context checks; this catches the most trivial choices.
+# Local denylist of extremely common / predictable passwords (normalized to
+# lowercase).  The primary control remains length + account-context checks.
 _COMMON_PASSWORDS = frozenset(
     {
         "123456789012",
+        "123456789012345",
+        "1234567890123456",
+        "12345678901234567890",
         "password1234",
         "passwordpassword",
+        "passwordpassword1",
+        "password123456",
+        "password12345678",
         "qwerty123456",
+        "qwertyuiopasdfgh",
+        "qwertyuiop123456",
         "letmein123456",
+        "letmein123456789",
         "welcome123456",
+        "welcome123456789",
         "admin1234567",
+        "admin123456789",
+        "administrator123",
         "iloveyou1234",
+        "iloveyou123456",
         "changeme1234",
+        "changeme1234567",
         "strikenova12",
         "strikenova123",
+        "strikenova1234",
+        "strikenova12345",
+        "strikenovapassword",
+        "strikenovapass123",
+        "aa1234567890123",
+        "abc123456789012",
+        "trustno1trustno",
+        "monkey123456789",
+        "dragon123456789",
+        "baseball1234567",
+        "football1234567",
+        "superman1234567",
+        "sunshine1234567",
+        "princess1234567",
+        "123qweasdzxc123",
+        "zxcvbnmasdfghjkl",
+        "asdfghjkl1234567",
     }
 )
 
@@ -42,13 +73,14 @@ _COMMON_PASSWORDS = frozenset(
 def validate_password(password: str, *, email: str | None = None) -> None:
     """Raise ValueError when *password* does not satisfy the policy.
 
-    NIST-style policy: enforce a minimum length (12 by default), a generous
+    NIST-style policy: enforce a minimum length (15 by default), a generous
     maximum, reject trivial/common values and reject passwords tied to the
-    account's email local part.  No arbitrary composition rules.
+    account's email local part.  No arbitrary composition rules.  The input is
+    never trimmed, transformed, or logged.
     """
     from app.config import settings
 
-    min_len = int(getattr(settings, "PASSWORD_MIN_LENGTH", 12))
+    min_len = int(getattr(settings, "PASSWORD_MIN_LENGTH", 15))
     max_len = int(getattr(settings, "PASSWORD_MAX_LENGTH", 128))
     if not isinstance(password, str) or not password:
         raise ValueError("Password must not be empty")
@@ -107,6 +139,44 @@ def totp_code(
     return str(binary % (10**digits)).zfill(digits)
 
 
+def match_totp_counter(
+    secret: str,
+    code: str,
+    *,
+    timestamp: float | None = None,
+    window: int = 1,
+    period: int = TOTP_PERIOD_SECONDS,
+    digits: int = TOTP_DIGITS,
+) -> int | None:
+    """Return the matched RFC 6238 time-step counter, or None.
+
+    The counter lets callers persist the highest accepted step per user so a
+    code can never be replayed within its validity window.
+    """
+    if not secret or not isinstance(code, str):
+        return None
+    cleaned = code.strip().replace(" ", "")
+    if len(cleaned) != digits or not cleaned.isdigit():
+        return None
+    if timestamp is None:
+        timestamp = time.time()
+    try:
+        base_counter = int(timestamp // period)
+        for offset in range(-window, window + 1):
+            counter = base_counter + offset
+            candidate = totp_code(
+                secret,
+                timestamp=counter * period,
+                period=period,
+                digits=digits,
+            )
+            if hmac.compare_digest(candidate, cleaned):
+                return counter
+    except (ValueError, TypeError, binascii.Error):
+        return None
+    return None
+
+
 def verify_totp(
     secret: str,
     code: str,
@@ -117,26 +187,17 @@ def verify_totp(
     digits: int = TOTP_DIGITS,
 ) -> bool:
     """Verify a TOTP code allowing +/- *window* periods for clock skew."""
-    if not secret or not isinstance(code, str):
-        return False
-    cleaned = code.strip().replace(" ", "")
-    if len(cleaned) != digits or not cleaned.isdigit():
-        return False
-    if timestamp is None:
-        timestamp = time.time()
-    try:
-        for offset in range(-window, window + 1):
-            candidate = totp_code(
-                secret,
-                timestamp=timestamp + offset * period,
-                period=period,
-                digits=digits,
-            )
-            if hmac.compare_digest(candidate, cleaned):
-                return True
-    except (ValueError, TypeError, binascii.Error):
-        return False
-    return False
+    return (
+        match_totp_counter(
+            secret,
+            code,
+            timestamp=timestamp,
+            window=window,
+            period=period,
+            digits=digits,
+        )
+        is not None
+    )
 
 
 def build_otpauth_uri(secret: str, account_label: str) -> str:
@@ -155,11 +216,17 @@ def build_otpauth_uri(secret: str, account_label: str) -> str:
 
 
 def generate_recovery_codes(count: int = 8) -> list[str]:
-    """Return *count* human-readable single-use recovery codes."""
+    """Return *count* human-readable single-use recovery codes.
+
+    Each code carries 128 bits of CSPRNG entropy (32 hex chars, formatted as
+    eight dash-separated groups).  Hashing/normalization is unchanged so legacy
+    8-hex-char recovery codes remain verifiable while stored.
+    """
     codes = []
     for _ in range(count):
-        raw = secrets.token_hex(4)  # 8 hex chars
-        codes.append(f"{raw[:4]}-{raw[4:]}")
+        raw = secrets.token_hex(16)  # 128 bits
+        groups = [raw[i : i + 4] for i in range(0, len(raw), 4)]
+        codes.append("-".join(groups))
     return codes
 
 
