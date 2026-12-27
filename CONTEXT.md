@@ -122,7 +122,10 @@ The top scenario matrix is a separate on-demand read (ADR-023):
 `GET /chains/{symbol}/scenario-matrix` uses the caller's broker token for
 Upstox V3 3-minute India VIX / option history, with no shared collection or
 persistence. The frontend fetches it only while Dashboard Analytics is
-active, keyed by symbol+expiry, with manual refresh only.
+active, keyed by symbol+expiry, with manual refresh only. Outbound matrix
+attempts are capped by a process-local, bounded per-token (SHA-256
+fingerprint) per-category budget that counts retries; exhaustion returns
+`unavailable` with reason `upstream_budget_exhausted`.
 
 ### Historical Data
 

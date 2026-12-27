@@ -818,15 +818,24 @@ entitlement-gated (ADR-020) and fails closed.
    other symbols return unavailable `unsupported_symbol`. No shared
    collection, no database writes, no snapshots, no caching of user data.
    Per-session rate limit: 6 requests/minute at `/chains/scenario-matrix`.
+   Outbound matrix fetches are additionally guarded by a process-local
+   per-token, per-category attempt budget that counts retries and stays
+   below Upstox's per-user limits (50/sec, 500/min, 2,000/30min). Buckets
+   are keyed by a SHA-256 token fingerprint; raw tokens are never logged or
+   stored as keys. The budget is bounded in memory and shared across matrix
+   services in one backend process only.
 7. **Payload and failures.** Auth/session failures remain 401/403; unknown
    symbol/expiry format remain 404/422. Otherwise HTTP 200 payload:
    `status = ok | unavailable`, `reason` (`unsupported_symbol`,
    `no_data`, `insufficient_strikes`, `insufficient_history`,
-   `entitlement_required`, `upstream_error`, `invalid_data`), `message`,
+   `entitlement_required`, `upstream_error`, `invalid_data`,
+   `upstream_budget_exhausted`), `message`,
    `symbol`, `expiry_date`, `interval`, `as_of`, `universe`, `rows` with
    `key`, `label`, `as_of`, `values` keyed by the six column keys, and
    `columns` metadata. Entitlement failures (`UDAPI1149`) fail closed as
-   `entitlement_required`. No half-computed rows are returned.
+   `entitlement_required`. Local budget exhaustion stops the fetch before
+   further HTTP attempts and fails closed as `upstream_budget_exhausted`.
+   No half-computed rows are returned.
 8. **Frontend boundary.** The matrix is fetched only when Dashboard
    Analytics is active, keyed by symbol+expiry, with explicit manual
    refresh; no polling and no derivation from `useChainFeed`. The
@@ -841,6 +850,8 @@ entitlement-gated (ADR-020) and fails closed.
   migration, persistence or frontend dependency.
 - Matrix availability depends on the user's Upstox plan/data for the
   requested current expiry; limitations are shown explicitly.
+- The outbound request budget is an in-process safety guard; separate
+  backend processes do not share windows and no quota state is persisted.
 - Workbook formulas remain reference evidence, not runtime inputs.
 
 ### Evidence

@@ -77,6 +77,12 @@ Do not add entries for:
   manual refresh only, no polling, never derived from `useChainFeed`), and
   `TopScenarioMatrix` rendered above the Increment A summary strip with
   explicit loading/unavailable/refresh-error states and `—` for missing cells.
+- Outbound matrix attempts are guarded by a process-local, bounded
+  per-token (SHA-256 fingerprinted) per-category rolling-window budget that
+  counts retries and stays below Upstox's per-user request limits; exhaustion
+  fails closed as `upstream_budget_exhausted` with no partial rows. Matrix
+  auth failures stay scoped to the analytics panel, and failed sibling
+  fetches are cancelled and drained without swallowing cancellation.
 - Recorded ADR-023, superseding ADR-022 clause 6 gating only. No deployment;
   live Upstox and browser verification were not performed in this change.
 

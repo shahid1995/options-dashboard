@@ -29,6 +29,8 @@ jobs:
         run: python -m pytest tests/test_live_gex.py tests/test_gex_capture.py tests/test_gex_reliability.py tests/test_gex_security.py tests/test_historical_gex.py tests/test_historical_gex_analytics.py tests/test_gex_data_quality.py tests/test_upstox_market_feed.py -q
       - name: Run candle tests
         run: python -m pytest tests/test_candle_validation.py tests/test_candle_normalization.py tests/test_candle_coverage.py -q
+      - name: Run scenario matrix tests
+        run: python -m pytest tests/test_scenario_matrix.py tests/test_scenario_matrix_service.py tests/test_scenario_matrix_router.py tests/test_phase724_2_upstox_client.py -q
 
   frontend:
     runs-on: ubuntu-latest
