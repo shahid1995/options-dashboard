@@ -29,21 +29,19 @@ WS_LIVE_PUSH_INTERVAL_SECONDS = 1  # Push live ticks more frequently
 # WebSocket is not re-checked per pushed message.
 WS_AUTH_REVALIDATE_SECONDS = 5.0
 
-WS_SESSION_PROTOCOL = "options-dashboard-session"
-
-
 def ws_session(websocket: WebSocket) -> tuple[str | None, str | None]:
     """Extracts the session ID from the websocket handshake.
 
-    Browsers can't set custom headers on websockets, so the frontend sends the
-    session ID as the second entry of the Sec-WebSocket-Protocol list (falling
-    back to the session cookie). Returns (session_id, subprotocol_to_accept)."""
-    requested = websocket.headers.get("sec-websocket-protocol")
-    if requested:
-        parts = [p.strip() for p in requested.split(",")]
-        if len(parts) == 2 and parts[0] == WS_SESSION_PROTOCOL:
-            return parts[1], WS_SESSION_PROTOCOL
-    return websocket.cookies.get("session_id"), None
+    Authentication uses only the HttpOnly session cookie.  Session identifiers
+    are never accepted from ``Sec-WebSocket-Protocol`` (they would be exposed
+    in browser tooling/logs and violate the cookie-only transport contract).
+    Returns (session_id, subprotocol_to_accept); the second element is always
+    None because no session subprotocol is negotiated.
+    """
+    from app.config import settings
+
+    cookie_name = getattr(settings, "SESSION_COOKIE_NAME", "session_id")
+    return websocket.cookies.get(cookie_name), None
 
 
 def require_token(session_id: str | None) -> str:

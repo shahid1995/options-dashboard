@@ -29,9 +29,11 @@ from app.db import Base
 
 SESSION_TTL = timedelta(hours=24)
 
-# Email-verification / account-claim token purposes.
+# Email-verification / account-claim / password-reset / MFA token purposes.
 VERIFY_EMAIL_PURPOSE = "verify_email"
 CLAIM_ACCOUNT_PURPOSE = "claim_account"
+PASSWORD_RESET_PURPOSE = "password_reset"
+MFA_LOGIN_PURPOSE = "mfa_login"
 
 
 class GoogleAccountLinkRequiredError(Exception):
@@ -56,30 +58,67 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def hash_password(password: str) -> str:
-    """Hash a password using PBKDF2-HMAC-SHA256 with a random salt.
+_SCRYPT_N = 16384
+_SCRYPT_R = 8
+_SCRYPT_P = 1
+_SCRYPT_DKLEN = 32
 
-    Returns a string in the format ``iterations$salt$digest``.
+
+def hash_password(password: str) -> str:
+    """Hash a password with scrypt and a random salt.
+
+    Format: ``scrypt$N$r$p$salt_hex$digest_hex``.  Legacy PBKDF2 hashes
+    (``iterations$salt$digest``) remain verifiable and are transparently
+    upgraded on successful login (see ``password_needs_rehash``).
     """
-    iterations = 480_000
     salt = os.urandom(16)
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
-    return f"{iterations}${salt.hex()}${dk.hex()}"
+    dk = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=_SCRYPT_N,
+        r=_SCRYPT_R,
+        p=_SCRYPT_P,
+        dklen=_SCRYPT_DKLEN,
+    )
+    return (
+        f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}"
+        f"${salt.hex()}${dk.hex()}"
+    )
+
+
+def password_needs_rehash(stored_hash: str | None) -> bool:
+    """Return True when a stored hash is not the current scrypt format."""
+    return not (isinstance(stored_hash, str) and stored_hash.startswith("scrypt$"))
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
-    """Verify a password against a stored PBKDF2 hash.
+    """Verify a password against a stored scrypt or legacy PBKDF2 hash.
 
-    Returns True if the password matches, False otherwise.
+    Returns True if the password matches, False otherwise (fail closed).
     """
     try:
         parts = stored_hash.split("$")
-        if len(parts) != 3:
-            return False
-        iterations, salt_hex, expected_hex = int(parts[0]), parts[1], parts[2]
-        salt = bytes.fromhex(salt_hex)
-        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
-        return _hmac.compare_digest(dk.hex(), expected_hex)
+        if len(parts) == 6 and parts[0] == "scrypt":
+            n, r, p = int(parts[1]), int(parts[2]), int(parts[3])
+            salt = bytes.fromhex(parts[4])
+            expected = bytes.fromhex(parts[5])
+            dk = hashlib.scrypt(
+                password.encode("utf-8"),
+                salt=salt,
+                n=n,
+                r=r,
+                p=p,
+                dklen=len(expected),
+            )
+            return _hmac.compare_digest(dk, expected)
+        if len(parts) == 3:
+            iterations, salt_hex, expected_hex = int(parts[0]), parts[1], parts[2]
+            salt = bytes.fromhex(salt_hex)
+            dk = hashlib.pbkdf2_hmac(
+                "sha256", password.encode("utf-8"), salt, iterations
+            )
+            return _hmac.compare_digest(dk.hex(), expected_hex)
+        return False
     except (TypeError, ValueError):
         # Malformed stored hashes must fail closed, not raise.
         return False
@@ -106,6 +145,13 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Account security hardening: MFA (TOTP + single-use recovery codes).
+    # The TOTP secret is stored encrypted at rest; recovery code hashes are
+    # stored as a JSON array of SHA-256 digests.
+    mfa_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    mfa_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    mfa_recovery_codes_hashed: Mapped[str | None] = mapped_column(Text, nullable=True)
+    password_changed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("broker_provider", "broker_user_id", name="uq_users_broker_identity"),
@@ -124,6 +170,10 @@ class UserSession(Base):
     broker_connection_id: Mapped[str | None] = mapped_column(
         ForeignKey("broker_connections.id"), nullable=True
     )
+    # Session inventory metadata (non-sensitive: sanitized UA + HMAC-hashed IP).
+    user_agent: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    ip_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class EmailVerificationToken(Base):
@@ -431,6 +481,8 @@ def create_session_record(
     user_id: str,
     session_id: str,
     broker_connection_id: str | None = None,
+    user_agent: str | None = None,
+    ip_hash: str | None = None,
 ) -> UserSession:
     """Create a durable session record linking session → user.
 
@@ -444,6 +496,9 @@ def create_session_record(
         broker_connection_id=broker_connection_id,
         created_at=now,
         expires_at=now + SESSION_TTL,
+        user_agent=user_agent,
+        ip_hash=ip_hash,
+        last_seen_at=now,
     )
     db.add(record)
     db.flush()
@@ -477,6 +532,100 @@ def get_active_session(db: Session, session_id: str | None) -> UserSession | Non
         )
         .one_or_none()
     )
+
+
+def list_active_sessions(db: Session, user_id: str) -> list[UserSession]:
+    """Return the user's non-revoked, non-expired sessions, newest first."""
+    now = _utcnow()
+    return (
+        db.query(UserSession)
+        .filter(
+            UserSession.user_id == user_id,
+            UserSession.revoked_at.is_(None),
+            UserSession.expires_at > now,
+        )
+        .order_by(UserSession.created_at.desc())
+        .all()
+    )
+
+
+def revoke_user_session(db: Session, user_id: str, session_row_id: int) -> bool:
+    """Revoke one of *user_id*'s sessions by its opaque row id.
+
+    Ownership is enforced by the query itself; another user's session can
+    never be revoked.  Broker token ciphertext for the session is cleared.
+    """
+    record = (
+        db.query(UserSession)
+        .filter(
+            UserSession.id == session_row_id,
+            UserSession.user_id == user_id,
+            UserSession.revoked_at.is_(None),
+        )
+        .one_or_none()
+    )
+    if record is None:
+        return False
+    record.revoked_at = _utcnow()
+    db.query(BrokerToken).filter(
+        BrokerToken.session_hash == record.session_hash
+    ).update(
+        {
+            "broker_token_encrypted": None,
+            "broker_refresh_token_encrypted": None,
+        },
+        synchronize_session=False,
+    )
+    db.flush()
+    return True
+
+
+def revoke_other_user_sessions(
+    db: Session, user_id: str, keep_session_id: str | None
+) -> int:
+    """Revoke every active session for *user_id* except *keep_session_id*."""
+    keep_hash = hash_session_id(keep_session_id) if keep_session_id else None
+    now = _utcnow()
+    sessions = (
+        db.query(UserSession)
+        .filter(
+            UserSession.user_id == user_id,
+            UserSession.revoked_at.is_(None),
+        )
+        .all()
+    )
+    revoked = 0
+    for session in sessions:
+        if keep_hash is not None and _hmac.compare_digest(
+            session.session_hash, keep_hash
+        ):
+            continue
+        session.revoked_at = now
+        revoked += 1
+    db.flush()
+    return revoked
+
+
+def load_recovery_hashes(user: User) -> list[str]:
+    """Parse the stored recovery-code hash list (fail closed on corruption)."""
+    import json
+
+    raw = getattr(user, "mfa_recovery_codes_hashed", None)
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [str(item) for item in data if isinstance(item, str)]
+
+
+def save_recovery_hashes(user: User, hashes: list[str]) -> None:
+    import json
+
+    user.mfa_recovery_codes_hashed = json.dumps(list(hashes)) if hashes else None
 
 
 # ---------------------------------------------------------------------------

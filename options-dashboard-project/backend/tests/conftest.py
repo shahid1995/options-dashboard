@@ -6,6 +6,13 @@ os.environ.setdefault("UPSTOX_API_SECRET", "test-api-secret")
 os.environ.setdefault("UPSTOX_REDIRECT_URI", "http://localhost:8000/auth/callback")
 os.environ.setdefault("FRONTEND_URL", "http://localhost:3000")
 os.environ.setdefault("TOKEN_ENCRYPTION_KEY", "test-encryption-key-for-dev-only")
+# Legacy test suites authenticate with X-Session-Id and unsigned OAuth state.
+# Production defaults remain cookie-only, browser-bound state, and CSRF on;
+# the dedicated hardening tests toggle these settings to exercise the secure
+# defaults explicitly.
+os.environ.setdefault("SESSION_HEADER_TRANSPORT_ENABLED", "true")
+os.environ.setdefault("REQUIRE_BROWSER_STATE_BINDING", "false")
+os.environ.setdefault("CSRF_ENFORCED", "false")
 
 import pytest
 

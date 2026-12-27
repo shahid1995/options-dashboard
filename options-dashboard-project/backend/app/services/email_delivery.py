@@ -188,5 +188,9 @@ def deliver_email(message: EmailMessage) -> EmailDeliveryResult:
 
 def build_action_link(token: str, purpose: str, frontend_origin: str) -> str:
     """Build the user-facing link carrying the raw token in the URL fragment."""
-    route = "claim-account" if purpose == "claim_account" else "verify-email"
+    routes = {
+        "claim_account": "claim-account",
+        "password_reset": "reset-password",
+    }
+    route = routes.get(purpose, "verify-email")
     return f"{frontend_origin.rstrip('/')}/{route}#token={token}"

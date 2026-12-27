@@ -328,12 +328,12 @@ class TestF01RegistrationAndVerification:
         # Existing verified account also gets the identical generic response.
         existing = _seed_user(env.db, email="existing@example.com", password="OldPass123!")
         env.db.commit()
-        third = _register(env.client, "existing@example.com", "NewPass123!")
+        third = _register(env.client, "existing@example.com", "NewSecurePass123!")
         assert third.status_code == 200
         assert third.content == first.content
         env.db.refresh(existing)
         assert verify_password("OldPass123!", existing.password_hash)
-        assert not verify_password("NewPass123!", existing.password_hash)
+        assert not verify_password("NewSecurePass123!", existing.password_hash)
 
     def test_register_integrity_error_returns_generic_without_leak(self, env, monkeypatch):
         def boom(*args, **kwargs):
@@ -529,7 +529,7 @@ class TestF01EmailDeliveryContract:
         assert token
         complete = env.client.post(
             "/auth/claim/complete",
-            json={"token": token, "new_password": "BrandNewPass123!"},
+            json={"token": token, "new_password": "BrandNewSecurePass123!"},
         )
         assert complete.status_code == 400
         rows = (
@@ -677,13 +677,13 @@ class TestF01LegacyClaimFlow:
         # Complete claim with a new password.
         complete = env.client.post(
             "/auth/claim/complete",
-            json={"token": claim_token, "new_password": "BrandNewPass123!"},
+            json={"token": claim_token, "new_password": "BrandNewSecurePass123!"},
         )
         assert complete.status_code == 200
         env.db.refresh(user)
         assert user.email_verified_at is not None
         assert user.status == "active"
-        assert verify_password("BrandNewPass123!", user.password_hash)
+        assert verify_password("BrandNewSecurePass123!", user.password_hash)
         # Legacy untrusted Google link is cleared (google_linked_at was NULL).
         assert user.google_sub is None
         assert user.google_email_verified is None
@@ -712,7 +712,7 @@ class TestF01LegacyClaimFlow:
         assert exc.value.status_code == 401
 
         assert _login(env.client, "legacy@example.com", "OldPass123!").status_code == 401
-        assert _login(env.client, "legacy@example.com", "BrandNewPass123!").status_code == 200
+        assert _login(env.client, "legacy@example.com", "BrandNewSecurePass123!").status_code == 200
 
     def test_claim_request_generic_for_ineligible_and_unknown(self, env):
         _seed_user(env.db, email="verified@example.com", email_verified=True)

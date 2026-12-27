@@ -346,6 +346,81 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Options Dashboard API", lifespan=lifespan, docs_url="/docs" if getattr(settings, "DEBUG", False) else None)
 
+
+# ---------------------------------------------------------------------------
+# CSRF protection for cookie-authenticated unsafe requests (F-09)
+# ---------------------------------------------------------------------------
+# Only requests authenticated by the HttpOnly session cookie are subject to
+# CSRF enforcement (header-transport legacy clients are not browser-cookie
+# authenticated).  Pre-auth endpoints are exempt because they do not act on
+# an existing cookie session.
+
+_CSRF_EXEMPT_PATHS = frozenset(
+    {
+        "/auth/login",
+        "/auth/callback",
+        "/auth/register",
+        "/auth/verify-email",
+        "/auth/resend-verification",
+        "/auth/claim/request",
+        "/auth/claim/complete",
+        "/auth/login-email",
+        "/auth/google",
+        "/auth/google/state",
+        "/auth/forgot-password",
+        "/auth/reset-password",
+        "/auth/mfa/verify",
+    }
+)
+_CSRF_UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+@app.middleware("http")
+async def csrf_protection_middleware(request, call_next):
+    """Reject cookie-auth unsafe requests lacking a valid CSRF token."""
+    if (
+        getattr(settings, "CSRF_ENFORCED", True)
+        and request.method in _CSRF_UNSAFE_METHODS
+        and request.url.path not in _CSRF_EXEMPT_PATHS
+    ):
+        cookie_name = getattr(settings, "SESSION_COOKIE_NAME", "session_id")
+        session_cookie = request.cookies.get(cookie_name)
+        if session_cookie:
+            from app.services.account_security import verify_csrf_token
+
+            provided = request.headers.get("x-csrf-token")
+            if not verify_csrf_token(session_cookie, provided):
+                from fastapi.responses import JSONResponse
+
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "CSRF token missing or invalid"},
+                )
+    return await call_next(request)
+
+
+@app.middleware("http")
+async def security_headers_middleware(request, call_next):
+    """Add defensive security headers to every API response."""
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault(
+        "Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()"
+    )
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    )
+    if request.url.path.startswith("/auth"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    if not getattr(settings, "DEBUG", False):
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+        )
+    return response
+
 # CORS: production uses explicitly configured origins; development allows localhost
 # FRONTEND_URL supports comma-separated origins for Vercel preview deployments.
 # ADDITIONAL_CORS_ORIGINS provides extra origins (e.g. preview branches).
@@ -368,7 +443,7 @@ app.add_middleware(
     allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Session-Id"],
+    allow_headers=["Content-Type", "X-Session-Id", "X-CSRF-Token"],
 )
 
 app.include_router(auth.router, prefix="/auth", tags=["auth"])
@@ -407,13 +482,15 @@ def readiness():
         checks["database"] = f"error: {type(e).__name__}"
         all_ok = False
 
-    # Token store check
+    # Token store check.  Session counts are not exposed on this unauthenticated
+    # endpoint (information disclosure hardening).
     try:
         from app.services.token_store import get_session_count
+
+        get_session_count()  # verifies the store is responsive without exposing the count
         checks["token_store"] = "ok"
-        checks["active_sessions"] = get_session_count()
-    except Exception as e:  # pylint: disable=broad-exception-caught  # readiness probe reports failures instead of raising
-        checks["token_store"] = f"error: {type(e).__name__}"
+    except Exception:  # pylint: disable=broad-exception-caught  # readiness probe reports failures instead of raising
+        checks["token_store"] = "error"
         all_ok = False
 
     # Email delivery readiness (non-sensitive: configuration/status only — never
@@ -422,12 +499,14 @@ def readiness():
         from app.services.email_delivery import get_email_delivery_readiness
 
         email_readiness = get_email_delivery_readiness()
-        checks["email_delivery"] = email_readiness
+        checks["email_delivery"] = {
+            "configured": bool(email_readiness.get("configured", False)),
+            "status": email_readiness.get("status", "unavailable"),
+        }
         if email_readiness.get("status") == "unavailable":
             all_ok = False
-    except Exception as e:  # pylint: disable=broad-exception-caught  # readiness probe reports failures instead of raising
+    except Exception:  # pylint: disable=broad-exception-caught  # readiness probe reports failures instead of raising
         checks["email_delivery"] = {"configured": False, "status": "unavailable"}
-        checks["email_delivery_error"] = type(e).__name__
         all_ok = False
 
     status_code = 200 if all_ok else 503

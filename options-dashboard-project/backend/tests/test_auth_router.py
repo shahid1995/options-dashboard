@@ -254,7 +254,7 @@ def _register_and_verify(client, email_sender, email, password, display_name=Non
 
 
 def test_register_creates_user(client, db_session):
-    resp = _register_user(client, "new@test.com", "password123", "New User")
+    resp = _register_user(client, "new@test.com", "StrikeNovaPass123!", "New User")
     assert resp.status_code == 200
     data = resp.json()
     assert data == GENERIC_REGISTER_RESPONSE
@@ -268,16 +268,16 @@ def test_register_creates_user(client, db_session):
 
 
 def test_register_does_not_create_session_or_allow_login_before_verify(client, db_session):
-    _register_user(client, "pending@test.com", "password123")
+    _register_user(client, "pending@test.com", "StrikeNovaPass123!")
     assert db_session.query(UserSession).count() == 0
-    login = _login_email(client, "pending@test.com", "password123")
+    login = _login_email(client, "pending@test.com", "StrikeNovaPass123!")
     assert login.status_code == 403
     assert "verification" in login.json()["detail"].lower()
 
 
 def test_register_duplicate_email_returns_generic_response(client):
-    first = _register_user(client, "dup@test.com", "password123")
-    second = _register_user(client, "dup@test.com", "password456")
+    first = _register_user(client, "dup@test.com", "StrikeNovaPass123!")
+    second = _register_user(client, "dup@test.com", "StrikeNovaPass456!")
     assert first.status_code == 200
     assert second.status_code == 200
     assert first.json() == second.json() == GENERIC_REGISTER_RESPONSE
@@ -289,13 +289,13 @@ def test_register_rejects_short_password(client):
 
 
 def test_register_rejects_invalid_email(client):
-    resp = client.post("/auth/register", json={"email": "not-an-email", "password": "password123"})
+    resp = client.post("/auth/register", json={"email": "not-an-email", "password": "StrikeNovaPass123!"})
     assert resp.status_code == 422
 
 
 def test_login_email_returns_unique_session(client, email_sender):
-    _register_and_verify(client, email_sender, "unique@test.com", "password123")
-    resp = _login_email(client, "unique@test.com", "password123")
+    _register_and_verify(client, email_sender, "unique@test.com", "StrikeNovaPass123!")
+    resp = _login_email(client, "unique@test.com", "StrikeNovaPass123!")
     assert resp.status_code == 200
     data = resp.json()
     assert data["ok"] is True
@@ -304,14 +304,14 @@ def test_login_email_returns_unique_session(client, email_sender):
 
 
 def test_login_email_rejects_wrong_password(client, email_sender):
-    _register_and_verify(client, email_sender, "wrong@test.com", "password123")
+    _register_and_verify(client, email_sender, "wrong@test.com", "StrikeNovaPass123!")
     resp = _login_email(client, "wrong@test.com", "wrongpassword")
     assert resp.status_code == 401
     assert "Invalid email or password" in resp.json()["detail"]
 
 
 def test_login_email_rejects_unknown_email(client):
-    resp = _login_email(client, "nobody@test.com", "password123")
+    resp = _login_email(client, "nobody@test.com", "StrikeNovaPass123!")
     assert resp.status_code == 401
 
 
@@ -322,8 +322,8 @@ def test_login_email_rejects_empty_fields(client):
 
 def test_login_email_session_is_valid(client, db_session, email_sender):
     """Email login session should be recognized by /auth/status."""
-    _register_and_verify(client, email_sender, "valid@test.com", "password123")
-    resp = _login_email(client, "valid@test.com", "password123")
+    _register_and_verify(client, email_sender, "valid@test.com", "StrikeNovaPass123!")
+    resp = _login_email(client, "valid@test.com", "StrikeNovaPass123!")
     session_id = resp.json()["session_id"]
 
     status = client.get("/auth/status", headers={"X-Session-Id": session_id})
@@ -332,11 +332,11 @@ def test_login_email_session_is_valid(client, db_session, email_sender):
 
 def test_two_email_logins_get_unique_sessions(client, email_sender):
     """Two different users logging in via email get unique session IDs."""
-    _register_and_verify(client, email_sender, "user1@test.com", "password123", "User One")
-    _register_and_verify(client, email_sender, "user2@test.com", "password456", "User Two")
+    _register_and_verify(client, email_sender, "user1@test.com", "StrikeNovaPass123!", "User One")
+    _register_and_verify(client, email_sender, "user2@test.com", "StrikeNovaPass456!", "User Two")
 
-    resp1 = _login_email(client, "user1@test.com", "password123")
-    resp2 = _login_email(client, "user2@test.com", "password456")
+    resp1 = _login_email(client, "user1@test.com", "StrikeNovaPass123!")
+    resp2 = _login_email(client, "user2@test.com", "StrikeNovaPass456!")
 
     assert resp1.status_code == 200
     assert resp2.status_code == 200
@@ -347,9 +347,9 @@ def test_two_email_logins_get_unique_sessions(client, email_sender):
 
 def test_same_user_two_logins_get_unique_sessions(client, email_sender):
     """Same user logging in twice gets unique session IDs each time."""
-    _register_and_verify(client, email_sender, "multi@test.com", "password123")
-    resp1 = _login_email(client, "multi@test.com", "password123")
-    resp2 = _login_email(client, "multi@test.com", "password123")
+    _register_and_verify(client, email_sender, "multi@test.com", "StrikeNovaPass123!")
+    resp1 = _login_email(client, "multi@test.com", "StrikeNovaPass123!")
+    resp2 = _login_email(client, "multi@test.com", "StrikeNovaPass123!")
 
     assert resp1.status_code == 200
     assert resp2.status_code == 200
@@ -363,8 +363,8 @@ def test_user_a_cannot_use_user_b_session(client, db_session, email_sender):
     from tests.test_helpers import create_test_identity
 
     # User A via email login
-    _register_and_verify(client, email_sender, "emailA@test.com", "password123")
-    resp_a = _login_email(client, "emailA@test.com", "password123")
+    _register_and_verify(client, email_sender, "emailA@test.com", "StrikeNovaPass123!")
+    resp_a = _login_email(client, "emailA@test.com", "StrikeNovaPass123!")
     sid_a = resp_a.json()["session_id"]
 
     # User B via OAuth-style test identity
@@ -385,11 +385,11 @@ def test_logout_invalidates_only_correct_session(client, db_session, email_sende
     """Logging out User A does not affect User B's session."""
     from tests.test_helpers import create_test_identity
 
-    _register_and_verify(client, email_sender, "logoutA@test.com", "password123")
-    _register_and_verify(client, email_sender, "logoutB@test.com", "password456")
+    _register_and_verify(client, email_sender, "logoutA@test.com", "StrikeNovaPass123!")
+    _register_and_verify(client, email_sender, "logoutB@test.com", "StrikeNovaPass456!")
 
-    resp_a = _login_email(client, "logoutA@test.com", "password123")
-    resp_b = _login_email(client, "logoutB@test.com", "password456")
+    resp_a = _login_email(client, "logoutA@test.com", "StrikeNovaPass123!")
+    resp_b = _login_email(client, "logoutB@test.com", "StrikeNovaPass456!")
     sid_a = resp_a.json()["session_id"]
     sid_b = resp_b.json()["session_id"]
 
@@ -408,8 +408,8 @@ def test_logout_invalidates_only_correct_session(client, db_session, email_sende
 
 def test_email_session_token_not_fixed_string(client, email_sender):
     """The email session id must be unique; platform markers are not broker tokens."""
-    _register_and_verify(client, email_sender, "fixed@test.com", "password123")
-    resp = _login_email(client, "fixed@test.com", "password123")
+    _register_and_verify(client, email_sender, "fixed@test.com", "StrikeNovaPass123!")
+    resp = _login_email(client, "fixed@test.com", "StrikeNovaPass123!")
     session_id = resp.json()["session_id"]
     assert session_id != "email-session", "Email session id must be unique, not a fixed string"
     assert len(session_id) > 20
@@ -420,8 +420,8 @@ def test_email_session_token_not_fixed_string(client, email_sender):
 
 def test_email_login_response_exposes_no_secrets(client, email_sender):
     """Login response must not contain password hashes or session tokens."""
-    _register_and_verify(client, email_sender, "secret@test.com", "password123")
-    resp = _login_email(client, "secret@test.com", "password123")
+    _register_and_verify(client, email_sender, "secret@test.com", "StrikeNovaPass123!")
+    resp = _login_email(client, "secret@test.com", "StrikeNovaPass123!")
     body = resp.json()
     assert "password" not in body
     assert "password_hash" not in body
@@ -434,7 +434,7 @@ def test_email_login_response_exposes_no_secrets(client, email_sender):
 
 def test_register_response_exposes_no_secrets(client):
     """Register response must not contain password hashes or email tokens."""
-    resp = _register_user(client, "noreg@test.com", "password123")
+    resp = _register_user(client, "noreg@test.com", "StrikeNovaPass123!")
     body = resp.json()
     assert "password" not in body
     assert "password_hash" not in body

@@ -273,26 +273,29 @@ def ws_close_code(client, path, session_id=None):
     return exc_info.value.code
 
 
-def test_ws_accepts_session_subprotocol(client, monkeypatch):
+def test_ws_accepts_session_cookie(client, monkeypatch):
     session_id = _new_broker_session("tok-xyz")
     raw = {"data": [make_chain_item(25000)]}
     monkeypatch.setattr(upstox, "get_option_chain", AsyncMock(return_value=raw))
 
     with client.websocket_connect(
         "/chains/ws/NIFTY?expiry_date=2026-08-28",
-        subprotocols=["options-dashboard-session", session_id],
+        headers={"cookie": f"session_id={session_id}"},
     ) as ws:
         body = ws.receive_json()
 
     assert body["symbol"] == "NIFTY"
 
 
-def test_ws_rejects_wrong_session_subprotocol(client):
-    _new_broker_session("tok-xyz")
+def test_ws_rejects_session_subprotocol_transport(client, monkeypatch):
+    """A valid session ID offered only via subprotocol must not authenticate."""
+    session_id = _new_broker_session("tok-xyz")
+    raw = {"data": [make_chain_item(25000)]}
+    monkeypatch.setattr(upstox, "get_option_chain", AsyncMock(return_value=raw))
     with pytest.raises(WebSocketDisconnect) as exc_info:
         with client.websocket_connect(
             "/chains/ws/NIFTY?expiry_date=2026-08-28",
-            subprotocols=["options-dashboard-session", "wrong-session"],
+            subprotocols=["options-dashboard-session", session_id],
         ) as ws:
             ws.receive_json()
     assert exc_info.value.code == 4401

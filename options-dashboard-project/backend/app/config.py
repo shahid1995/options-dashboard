@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     # rotation requires re-encrypting every row in broker_connections
     # and broker_tokens before deployment.
     TOKEN_ENCRYPTION_KEY: str = ""
+    # Comma-separated previous keys retained for decrypt-only during rotation.
+    # New ciphertext always uses TOKEN_ENCRYPTION_KEY.
+    TOKEN_ENCRYPTION_PREVIOUS_KEYS: str = ""
 
     # Phase A: Google OAuth
 
@@ -66,6 +69,28 @@ class Settings(BaseSettings):
     # F-01: email ownership verification and legacy account claim tokens.
     EMAIL_VERIFICATION_TOKEN_TTL_MINUTES: int = 60
     ACCOUNT_CLAIM_TOKEN_TTL_MINUTES: int = 60
+    PASSWORD_RESET_TOKEN_TTL_MINUTES: int = 30
+    MFA_CHALLENGE_TTL_MINUTES: int = 5
+
+    # Account security hardening (F-05..F-15).
+    # Browser session transport: HttpOnly cookie is the only browser transport.
+    # X-Session-Id remains available only when explicitly enabled for legacy
+    # test/CLI clients (default off so production browsers never receive a
+    # JavaScript-readable session identifier).
+    SESSION_HEADER_TRANSPORT_ENABLED: bool = False
+    SESSION_COOKIE_NAME: str = "session_id"
+    SESSION_COOKIE_SECURE: bool = True
+    SESSION_COOKIE_SAMESITE: str = "none"
+    SESSION_COOKIE_MAX_AGE_SECONDS: int = 86400
+    # Bind OAuth state to the initiating browser via an HttpOnly nonce cookie.
+    REQUIRE_BROWSER_STATE_BINDING: bool = True
+    # Enforce synchronizer CSRF token on cookie-authenticated unsafe requests.
+    CSRF_ENFORCED: bool = True
+    # MFA (TOTP + single-use recovery codes).
+    MFA_ENABLED: bool = True
+    # Password policy.
+    PASSWORD_MIN_LENGTH: int = 12
+    PASSWORD_MAX_LENGTH: int = 128
 
     # F-02: auth anti-automation.  Process-local only (single-process honesty).
     AUTH_RATE_LIMIT_ENABLED: bool = True

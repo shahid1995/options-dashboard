@@ -30,7 +30,7 @@ from __future__ import annotations
 import base64
 import logging
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
@@ -46,10 +46,21 @@ _fernet_instance: Fernet | None = None
 _FIXED_SALT = b"strike-nova-10.2b-credential-encryption-v1"
 
 
-def get_fernet() -> Fernet:
-    """Return the Fernet instance derived from TOKEN_ENCRYPTION_KEY.
+def _derive_fernet(key: str) -> Fernet:
+    """Derive a Fernet instance from one encryption key string."""
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=_FIXED_SALT,
+        iterations=480_000,
+    )
+    derived = kdf.derive(key.encode("utf-8"))
+    return Fernet(base64.urlsafe_b64encode(derived))
 
-    The key is derived via PBKDF2-HMAC-SHA256 with 480,000 iterations.
+
+def get_fernet() -> Fernet:
+    """Return the current Fernet instance derived from TOKEN_ENCRYPTION_KEY.
+
     The result is cached for the process lifetime.
 
     Raises
@@ -70,18 +81,41 @@ def get_fernet() -> Fernet:
             "Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(32))\""
         )
 
-    # Derive a 32-byte Fernet key from the encryption key using PBKDF2.
-    kdf = PBKDF2HMAC(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=_FIXED_SALT,
-        iterations=480_000,
-    )
-    derived = kdf.derive(key.encode("utf-8"))
-    fernet_key = base64.urlsafe_b64encode(derived)
-
-    _fernet_instance = Fernet(fernet_key)
+    _fernet_instance = _derive_fernet(key)
     return _fernet_instance
+
+
+def _previous_fernet_instances() -> list[Fernet]:
+    """Return decrypt-only Fernet instances for previous rotation keys.
+
+    ``TOKEN_ENCRYPTION_PREVIOUS_KEYS`` is a comma-separated list of old key
+    strings retained until every ciphertext has been re-encrypted with the
+    current key.  Results are cached by the raw configuration string so a test
+    or operator change is picked up without a restart.
+    """
+    from app.config import settings
+
+    raw = getattr(settings, "TOKEN_ENCRYPTION_PREVIOUS_KEYS", "") or ""
+    cache_key = raw
+    cached = getattr(_previous_cache, "key", None)
+    if cached == cache_key:
+        return _previous_cache.instances
+    instances: list[Fernet] = []
+    for candidate in raw.split(","):
+        candidate = candidate.strip()
+        if candidate:
+            instances.append(_derive_fernet(candidate))
+    _previous_cache.key = cache_key
+    _previous_cache.instances = instances
+    return instances
+
+
+class _PreviousFernetCache:
+    key: str | None = None
+    instances: list[Fernet] = []
+
+
+_previous_cache = _PreviousFernetCache()
 
 
 def encrypt(plaintext: str) -> str:
@@ -121,4 +155,14 @@ def decrypt(encrypted: str) -> str:
         or is not a valid Fernet token.
     """
     fernet = get_fernet()
-    return fernet.decrypt(encrypted.encode("utf-8")).decode("utf-8")
+    try:
+        return fernet.decrypt(encrypted.encode("utf-8")).decode("utf-8")
+    except InvalidToken:
+        # Key rotation support: ciphertext created with a previous key remains
+        # decryptable while that key is listed in TOKEN_ENCRYPTION_PREVIOUS_KEYS.
+        for previous in _previous_fernet_instances():
+            try:
+                return previous.decrypt(encrypted.encode("utf-8")).decode("utf-8")
+            except InvalidToken:
+                continue
+        raise
