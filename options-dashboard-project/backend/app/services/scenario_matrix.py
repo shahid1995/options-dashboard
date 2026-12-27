@@ -219,20 +219,28 @@ def build_aligned_bars(
 
     bars: list[AlignedBar] = []
     for stamp in sorted(common):
-        vix = vix_series[stamp]
-        spot = spot_series[stamp]
-        ce_values = [option_series[key][stamp] for key in universe.ce_keys]
-        pe_values = [option_series[key][stamp] for key in universe.pe_keys]
-        # Defense in depth: build_series already rejects non-positive closes,
-        # but compute_matrix is pure/public and may receive series assembled
-        # directly by a caller, so never align a bar with invalid values.
-        if any(value <= 0 for value in [vix, spot, *ce_values, *pe_values]):
+        # Defense in depth: build_series already rejects invalid closes, but
+        # compute_matrix is pure/public and may receive series assembled
+        # directly by a caller. Validate every input before comparisons or
+        # aggregation so NaN/Infinity never reach Decimal ordering/sums.
+        raw_values = [
+            vix_series[stamp],
+            spot_series[stamp],
+            *(option_series[key][stamp] for key in universe.ce_keys),
+            *(option_series[key][stamp] for key in universe.pe_keys),
+        ]
+        parsed = [_positive_decimal(value) for value in raw_values]
+        if any(value is None for value in parsed):
             continue
+        values = [value for value in parsed if value is not None]
+        split = 2 + len(universe.ce_keys)
+        ce_values = values[2:split]
+        pe_values = values[split:]
         bars.append(
             AlignedBar(
                 ts=stamp,
-                vix=vix,
-                spot=spot,
+                vix=values[0],
+                spot=values[1],
                 ce=sum(ce_values, Decimal("0")),
                 pe=sum(pe_values, Decimal("0")),
             )

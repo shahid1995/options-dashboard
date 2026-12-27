@@ -32,6 +32,12 @@ WS_PUSH_INTERVAL_SECONDS = 3
 WS_LIVE_PUSH_INTERVAL_SECONDS = 1  # Push live ticks more frequently
 
 WS_SESSION_PROTOCOL = "options-dashboard-session"
+_PLATFORM_SESSION_MARKER_PREFIXES = ("email:", "google:")
+
+
+def _is_platform_session_marker(token: str | None) -> bool:
+    """Return whether a cached value is a platform session identity marker."""
+    return bool(token) and token.startswith(_PLATFORM_SESSION_MARKER_PREFIXES)
 
 
 def ws_session(websocket: WebSocket) -> tuple[str | None, str | None]:
@@ -56,13 +62,15 @@ def require_token(session_id: str | None) -> str:
     (Google/email session without broker connection).
     """
     token = token_store.get_token(session_id)
-    if token:
+    if token and not _is_platform_session_marker(token):
         return token
 
-    # No broker token in memory or DB. Check if the session itself is valid.
+    # A cached email:/google: identity marker is not a broker access token.
+    # Reject it without clearing the platform session; for a cache miss, check
+    # whether the session itself is a valid platform-only session.
     from app.services.token_store import has_platform_session
-    if has_platform_session(session_id):
-        # Valid session exists but no broker token — platform-only user
+    if token or has_platform_session(session_id):
+        # Valid platform session exists but no broker token
         raise HTTPException(
             status_code=403,
             detail="No broker token available. Connect your broker to view market data.",

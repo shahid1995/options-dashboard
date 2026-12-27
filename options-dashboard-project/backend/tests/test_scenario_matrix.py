@@ -6,6 +6,8 @@ Independent fixtures; no workbook snapshot values are used as ground truth.
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
+import pytest
+
 from app.services import scenario_matrix as sm
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -57,23 +59,50 @@ def test_parse_contracts_returns_empty_maps_for_non_list_input():
         assert pe == {}
 
 
-def test_aligned_bars_reject_directly_supplied_non_positive_values():
+@pytest.mark.parametrize(
+    "invalid_value",
+    [
+        Decimal("0"),
+        Decimal("-0.01"),
+        Decimal("NaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+    ],
+)
+def test_aligned_bars_reject_invalid_values_in_every_series(invalid_value):
     rows = [
         ("2026-12-24T09:15:00+05:30", "13.0", "101", [104] * 5, [64] * 5),
         ("2026-12-24T09:18:00+05:30", "13.1", "101", [105] * 5, [63] * 5),
     ]
-    # compute_matrix accepts caller-assembled series, so invalid values must
-    # still be excluded after build_series has been bypassed.
-    for key, value in (
-        (sm.INDIA_VIX_KEY, Decimal("-1")),
-        (sm.NIFTY_SPOT_KEY, Decimal("0")),
-        (CE_KEYS[0], Decimal("-0.01")),
-        (PE_KEYS[0], Decimal("0")),
-    ):
+    good_ts = ts("2026-12-24T09:15:00+05:30")
+    bad_ts = ts("2026-12-24T09:18:00+05:30")
+    # compute_matrix is pure/public and accepts caller-assembled series, so
+    # validate every VIX, spot, CE and PE value before comparison/aggregation.
+    for key in [sm.INDIA_VIX_KEY, sm.NIFTY_SPOT_KEY, *CE_KEYS, *PE_KEYS]:
         series = make_bars_input(rows)
-        series[key][ts("2026-12-24T09:18:00+05:30")] = value
+        series[key][bad_ts] = invalid_value
         bars = sm.build_aligned_bars(series, make_universe())
-        assert [b.ts for b in bars] == [ts("2026-12-24T09:15:00+05:30")]
+        assert [b.ts for b in bars] == [good_ts], key
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")],
+)
+def test_compute_matrix_unavailable_without_invalid_operation_for_non_finite_values(invalid_value):
+    rows = [
+        ("2026-12-24T09:15:00+05:30", "13.0", "101", [104] * 5, [64] * 5),
+        ("2026-12-24T09:18:00+05:30", "13.1", "101", [105] * 5, [63] * 5),
+    ]
+    series = make_bars_input(rows)
+    for stamp in series[sm.INDIA_VIX_KEY]:
+        series[sm.INDIA_VIX_KEY][stamp] = invalid_value
+
+    payload = sm.compute_matrix("NIFTY", EXPIRY, series, make_universe())
+
+    assert payload["status"] == "unavailable"
+    assert payload["reason"] == "insufficient_history"
+    assert payload["rows"] == []
 
 
 def test_select_universe_includes_atm_and_four_each_side():
