@@ -29,6 +29,7 @@ No real Upstox API calls are made by this module during Phase 7.24.2.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import random
 import time
@@ -331,7 +332,7 @@ class UpstoxClient:
         self._retry = retry_policy or RetryPolicy()
         self._connect_timeout = connect_timeout
         self._read_timeout = read_timeout
-        self._sleep = sleep_fn or time.sleep
+        self._sleep = sleep_fn
         self._async_sleep = async_sleep_fn
         self._request_budget = request_budget
         self.metrics = ApiMetrics()
@@ -433,9 +434,11 @@ class UpstoxClient:
                                        retry_after=retry_after)
                     if attempt < self._retry.max_attempts:
                         self.metrics.retry_count += 1
+                        # A zero Retry-After still applies normal backoff/jitter
+                        # rather than retrying immediately.
                         delay = (
                             retry_after
-                            if retry_after is not None
+                            if retry_after is not None and retry_after > 0
                             else self._compute_backoff(attempt)
                         )
                         await self._wait_before_retry(delay)
@@ -529,11 +532,15 @@ class UpstoxClient:
         raise UpstoxServerError(f"All {self._retry.max_attempts} attempts failed")
 
     async def _wait_before_retry(self, delay: float) -> None:
-        """Wait between attempts without blocking the event loop when configured."""
+        """Wait between attempts without blocking the event loop by default."""
         if self._async_sleep is not None:
             await self._async_sleep(delay)
-        else:
+        elif self._sleep is not None:
+            # Explicit synchronous test seam for callers that inject their own
+            # sleep function; production defaults to non-blocking asyncio.sleep.
             self._sleep(delay)
+        else:
+            await asyncio.sleep(delay)
 
     # ------------------------------------------------------------------
     # Backoff computation

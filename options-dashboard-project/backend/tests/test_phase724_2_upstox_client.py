@@ -1021,3 +1021,58 @@ class TestAsyncRetryDelay:
             await c.get_expiries("NSE_INDEX|Nifty 50")
 
         assert delays == [0.25]
+
+    @pytest.mark.asyncio
+    async def test_retry_after_zero_falls_back_to_backoff(self, token_provider):
+        policy = RetryPolicy(
+            max_attempts=2, base_delay=0.2, max_delay=0.25, jitter=0.0
+        )
+        delays = []
+        c = UpstoxClient(
+            token_provider=token_provider,
+            retry_policy=policy,
+            sleep_fn=delays.append,
+        )
+        rate_limited = _mock_response(
+            429,
+            _upstox_error([{"message": "Rate limit"}]),
+            headers={"Retry-After": "0"},
+        )
+        ok_resp = _mock_response(200, _upstox_success(["2026-12-29"]))
+        with patch.object(
+            httpx.AsyncClient,
+            "request",
+            new_callable=AsyncMock,
+            side_effect=[rate_limited, ok_resp],
+        ):
+            await c.get_expiries("NSE_INDEX|Nifty 50")
+
+        assert delays == [0.2]
+
+    @pytest.mark.asyncio
+    async def test_default_wait_uses_asyncio_sleep_not_blocking_time_sleep(
+        self, token_provider
+    ):
+        policy = RetryPolicy(
+            max_attempts=2, base_delay=0.2, max_delay=0.25, jitter=0.0
+        )
+        c = UpstoxClient(token_provider=token_provider, retry_policy=policy)
+        error_resp = _mock_response(500, _upstox_error([{"message": "boom"}]))
+        ok_resp = _mock_response(200, _upstox_success({"candles": []}))
+        async_sleep = AsyncMock()
+
+        with patch(
+            "app.services.upstox_client.asyncio.sleep", new=async_sleep
+        ), patch(
+            "app.services.upstox_client.time.sleep",
+            side_effect=AssertionError("blocking time.sleep must not run"),
+        ), patch.object(
+            httpx.AsyncClient,
+            "request",
+            new_callable=AsyncMock,
+            side_effect=[error_resp, ok_resp],
+        ):
+            await c.get_historical_candles("NSE_INDEX|Nifty 50", "2026-12-23")
+
+        async_sleep.assert_awaited_once()
+        assert async_sleep.await_args.args == (0.2,)
