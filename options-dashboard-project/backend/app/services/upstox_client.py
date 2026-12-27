@@ -39,6 +39,10 @@ from typing import Any, Awaitable, Callable, Protocol
 
 import httpx
 
+# Module-local alias so tests can replace the client's default waiter without
+# mutating the shared asyncio module.
+_async_sleep = asyncio.sleep
+
 logger = logging.getLogger(__name__)
 
 
@@ -540,7 +544,7 @@ class UpstoxClient:
             # sleep function; production defaults to non-blocking asyncio.sleep.
             self._sleep(delay)
         else:
-            await asyncio.sleep(delay)
+            await _async_sleep(delay)
 
     # ------------------------------------------------------------------
     # Backoff computation

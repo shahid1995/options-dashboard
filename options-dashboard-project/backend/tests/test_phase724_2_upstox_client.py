@@ -1062,7 +1062,7 @@ class TestAsyncRetryDelay:
         async_sleep = AsyncMock()
 
         with patch(
-            "app.services.upstox_client.asyncio.sleep", new=async_sleep
+            "app.services.upstox_client._async_sleep", new=async_sleep
         ), patch(
             "app.services.upstox_client.time.sleep",
             side_effect=AssertionError("blocking time.sleep must not run"),
