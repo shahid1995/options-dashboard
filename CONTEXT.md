@@ -124,8 +124,11 @@ Upstox V3 3-minute India VIX / option history, with no shared collection or
 persistence. The frontend fetches it only while Dashboard Analytics is
 active, keyed by symbol+expiry, with manual refresh only. Outbound matrix
 attempts are capped by a process-local, bounded per-token (SHA-256
-fingerprint) per-category budget that counts retries; exhaustion returns
-`unavailable` with reason `upstream_budget_exhausted`.
+fingerprint) per-category budget that counts retries; a full tracker prunes
+expired buckets and denies new buckets rather than evicting live windows;
+exhaustion returns `unavailable` with reason `upstream_budget_exhausted`.
+Async retry waits do not block the event loop and `Retry-After` is clamped
+to the client retry policy's `max_delay`.
 
 ### Historical Data
 

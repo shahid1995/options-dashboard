@@ -823,7 +823,11 @@ entitlement-gated (ADR-020) and fails closed.
    below Upstox's per-user limits (50/sec, 500/min, 2,000/30min). Buckets
    are keyed by a SHA-256 token fingerprint; raw tokens are never logged or
    stored as keys. The budget is bounded in memory and shared across matrix
-   services in one backend process only.
+   services in one backend process only: when the tracker is full it prunes
+   expired buckets and otherwise denies new buckets (fail closed) rather
+   than evicting live windows. Retry waits on the async matrix path suspend
+   the coroutine instead of blocking the event loop, and a server-supplied
+   `Retry-After` is clamped to `RetryPolicy.max_delay`.
 7. **Payload and failures.** Auth/session failures remain 401/403; unknown
    symbol/expiry format remain 404/422. Otherwise HTTP 200 payload:
    `status = ok | unavailable`, `reason` (`unsupported_symbol`,
@@ -852,6 +856,8 @@ entitlement-gated (ADR-020) and fails closed.
   requested current expiry; limitations are shown explicitly.
 - The outbound request budget is an in-process safety guard; separate
   backend processes do not share windows and no quota state is persisted.
+  When its bounded tracker is full, new token/category buckets are denied
+  rather than evicting live windows.
 - Workbook formulas remain reference evidence, not runtime inputs.
 
 ### Evidence

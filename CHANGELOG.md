@@ -80,9 +80,17 @@ Do not add entries for:
 - Outbound matrix attempts are guarded by a process-local, bounded
   per-token (SHA-256 fingerprinted) per-category rolling-window budget that
   counts retries and stays below Upstox's per-user request limits; exhaustion
-  fails closed as `upstream_budget_exhausted` with no partial rows. Matrix
+  fails closed as `upstream_budget_exhausted` with no partial rows. A full
+  tracker prunes expired buckets and denies new buckets rather than evicting
+  live windows, async matrix retries await a non-blocking sleep, and
+  `Retry-After` is clamped to `RetryPolicy.max_delay`. Matrix
   auth failures stay scoped to the analytics panel, and failed sibling
   fetches are cancelled and drained without swallowing cancellation.
+- Dashboard summary aggregates (Call/Put OI, PCR, max pain) require complete
+  per-side OI rather than zero-filling missing legs (ADR-022 clause 3);
+  changing symbol clears the previous expiry in the same update, the matrix
+  hook hides mismatched symbol/expiry payloads during the transition render,
+  and returning to the chain view re-centers the ATM strike.
 - Recorded ADR-023, superseding ADR-022 clause 6 gating only. No deployment;
   live Upstox and browser verification were not performed in this change.
 
