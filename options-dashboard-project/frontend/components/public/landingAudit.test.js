@@ -12,13 +12,17 @@ vi.mock("@/lib/api", () => ({
   getGoogleState: vi.fn(),
   resendVerification: vi.fn(),
   requestClaim: vi.fn(),
+  forgotPassword: vi.fn(),
+  verifyMfa: vi.fn(),
   linkGoogle: vi.fn(),
 }));
 vi.mock("@/lib/session", () => ({
-  setSessionId: vi.fn(),
   captureGoogleIdTokenFromUrl: vi.fn(() => null),
   consumeGoogleLinkIntent: vi.fn(() => null),
   setGoogleLinkResult: vi.fn(),
+  setPendingMfaChallenge: vi.fn(),
+  consumePendingMfaChallenge: vi.fn(() => null),
+  MFA_REQUIRED_EVENT: "striknova:mfa-required",
 }));
 
 import AuthModal from "./AuthModal";
@@ -261,8 +265,9 @@ describe("Landing copy — purpose, glossary and paper-only clarity (Workstream 
 describe("Auth modal — verified security wording and legal trust (Workstreams 3 & 6)", () => {
   const modalHtml = render(AuthModal, { open: true, onClose: vi.fn(), onAuth: vi.fn() });
 
-  it("states salted PBKDF2 password hashing and encrypted-at-rest broker credentials/tokens", () => {
-    expect(modalHtml).toContain("salted PBKDF2-HMAC-SHA256 hashes");
+  it("states salted scrypt password hashing (legacy PBKDF2 upgraded) and encrypted-at-rest broker credentials/tokens", () => {
+    expect(modalHtml).toContain("salted scrypt hashes");
+    expect(modalHtml).toContain("legacy PBKDF2-HMAC-SHA256 hashes are");
     expect(modalHtml).toContain("Broker credentials and tokens are encrypted at rest with server-side keys");
   });
 

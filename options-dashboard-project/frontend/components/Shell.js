@@ -359,17 +359,14 @@ export default function Shell({ children, executionMode = "PAPER" }) {
   const [sidebarOpen, setSidebarOpen] = useState(!isMobile);
   const [authUser, setAuthUser] = useState(null);
 
-  // Lightweight auth check — reads session from localStorage and checks status
+  // Lightweight auth check — cookie-backed status from the backend
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const { getSessionId } = await import("@/lib/session");
         const { getStatus, getMe } = await import("@/lib/api");
-        const session = getSessionId();
-        if (!session) return;
         const status = await getStatus();
-        if (status.logged_in) {
+        if (status?.logged_in) {
           const me = await getMe();
           if (!cancelled) setAuthUser(me);
         }
@@ -385,9 +382,7 @@ export default function Shell({ children, executionMode = "PAPER" }) {
   const handleLogout = useCallback(async () => {
     try {
       const { logoutUser } = await import("@/lib/api");
-      const { clearSessionId } = await import("@/lib/session");
       await logoutUser();
-      clearSessionId();
     } catch {
       // Ignore
     }

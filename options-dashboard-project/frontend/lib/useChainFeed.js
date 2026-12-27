@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { getChain, chainWsUrl, chainWsProtocols, isAuthError } from "./api";
+import { getChain, chainWsUrl, isAuthError } from "./api";
 
 const POLL_INTERVAL_MS = 5000;
 
@@ -64,7 +64,9 @@ export function useChainFeed(symbol, expiry, enabled) {
     };
 
     try {
-      ws = new WebSocket(chainWsUrl(symbol, expiry), chainWsProtocols());
+      // Cookie-only auth: the browser attaches the HttpOnly session cookie to
+      // the WebSocket handshake, so no session subprotocol is sent.
+      ws = new WebSocket(chainWsUrl(symbol, expiry));
       ws.onmessage = (event) => {
         gotWsData = true;
         setMode("live");

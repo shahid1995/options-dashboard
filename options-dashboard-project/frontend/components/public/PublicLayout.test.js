@@ -10,7 +10,9 @@ vi.mock("@/lib/session", () => ({
   captureGoogleIdTokenFromUrl: () => null,
   consumeGoogleLinkIntent: () => null,
   setGoogleLinkResult: () => {},
-  setSessionId: () => {},
+  setPendingMfaChallenge: () => {},
+  consumePendingMfaChallenge: () => null,
+  MFA_REQUIRED_EVENT: "striknova:mfa-required",
 }));
 
 vi.mock("@/lib/api", () => ({

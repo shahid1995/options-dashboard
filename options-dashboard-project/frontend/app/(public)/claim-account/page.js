@@ -53,9 +53,9 @@ export default function ClaimAccountPage() {
   const handleSubmit = async (e) => {
     e.preventDefault();
     setMessage("");
-    if (password.length < 8) {
+    if (password.length < 12) {
       setStatus("error");
-      setMessage("Password must be at least 8 characters.");
+      setMessage("Password must be at least 12 characters.");
       return;
     }
     if (password !== confirmPassword) {
@@ -128,8 +128,8 @@ export default function ClaimAccountPage() {
             type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            placeholder="Min. 8 characters"
-            minLength={8}
+            placeholder="Min. 12 characters"
+            minLength={12}
             autoComplete="new-password"
             required
             style={INPUT_STYLE}
@@ -147,7 +147,7 @@ export default function ClaimAccountPage() {
             value={confirmPassword}
             onChange={(e) => setConfirmPassword(e.target.value)}
             placeholder="Re-enter new password"
-            minLength={8}
+            minLength={12}
             autoComplete="new-password"
             required
             style={INPUT_STYLE}

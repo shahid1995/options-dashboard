@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { isAuthError, chainWsUrl, submitPaperFill, closePaperLeg, getPaperJournal, getMarketStatus, getPaperAnalytics, getBrokerProfile, api, getStrategyTemplates, createStrategyTemplate, updateStrategyTemplate, duplicateStrategyTemplate, deleteStrategyTemplate, registerEmail, loginEmail, verifyEmail, resendVerification, requestClaim, completeClaim, loginGoogle, linkGoogle, getMe, logoutUser, connectBroker, connectAnalyticsToken, getAnalyticsTokenStatus, removeAnalyticsToken } from "./api";
+import { isAuthError, chainWsUrl, chainWsProtocols, submitPaperFill, closePaperLeg, getPaperJournal, getMarketStatus, getPaperAnalytics, getBrokerProfile, api, getStrategyTemplates, createStrategyTemplate, updateStrategyTemplate, duplicateStrategyTemplate, deleteStrategyTemplate, registerEmail, loginEmail, verifyEmail, resendVerification, requestClaim, completeClaim, loginGoogle, linkGoogle, getMe, logoutUser, connectBroker, connectAnalyticsToken, getAnalyticsTokenStatus, removeAnalyticsToken, getCsrfToken, setCsrfToken, clearCsrfToken, forgotPassword, resetPassword, changePassword, getMfaStatus, enrollMfa, enableMfa, disableMfa, verifyMfa, getSessions, revokeSession, logoutAll } from "./api";
 
 beforeEach(() => {
   vi.stubEnv("NEXT_PUBLIC_API_URL", "http://localhost:8000");
@@ -153,11 +153,14 @@ describe("auth API (Phase 10.2B-5)", () => {
     spy.mockRestore();
   });
 
-  it("logs in via POST /auth/login-email", async () => {
-    const spy = vi.spyOn(api, "post").mockResolvedValue({ data: { ok: true, session_id: "sess-123" } });
+  it("logs in via POST /auth/login-email (cookie session + CSRF token)", async () => {
+    const spy = vi.spyOn(api, "post").mockResolvedValue({
+      data: { ok: true, csrf_token: "csrf-123", user: { user_id: "u1" } },
+    });
     const result = await loginEmail("test@example.com", "password123");
     expect(spy).toHaveBeenCalledWith("/auth/login-email", { email: "test@example.com", password: "password123" });
-    expect(result.session_id).toBe("sess-123");
+    expect(result.csrf_token).toBe("csrf-123");
+    expect(result.session_id).toBeUndefined();
     spy.mockRestore();
   });
 
@@ -258,5 +261,124 @@ describe("auth API (Phase 10.2B-5)", () => {
     expect(spy).toHaveBeenCalledWith("/auth/analytics-token", { params: { broker: "UPSTOX" } });
     expect(result.ok).toBe(true);
     spy.mockRestore();
+  });
+});
+
+describe("CSRF and hardening API helpers", () => {
+  const originalAdapter = api.defaults.adapter;
+  let seen;
+
+  beforeEach(() => {
+    clearCsrfToken();
+    seen = [];
+    api.defaults.adapter = async (config) => {
+      seen.push(config);
+      if (config.url === "/auth/csrf") {
+        return { data: { csrf_token: "lazy-csrf" }, status: 200, statusText: "OK", headers: {}, config };
+      }
+      return { data: { ok: true }, status: 200, statusText: "OK", headers: {}, config };
+    };
+  });
+
+  afterEach(() => {
+    api.defaults.adapter = originalAdapter;
+    clearCsrfToken();
+  });
+
+  it("never sends an X-Session-Id header and keeps WebSocket auth cookie-only", async () => {
+    setCsrfToken("csrf-known");
+    await api.post("/paper/fills", { amount: 1 });
+    const headers = seen[0].headers;
+    expect(headers["X-Session-Id"]).toBeUndefined();
+    expect(headers["X-CSRF-Token"]).toBe("csrf-known");
+    expect(chainWsProtocols()).toBeUndefined();
+  });
+
+  it("does not attach a CSRF token to pre-auth exempt endpoints", async () => {
+    setCsrfToken("csrf-known");
+    await forgotPassword("user@example.com");
+    expect(seen).toHaveLength(1);
+    expect(seen[0].headers["X-CSRF-Token"]).toBeUndefined();
+  });
+
+  it("lazily fetches /auth/csrf when an unsafe request has no token", async () => {
+    await changePassword("current-password", "NewSecurePassword123!");
+    expect(seen.map((c) => c.url)).toEqual(["/auth/csrf", "/auth/change-password"]);
+    expect(seen[1].headers["X-CSRF-Token"]).toBe("lazy-csrf");
+  });
+
+  it("captures a rotated csrf_token from a response", async () => {
+    setCsrfToken("old-token");
+    api.defaults.adapter = async (config) => ({
+      data: { ok: true, csrf_token: "fresh-token" },
+      status: 200,
+      statusText: "OK",
+      headers: {},
+      config,
+    });
+    await api.post("/paper/positions/1/exit", {});
+    expect(getCsrfToken()).toBe("fresh-token");
+  });
+
+  it("clears the in-memory CSRF token on logout", async () => {
+    setCsrfToken("csrf-known");
+    await logoutUser();
+    expect(getCsrfToken()).toBeNull();
+    expect(logoutAll).toBeDefined();
+  });
+
+  it("calls the password recovery/change endpoints", async () => {
+    const post = vi.spyOn(api, "post").mockResolvedValue({ data: { ok: true } });
+    await forgotPassword("a@example.com");
+    expect(post).toHaveBeenCalledWith("/auth/forgot-password", { email: "a@example.com" });
+    await resetPassword("reset-token", "FreshPassword123!");
+    expect(post).toHaveBeenCalledWith("/auth/reset-password", {
+      token: "reset-token",
+      new_password: "FreshPassword123!",
+    });
+    await changePassword("OldPassword123!", "FreshPassword123!");
+    expect(post).toHaveBeenCalledWith("/auth/change-password", {
+      current_password: "OldPassword123!",
+      new_password: "FreshPassword123!",
+    });
+    post.mockRestore();
+  });
+
+  it("calls MFA endpoints with TOTP or recovery factors", async () => {
+    const post = vi.spyOn(api, "post").mockResolvedValue({ data: { ok: true } });
+    await enrollMfa();
+    expect(post).toHaveBeenCalledWith("/auth/mfa/enroll");
+    await enableMfa("123456");
+    expect(post).toHaveBeenCalledWith("/auth/mfa/enable", { code: "123456" });
+    await disableMfa({ password: "pw", code: "123456" });
+    expect(post).toHaveBeenCalledWith("/auth/mfa/disable", { password: "pw", code: "123456" });
+    await verifyMfa("challenge-1", { code: "123456" });
+    expect(post).toHaveBeenCalledWith("/auth/mfa/verify", {
+      challenge_token: "challenge-1",
+      code: "123456",
+    });
+    await verifyMfa("challenge-2", { recoveryCode: "RECOVERY-CODE" });
+    expect(post).toHaveBeenCalledWith("/auth/mfa/verify", {
+      challenge_token: "challenge-2",
+      recovery_code: "RECOVERY-CODE",
+    });
+    post.mockRestore();
+  });
+
+  it("calls session inventory endpoints", async () => {
+    const get = vi.spyOn(api, "get").mockResolvedValue({ data: { sessions: [] } });
+    const del = vi.spyOn(api, "delete").mockResolvedValue({ data: { ok: true } });
+    const post = vi.spyOn(api, "post").mockResolvedValue({ data: { ok: true } });
+    await getMfaStatus();
+    expect(get).toHaveBeenCalledWith("/auth/mfa/status");
+    await getSessions();
+    expect(get).toHaveBeenCalledWith("/auth/sessions");
+    await revokeSession(7);
+    expect(del).toHaveBeenCalledWith("/auth/sessions/7");
+    await logoutAll();
+    expect(post).toHaveBeenCalledWith("/auth/logout-all");
+    get.mockRestore();
+    del.mockRestore();
+    post.mockRestore();
   });
 });

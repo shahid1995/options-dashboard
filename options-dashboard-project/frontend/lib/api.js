@@ -1,26 +1,113 @@
 import axios from "axios";
-import { getSessionId } from "./session";
 
 export const api = axios.create({
   baseURL: process.env.NEXT_PUBLIC_API_URL,
   withCredentials: true,
 });
 
-// Authenticate with the session ID captured from the OAuth callback; the
-// session cookie alone doesn't survive third-party cookie blocking because
-// the backend is on a different site.
-api.interceptors.request.use((config) => {
-  const sessionId = getSessionId();
-  if (sessionId) config.headers["X-Session-Id"] = sessionId;
+// ---- F-09: CSRF synchronizer token (in-memory only) ------------------------
+// The backend requires X-CSRF-Token on cookie-authenticated unsafe requests.
+// The token is bound to the current session and returned by login/verify
+// responses and GET /auth/csrf. It is kept in memory only (never localStorage)
+// and cleared on logout.
+let csrfToken = null;
+let csrfRequest = null;
+
+export const getCsrfToken = () => csrfToken;
+
+export const setCsrfToken = (token) => {
+  csrfToken = typeof token === "string" && token ? token : null;
+};
+
+export const clearCsrfToken = () => {
+  csrfToken = null;
+  csrfRequest = null;
+};
+
+const CSRF_UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+// Mirrors the backend's pre-auth exempt paths in app/main.py.
+const CSRF_EXEMPT_PATHS = new Set([
+  "/auth/login",
+  "/auth/callback",
+  "/auth/register",
+  "/auth/verify-email",
+  "/auth/resend-verification",
+  "/auth/claim/request",
+  "/auth/claim/complete",
+  "/auth/login-email",
+  "/auth/google",
+  "/auth/google/state",
+  "/auth/forgot-password",
+  "/auth/reset-password",
+  "/auth/mfa/verify",
+]);
+
+const requestPath = (config) => {
+  const url = config?.url || "";
+  try {
+    const base = config?.baseURL || api.defaults.baseURL || "http://localhost";
+    return new URL(url, base).pathname;
+  } catch {
+    return url.split("?")[0];
+  }
+};
+
+const fetchCsrfToken = async () => {
+  if (!csrfRequest) {
+    csrfRequest = api
+      .get("/auth/csrf")
+      .then((r) => {
+        if (r.data?.csrf_token) setCsrfToken(r.data.csrf_token);
+        return csrfToken;
+      })
+      .finally(() => {
+        csrfRequest = null;
+      });
+  }
+  return csrfRequest;
+};
+
+api.interceptors.request.use(async (config) => {
+  const method = (config.method || "get").toUpperCase();
+  if (!CSRF_UNSAFE_METHODS.has(method)) return config;
+  if (CSRF_EXEMPT_PATHS.has(requestPath(config))) return config;
+
+  if (!csrfToken) {
+    try {
+      await fetchCsrfToken();
+    } catch {
+      // No active session (or server unreachable): let the actual request
+      // return the authoritative auth/network error.
+    }
+  }
+  if (csrfToken) {
+    config.headers["X-CSRF-Token"] = csrfToken;
+  }
   return config;
 });
 
 // Surface the backend's error detail (or a clear network message) instead of
 // axios's generic "Request failed with status code NNN".
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    const token = response?.data?.csrf_token;
+    if (typeof token === "string" && token) setCsrfToken(token);
+    return response;
+  },
   (error) => {
     const detail = error.response?.data?.detail;
+    if (
+      error.response?.status === 403 &&
+      typeof detail === "string" &&
+      detail.toLowerCase().includes("csrf") &&
+      error.config &&
+      !error.config._csrfRetried
+    ) {
+      // Session-bound token rotated (e.g., server key change): refresh once.
+      error.config._csrfRetried = true;
+      csrfToken = null;
+      return api(error.config);
+    }
     if (typeof detail === "string" && detail) {
       error.message = detail;
     } else if (!error.response) {
@@ -63,7 +150,59 @@ export const completeClaim = (token, newPassword) =>
 
 export const getMe = () => api.get("/auth/me").then((r) => r.data);
 
-export const logoutUser = () => api.post("/auth/logout").then((r) => r.data);
+export const logoutUser = () =>
+  api.post("/auth/logout").then((r) => {
+    clearCsrfToken();
+    return r.data;
+  });
+
+// ---- F-06: password recovery / change ----
+export const forgotPassword = (email) =>
+  api.post("/auth/forgot-password", { email }).then((r) => r.data);
+
+export const resetPassword = (token, newPassword) =>
+  api.post("/auth/reset-password", { token, new_password: newPassword }).then((r) => r.data);
+
+export const changePassword = (currentPassword, newPassword) =>
+  api
+    .post("/auth/change-password", {
+      current_password: currentPassword,
+      new_password: newPassword,
+    })
+    .then((r) => r.data);
+
+export const getCsrf = () => api.get("/auth/csrf").then((r) => r.data);
+
+// ---- F-07: TOTP MFA + single-use recovery codes ----
+export const getMfaStatus = () => api.get("/auth/mfa/status").then((r) => r.data);
+
+export const enrollMfa = () => api.post("/auth/mfa/enroll").then((r) => r.data);
+
+export const enableMfa = (code) =>
+  api.post("/auth/mfa/enable", { code }).then((r) => r.data);
+
+export const disableMfa = ({ password, code } = {}) =>
+  api.post("/auth/mfa/disable", { password, code }).then((r) => r.data);
+
+// Completes an MFA-gated login. The challenge token is single-use.
+export const verifyMfa = (challengeToken, { code, recoveryCode } = {}) =>
+  api
+    .post("/auth/mfa/verify", {
+      challenge_token: challengeToken,
+      ...(recoveryCode ? { recovery_code: recoveryCode } : { code }),
+    })
+    .then((r) => r.data);
+
+// ---- F-12: session inventory ----
+export const getSessions = () => api.get("/auth/sessions").then((r) => r.data);
+
+export const revokeSession = (id) => api.delete(`/auth/sessions/${id}`).then((r) => r.data);
+
+export const logoutAll = () =>
+  api.post("/auth/logout-all").then((r) => {
+    clearCsrfToken();
+    return r.data;
+  });
 
 // ---- Phase A: Google OAuth ----
 
@@ -79,8 +218,8 @@ export const loginGoogle = (credential, state) =>
   api.post("/auth/google", { credential, state }).then((r) => r.data);
 
 // F-01: authenticated linking of a verified Google identity to the signed-in
-// account.  Requires the current session (X-Session-Id header) and a fresh
-// backend state/nonce.
+// account.  Requires the current HttpOnly cookie session (and CSRF token) and
+// a fresh backend state/nonce bound to the browser.
 export const linkGoogle = (credential, state) =>
   api.post("/auth/google/link", { credential, state }).then((r) => r.data);
 
@@ -224,12 +363,10 @@ export const chainWsUrl = (symbol, expiryDate) => {
   return `${wsBase}/chains/ws/${symbol}?expiry_date=${encodeURIComponent(expiryDate)}`;
 };
 
-// Browsers can't set custom headers on websockets, so the session ID rides
-// along as the second entry of the subprotocol list (matched by the backend).
-export const chainWsProtocols = () => {
-  const sessionId = getSessionId();
-  return sessionId ? ["options-dashboard-session", sessionId] : undefined;
-};
+// WebSocket authentication is cookie-only: the browser sends the HttpOnly
+// session cookie on the WS handshake, so no session identifier is placed in
+// the subprotocol list (subprotocol values can leak into logs/history).
+export const chainWsProtocols = () => undefined;
 
 // ---- Phase 6.7: strategy templates (CRUD) ----
 

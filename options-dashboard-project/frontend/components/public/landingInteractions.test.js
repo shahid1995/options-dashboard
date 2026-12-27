@@ -18,17 +18,21 @@ vi.mock("next/navigation", async () => {
 vi.mock("@/lib/api", () => ({
   loginUrl: () => "/api/auth/upstox/login",
   registerEmail: vi.fn(() => Promise.resolve({})),
-  loginEmail: vi.fn(() => Promise.resolve({ session_id: "test-session" })),
+  loginEmail: vi.fn(() => Promise.resolve({ ok: true, csrf_token: "csrf-token", user: { user_id: "u1" } })),
   loginGoogle: vi.fn(() => Promise.resolve({})),
   getGoogleState: vi.fn(() => Promise.resolve({ state: "state", nonce: "nonce" })),
   resendVerification: vi.fn(() => Promise.resolve({})),
   requestClaim: vi.fn(() => Promise.resolve({})),
+  forgotPassword: vi.fn(() => Promise.resolve({})),
+  verifyMfa: vi.fn(() => Promise.resolve({})),
 }));
 vi.mock("@/lib/session", () => ({
-  setSessionId: vi.fn(),
   captureGoogleIdTokenFromUrl: vi.fn(() => null),
   consumeGoogleLinkIntent: vi.fn(() => null),
   setGoogleLinkResult: vi.fn(),
+  setPendingMfaChallenge: vi.fn(),
+  consumePendingMfaChallenge: vi.fn(() => null),
+  MFA_REQUIRED_EVENT: "striknova:mfa-required",
 }));
 
 import AuthModal from "./AuthModal";
