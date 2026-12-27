@@ -6,6 +6,8 @@ No live Upstox calls. Fixtures are independent of workbook snapshot values.
 import asyncio
 import hashlib
 import threading
+import time
+from collections import deque
 from datetime import date, datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
@@ -603,6 +605,14 @@ def test_budget_thread_safety_never_allows_more_than_the_limit():
         def __call__(self):
             return 1000.0
 
+    class _SlowAppendDeque(deque):
+        def append(self, value):
+            # Pause after the limit check and before recording the attempt. If
+            # check and record are not held under the same lock, all workers
+            # can observe the pre-append count and over-admit.
+            time.sleep(0.01)
+            super().append(value)
+
     budget = UpstreamRequestBudget(
         rules={"option_contracts": BudgetRule(5, 5, 5)},
         clock=_BarrierClock(),
@@ -617,11 +627,12 @@ def test_budget_thread_safety_never_allows_more_than_the_limit():
         with lock:
             results.append(allowed)
 
-    threads = [threading.Thread(target=worker) for _ in range(12)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    with patch("app.services.upstream_budget.deque", _SlowAppendDeque):
+        threads = [threading.Thread(target=worker) for _ in range(12)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
 
     assert results.count(True) == 5
     assert results.count(False) == 7
