@@ -1,5 +1,8 @@
-import { describe, it, expect } from "vitest";
+// @vitest-environment jsdom
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import React from "react";
+import { createRoot } from "react-dom/client";
+import { act } from "react-dom/test-utils";
 import { renderToStaticMarkup } from "react-dom/server";
 import ChainAnalyticsTable from "./ChainAnalyticsTable";
 import { buildDashboardModel } from "@/lib/dashboard/chainModel";
@@ -120,5 +123,138 @@ describe("ChainAnalyticsTable", () => {
       expect(html).toContain(`>${row.strike.toLocaleString("en-IN")}<`);
     }
     expect(html).not.toContain("25,850");
+  });
+});
+
+const mounted = [];
+
+function mountTable(props = {}) {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  act(() => {
+    root.render(<ChainAnalyticsTable model={model} {...props} />);
+  });
+  mounted.push({ root, container });
+  return {
+    container,
+    tabs: () => Array.from(container.querySelectorAll('[role="tab"]')),
+    panel: () => container.querySelector("#chain-analytics-panel"),
+  };
+}
+
+function pressKey(target, key) {
+  act(() => {
+    target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  });
+}
+
+function expectTabState(app, activeIndex) {
+  const tabs = app.tabs();
+  tabs.forEach((tab, index) => {
+    expect(tab.getAttribute("aria-selected")).toBe(index === activeIndex ? "true" : "false");
+    expect(tab.getAttribute("tabindex")).toBe(index === activeIndex ? "0" : "-1");
+  });
+  expect(app.panel().getAttribute("aria-labelledby")).toBe(tabs[activeIndex].id);
+}
+
+beforeEach(() => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+});
+
+afterEach(() => {
+  while (mounted.length) {
+    const { root, container } = mounted.pop();
+    act(() => root.unmount());
+    container.remove();
+  }
+});
+
+describe("ChainAnalyticsTable keyboard navigation", () => {
+  it("uses roving tabindex and wraps ArrowRight/ArrowLeft with Home/End", () => {
+    const app = mountTable();
+    const tabs = app.tabs();
+    expect(tabs.map((tab) => tab.id)).toEqual([
+      "chain-view-tab-oi",
+      "chain-view-tab-volume",
+      "chain-view-tab-greeks",
+      "chain-view-tab-gex",
+    ]);
+    for (const tab of tabs) {
+      expect(tab.getAttribute("aria-controls")).toBe("chain-analytics-panel");
+      expect(tab.tabIndex).toBe(tab === tabs[0] ? 0 : -1);
+    }
+    expectTabState(app, 0);
+
+    act(() => tabs[0].focus());
+    pressKey(tabs[0], "ArrowRight");
+    expectTabState(app, 1);
+    expect(document.activeElement).toBe(tabs[1]);
+
+    pressKey(tabs[1], "ArrowRight");
+    expectTabState(app, 2);
+    expect(document.activeElement).toBe(tabs[2]);
+
+    pressKey(tabs[2], "ArrowLeft");
+    expectTabState(app, 1);
+    expect(document.activeElement).toBe(tabs[1]);
+
+    // ArrowLeft wraps from the first tab to the last; ArrowRight wraps back.
+    pressKey(tabs[0], "ArrowLeft");
+    expectTabState(app, 3);
+    expect(document.activeElement).toBe(tabs[3]);
+    expect(app.container.textContent).toContain("Call GEX");
+
+    pressKey(tabs[3], "ArrowRight");
+    expectTabState(app, 0);
+    expect(document.activeElement).toBe(tabs[0]);
+    expect(app.container.textContent).toContain("Call OI");
+
+    pressKey(tabs[0], "End");
+    expectTabState(app, 3);
+    expect(document.activeElement).toBe(tabs[3]);
+    expect(app.container.textContent).toContain("Call GEX");
+
+    pressKey(tabs[3], "Home");
+    expectTabState(app, 0);
+    expect(document.activeElement).toBe(tabs[0]);
+    expect(app.container.textContent).toContain("Call OI");
+  });
+
+  it("respects initialView, ignores unrelated keys, and preserves button activation", () => {
+    const app = mountTable({ initialView: "greeks" });
+    const tabs = app.tabs();
+    expectTabState(app, 2);
+    expect(document.activeElement).not.toBe(tabs[2]);
+
+    act(() => tabs[2].focus());
+    pressKey(tabs[2], "ArrowDown");
+    expectTabState(app, 2);
+    expect(document.activeElement).toBe(tabs[2]);
+
+    // Enter/Space are left to native button activation: keydown is not
+    // cancelled, and the resulting click selects the tab.
+    act(() => tabs[1].focus());
+    const enterEvent = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => tabs[1].dispatchEvent(enterEvent));
+    expect(enterEvent.defaultPrevented).toBe(false);
+    act(() => tabs[1].click());
+    expectTabState(app, 1);
+    expect(app.container.textContent).toContain("Call Volume");
+
+    const spaceEvent = new KeyboardEvent("keydown", {
+      key: " ",
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => tabs[3].dispatchEvent(spaceEvent));
+    expect(spaceEvent.defaultPrevented).toBe(false);
+    act(() => tabs[3].click());
+    expectTabState(app, 3);
+    expect(app.container.textContent).toContain("Call GEX");
   });
 });

@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { C } from "@/lib/ui";
 import { AppPanel } from "@/components/app/styles";
 import { fmtNum, fmtSigned, fmtDecimal, DASH } from "@/lib/dashboard/format";
@@ -82,8 +82,27 @@ function getColumns(view) {
 
 export default function ChainAnalyticsTable({ model, initialView = "oi" }) {
   const [view, setView] = useState(VIEWS.some((v) => v.id === initialView) ? initialView : "oi");
+  const tabRefs = useRef([]);
   const rows = Array.isArray(model?.rows) ? model.rows : [];
   const columns = getColumns(view);
+
+  const selectAndFocus = (index) => {
+    const next = VIEWS[index];
+    if (!next) return;
+    setView(next.id);
+    tabRefs.current[index]?.focus();
+  };
+
+  const handleTabKeyDown = (event, index) => {
+    let nextIndex = null;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % VIEWS.length;
+    else if (event.key === "ArrowLeft") nextIndex = (index - 1 + VIEWS.length) % VIEWS.length;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = VIEWS.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    selectAndFocus(nextIndex);
+  };
 
   return (
     <section aria-label="Per-strike chain analytics" style={AppPanel}>
@@ -92,17 +111,20 @@ export default function ChainAnalyticsTable({ model, initialView = "oi" }) {
         aria-label="Chain analytics view"
         style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}
       >
-        {VIEWS.map((v) => {
+        {VIEWS.map((v, index) => {
           const active = view === v.id;
           return (
             <button
               key={v.id}
+              ref={(el) => { tabRefs.current[index] = el; }}
               id={`chain-view-tab-${v.id}`}
               type="button"
               role="tab"
               aria-selected={active}
               aria-controls="chain-analytics-panel"
+              tabIndex={active ? 0 : -1}
               onClick={() => setView(v.id)}
+              onKeyDown={(event) => handleTabKeyDown(event, index)}
               style={{
                 fontSize: 12,
                 padding: "6px 12px",
