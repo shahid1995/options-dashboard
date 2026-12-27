@@ -632,6 +632,30 @@ class UpstoxClient:
                 return instruments
         return []
 
+    # ---- Current option contracts (V2; not expired-instruments) ----
+
+    async def get_option_contracts(self, instrument_key: str) -> list[dict]:
+        """Fetch current option contracts for an underlying.
+
+        ``GET /v2/option/contract?instrument_key=...``
+
+        This is the live contract endpoint (all listed expiries), not the
+        expired-instruments endpoint behind :meth:`get_contracts`.  Returns
+        a list of contract dicts; empty when none are returned.
+        """
+        data = await self._request(
+            "GET",
+            "/option/contract",
+            params={"instrument_key": instrument_key},
+        )
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            instruments = data.get("instruments", data.get("data", []))
+            if isinstance(instruments, list):
+                return instruments
+        return []
+
     # ------------------------------------------------------------------
     # API methods — Historical candles (V3)
     # ------------------------------------------------------------------

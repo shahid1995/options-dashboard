@@ -785,3 +785,40 @@ class TestEndToEnd:
             assert m["total_requests"] == 3
             assert m["successful_requests"] == 3
             assert m["failed_requests"] == 0
+
+
+class TestGetOptionContracts:
+    """Current option contracts use the live V2 endpoint (ADR-023)."""
+
+    @pytest.mark.asyncio
+    async def test_hits_live_option_contract_not_expired(self, client):
+        contracts = [
+            {
+                "instrument_key": "NSE_FO|12345",
+                "expiry": "2026-12-29",
+                "strike_price": 25350,
+                "instrument_type": "CE",
+            }
+        ]
+        mock_resp = _mock_response(200, _upstox_success(contracts))
+        with patch.object(
+            httpx.AsyncClient, "request", new_callable=AsyncMock, return_value=mock_resp
+        ) as mock_request:
+            result = await client.get_option_contracts("NSE_INDEX|Nifty 50")
+
+        assert result == contracts
+        args, kwargs = mock_request.call_args
+        assert args[0] == "GET"
+        assert args[1] == "https://api.upstox.com/v2/option/contract"
+        assert kwargs["params"] == {"instrument_key": "NSE_INDEX|Nifty 50"}
+        assert "expired-instruments" not in args[1]
+
+    @pytest.mark.asyncio
+    async def test_accepts_wrapped_data_list(self, client):
+        contracts = [{"instrument_key": "NSE_FO|1", "expiry": "2026-12-29"}]
+        mock_resp = _mock_response(200, _upstox_success({"data": contracts}))
+        with patch.object(
+            httpx.AsyncClient, "request", new_callable=AsyncMock, return_value=mock_resp
+        ):
+            result = await client.get_option_contracts("NSE_INDEX|Nifty 50")
+        assert result == contracts

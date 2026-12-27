@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { getStatus, getExpiries, isAuthError } from "@/lib/api";
 import { captureSessionFromUrl } from "@/lib/session";
 import { useChainFeed } from "@/lib/useChainFeed";
+import { useScenarioMatrix } from "@/lib/useScenarioMatrix";
 import { putCallRatio, maxPainStrike, maxOI, oiTotals } from "@/lib/analytics";
 import { makeAlert, evaluateAlerts, describeAlert } from "@/lib/alerts";
 import { C, TopNav, SymbolTabs, Centered, SessionExpired, fmtIN, fmtChg, useIsMobile } from "@/lib/ui";
@@ -11,6 +12,7 @@ import { MetricCard } from "@/components/app/styles";
 import { loadJSON, saveJSON } from "@/lib/storage";
 import { useGexCapture } from "@/lib/useGexCapture";
 import GexProfileChart from "@/components/GexProfileChart";
+import DashboardAnalyticsPanel from "@/components/dashboard/DashboardAnalyticsPanel";
 
 const WATCHLIST_KEY = "options_dashboard_watchlist_v1";
 const ALERTS_KEY = "options_dashboard_alerts_v1";
@@ -24,6 +26,7 @@ export default function Dashboard() {
   const [alerts, setAlerts] = useState([]);
   const [firedToasts, setFiredToasts] = useState([]);
   const [compact, setCompact] = useState(false);
+  const [dashboardView, setDashboardView] = useState("chain");
   const isMobile = useIsMobile();
   const router = useRouter();
 
@@ -71,6 +74,18 @@ export default function Dashboard() {
   }, [loggedIn, symbol]);
 
   const { chain, lastUpdated, error, mode, sessionExpired, noBrokerToken } = useChainFeed(symbol, expiry, !!loggedIn);
+
+  // Increment B: on-demand scenario matrix (ADR-023). Fetched only while the
+  // Analytics view is active; never derived from the live chain feed and
+  // never polled — refresh is manual.
+  const {
+    payload: scenarioMatrix,
+    loading: matrixLoading,
+    error: matrixError,
+    reload: reloadScenarioMatrix,
+    sessionExpired: matrixSessionExpired,
+    noBrokerToken: matrixNoBrokerToken,
+  } = useScenarioMatrix(symbol, expiry, !!loggedIn && dashboardView === "analytics" && !!expiry);
 
   // Phase 7.6: GEX snapshot capture with sweep enrichment for gamma flip / walls
   const { analytics: gexAnalytics, captureCount: gexCaptureCount, latestSnapshot: gexSnapshot } = useGexCapture(chain, {
@@ -167,7 +182,7 @@ export default function Dashboard() {
   // Phase A fix: Distinguish StrikeNova session expiry from broker token absence.
   // - noBrokerToken/expiryNoBrokerToken: valid session, no broker → show Connect Broker
   // - sessionExpired/expirySessionExpired: StrikeNova session invalid → show SessionExpired
-  if (noBrokerToken || expiryNoBrokerToken) {
+  if (noBrokerToken || expiryNoBrokerToken || matrixNoBrokerToken) {
     return (
       <Centered>
         <div style={{ textAlign: "center", maxWidth: 400 }}>
@@ -198,7 +213,7 @@ export default function Dashboard() {
       </Centered>
     );
   }
-  if (sessionExpired || expirySessionExpired) return <SessionExpired />;
+  if (sessionExpired || expirySessionExpired || matrixSessionExpired) return <SessionExpired />;
   if ((error || expiryError) && !chain) return <Centered>Something went wrong: {error || expiryError}</Centered>;
   if (!chain) return <Centered>Loading chain…</Centered>;
 
@@ -244,7 +259,7 @@ export default function Dashboard() {
       )}
 
       <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12, flexWrap: "wrap" }}>
-        <h1 style={{ fontSize: 20, margin: 0 }}>Option Chain</h1>
+        <h1 style={{ fontSize: 20, margin: 0 }}>{dashboardView === "analytics" ? "Dashboard Analytics" : "Option Chain"}</h1>
         <SymbolTabs symbol={symbol} onChange={setSymbol} />
         <select
           value={expiry ?? ""}
@@ -271,6 +286,48 @@ export default function Dashboard() {
         )}
       </div>
 
+      <div role="group" aria-label="Dashboard view" style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
+        {[
+          ["chain", "Option Chain"],
+          ["analytics", "Dashboard Analytics"],
+        ].map(([key, label]) => {
+          const active = dashboardView === key;
+          return (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={active}
+              onClick={() => setDashboardView(key)}
+              style={{
+                fontSize: 12.5,
+                padding: "6px 14px",
+                borderRadius: 6,
+                border: `1px solid ${active ? C.gold : C.border}`,
+                background: active ? "rgba(201,161,90,0.1)" : "transparent",
+                color: active ? C.gold : C.muted,
+                fontWeight: active ? 600 : 400,
+                cursor: "pointer",
+                fontFamily: "inherit",
+              }}
+            >
+              {label}
+            </button>
+          );
+        })}
+      </div>
+
+      {dashboardView === "analytics" ? (
+        <DashboardAnalyticsPanel
+          data={chain}
+          lastUpdated={lastUpdated}
+          symbol={symbol}
+          matrix={scenarioMatrix}
+          matrixLoading={matrixLoading}
+          matrixError={matrixError}
+          onRefreshMatrix={reloadScenarioMatrix}
+        />
+      ) : (
+        <>
       {/* Phase 2.1d: MetricCard grid */}
       <div style={{ display: "grid", gridTemplateColumns: isMobile ? "repeat(2, 1fr)" : "repeat(auto-fill, minmax(150px, 1fr))", gap: 8, marginBottom: 14 }}>
         {spot != null && (
@@ -409,6 +466,8 @@ export default function Dashboard() {
           isMobile={isMobile}
         />
       </div>
+        </>
+      )}
     </div>
   );
 }

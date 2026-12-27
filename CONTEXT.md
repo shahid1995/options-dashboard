@@ -112,6 +112,18 @@ Current GEX formula:
 
 `raw_gex = gamma × open_interest × spot² × 0.01`
 
+### Dashboard Analytics
+
+`/dashboard` provides an Option Chain view and a Dashboard Analytics view.
+Increment A analytics are a read-only frontend layer over the single
+`useChainFeed` payload (ADR-022) using canonical `strikeGex`/`expiryGex`.
+
+The top scenario matrix is a separate on-demand read (ADR-023):
+`GET /chains/{symbol}/scenario-matrix` uses the caller's broker token for
+Upstox V3 3-minute India VIX / option history, with no shared collection or
+persistence. The frontend fetches it only while Dashboard Analytics is
+active, keyed by symbol+expiry, with manual refresh only.
+
 ### Historical Data
 
 Historical/capture pipelines are intentionally controlled and currently disabled by default where the relevant configuration flags are false.

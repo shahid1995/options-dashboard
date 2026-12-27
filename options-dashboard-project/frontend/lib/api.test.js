@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { isAuthError, chainWsUrl, submitPaperFill, closePaperLeg, getPaperJournal, getMarketStatus, getPaperAnalytics, getBrokerProfile, api, getStrategyTemplates, createStrategyTemplate, updateStrategyTemplate, duplicateStrategyTemplate, deleteStrategyTemplate, registerEmail, loginEmail, getMe, logoutUser, connectBroker, connectAnalyticsToken, getAnalyticsTokenStatus, removeAnalyticsToken } from "./api";
+import { isAuthError, chainWsUrl, submitPaperFill, closePaperLeg, getPaperJournal, getMarketStatus, getPaperAnalytics, getBrokerProfile, api, getStrategyTemplates, createStrategyTemplate, updateStrategyTemplate, duplicateStrategyTemplate, deleteStrategyTemplate, registerEmail, loginEmail, getMe, logoutUser, connectBroker, connectAnalyticsToken, getAnalyticsTokenStatus, removeAnalyticsToken, getScenarioMatrix } from "./api";
 
 beforeEach(() => {
   vi.stubEnv("NEXT_PUBLIC_API_URL", "http://localhost:8000");
@@ -7,6 +7,20 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+});
+
+describe("getScenarioMatrix", () => {
+  it("gets the on-demand matrix from /chains/{symbol}/scenario-matrix with expiry_date", async () => {
+    const spy = vi.spyOn(api, "get").mockResolvedValue({
+      data: { status: "unavailable", reason: "insufficient_history", rows: [] },
+    });
+    const result = await getScenarioMatrix("NIFTY", "2026-12-29");
+    expect(spy).toHaveBeenCalledWith("/chains/NIFTY/scenario-matrix", {
+      params: { expiry_date: "2026-12-29" },
+    });
+    expect(result.reason).toBe("insufficient_history");
+    spy.mockRestore();
+  });
 });
 
 describe("isAuthError", () => {

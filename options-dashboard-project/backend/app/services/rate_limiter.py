@@ -40,6 +40,9 @@ DEFAULT_RULES: dict[str, RateLimitRule] = {
     "/gex/capture": RateLimitRule(max_requests=10, window_seconds=60),
     "/gex/snapshots": RateLimitRule(max_requests=60, window_seconds=60),
     "/chains": RateLimitRule(max_requests=30, window_seconds=60),
+    # On-demand scenario matrix fans out to Upstox candle endpoints; keep a
+    # tighter per-session ceiling than the regular chain routes (ADR-023).
+    "/chains/scenario-matrix": RateLimitRule(max_requests=6, window_seconds=60),
 }
 
 

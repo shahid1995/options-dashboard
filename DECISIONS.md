@@ -66,6 +66,8 @@ Do not rewrite historical decisions to make the history look cleaner. When direc
 | ADR-018 | Dedicated migration identity and zero runtime privilege on migration infrastructure (see `docs/ADR-017-018-POSTGRES-LEASE-DESIGN.md`) | Approved |
 | ADR-019 | Clean-slate Neon PostgreSQL target; CockroachDB retired (`docs/ADR-019-NEON-CLEAN-SLATE.md`) | Active |
 | ADR-021 | Staging-first develop-to-main release workflow and SHA policy | Active |
+| ADR-022 | Dashboard analytics derive from the canonical chain and canonical GEX; workbook top scenario matrix is gated on an approved contract | Active |
+| ADR-023 | Top scenario matrix contract: two aligned 3-minute rows, six India VIX/CE/PE scenario-count columns, on-demand owner-token Upstox history, no persistence | Active |
 
 **Founder approval note (2026-11-21):** ADR-017/018 decisions D-2 through D-7 are approved for implementation. This does not authorize Neon production provisioning, live role/grant changes, production migrations, deployment or cutover. The application implementation and integration verification remain incomplete.
 
@@ -681,6 +683,171 @@ The two Vercel projects are linked to the same GitHub repository. Both initially
 - `CONTEXT.md` — current GitHub Actions location.
 - GitHub Docs, "Pull request merges" (https://docs.github.com/en/pull-requests/reference/pull-request-merges).
 - Vercel Docs, "Deploying Git Repositories with Vercel" (https://vercel.com/docs/git).
+
+---
+
+## ADR-022 — Dashboard Analytics Derive from the Canonical Chain and Canonical GEX
+
+**Status:** Active  
+**Date:** 2026-12-27  
+**Category:** Frontend Analytics / Quant Boundaries
+
+### Context
+
+The workbook `Dashboard!A1:AI33` analytics were requested on `/dashboard`.
+The workbook contains a summary, per-strike OI/COI/volume/Greeks blocks, a
+GEX column using a non-canonical formula, and a top two-row scenario matrix
+backed by historical India VIX and CE/PE scenario counts in the `ATM` sheet.
+The live chain payload does not contain India VIX history or historical CE/PE
+closes, and the workbook's Dashboard matrix headers do not match the
+scenario-count formulas behind those cells.
+
+### Decision
+
+1. The `/dashboard` **Dashboard Analytics** view is a read-only client-side
+   layer over the existing single `useChainFeed` payload. It adds no new
+   endpoint, schema, persistence, or polling loop.
+2. Per-strike GEX in the view uses the canonical `strikeGex`/`expiryGex`
+   contract (ADR-008 / INV-015). The workbook's AD-column formula is not used.
+3. Missing or invalid inputs retain `null`/`—`; they are not zero-filled or
+   replaced with workbook snapshot values (INV-017).
+4. Greeks are rendered once per side; the workbook's duplicate Greek blocks
+   are not replicated.
+5. Numeric strength only is shown for ranked blocks; `WTT/WTB/RSt/SSt`
+   labels are deferred pending product sign-off.
+6. The workbook top scenario matrix is **gated** on a written contract: row
+   semantics, six column labels, exact lookup/formula window, data source for
+   India VIX and CE/PE history, as-of timestamp, and missing-history behaviour.
+   Until approved, it is not derived from `useChainFeed` and no workbook
+   snapshot counts are hardcoded.
+7. Workbook futures/spread, ASK Diff, unlabelled level columns, Put Gm and
+   rolling helper rows remain deferred with no invented values.
+
+### Consequences
+
+- `/dashboard` gains live chain analytics without changing backend or data
+  ownership boundaries.
+- The gated matrix requires a separate approved backend/data contract before
+  implementation.
+- Any future workbook-derived fields must document formula, units, sign and
+  data source before display.
+
+### Evidence
+
+- `docs/superpowers/plans/2026-12-27-strikenova-dashboard.md`
+- `options-dashboard-project/frontend/lib/dashboard/`
+- `options-dashboard-project/frontend/components/dashboard/`
+- `options-dashboard-project/frontend/app/(app)/dashboard/page.js`
+
+---
+
+## ADR-023 — Top Scenario Matrix Contract (Supersedes ADR-022 Clause 6 Gating)
+
+**Status:** Active  
+**Date:** 2026-12-27  
+**Category:** Backend Data / Frontend Analytics / Security
+
+### Context
+
+The workbook `Dashboard!G1:P5` top matrix mirrors `ATM!AV4:BA5`. The
+workbook lookup is `MATCH($A$5,$A$7:$A$147,0)-1` for row 1 and `MATCH(...)`
+for row 2, so row 1 is the previous 3-minute row and row 2 is the latest
+row. The six cells are `COUNTIFS` scenario counts over India VIX, summed CE
+closes and summed PE closes, with the last two columns being differences.
+The Dashboard headers (`Call Gm`, `Call Vega`, `Call Theta`, `Call Delta`,
+`Call ATP`, `Call LTP`) do not describe those formulas and are not used.
+
+The workbook rows 7-21 contain copy artifacts that look ahead to row 21;
+rows 22+ use the intended window: the last prior-session bar plus all bars
+of the evaluated bar's session before it. The workbook's universe is fixed
+columns: five CE strikes at ATM and four higher, five PE strikes at ATM and
+four lower, with ATM nearest the reference spot. Missing-quote rows in the
+workbook can contain zero VIX/spot; this contract excludes invalid rows
+rather than treating zeros as market data (INV-017).
+
+The live chain (`useChainFeed`, `gex_snapshots`) has no India VIX or option
+close history and cannot back this matrix. Upstox V3 candles are available
+on demand from the caller's own broker token; expired-option history is
+entitlement-gated (ADR-020) and fails closed.
+
+### Decision
+
+1. **Rows.** Row 1 = `previous` (immediately preceding aligned 3-minute bar).
+   Row 2 = `reference` (latest aligned 3-minute bar). Each row carries its
+   own explicit as-of timestamp. The pair is the last two aligned bars in
+   the fetched timeline. If fewer than two exist, the matrix is unavailable.
+2. **Columns (scenario counts, not Greeks/option prices).** For the
+   evaluated bar E:
+   - `VIX down / CE down` (AV): window bars with `VIX >= E.VIX` and
+     `CE > E.CE`.
+   - `VIX up / CE up` (AW): window bars with `VIX <= E.VIX` and
+     `CE < E.CE`.
+   - `VIX down / PE up` (AX): window bars with `PE < E.PE` and
+     `VIX >= E.VIX`.
+   - `VIX up / PE down` (AY): window bars with `PE > E.PE` and
+     `VIX <= E.VIX`.
+   - `PE down − CE down` (AZ): `AY − AV`.
+   - `CE up − PE up` (BA): `AW − AX`.
+   `CE` and `PE` are per-bar sums of the five selected CE closes and five
+   selected PE closes. Comparisons use decimal arithmetic to avoid binary
+   float tie noise. Equal CE/PE values do not match strict `<`/`>`;
+   equal VIX matches both `>=` and `<=` exactly as in `COUNTIFS`.
+3. **Window.** For evaluated bar E, the comparison window is the last
+   aligned bar of the most recent session before E's IST trading date (if
+   any) plus every aligned bar of E's session strictly before E. Bars
+   earlier in the prior session are excluded, as are E and later bars. An
+   empty window makes the matrix unavailable (`insufficient_history`).
+4. **Universe.** Reference spot is the close of the latest bar with valid
+   India VIX and NIFTY spot. ATM is the listed strike nearest that spot
+   (tie → lower). CE = ATM plus the next four higher listed strikes; PE =
+   ATM plus the next four lower listed strikes. Both sides must be complete
+   (5 each) or the matrix is unavailable (`insufficient_strikes`). The
+   universe is fixed for both rows.
+5. **Aligned bar.** A timestamp is aligned only when India VIX, spot, all
+   five CE closes and all five PE closes are present, finite and strictly
+   positive. Invalid/missing/zero closes are excluded, never zero-filled,
+   interpolated or forward-filled. Historical and intraday candles are
+   deduplicated by timestamp (intraday wins), sorted, and never persisted.
+6. **Data source and ownership.** Backend `GET
+   /chains/{symbol}/scenario-matrix?expiry_date=YYYY-MM-DD` calls Upstox V3
+   3-minute candles (`minutes/3`) using the caller's broker token only:
+   India VIX `NSE_INDEX|India VIX`, spot `NSE_INDEX|Nifty 50`, and option
+   instrument keys resolved from current `/option/contract` filtered to the
+   requested expiry. Fetch = historical ending yesterday (7-calendar-day
+   lookback) plus today's intraday. Supported symbol initially: `NIFTY` only;
+   other symbols return unavailable `unsupported_symbol`. No shared
+   collection, no database writes, no snapshots, no caching of user data.
+   Per-session rate limit: 6 requests/minute at `/chains/scenario-matrix`.
+7. **Payload and failures.** Auth/session failures remain 401/403; unknown
+   symbol/expiry format remain 404/422. Otherwise HTTP 200 payload:
+   `status = ok | unavailable`, `reason` (`unsupported_symbol`,
+   `no_data`, `insufficient_strikes`, `insufficient_history`,
+   `entitlement_required`, `upstream_error`, `invalid_data`), `message`,
+   `symbol`, `expiry_date`, `interval`, `as_of`, `universe`, `rows` with
+   `key`, `label`, `as_of`, `values` keyed by the six column keys, and
+   `columns` metadata. Entitlement failures (`UDAPI1149`) fail closed as
+   `entitlement_required`. No half-computed rows are returned.
+8. **Frontend boundary.** The matrix is fetched only when Dashboard
+   Analytics is active, keyed by symbol+expiry, with explicit manual
+   refresh; no polling and no derivation from `useChainFeed`. The
+   presentational component renders its own as-of/status and an explicit
+   unavailable state; missing cells render `—`, never workbook snapshot
+   values. This supersedes ADR-022 clause 6 gating while preserving all
+   other ADR-022 decisions.
+
+### Consequences
+
+- Adds one read-only authenticated backend route and service; no schema,
+  migration, persistence or frontend dependency.
+- Matrix availability depends on the user's Upstox plan/data for the
+  requested current expiry; limitations are shown explicitly.
+- Workbook formulas remain reference evidence, not runtime inputs.
+
+### Evidence
+
+- `docs/superpowers/plans/2026-12-27-scenario-matrix-backend.md`
+- `docs/superpowers/plans/2026-12-27-strikenova-dashboard.md`
+- `uploads/tick_data1_Nifty-Shahid.xlsm` (`ATM!AV4:BA5`, `AV7:BA68`)
 
 ---
 

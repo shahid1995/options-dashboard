@@ -36,6 +36,50 @@ Do not add entries for:
 
 ## Current baseline
 
+### 2026-12-27 — Dashboard Analytics view on `/dashboard`
+
+- Added a `Dashboard Analytics` view alongside the existing `Option Chain`
+  view, driven by the same single `useChainFeed` payload (no new endpoint,
+  schema, persistence, or polling loop).
+- Added a summary strip (spot, expiry/freshness, Call/Put OI, PCR, max pain,
+  canonical net GEX), per-strike views for OI & Change in OI, Volume, Greeks
+  and GEX, and Top 5 Call/Put blocks for OI, Volume and Change in OI with
+  totals.
+- Missing/invalid values render as `—`; per-strike GEX uses canonical
+  `strikeGex`/`expiryGex` (INV-015).
+- The workbook's top 2×6 scenario matrix was initially gated on an approved
+  label/formula/data-source contract; no India VIX history is present in the
+  live feed and no workbook snapshot counts were hardcoded. (Implemented
+  separately under ADR-023 — see the Increment B entry below.)
+- Recorded ADR-022; no deployment performed.
+
+### 2026-12-27 — Dashboard top scenario matrix (Increment B, ADR-023)
+
+- Added read-only, on-demand backend route `GET
+  /chains/{symbol}/scenario-matrix?expiry_date=YYYY-MM-DD` using only the
+  caller's broker token, rate-limited to 6 requests/minute per session. It
+  fetches Upstox V3 3-minute candles (India VIX, Nifty spot, and option
+  contracts resolved to the requested expiry via live `/option/contract`);
+  `NIFTY` only initially, other symbols return `unavailable` with
+  `unsupported_symbol`.
+- Implements the approved two-row (`previous`, `reference` — last two aligned
+  bars) × six-column scenario-count contract: VIX-vs-summed-CE/PE comparisons
+  (strict `<`/`>`, decimal arithmetic, ties excluded), window = last aligned
+  bar of the prior session plus all prior bars of the evaluated session, and
+  a universe of ATM (nearest listed strike) plus next four higher CE / four
+  lower PE strikes fixed for both rows.
+- Adds no schema, migration, persistence, snapshot store, or shared
+  collection. Invalid/missing/zero closes are excluded, entitlement failures
+  (`UDAPI1149`) fail closed as `entitlement_required`, and unavailable
+  responses return an explicit `reason`/`message` with no half-computed rows.
+- Added `getScenarioMatrix` API client, a one-shot `useScenarioMatrix` hook
+  (fetches only while Dashboard Analytics is active, keyed by symbol+expiry,
+  manual refresh only, no polling, never derived from `useChainFeed`), and
+  `TopScenarioMatrix` rendered above the Increment A summary strip with
+  explicit loading/unavailable/refresh-error states and `—` for missing cells.
+- Recorded ADR-023, superseding ADR-022 clause 6 gating only. No deployment;
+  live Upstox and browser verification were not performed in this change.
+
 ### 2026-12 — Issue #211: historical option data and GEX Intelligence truthfulness
 
 - Fixed expired option-candle ingestion to request a bounded, contiguous

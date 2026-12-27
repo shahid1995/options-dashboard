@@ -12,8 +12,14 @@ from app.brokers.domain.errors import BrokerError, BrokerErrorCode
 from app.brokers.gateway import gateway
 from app.routers.deps import get_session_id
 from app.services import token_store
+from app.services.rate_limiter import rate_limiter
+from app.services.scenario_matrix_service import ScenarioMatrixService
+from app.services.upstox_client import UpstoxAuthenticationError
 
 logger = logging.getLogger(__name__)
+
+# Stateless service: on-demand read-only matrix (ADR-023).
+_scenario_matrix_service = ScenarioMatrixService()
 
 router = APIRouter()
 
@@ -104,6 +110,33 @@ async def list_expiries(symbol: str, session_id: str | None = Depends(get_sessio
     token = require_token(session_id)
     adapter = gateway.create(BROKER_ID_UPSTOX, access_token=token)
     return await call_upstox(adapter.get_option_contracts(symbol), session_id=session_id)
+
+
+@router.get("/{symbol}/scenario-matrix")
+async def get_scenario_matrix(
+    symbol: str,
+    expiry_date: str = Query(..., description="YYYY-MM-DD"),
+    session_id: str | None = Depends(get_session_id),
+):
+    """Top two-row x six-column scenario matrix (ADR-023).
+
+    Read-only, on-demand, uses only the caller's broker token. Auth/session
+    failures return 401/403; unavailable market data returns an explicit
+    ``status: unavailable`` payload (HTTP 200) rather than partial numbers.
+    """
+    symbol = resolve_symbol(symbol)
+    expiry_date = validate_expiry_date(expiry_date)
+    token = require_token(session_id)
+    rate_limiter.check(session_id, "/chains/scenario-matrix")
+    try:
+        return await _scenario_matrix_service.get_matrix(token, symbol, expiry_date)
+    except UpstoxAuthenticationError as exc:
+        if session_id:
+            token_store.clear_token(session_id)
+        raise HTTPException(
+            status_code=401,
+            detail="Upstox session expired. Please log in again.",
+        ) from exc
 
 
 @router.get("/{symbol}")
