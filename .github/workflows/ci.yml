@@ -24,7 +24,7 @@ jobs:
       - name: Bootstrap pip
         run: |
           # Bootstrap pip itself as a pinned, wheel-only, hash-verified install.
-          python -m pip install --upgrade --only-binary :all: --require-hashes -r .github/requirements-pip.txt
+          python -m pip install --upgrade --only-binary :all: --require-hashes -r ../../.github/requirements-pip.txt
       - name: Install hash-locked test dependencies
         run: |
           # upstox-python-sdk==2.23.0 and its uuid==1.30 dependency publish no
