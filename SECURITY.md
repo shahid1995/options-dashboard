@@ -177,7 +177,7 @@ Browser authentication is cookie-only:
 
 All cookie-authenticated unsafe requests (`POST`, `PUT`, `PATCH`, `DELETE`) must carry an `X-CSRF-Token` header derived by HMAC from the session identifier (`services/account_security.py`) and verified with constant-time comparison. Pre-authentication endpoints (`/auth/login`, `/auth/callback`, `/auth/register`, `/auth/verify-email`, `/auth/resend-verification`, `/auth/claim/request`, `/auth/claim/complete`, `/auth/login-email`, `/auth/google`, `/auth/google/state`, `/auth/forgot-password`, `/auth/reset-password`, `/auth/mfa/verify`) are exempt because they do not act on an existing cookie session. `GET /auth/csrf` returns the current session-bound token. Missing or invalid CSRF tokens fail closed with `403`. The frontend keeps the CSRF token only in memory, lazily fetches it when needed, and retries once after a CSRF rejection.
 
-OAuth initiation (`/auth/login` broker flow and `/auth/google/state`) binds the signed state to the initiating browser with an `HttpOnly` short-lived nonce cookie (`oauth_state_nonce` / `google_oauth_nonce`, required when `REQUIRE_BROWSER_STATE_BINDING=true`), so a callback cannot be completed in a different browser context.
+OAuth initiation (`/auth/login` broker flow and `/auth/google/state`) binds the signed state to the initiating browser with an `HttpOnly` short-lived browser-binding cookie (`oauth_state_nonce` / `google_oauth_nonce`, required when `REQUIRE_BROWSER_STATE_BINDING=true`), so a callback cannot be completed in a different browser context. For Google sign-in the cookie value is an independent random binding embedded in the signed state, not the JWT nonce sent through the Google redirect URL.
 
 Security-sensitive code must not assume that frontend route protection replaces backend session validation.
 
@@ -482,6 +482,7 @@ All unauthenticated auth entry points (`/auth/register`, `/auth/login-email`, `/
 - TOTP (RFC 6238, SHA-1, 30-second step, 6 digits) with single-use recovery codes (`MFA_ENABLED=true` by default); no third-party dependency is introduced.
 - Enrollment (`POST /auth/mfa/enroll`) generates a secret bound to the account, returns an `otpauth://` URI, and requires a valid TOTP code before enabling (`POST /auth/mfa/enable`); the TOTP secret is stored encrypted (`users.mfa_secret_encrypted`) and recovery codes are stored only as salted hashes (`users.mfa_recovery_codes_hashed`).
 - Disabling MFA (`POST /auth/mfa/disable`) requires the current password and a valid TOTP or recovery code.
+- A pending MFA challenge awaiting second-factor entry is held only in memory by the frontend (never `localStorage`/`sessionStorage`) and expires with a short TTL.
 - Login (`POST /auth/login-email`, `POST /auth/google`) for an MFA-enabled account returns `mfa_required: true` with a short-lived single-use challenge token (`MFA_LOGIN_PURPOSE`, 5-minute TTL) and no session cookie; `POST /auth/mfa/verify` accepts a TOTP code or a single-use recovery code and only then issues the session cookie and CSRF token. Recovery codes are consumed atomically.
 - Passkeys/WebAuthn are not implemented in the current baseline; TOTP + recovery codes are the supported second factor. Passkey support would be a separate approved change.
 
