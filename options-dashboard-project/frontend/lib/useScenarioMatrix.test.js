@@ -20,7 +20,16 @@ function mountProbe(props) {
   function Probe({ symbol, expiry, enabled }) {
     const state = useScenarioMatrix(symbol, expiry, enabled);
     latest = state;
-    renders.push({ symbol, expiry, enabled, payload: state.payload });
+    renders.push({
+      symbol,
+      expiry,
+      enabled,
+      payload: state.payload,
+      loading: state.loading,
+      error: state.error,
+      sessionExpired: state.sessionExpired,
+      noBrokerToken: state.noBrokerToken,
+    });
     return React.createElement("div", null, state.loading ? "loading" : "ready");
   }
   const container = document.createElement("div");
@@ -345,5 +354,102 @@ describe("useScenarioMatrix", () => {
     });
     await flush();
     expect(probe.getState().payload.expiry_date).toBe("2026-12-31");
+  });
+
+  it("clears the previous error and exposes loading on the render where the symbol changes", async () => {
+    api.getScenarioMatrix.mockRejectedValueOnce(new Error("Could not reach the server."));
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-29", enabled: true });
+    await flush();
+    expect(probe.getState().error).toBe("Could not reach the server.");
+    expect(probe.getState().loading).toBe(false);
+
+    let resolveSecond;
+    api.getScenarioMatrix.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSecond = resolve; })
+    );
+    probe.renders.length = 0;
+    probe.rerender({ symbol: "BANKNIFTY", expiry: "2026-12-31", enabled: true });
+
+    const bankRenders = probe.renders.filter((r) => r.symbol === "BANKNIFTY");
+    expect(bankRenders.length).toBeGreaterThan(0);
+    expect(bankRenders[0].error).toBeNull();
+    expect(bankRenders[0].loading).toBe(true);
+    expect(bankRenders[0].sessionExpired).toBe(false);
+    expect(bankRenders[0].noBrokerToken).toBe(false);
+    for (const render of bankRenders) {
+      expect(render.error).toBeNull();
+    }
+
+    await act(async () => {
+      resolveSecond({ status: "ok", symbol: "BANKNIFTY" });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(probe.getState().error).toBeNull();
+    expect(probe.getState().payload.symbol).toBe("BANKNIFTY");
+  });
+
+  it("clears the previous sessionExpired flag on the render where the expiry changes", async () => {
+    api.getScenarioMatrix.mockRejectedValueOnce({ response: { status: 401 } });
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-29", enabled: true });
+    await flush();
+    expect(probe.getState().sessionExpired).toBe(true);
+
+    let resolveSecond;
+    api.getScenarioMatrix.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSecond = resolve; })
+    );
+    probe.renders.length = 0;
+    probe.rerender({ symbol: "NIFTY", expiry: "2026-12-31", enabled: true });
+
+    const nextExpiryRenders = probe.renders.filter((r) => r.expiry === "2026-12-31");
+    expect(nextExpiryRenders.length).toBeGreaterThan(0);
+    expect(nextExpiryRenders[0].sessionExpired).toBe(false);
+    expect(nextExpiryRenders[0].noBrokerToken).toBe(false);
+    expect(nextExpiryRenders[0].error).toBeNull();
+    expect(nextExpiryRenders[0].loading).toBe(true);
+    for (const render of nextExpiryRenders) {
+      expect(render.sessionExpired).toBe(false);
+    }
+
+    await act(async () => {
+      resolveSecond({ status: "ok", expiry_date: "2026-12-31" });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(probe.getState().sessionExpired).toBe(false);
+    expect(probe.getState().payload.expiry_date).toBe("2026-12-31");
+  });
+
+  it("clears the previous noBrokerToken flag on the render where the symbol changes", async () => {
+    api.getScenarioMatrix.mockRejectedValueOnce({ response: { status: 403 } });
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-29", enabled: true });
+    await flush();
+    expect(probe.getState().noBrokerToken).toBe(true);
+
+    let resolveSecond;
+    api.getScenarioMatrix.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSecond = resolve; })
+    );
+    probe.renders.length = 0;
+    probe.rerender({ symbol: "BANKNIFTY", expiry: "2026-12-31", enabled: true });
+
+    const bankRenders = probe.renders.filter((r) => r.symbol === "BANKNIFTY");
+    expect(bankRenders.length).toBeGreaterThan(0);
+    expect(bankRenders[0].noBrokerToken).toBe(false);
+    expect(bankRenders[0].sessionExpired).toBe(false);
+    expect(bankRenders[0].error).toBeNull();
+    expect(bankRenders[0].loading).toBe(true);
+    for (const render of bankRenders) {
+      expect(render.noBrokerToken).toBe(false);
+    }
+
+    await act(async () => {
+      resolveSecond({ status: "ok", symbol: "BANKNIFTY" });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(probe.getState().noBrokerToken).toBe(false);
+    expect(probe.getState().payload.symbol).toBe("BANKNIFTY");
   });
 });
