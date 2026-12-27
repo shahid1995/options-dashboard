@@ -38,11 +38,16 @@ describe("DashboardSummaryStrip", () => {
     expect(html).toContain("SPOT");
     expect(html).toContain("104.00");
     expect(html).toContain("CALL OI");
-    expect(html).toContain("1,200");
+    expect(html).toMatch(/CALL OI<\/div><div[^>]*>1,200<\/div>/);
+    // Row 2 put OI is missing, so the put side is incomplete and must render
+    // as an em dash rather than a zero-filled subtotal.
     expect(html).toContain("PUT OI");
-    expect(html).toContain("500");
+    expect(html).toMatch(/PUT OI<\/div><div[^>]*>\u2014<\/div>/);
+    expect(html).not.toContain(">500<");
     expect(html).toContain("PCR (OI)");
+    expect(html).toMatch(/PCR \(OI\)<\/div><div[^>]*>\u2014<\/div>/);
     expect(html).toContain("MAX PAIN");
+    expect(html).toMatch(/MAX PAIN<\/div><div[^>]*>\u2014<\/div>/);
     expect(html).toContain("NET GEX");
     expect(html).toContain("Updated");
     expect(html).not.toContain("NaN");

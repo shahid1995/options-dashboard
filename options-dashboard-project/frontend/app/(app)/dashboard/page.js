@@ -73,6 +73,15 @@ export default function Dashboard() {
       });
   }, [loggedIn, symbol]);
 
+  const changeSymbol = (nextSymbol) => {
+    if (nextSymbol === symbol) return;
+    // Clear the previous symbol's expiry in the same update so the chain feed
+    // and matrix never render with a stale expiry for the new symbol.
+    setSymbol(nextSymbol);
+    setExpiry(null);
+    setExpiries([]);
+  };
+
   const { chain, lastUpdated, error, mode, sessionExpired, noBrokerToken } = useChainFeed(symbol, expiry, !!loggedIn);
 
   // Increment B: on-demand scenario matrix (ADR-023). Fetched only while the
@@ -113,6 +122,12 @@ export default function Dashboard() {
 
   // Center the view on the ATM strike once per symbol+expiry (not on every refresh)
   useEffect(() => {
+    if (dashboardView !== "chain") {
+      // Leaving the chain view unmounts the table; reset so returning to the
+      // chain re-centers the freshly mounted table on the ATM strike.
+      setCenteredKey(null);
+      return;
+    }
     if (!chain || !scrollRef.current || atmStrike == null) return;
     const key = `${symbol}-${expiry}`;
     if (centeredKey === key) return;
@@ -122,7 +137,7 @@ export default function Dashboard() {
       setCenteredKey(key);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chain, symbol, expiry]);
+  }, [chain, symbol, expiry, dashboardView]);
 
   // Evaluate price alerts on every chain update
   useEffect(() => {
@@ -262,7 +277,7 @@ export default function Dashboard() {
 
       <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12, flexWrap: "wrap" }}>
         <h1 style={{ fontSize: 20, margin: 0 }}>{dashboardView === "analytics" ? "Dashboard Analytics" : "Option Chain"}</h1>
-        <SymbolTabs symbol={symbol} onChange={setSymbol} />
+        <SymbolTabs symbol={symbol} onChange={changeSymbol} />
         <select
           value={expiry ?? ""}
           onChange={(e) => setExpiry(e.target.value)}

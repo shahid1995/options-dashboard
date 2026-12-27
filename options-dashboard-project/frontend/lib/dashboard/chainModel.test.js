@@ -74,12 +74,53 @@ describe("buildDashboardModel", () => {
     expect(model.atmStrike).toBe(100);
   });
 
-  it("reuses canonical analytics for OI totals, PCR, and max pain", () => {
+  it("reuses canonical analytics for OI totals, PCR, and max pain when OI is complete", () => {
+    const model = buildDashboardModel({
+      symbol: "NIFTY",
+      expiry_date: "2026-12-31",
+      underlying_spot_price: SPOT,
+      chain: [
+        {
+          strike: 100,
+          call: { oi: 1000, gamma: 0.01 },
+          put: { oi: 500, gamma: 0.02 },
+        },
+        {
+          strike: 110,
+          call: { oi: 200, gamma: 0.02 },
+          put: { oi: 300, gamma: 0.01 },
+        },
+        {
+          strike: 120,
+          call: { oi: 300, gamma: 0.005 },
+          put: { oi: 800, gamma: 0.01 },
+        },
+      ],
+    });
+    // call OI = 1000 + 200 + 300 = 1500; put OI = 500 + 300 + 800 = 1600
+    expect(model.summary.totals).toEqual({ callOI: 1500, putOI: 1600 });
+    expect(model.summary.pcr).toBeCloseTo(1600 / 1500);
+    // Pain: s=100 -> 300*10 + 800*20 = 19000; s=110 -> 1000*10 + 800*10 = 18000;
+    // s=120 -> 1000*20 + 200*10 = 22000.
+    expect(model.summary.maxPain).toBe(110);
+  });
+
+  it("does not zero-fill partial OI in summary totals, PCR, or max pain", () => {
+    // Fixture row 2 is missing put OI; call OI is complete.
     const model = buildDashboardModel(fixturePayload());
-    // call OI = 1000 + 200 + 300 = 1500; put OI = 500 + 0 + 800 = 1300
-    expect(model.summary.totals).toEqual({ callOI: 1500, putOI: 1300 });
-    expect(model.summary.pcr).toBeCloseTo(1300 / 1500);
-    // Pain: s=100 -> 800*20=16000; s=110 -> 1000*10 + 800*10=18000; s=120 -> 22000.
+    expect(model.summary.totals).toEqual({ callOI: 1500, putOI: null });
+    expect(model.summary.pcr).toBeNull();
+    expect(model.summary.maxPain).toBeNull();
+  });
+
+  it("keeps genuine zero OI as complete input in summary totals", () => {
+    const model = buildDashboardModel({
+      symbol: "NIFTY",
+      expiry_date: "2026-12-31",
+      underlying_spot_price: 100,
+      chain: [{ strike: 100, call: { oi: 0 }, put: { oi: 0 } }],
+    });
+    expect(model.summary.totals).toEqual({ callOI: 0, putOI: 0 });
     expect(model.summary.maxPain).toBe(100);
   });
 

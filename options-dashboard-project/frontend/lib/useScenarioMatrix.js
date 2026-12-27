@@ -7,7 +7,10 @@ import { getScenarioMatrix, isAuthError } from "./api";
 // symbol/expiry change, and exposes a manual reload. Never polls and never
 // derives values from useChainFeed.
 export function useScenarioMatrix(symbol, expiry, enabled) {
-  const [payload, setPayload] = useState(null);
+  // Payload entries carry the requested symbol|expiry key so a render where
+  // the key changes never exposes the previous symbol/expiry payload, even
+  // before the effect runs to clear state.
+  const [payloadEntry, setPayloadEntry] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [sessionExpired, setSessionExpired] = useState(false);
@@ -18,7 +21,7 @@ export function useScenarioMatrix(symbol, expiry, enabled) {
   useEffect(() => {
     if (!enabled || !symbol || !expiry) {
       activeKeyRef.current = null;
-      setPayload(null);
+      setPayloadEntry(null);
       setLoading(false);
       setError(null);
       setSessionExpired(false);
@@ -30,7 +33,7 @@ export function useScenarioMatrix(symbol, expiry, enabled) {
     if (activeKeyRef.current !== key) {
       // A different symbol/expiry must never show the previous payload.
       activeKeyRef.current = key;
-      setPayload(null);
+      setPayloadEntry(null);
     }
 
     let cancelled = false;
@@ -45,7 +48,7 @@ export function useScenarioMatrix(symbol, expiry, enabled) {
     getScenarioMatrix(symbol, expiry).then(
       (data) => {
         if (cancelled) return;
-        setPayload(data);
+        setPayloadEntry({ key, data });
         setLoading(false);
         setError(null);
         setSessionExpired(false);
@@ -76,6 +79,12 @@ export function useScenarioMatrix(symbol, expiry, enabled) {
   }, [symbol, expiry, enabled, reloadCount]);
 
   const reload = useCallback(() => setReloadCount((count) => count + 1), []);
+
+  const requestedKey = enabled && symbol && expiry ? `${symbol}|${expiry}` : null;
+  const payload =
+    requestedKey && payloadEntry && payloadEntry.key === requestedKey
+      ? payloadEntry.data
+      : null;
 
   return { payload, loading, error, reload, sessionExpired, noBrokerToken };
 }

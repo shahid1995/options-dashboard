@@ -16,9 +16,11 @@ const mounted = [];
 
 function mountProbe(props) {
   let latest = null;
+  const renders = [];
   function Probe({ symbol, expiry, enabled }) {
     const state = useScenarioMatrix(symbol, expiry, enabled);
     latest = state;
+    renders.push({ symbol, expiry, enabled, payload: state.payload });
     return React.createElement("div", null, state.loading ? "loading" : "ready");
   }
   const container = document.createElement("div");
@@ -31,7 +33,7 @@ function mountProbe(props) {
   };
   renderProps(props);
   mounted.push({ root, container });
-  return { getState: () => latest, rerender: renderProps };
+  return { getState: () => latest, rerender: renderProps, renders };
 }
 
 async function flush() {
@@ -289,5 +291,59 @@ describe("useScenarioMatrix", () => {
     mountProbe({ symbol: "NIFTY", expiry: null, enabled: true });
     await flush();
     expect(api.getScenarioMatrix).not.toHaveBeenCalled();
+  });
+
+  it("never exposes the previous symbol payload on the render where the symbol changes", async () => {
+    api.getScenarioMatrix.mockResolvedValueOnce({ status: "ok", symbol: "NIFTY" });
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-29", enabled: true });
+    await flush();
+    expect(probe.getState().payload.symbol).toBe("NIFTY");
+
+    let resolveSecond;
+    api.getScenarioMatrix.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSecond = resolve; })
+    );
+    probe.renders.length = 0;
+    probe.rerender({ symbol: "BANKNIFTY", expiry: "2026-12-31", enabled: true });
+
+    const bankRenders = probe.renders.filter((r) => r.symbol === "BANKNIFTY");
+    expect(bankRenders.length).toBeGreaterThan(0);
+    for (const render of bankRenders) {
+      expect(render.payload).toBeNull();
+    }
+
+    await act(async () => {
+      resolveSecond({ status: "ok", symbol: "BANKNIFTY" });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(probe.getState().payload.symbol).toBe("BANKNIFTY");
+  });
+
+  it("never exposes the previous expiry payload on the render where expiry changes", async () => {
+    api.getScenarioMatrix.mockResolvedValueOnce({ status: "ok", expiry_date: "2026-12-29" });
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-29", enabled: true });
+    await flush();
+    expect(probe.getState().payload.expiry_date).toBe("2026-12-29");
+
+    let resolveSecond;
+    api.getScenarioMatrix.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSecond = resolve; })
+    );
+    probe.renders.length = 0;
+    probe.rerender({ symbol: "NIFTY", expiry: "2026-12-31", enabled: true });
+
+    const nextExpiryRenders = probe.renders.filter((r) => r.expiry === "2026-12-31");
+    expect(nextExpiryRenders.length).toBeGreaterThan(0);
+    for (const render of nextExpiryRenders) {
+      expect(render.payload).toBeNull();
+    }
+
+    await act(async () => {
+      resolveSecond({ status: "ok", expiry_date: "2026-12-31" });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(probe.getState().payload.expiry_date).toBe("2026-12-31");
   });
 });

@@ -18,6 +18,7 @@ const h = vi.hoisted(() => {
     matrixSessionExpired: false,
     matrixNoBrokerToken: false,
     matrixEnabled: [],
+    chainCalls: [],
     reloadCalls: 0,
     routerPush: null,
   };
@@ -47,14 +48,17 @@ vi.mock("@/lib/session", () => ({
 }));
 
 vi.mock("@/lib/useChainFeed", () => ({
-  useChainFeed: () => ({
-    chain: h.state.chain,
-    lastUpdated: null,
-    error: h.state.chainError,
-    mode: "polling",
-    sessionExpired: h.state.chainSessionExpired,
-    noBrokerToken: h.state.chainNoBrokerToken,
-  }),
+  useChainFeed: (symbol, expiry, enabled) => {
+    h.state.chainCalls.push([symbol, expiry, enabled]);
+    return {
+      chain: h.state.chain,
+      lastUpdated: null,
+      error: h.state.chainError,
+      mode: "polling",
+      sessionExpired: h.state.chainSessionExpired,
+      noBrokerToken: h.state.chainNoBrokerToken,
+    };
+  },
 }));
 
 vi.mock("@/lib/useScenarioMatrix", () => ({
@@ -134,6 +138,7 @@ function resetState(overrides = {}) {
       matrixSessionExpired: false,
       matrixNoBrokerToken: false,
       matrixEnabled: [],
+      chainCalls: [],
       reloadCalls: 0,
       routerPush: vi.fn(),
     },
@@ -182,6 +187,10 @@ function findViewButton(container, label) {
   const group = container.querySelector('[role="group"][aria-label="Dashboard view"]');
   if (!group) return null;
   return [...group.querySelectorAll("button")].find((button) => button.textContent === label) || null;
+}
+
+function findSymbolButton(container, label) {
+  return [...container.querySelectorAll("button")].find((button) => button.textContent === label) || null;
 }
 
 beforeEach(() => {
@@ -294,5 +303,40 @@ describe("Dashboard matrix auth scoping", () => {
     expect(second.container.textContent).toContain(
       "Your Upstox session has expired (tokens expire daily at 3:30 AM)."
     );
+  });
+});
+
+describe("Dashboard chain/expiry state transitions", () => {
+  it("clears the previous expiry in the same update when the symbol changes", async () => {
+    const { container } = mount();
+    await flush();
+
+    expect(h.state.chainCalls.at(-1)).toEqual(["NIFTY", "2026-12-29", true]);
+    h.state.chainCalls.length = 0;
+
+    click(findSymbolButton(container, "BANKNIFTY"));
+    // Before the new expiries load, no render may feed the old expiry into
+    // the new symbol's chain feed.
+    expect(
+      h.state.chainCalls.some(([sym, exp]) => sym === "BANKNIFTY" && exp === "2026-12-29")
+    ).toBe(false);
+    expect(h.state.chainCalls.some(([sym, exp]) => sym === "BANKNIFTY" && exp === null)).toBe(true);
+
+    await flush();
+    // Once the new symbol's expiries resolve, the first expiry is used again.
+    expect(h.state.chainCalls.at(-1)).toEqual(["BANKNIFTY", "2026-12-29", true]);
+  });
+
+  it("re-centers the ATM strike when returning to the chain view", async () => {
+    const { container } = mount();
+    await flush();
+    expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalledTimes(1);
+
+    click(findViewButton(container, "Dashboard Analytics"));
+    await flush();
+    click(findViewButton(container, "Option Chain"));
+    await flush();
+
+    expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalledTimes(2);
   });
 });

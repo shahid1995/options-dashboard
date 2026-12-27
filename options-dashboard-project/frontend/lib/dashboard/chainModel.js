@@ -55,9 +55,14 @@ export function buildDashboardModel(data) {
     .filter((row) => row && typeof row === "object")
     .map((row) => normalizeRow(row, spot));
 
-  const hasAnyCallOi = rows.some((row) => row.call.oi != null);
-  const hasAnyPutOi = rows.some((row) => row.put.oi != null);
-  const hasAnyOi = hasAnyCallOi || hasAnyPutOi;
+  // Summary aggregates are only meaningful when the side is complete; a
+  // partially missing side must not be zero-filled (ADR-022 clause 3).
+  // Genuine zero OI values are complete inputs and remain valid.
+  const hasCompleteCallOi =
+    rows.length > 0 && rows.every((row) => row.call.oi != null);
+  const hasCompletePutOi =
+    rows.length > 0 && rows.every((row) => row.put.oi != null);
+  const hasCompleteOi = hasCompleteCallOi && hasCompletePutOi;
   const totals = oiTotals(rows);
 
   return {
@@ -69,11 +74,11 @@ export function buildDashboardModel(data) {
     rows,
     summary: {
       totals: {
-        callOI: hasAnyCallOi ? totals.callOI : null,
-        putOI: hasAnyPutOi ? totals.putOI : null,
+        callOI: hasCompleteCallOi ? totals.callOI : null,
+        putOI: hasCompletePutOi ? totals.putOI : null,
       },
-      pcr: putCallRatio(rows),
-      maxPain: hasAnyOi ? maxPainStrike(rows) : null,
+      pcr: hasCompleteOi ? putCallRatio(rows) : null,
+      maxPain: hasCompleteOi ? maxPainStrike(rows) : null,
       gex: expiryGex(rows, spot),
     },
   };
