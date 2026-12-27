@@ -430,19 +430,25 @@ class UpstoxClient:
                 if resp.status_code == 429:
                     self.metrics.rate_limit_count += 1
                     retry_after = self._parse_retry_after(resp)
-                    if retry_after is not None:
-                        # Bound a server-supplied delay so a large Retry-After
-                        # cannot pin a worker or an event-loop coroutine.
-                        retry_after = min(max(retry_after, 0.0), self._retry.max_delay)
+                    wait_retry_after = retry_after
+                    if wait_retry_after is not None:
+                        # Bound this client's own wait so a large Retry-After
+                        # cannot pin a worker or an event-loop coroutine.  The
+                        # raised error still carries the provider value so
+                        # callers such as the backfill limiter can apply their
+                        # own cooldown policy.
+                        wait_retry_after = min(
+                            max(wait_retry_after, 0.0), self._retry.max_delay
+                        )
                     self._log_request(method, path, resp.status_code, elapsed, attempt,
-                                       retry_after=retry_after)
+                                       retry_after=wait_retry_after)
                     if attempt < self._retry.max_attempts:
                         self.metrics.retry_count += 1
                         # A zero Retry-After still applies normal backoff/jitter
                         # rather than retrying immediately.
                         delay = (
-                            retry_after
-                            if retry_after is not None and retry_after > 0
+                            wait_retry_after
+                            if wait_retry_after is not None and wait_retry_after > 0
                             else self._compute_backoff(attempt)
                         )
                         await self._wait_before_retry(delay)

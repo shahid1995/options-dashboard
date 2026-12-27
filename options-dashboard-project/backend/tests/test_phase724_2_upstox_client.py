@@ -1023,6 +1023,36 @@ class TestAsyncRetryDelay:
         assert delays == [0.25]
 
     @pytest.mark.asyncio
+    async def test_rate_limit_error_preserves_provider_retry_after_for_callers(
+        self, token_provider
+    ):
+        policy = RetryPolicy(
+            max_attempts=2, base_delay=0.01, max_delay=0.25, jitter=0.0
+        )
+        delays = []
+        c = UpstoxClient(
+            token_provider=token_provider,
+            retry_policy=policy,
+            sleep_fn=delays.append,
+        )
+        rate_limited = _mock_response(
+            429,
+            _upstox_error([{"message": "Rate limit"}]),
+            headers={"Retry-After": "45"},
+        )
+        with patch.object(
+            httpx.AsyncClient,
+            "request",
+            new_callable=AsyncMock,
+            return_value=rate_limited,
+        ):
+            with pytest.raises(UpstoxRateLimitError) as exc_info:
+                await c.get_expiries("NSE_INDEX|Nifty 50")
+
+        assert delays == [0.25]
+        assert exc_info.value.retry_after == 45.0
+
+    @pytest.mark.asyncio
     async def test_retry_after_zero_falls_back_to_backoff(self, token_provider):
         policy = RetryPolicy(
             max_attempts=2, base_delay=0.2, max_delay=0.25, jitter=0.0
