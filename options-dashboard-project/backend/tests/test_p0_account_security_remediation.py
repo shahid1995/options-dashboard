@@ -39,6 +39,7 @@ from app.config import settings
 from app.crypto import encrypt
 from app.db import Base, get_db
 from app.identity import (
+    PASSWORD_RESET_PURPOSE,
     BrokerConnection,
     BrokerConnectOAuthState,
     BrokerToken,
@@ -53,6 +54,7 @@ from app.identity import (
     get_or_create_user_from_upstox,
     hash_password,
     hash_session_id,
+    issue_email_token,
     load_recovery_hashes,
     persist_broker_token_for_session,
     resolve_connection_credentials,
@@ -896,6 +898,24 @@ class TestRecoveryCodesAndPasswordPolicy:
             recovery_hashes=[hash_recovery_code(c) for c in codes],
         )
         sid = _seed_session(env.db, user)
+        client = env.make_client()
+        client.cookies.set("session_id", sid)
+
+        # Missing and wrong-purpose proofs are rejected without changing codes.
+        assert client.post("/auth/mfa/recovery-codes/regenerate").status_code == 403
+        wrong_raw, _ttl = issue_step_up_proof(
+            env.db,
+            user_id=user.id,
+            session_id=sid,
+            purpose="mfa_enroll",
+        )
+        env.db.commit()
+        wrong = client.post(
+            "/auth/mfa/recovery-codes/regenerate",
+            headers={"X-Step-Up-Token": wrong_raw},
+        )
+        assert wrong.status_code == 403
+
         raw, _ttl = issue_step_up_proof(
             env.db,
             user_id=user.id,
@@ -903,8 +923,6 @@ class TestRecoveryCodesAndPasswordPolicy:
             purpose="mfa_recovery_regenerate",
         )
         env.db.commit()
-        client = env.make_client()
-        client.cookies.set("session_id", sid)
         resp = client.post(
             "/auth/mfa/recovery-codes/regenerate",
             headers={"X-Step-Up-Token": raw},
@@ -982,6 +1000,38 @@ class TestRecoveryCodesAndPasswordPolicy:
             json={"email": "p15@example.com", "password": "abcdefghijklmno"},
         )
         assert ok.status_code == 200, ok.text
+
+    def test_reset_and_change_password_enforce_min_15(self, env):
+        user = _seed_user(env.db, email="policyreset@example.com")
+        sid = _seed_session(env.db, user)
+        client = env.make_client()
+        client.cookies.set("session_id", sid)
+
+        # 14 characters rejected on change-password; existing password remains.
+        change_short = client.post(
+            "/auth/change-password",
+            json={"current_password": PASSWORD, "new_password": "abcdefghijklmn"},
+        )
+        assert change_short.status_code == 422
+
+        # 14 characters rejected on reset-password without consuming the token.
+        raw_reset = issue_email_token(
+            env.db,
+            user.id,
+            PASSWORD_RESET_PURPOSE,
+            timedelta(minutes=30),
+        )
+        env.db.commit()
+        reset_short = client.post(
+            "/auth/reset-password",
+            json={"token": raw_reset, "new_password": "abcdefghijklmn"},
+        )
+        assert reset_short.status_code == 422
+        reset_ok = client.post(
+            "/auth/reset-password",
+            json={"token": raw_reset, "new_password": "abcdefghijklmno"},
+        )
+        assert reset_ok.status_code == 200, reset_ok.text
 
 
 # ---------------------------------------------------------------------------
@@ -1262,6 +1312,65 @@ class TestStepUpProofs:
             "/auth/connect", json=payload, headers={"X-Step-Up-Token": raw}
         )
         assert replay.status_code == 403
+
+    def test_analytics_token_routes_require_matching_step_up(self, env):
+        user = _seed_user(env.db, email="analyticsstep@example.com")
+        sid = _seed_session(env.db, user)
+        client = env.make_client()
+        client.cookies.set("session_id", sid)
+        payload = {"broker": "UPSTOX", "analytics_token": "secret-token-value"}
+
+        # Missing proof -> 403 on store and delete.
+        assert (
+            client.post("/auth/connect-analytics-token", json=payload).status_code
+            == 403
+        )
+        assert (
+            client.delete("/auth/analytics-token?broker=UPSTOX").status_code == 403
+        )
+
+        # Wrong-purpose proof -> 403.
+        wrong_raw, _ = issue_step_up_proof(
+            env.db, user_id=user.id, session_id=sid, purpose="mfa_enroll"
+        )
+        env.db.commit()
+        assert (
+            client.post(
+                "/auth/connect-analytics-token",
+                json=payload,
+                headers={"X-Step-Up-Token": wrong_raw},
+            ).status_code
+            == 403
+        )
+
+        # Correct proof succeeds once; replay is rejected.
+        raw, _ = issue_step_up_proof(
+            env.db, user_id=user.id, session_id=sid, purpose="analytics_token"
+        )
+        env.db.commit()
+        ok = client.post(
+            "/auth/connect-analytics-token",
+            json=payload,
+            headers={"X-Step-Up-Token": raw},
+        )
+        assert ok.status_code == 200, ok.text
+        replay = client.post(
+            "/auth/connect-analytics-token",
+            json=payload,
+            headers={"X-Step-Up-Token": raw},
+        )
+        assert replay.status_code == 403
+
+        # Delete requires its own fresh proof.
+        raw_delete, _ = issue_step_up_proof(
+            env.db, user_id=user.id, session_id=sid, purpose="analytics_token"
+        )
+        env.db.commit()
+        deleted = client.delete(
+            "/auth/analytics-token?broker=UPSTOX",
+            headers={"X-Step-Up-Token": raw_delete},
+        )
+        assert deleted.status_code == 200, deleted.text
 
     def test_mfa_enroll_enable_disable_all_require_step_up(self, env):
         user = _seed_user(env.db, email="mfastep@example.com")

@@ -822,7 +822,7 @@ A security-sensitive change should, where applicable, verify:
 - valid state succeeds;
 - tampered/unknown state fails;
 - expired state fails;
-- replayed state fails (including concurrent consumption);
+- replayed state fails (single-use consumption is enforced by an atomic conditional update);
 - incorrect browser-binding nonce fails;
 - wrong user/session/connection broker callback fails without attaching tokens;
 - migration upgrade/downgrade refusal preserves state.

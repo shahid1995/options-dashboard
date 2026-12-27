@@ -194,6 +194,68 @@ describe("SettingsPage — step-up flows", () => {
     expect(container.querySelector('[data-testid="step-up-panel"]')).toBeTruthy();
   });
 
+  it("unlocks the action when step-up fails and clears sensitive input on close", async () => {
+    stepUp.mockRejectedValue({
+      response: { data: { detail: "Re-authentication failed" } },
+    });
+    const container = await renderPage();
+
+    setInput(container.querySelector('input[placeholder="API Key"]'), "key-123");
+    setInput(container.querySelector('input[placeholder="API Secret"]'), "secret-456");
+    await submitForm(container.querySelector('input[placeholder="API Key"]').closest("form"));
+
+    let panel = container.querySelector('[data-testid="step-up-panel"]');
+    setInput(panel.querySelector('input[aria-label="Current password"]'), "wrong-password");
+    await submitForm(panel.querySelector("form"));
+
+    const storeButton = buttonByText(container, "Store Credentials");
+    expect(storeButton.disabled).toBe(false);
+    await clickButton(buttonByText(container, "Cancel"));
+    expect(container.querySelector('[data-testid="step-up-panel"]')).toBeNull();
+
+    // Reopening the panel must not retain the previously typed password.
+    await submitForm(container.querySelector('input[placeholder="API Key"]').closest("form"));
+    panel = container.querySelector('[data-testid="step-up-panel"]');
+    expect(panel.querySelector('input[aria-label="Current password"]').value).toBe("");
+  });
+
+  it("unlocks the action when the step-up panel is cancelled", async () => {
+    const container = await renderPage();
+
+    setInput(container.querySelector('input[placeholder="API Key"]'), "key-123");
+    setInput(container.querySelector('input[placeholder="API Secret"]'), "secret-456");
+    await submitForm(container.querySelector('input[placeholder="API Key"]').closest("form"));
+
+    expect(container.querySelector('[data-testid="step-up-panel"]')).toBeTruthy();
+    await clickButton(buttonByText(container, "Cancel"));
+
+    expect(container.querySelector('[data-testid="step-up-panel"]')).toBeNull();
+    expect(buttonByText(container, "Store Credentials").disabled).toBe(false);
+    expect(buttonByText(container, "Connect via OAuth →").disabled).toBe(false);
+    expect(stepUp).not.toHaveBeenCalled();
+    expect(connectBroker).not.toHaveBeenCalled();
+  });
+
+  it("does not require 15 characters to sign in with a legacy password", async () => {
+    useAuth.mockReturnValue({
+      user: null,
+      loading: false,
+      isLoggedIn: false,
+      login: vi.fn(),
+      register: vi.fn(),
+      logout: vi.fn(),
+    });
+    const container = await renderPage();
+    const loginPassword = container.querySelector('input[placeholder="Password"]');
+    expect(loginPassword).toBeTruthy();
+    expect(loginPassword.getAttribute("minlength")).toBeNull();
+
+    await clickButton(buttonByText(container, "Create Account"));
+    const registerPassword = container.querySelector('input[placeholder="Min. 15 characters"]');
+    expect(registerPassword).toBeTruthy();
+    expect(registerPassword.getAttribute("minlength")).toBe("15");
+  });
+
   it("requires password AND second factor to disable MFA", async () => {
     getMfaStatus.mockResolvedValue({ enabled: true });
     stepUp.mockResolvedValue({

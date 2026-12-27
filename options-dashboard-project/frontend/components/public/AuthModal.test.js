@@ -165,8 +165,8 @@ describe("AuthModal — cookie-only session handoff", () => {
     const signupHtml = renderToStaticMarkup(
       React.createElement(AuthModal, { ...defaultProps, mode: "signup" })
     );
-    expect(signupHtml).toContain("Min. 12 characters");
-    expect(signupHtml).toContain('minLength="12"');
+    expect(signupHtml).toContain("Min. 15 characters");
+    expect(signupHtml).toContain('minLength="15"');
   });
 
   it("renders the MFA verification step when a challenge is present", () => {

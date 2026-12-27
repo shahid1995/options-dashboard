@@ -79,13 +79,21 @@ Do not add entries for:
   routes render per request; live checks confirmed the production header nonce
   matches all inline script nonces. `style-src` retains `'unsafe-inline'` for
   existing React inline styles (documented limitation).
-- Verification (local only): backend focused suites 229 passed; new focused
-  remediation tests 34 and isolated SQLite migration tests 8 passed; CI
+- **Independent-review follow-ups:** middleware now passes the configured
+  `NEXT_PUBLIC_API_URL` into the CSP builder (connect-src derivation covered by
+  `middleware.test.js`); login no longer enforces the 15-character minimum so
+  legacy passwords remain usable, while all password-setting flows
+  (registration, reset, claim account, signup modal) consistently require 15;
+  step-up cancel and failure always release the pending action and clear
+  sensitive input; MFA status load failure shows an explicit warning and treats
+  second-factor confirmation as required conservatively.
+- Verification (local only): backend focused suites 231 passed; new focused
+  remediation tests 36 and isolated SQLite migration tests 8 passed; CI
   account-security/auth/identity/OAuth/ownership subset 474 passed; Pylint
   gate 10.00/10; full
   backend suite 3338 passed / 25 failed (9 matched pre-existing failures on a
   pristine HEAD export; the other 16 depend on full-suite ordering and pass in
-  isolation on pristine HEAD); frontend Vitest 1926 passed / 86 files and
+  isolation on pristine HEAD); frontend Vitest 1930 passed / 87 files and
   `next build` succeeded. No shared/staging/production/Neon database, live
   infrastructure, credentials, or deployment was touched.
 

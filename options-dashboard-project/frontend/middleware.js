@@ -6,7 +6,8 @@ import { buildCsp } from "./lib/csp";
 export function middleware(request) {
   const nonce = Buffer.from(crypto.randomUUID()).toString("base64");
   const isDev = process.env.NODE_ENV !== "production";
-  const csp = buildCsp({ nonce, isDev });
+  const apiUrl = process.env.NEXT_PUBLIC_API_URL || undefined;
+  const csp = buildCsp({ nonce, apiUrl, isDev });
 
   const requestHeaders = new Headers(request.headers);
   requestHeaders.set("x-nonce", nonce);

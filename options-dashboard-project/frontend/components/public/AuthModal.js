@@ -749,9 +749,9 @@ export default function AuthModal({ open, onClose, onAuth, mode = "signin", mfaC
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder={tab === "signin" ? "Enter your password" : "Min. 12 characters"}
+              placeholder={tab === "signin" ? "Enter your password" : "Min. 15 characters"}
               required
-              minLength={tab === "signup" ? 12 : undefined}
+              minLength={tab === "signup" ? 15 : undefined}
               autoComplete={tab === "signin" ? "current-password" : "new-password"}
               style={INPUT_STYLE}
               onFocus={(e) => { e.target.style.borderColor = C.gold; }}

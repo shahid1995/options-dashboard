@@ -231,26 +231,31 @@ function useStepUp() {
       title,
       action,
       requiresSecondFactor: !!options.requiresSecondFactor,
+      onSettled: options.onSettled,
     });
   };
 
   const cancelStepUp = () => {
     if (busy) return;
+    const pending = request;
     setRequest(null);
     setError(null);
+    pending?.onSettled?.();
   };
 
   const confirmStepUp = async (credentials) => {
     if (!request) return;
+    const pending = request;
     setBusy(true);
     setError(null);
     try {
-      const data = await stepUp(request.purpose, credentials);
+      const data = await stepUp(pending.purpose, credentials);
       const token = data?.step_up_token;
       if (!token) throw new Error("Confirmation failed");
-      await request.action(token);
+      await pending.action(token);
       setRequest(null);
     } catch (err) {
+      pending?.onSettled?.();
       setError(err?.response?.data?.detail || err?.message || "Confirmation failed");
     } finally {
       setBusy(false);
@@ -272,6 +277,14 @@ function StepUpPanel({ step }) {
   const [factor, setFactor] = useState("totp");
   const [code, setCode] = useState("");
   const [recoveryCode, setRecoveryCode] = useState("");
+  useEffect(() => {
+    if (!step.request) {
+      setPassword("");
+      setFactor("totp");
+      setCode("");
+      setRecoveryCode("");
+    }
+  }, [step.request]);
   if (!step.request) return null;
 
   const handleSubmit = (e) => {
@@ -563,11 +576,11 @@ function AuthForm({ authLogin, authRegister }) {
           />
           <input
             type="password"
-            placeholder="Password"
+            placeholder={mode === "register" ? "Min. 15 characters" : "Password"}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             required
-            minLength={15}
+            minLength={mode === "register" ? 15 : undefined}
             style={inputBase}
             onFocus={(e) => { e.target.style.borderColor = C.gold; }}
             onBlur={(e) => { e.target.style.borderColor = C.border; }}
@@ -1109,7 +1122,10 @@ function BrokerSection({ mfaEnabled }) {
           setLoading(false);
         }
       },
-      { requiresSecondFactor: mfaEnabled }
+      {
+        requiresSecondFactor: mfaEnabled,
+        onSettled: () => setLoading(false),
+      }
     );
   };
 
@@ -1136,7 +1152,10 @@ function BrokerSection({ mfaEnabled }) {
           setLoading(false);
         }
       },
-      { requiresSecondFactor: mfaEnabled }
+      {
+        requiresSecondFactor: mfaEnabled,
+        onSettled: () => setLoading(false),
+      }
     );
   };
 
@@ -1273,7 +1292,10 @@ function AnalyticsTokenSection({ mfaEnabled }) {
           setLoading(false);
         }
       },
-      { requiresSecondFactor: mfaEnabled }
+      {
+        requiresSecondFactor: mfaEnabled,
+        onSettled: () => setLoading(false),
+      }
     );
   };
 
@@ -1296,7 +1318,10 @@ function AnalyticsTokenSection({ mfaEnabled }) {
           setLoading(false);
         }
       },
-      { requiresSecondFactor: mfaEnabled }
+      {
+        requiresSecondFactor: mfaEnabled,
+        onSettled: () => setLoading(false),
+      }
     );
   };
 
@@ -1380,19 +1405,29 @@ function AnalyticsTokenSection({ mfaEnabled }) {
 
 export default function SettingsPage() {
   const { user, loading, isLoggedIn, login, register, logout } = useAuth();
-  const [mfaEnabled, setMfaEnabled] = useState(false);
+  // null means the MFA status has not loaded or could not be determined; the
+  // UI then treats second-factor confirmation as required conservatively.
+  const [mfaEnabled, setMfaEnabled] = useState(null);
+  const [mfaStatusError, setMfaStatusError] = useState(false);
 
   useEffect(() => {
     if (!isLoggedIn) {
-      setMfaEnabled(false);
+      setMfaEnabled(null);
+      setMfaStatusError(false);
       return;
     }
     let active = true;
+    setMfaStatusError(false);
     getMfaStatus()
       .then((result) => {
         if (active) setMfaEnabled(!!result?.enabled);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active) {
+          setMfaEnabled(null);
+          setMfaStatusError(true);
+        }
+      });
     return () => {
       active = false;
     };
@@ -1415,9 +1450,17 @@ export default function SettingsPage() {
       ) : (
         <>
           <AccountSection user={user} onLogout={logout} />
-          <MfaSection mfaEnabled={mfaEnabled} onChange={setMfaEnabled} />
-          <BrokerSection mfaEnabled={mfaEnabled} />
-          <AnalyticsTokenSection mfaEnabled={mfaEnabled} />
+          {mfaStatusError && (
+            <div style={card}>
+              <FlashMessage
+                text="Could not load your MFA status. Sensitive actions will still require second-factor confirmation; reload the page to manage MFA."
+                isError
+              />
+            </div>
+          )}
+          <MfaSection mfaEnabled={mfaEnabled === true} onChange={setMfaEnabled} />
+          <BrokerSection mfaEnabled={mfaEnabled !== false} />
+          <AnalyticsTokenSection mfaEnabled={mfaEnabled !== false} />
         </>
       )}
     </div>

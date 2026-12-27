@@ -130,7 +130,6 @@ def test_upgrade_head_creates_dedicated_schema(alembic_cfg):
     version, tables, user_cols, insp = _db_state(alembic_cfg)
     inspect_engine = _engine(alembic_cfg)
     try:
-        version, tables, user_cols = version, tables, user_cols
         insp = inspect(inspect_engine)
 
         assert version == MIGRATION_2
