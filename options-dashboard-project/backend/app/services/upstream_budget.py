@@ -102,9 +102,9 @@ class UpstreamRequestBudget:
         if any(limit <= 0 for _, limit in rule.windows()):
             return False
 
-        now = self._clock()
         key = (token_fingerprint(token), category)
         with self._lock:
+            now = self._clock()
             timestamps = self._attempts.get(key)
             if timestamps is None:
                 if not self._ensure_capacity(now):

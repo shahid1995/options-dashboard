@@ -600,6 +600,43 @@ def test_budget_prunes_expired_buckets():
     assert budget.tracked_key_count == 0
 
 
+def test_budget_samples_clock_under_lock_at_admission_time():
+    class _Clock:
+        now = 1000.0
+
+        def __call__(self):
+            clock_called.set()
+            return self.now
+
+    clock_called = threading.Event()
+    clock = _Clock()
+    budget = UpstreamRequestBudget(
+        rules={"option_contracts": BudgetRule(5, 5, 5)},
+        clock=clock,
+    )
+    started = threading.Event()
+
+    def worker():
+        started.set()
+        budget.try_acquire("shared-token", "option_contracts")
+
+    budget._lock.acquire()
+    thread = threading.Thread(target=worker)
+    thread.start()
+    try:
+        assert started.wait(timeout=2.0)
+        # A pre-lock clock sample would fire here while the lock is held.
+        assert not clock_called.wait(timeout=0.1)
+        clock.now = 2000.0
+    finally:
+        budget._lock.release()
+    thread.join(timeout=2.0)
+
+    assert not thread.is_alive()
+    timestamps = next(iter(budget._attempts.values()))
+    assert list(timestamps) == [2000.0]
+
+
 def test_budget_thread_safety_never_allows_more_than_the_limit():
     class _BarrierClock:
         def __call__(self):
