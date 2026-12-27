@@ -63,6 +63,7 @@ Do not rewrite historical decisions to make the history look cleaner. When direc
 | ADR-011 | Preserve GitHub as implementation/project authority and keep durable knowledge outside implementation state | Active |
 | ADR-020 | Historical market data is entitlement-gated, bounded and owner-scoped; captured snapshots are not reconstructed history | Active |
 | ADR-021 | P0 account security remediation: verified accounts, non-enumerating registration, authenticated Google linking, auth rate limiting, DB-backed session/token validity | Active |
+| ADR-022 | Account security hardening (F-05..F-15): HttpOnly cookie-only browser sessions, session-bound CSRF tokens, scrypt password hashing, reset/change flows, TOTP MFA, session inventory, browser/API security headers; passkeys deferred | Active |
 | ADR-017 | PostgreSQL migration-lease protocol, versioned bootstrap/barrier and guarded operator migration path (see `docs/ADR-017-018-POSTGRES-LEASE-DESIGN.md`) | Approved |
 | ADR-018 | Dedicated migration identity and zero runtime privilege on migration infrastructure (see `docs/ADR-017-018-POSTGRES-LEASE-DESIGN.md`) | Approved |
 | ADR-019 | Clean-slate Neon PostgreSQL target; CockroachDB retired (`docs/ADR-019-NEON-CLEAN-SLATE.md`) | Active |
@@ -679,6 +680,50 @@ The CI workflow lives at repository-root `.github/workflows/ci.yml` (the earlier
 - `options-dashboard-project/backend/app/routers/chains.py`, `live_gex.py`, `candles.py`, `deps.py`
 - `options-dashboard-project/backend/alembic/versions/c4d5e6f7a8b9_add_email_verification_and_google_link_provenance.py`
 - `options-dashboard-project/backend/tests/test_auth_security_p0.py`
+
+---
+
+## ADR-022 - Account Security Hardening (F-05..F-15)
+
+**Status:** Active
+**Date:** 2026-12
+**Category:** Security / Identity / Sessions / Browser boundary
+
+### Context
+
+The P0 remediation (ADR-021) closed pre-hijacking, rate limiting, and DB-backed session/token validity gaps. The subsequent hardening audit (F-05..F-15) identified remaining account-security weaknesses: browser JavaScript-readable session transport (localStorage/header/URL fragment), no CSRF protection, weak password policy and legacy hashing, no password reset/change flow, no MFA, no session inventory/revocation UI/API, and missing browser security headers.
+
+### Decision
+
+1. **Cookie-only browser session transport (F-05).** Browser sessions are carried only in an `HttpOnly`, `Secure`, `SameSite=None` cookie. Session identifiers are never returned in response bodies, stored in browser storage, placed in URLs, or sent as WebSocket subprotocols. The legacy `X-Session-Id` header remains behind `SESSION_HEADER_TRANSPORT_ENABLED=false` for non-browser legacy clients.
+2. **Session-bound CSRF tokens (F-09).** Cookie-authenticated unsafe requests require an `X-CSRF-Token` header derived by HMAC from the session identifier and verified in constant time. Pre-auth endpoints are exempt. `GET /auth/csrf` exposes the token for the current session. The frontend keeps it only in memory and retries once after a CSRF rejection.
+3. **OAuth browser-state binding.** Broker and Google OAuth initiation set a short-lived `HttpOnly` nonce cookie (`REQUIRE_BROWSER_STATE_BINDING=true`) that the callback validates, binding the flow to the initiating browser.
+4. **Password hashing and policy (F-06 partial).** Passwords are 12–128 characters, reject the account email local part (4+ chars), common denylist entries, and <4 distinct characters; new hashes use scrypt (`N=16384, r=8, p=1`) with a 16-byte random salt in a self-describing format. Legacy PBKDF2-HMAC-SHA256 hashes remain verifiable and are rehashed on successful sign-in.
+5. **Password reset and change.** `forgot-password` returns a generic non-enumerating response and issues a hashed single-use 30-minute reset token only for eligible accounts; failed delivery revokes the token. `reset-password` consumes the token, applies the policy, and revokes all sessions. `change-password` requires the current password and revokes other sessions while keeping the current one. New endpoints are rate-limited.
+6. **MFA (F-07).** TOTP (RFC 6238) + single-use recovery codes with encrypted TOTP secrets and hashed recovery codes; MFA-enabled logins return a short-lived single-use challenge token, and `POST /auth/mfa/verify` issues the session only after a valid TOTP or recovery code. Passkeys/WebAuthn are **not implemented** in this baseline and are deferred to a separately approved change (no new dependency is introduced).
+7. **Session inventory (F-12/F-13).** `GET /auth/sessions` lists only the caller's sessions with sanitized metadata (hashed IP, truncated user-agent, timestamps) and marks the current session; `DELETE /auth/sessions/{id}` revokes one owned session; `POST /auth/logout-all` revokes all.
+8. **Security headers (F-15).** The Next.js app emits `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, a Content-Security-Policy derived from `NEXT_PUBLIC_API_URL`, and HSTS only in production. The backend adds matching headers to API responses.
+9. **Migration.** `d5e6f7a8b9c0` (down from `c4d5e6f7a8b9`) adds `users.mfa_enabled`, `mfa_secret_encrypted`, `mfa_recovery_codes_hashed`, `password_changed_at`, and `user_sessions.user_agent`, `ip_hash`, `last_seen_at`. No shared/production/live database was migrated.
+
+### Consequences
+
+- Third-party cookie blocking affects `SameSite=None` cross-site deployments; the frontend-backend deployment must be same-site or accept that operational constraint. This is documented as an operational limitation, not solved in code.
+- CSRF middleware applies to cookie transport; the legacy header transport (disabled by default) is not a browser CSRF vector.
+- Rate limiting and MFA challenge state remain process-local in memory (as ADR-021).
+- Email reset MFA portal enrollment UI is provided at the API level; full account-settings UI for MFA enrollment and session management is a frontend follow-up beyond the auth modals.
+- Passkeys/WebAuthn remain unimplemented.
+
+### Evidence
+
+- `options-dashboard-project/backend/app/services/account_security.py`
+- `options-dashboard-project/backend/app/identity.py`
+- `options-dashboard-project/backend/app/routers/auth.py`
+- `options-dashboard-project/backend/app/main.py`
+- `options-dashboard-project/backend/app/config.py`
+- `options-dashboard-project/backend/alembic/versions/d5e6f7a8b9c0_add_account_security_hardening_columns.py`
+- `options-dashboard-project/backend/tests/test_account_security_hardening.py`
+- `options-dashboard-project/frontend/lib/session.js`, `lib/api.js`, `lib/useAuth.js`
+- `options-dashboard-project/frontend/components/public/AuthModal.js`, `next.config.js`
 
 ---
 

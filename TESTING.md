@@ -206,6 +206,18 @@ Account security (F-01–F-04) verification additionally covers:
 
 Regression suite: `options-dashboard-project/backend/tests/test_auth_security_p0.py`.
 
+Account security hardening (F-05..F-15) verification additionally covers:
+
+- cookie-only browser transport: `HttpOnly`/`Secure`/`SameSite=None` session cookie, no session ID in JSON bodies, URL fragments, browser storage, or WebSocket subprotocols; legacy `X-Session-Id` disabled by default; OAuth browser nonce-cookie binding rejects missing/mismatched nonces;
+- CSRF: session-bound HMAC token verified in constant time, `403` on missing/invalid token for unsafe cookie-auth requests, pre-auth endpoints exempt, `GET /auth/csrf` returns the current token, frontend stores it only in memory and retries once;
+- password policy (min 12, max 128, email-local-part/denylist/distinct-character checks), scrypt hash format, legacy PBKDF2 verify + rehash on login, password reset generic responses/single-use hashed expiring token/all-session revocation/fail-safe delivery, change-password current-password check and other-session revocation;
+- TOTP RFC 6238 vectors/window handling, encrypted TOTP secret, hashed single-use recovery codes, MFA challenge token single-use/expiry, login responses with `mfa_required` issuing no session cookie, disable requiring password + second factor, passkeys explicitly not implemented;
+- session inventory ownership isolation (list/revoke/logout-all), sanitized metadata (hashed IP, truncated UA, timestamps), current-session marker, no raw session IDs/IPs;
+- browser/API security headers: `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, API/WS-origin CSP, production-only HSTS, CSRF header allowed in CORS;
+- migration `d5e6f7a8b9c0` upgrade/downgrade on an isolated local SQLite database (no shared/production database), plus existing migration tests.
+
+Regression suite: `options-dashboard-project/backend/tests/test_account_security_hardening.py` (plus frontend `lib/session.test.js` and expanded `lib/api.test.js`/`components/public/AuthModal.test.js`).
+
 ### Broker integration
 
 Verify provider registration, adapter creation, capability mapping, provider error mapping, authentication failure behavior, token isolation, and unsupported capability behavior.
@@ -265,6 +277,10 @@ Security-sensitive changes require negative-path testing.
 | Area | Positive test | Negative test |
 |---|---|---|
 | Session | valid session succeeds | expired/revoked session rejected |
+| Session transport | cookie-only auth succeeds | session ID absent from body/URL/storage/WS; legacy header rejected by default |
+| CSRF | valid session-bound token accepted | missing/invalid token rejected with 403 |
+| Password recovery | valid single-use reset token works | invalid/expired/replayed token rejected; all sessions revoked |
+| MFA | valid TOTP or recovery code completes login | missing/invalid/replayed challenge or code rejected |
 | Ownership | owner can access | another user rejected |
 | OAuth | valid state accepted | tampered/replayed state rejected |
 | Broker credential | correct connection resolves | another user's credential cannot resolve |
@@ -327,7 +343,7 @@ GitHub Actions is the repository's automated verification layer.
 - application import verification;
 - selected GEX tests;
 - selected candle tests;
-- selected account security, auth, identity, session, OAuth, ownership, migration, and CORS tests (including `tests/test_auth_security_p0.py`), plus hash-locked `requirements-dev.txt` installation and pinned actions.
+- selected account security, auth, identity, session, OAuth, ownership, migration, and CORS tests (including `tests/test_account_security_hardening.py` and `tests/test_auth_security_p0.py`), plus hash-locked `requirements-dev.txt` installation and pinned actions.
 
 The workflow is registered from repository-root `.github/workflows/ci.yml`.
 

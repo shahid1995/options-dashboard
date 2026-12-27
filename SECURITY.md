@@ -166,16 +166,27 @@ Session validity is authoritative in the database, not in the in-memory token ca
 
 WebSocket note: the chains stream re-validates the DB session on connect, at most every `WS_AUTH_REVALIDATE_SECONDS` (5 seconds) in the feed loop, and before each polling fetch; invalid/revoked sessions close with 4401. It does not re-query the database per streamed message, so revocation can take up to ~5 seconds to terminate an already-open stream.
 
-### 5.4 Session transport
+### 5.4 Session transport and CSRF (F-05/F-09)
 
-The current backend accepts the session identifier through:
+Browser authentication is cookie-only:
 
-- X-Session-Id header;
-- session_id cookie as fallback.
+- the session identifier is carried exclusively by the `session_id` cookie with `HttpOnly`, `Secure`, and `SameSite=None` (cross-site frontend/backend deployment), a 24-hour max age, and `Path=/`;
+- the session identifier is never returned in a JSON response body, never stored in browser storage, never placed in a URL fragment, and never sent as a WebSocket subprotocol;
+- the legacy `X-Session-Id` header is accepted only when `SESSION_HEADER_TRANSPORT_ENABLED=true` (default `false`) for non-browser legacy clients; the frontend does not use it;
+- browser JavaScript cannot read the session identifier, so an XSS compromise cannot exfiltrate it from storage.
 
-The explicit header is the primary cross-site transport used by the frontend/backend deployment arrangement.
+All cookie-authenticated unsafe requests (`POST`, `PUT`, `PATCH`, `DELETE`) must carry an `X-CSRF-Token` header derived by HMAC from the session identifier (`services/account_security.py`) and verified with constant-time comparison. Pre-authentication endpoints (`/auth/login`, `/auth/callback`, `/auth/register`, `/auth/verify-email`, `/auth/resend-verification`, `/auth/claim/request`, `/auth/claim/complete`, `/auth/login-email`, `/auth/google`, `/auth/google/state`, `/auth/forgot-password`, `/auth/reset-password`, `/auth/mfa/verify`) are exempt because they do not act on an existing cookie session. `GET /auth/csrf` returns the current session-bound token. Missing or invalid CSRF tokens fail closed with `403`. The frontend keeps the CSRF token only in memory, lazily fetches it when needed, and retries once after a CSRF rejection.
+
+OAuth initiation (`/auth/login` broker flow and `/auth/google/state`) binds the signed state to the initiating browser with an `HttpOnly` short-lived nonce cookie (`oauth_state_nonce` / `google_oauth_nonce`, required when `REQUIRE_BROWSER_STATE_BINDING=true`), so a callback cannot be completed in a different browser context.
 
 Security-sensitive code must not assume that frontend route protection replaces backend session validation.
+
+### 5.5 Session inventory and revocation (F-12/F-13)
+
+- `GET /auth/sessions` lists the caller's own sessions with metadata (creation time, last-seen time, sanitized user-agent, hashed client IP) and marks the current session; it never exposes raw session identifiers or raw IP addresses.
+- `DELETE /auth/sessions/{id}` revokes one session owned by the caller (fail closed for another user's row); `POST /auth/logout-all` revokes every session for the user and clears the current cookie.
+- A password change (`POST /auth/change-password`) revokes all other sessions while keeping the current session; a password reset (`POST /auth/reset-password`) revokes all sessions.
+- Session rows store `user_agent`, `ip_hash` (keyed HMAC), and `last_seen_at` — no raw IP addresses. Client-supplied metadata is sanitized and bounded.
 
 ---
 
@@ -396,7 +407,7 @@ The current middleware:
 - allows configured origins;
 - allows credentials;
 - allows the application HTTP methods required by the product;
-- allows Content-Type and X-Session-Id headers.
+- allows Content-Type, X-CSRF-Token, and the legacy X-Session-Id headers.
 
 Production origins should remain explicit.
 
@@ -422,10 +433,10 @@ Where email/password authentication is used, passwords are not stored as plainte
 
 The current implementation:
 
-- generates a random salt;
-- uses PBKDF2-HMAC-SHA256;
-- uses 480,000 iterations;
-- stores the iteration count, salt, and derived digest;
+- requires 12–128 characters and rejects passwords containing the account's email local part (4+ characters), common denylist entries, and fewer than four distinct characters (`PASSWORD_MIN_LENGTH=12`, `PASSWORD_MAX_LENGTH=128`, `services/account_security.py:validate_password`);
+- generates a random 16-byte salt;
+- hashes with scrypt (`N=16384, r=8, p=1, dklen=32`) and stores the parameters, salt, and derived digest in a self-describing `scrypt$N$r$p$salt$digest` format;
+- verifies legacy PBKDF2-HMAC-SHA256 (480,000 iterations) hashes and rehashes them to scrypt on successful sign-in (`password_needs_rehash`, updated `password_changed_at`);
 - compares derived digests using constant-time comparison.
 
 Password verification failures must not leak whether an account or credential component exists beyond what the application's authentication contract intentionally exposes.
@@ -458,6 +469,21 @@ All unauthenticated auth entry points (`/auth/register`, `/auth/login-email`, `/
 - excess requests return `429` with `Retry-After`; limiter failure fails closed with `503` and `Retry-After`;
 - memory is bounded: idle entries are pruned and a hard tracked-key cap evicts the least-recently-seen entries;
 - state is process-local in memory. It is lost on restart and not shared across multiple workers, so a shared limiter store is a deployment follow-up if horizontally scaled.
+
+### 12.3 Password reset and change (F-06)
+
+- `POST /auth/forgot-password` always returns the same generic non-enumerating response. A single-use, hashed, expiring reset token (`PASSWORD_RESET_PURPOSE`, 30-minute TTL, `PASSWORD_RESET_TOKEN_TTL_MINUTES`) is issued only for an active, email-verified account with a password, and only after delivery succeeds; failed delivery revokes the just-issued token immediately (fail-safe, no usable undelivered token, no raw token in logs).
+- `POST /auth/reset-password` consumes the token atomically, validates the new password against the policy, stores the new scrypt hash, updates `password_changed_at`, and revokes every session for the user. Invalid/expired tokens return a generic error.
+- `POST /auth/change-password` requires an authenticated session, verifies the current password, validates the new password, revokes other sessions (keeping the current one), and reports the number of revoked sessions.
+- The frontend reset page (`/reset-password`) reads the token from the URL fragment into memory and scrubs it from the URL before submitting.
+
+### 12.4 Multi-factor authentication (F-07)
+
+- TOTP (RFC 6238, SHA-1, 30-second step, 6 digits) with single-use recovery codes (`MFA_ENABLED=true` by default); no third-party dependency is introduced.
+- Enrollment (`POST /auth/mfa/enroll`) generates a secret bound to the account, returns an `otpauth://` URI, and requires a valid TOTP code before enabling (`POST /auth/mfa/enable`); the TOTP secret is stored encrypted (`users.mfa_secret_encrypted`) and recovery codes are stored only as salted hashes (`users.mfa_recovery_codes_hashed`).
+- Disabling MFA (`POST /auth/mfa/disable`) requires the current password and a valid TOTP or recovery code.
+- Login (`POST /auth/login-email`, `POST /auth/google`) for an MFA-enabled account returns `mfa_required: true` with a short-lived single-use challenge token (`MFA_LOGIN_PURPOSE`, 5-minute TTL) and no session cookie; `POST /auth/mfa/verify` accepts a TOTP code or a single-use recovery code and only then issues the session cookie and CSRF token. Recovery codes are consumed atomically.
+- Passkeys/WebAuthn are not implemented in the current baseline; TOTP + recovery codes are the supported second factor. Passkey support would be a separate approved change.
 
 ---
 
@@ -601,7 +627,10 @@ Examples include:
 - encrypted broker credentials;
 - encrypted broker tokens;
 - refresh tokens;
-- session hashes.
+- session hashes;
+- encrypted MFA TOTP secrets (`users.mfa_secret_encrypted`);
+- MFA recovery-code hashes (`users.mfa_recovery_codes_hashed`);
+- keyed client IP hashes (`user_sessions.ip_hash`).
 
 Encrypted-at-rest does not mean the plaintext may be freely exposed elsewhere in the application.
 
@@ -619,7 +648,9 @@ Do not put into browser-visible code:
 - server authorization decisions;
 - private provider tokens that do not need to reach the browser.
 
-The browser may hold the session identifier necessary for the application's authentication transport, but backend authorization remains mandatory.
+The session identifier lives only in an `HttpOnly` cookie set by the backend; the frontend must not read it, persist it in `localStorage`/`sessionStorage`, place it in a URL fragment, or send it as a WebSocket subprotocol. The CSRF synchronizer token is held only in memory. The Next.js app emits security headers and a Content-Security-Policy (`next.config.js`): `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, restrictive `Permissions-Policy`, API/WS-origin allowlisting, `frame-ancestors 'none'`, and HSTS in production only.
+
+Backend authorization remains mandatory regardless of frontend route protection.
 
 Do not treat hidden UI controls as access control.
 
@@ -656,6 +687,12 @@ The architecture should explicitly defend against at least these classes of fail
 | Threat | Primary control |
 |---|---|
 | Session theft/reuse | Strong random session IDs, expiry, revocation, ownership checks |
+| Session exfiltration via XSS | HttpOnly cookie-only transport; no session ID in JS/storage/URL |
+| Cross-site request forgery | Session-bound HMAC synchronizer token (`X-CSRF-Token`) enforced on unsafe cookie-auth requests |
+| Clickjacking / MIME sniffing | `X-Frame-Options: DENY`, CSP `frame-ancestors 'none'`, `nosniff` |
+| Credential stuffing / brute force | Progressive source-scoped account + IP rate limiting, fail-closed limiter |
+| MFA bypass / replay | TOTP + single-use recovery codes; short-lived single-use challenge token; encrypted secret, hashed recovery codes |
+| Password reset token abuse | Hashed single-use expiring token; generic responses; fail-safe delivery; revoke all sessions on reset |
 | Session mix-up | Canonical UserSession → User.id resolution |
 | OAuth CSRF/state tampering | HMAC-signed state and pending-state validation |
 | OAuth replay | Expiry + consume-on-use state handling |

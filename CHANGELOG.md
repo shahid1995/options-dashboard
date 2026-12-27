@@ -36,6 +36,54 @@ Do not add entries for:
 
 ## Current baseline
 
+### 2026-12 - Account Security Hardening (F-05..F-15)
+
+- **F-05 (cookie-only browser sessions):** browser authentication now uses an
+  `HttpOnly`, `Secure`, `SameSite=None` session cookie only; session IDs are
+  never returned in response bodies, stored in localStorage/sessionStorage,
+  placed in URL fragments, or sent as WebSocket subprotocols. Legacy
+  `X-Session-Id` header transport is behind `SESSION_HEADER_TRANSPORT_ENABLED`
+  (default `false`). Broker and Google OAuth binds state to the initiating
+  browser with short-lived `HttpOnly` nonce cookies.
+- **F-06 (password hashing/policy/recovery):** minimum password length is 12
+  (max 128) with email-local-part, denylist, and distinct-character checks;
+  new hashes use salted scrypt (`N=16384, r=8, p=1`), with legacy
+  PBKDF2-HMAC-SHA256 verified and upgraded on sign-in. Added generic
+  `POST /auth/forgot-password`, single-use hashed 30-minute
+  `POST /auth/reset-password` (revokes all sessions, fail-safe delivery), and
+  `POST /auth/change-password` (revokes other sessions). Added frontend
+  `/reset-password` page and forgot-password flow.
+- **F-07 (MFA):** TOTP (RFC 6238) enrollment/enable/disable/verify with
+  encrypted TOTP secret and hashed single-use recovery codes. MFA-enabled
+  logins return a short-lived single-use challenge token instead of a session;
+  `POST /auth/mfa/verify` issues the session only after a valid TOTP or
+  recovery code. Frontend AuthModal handles the MFA step for email and Google
+  logins. Passkeys/WebAuthn are not implemented and are deferred.
+- **F-09 (CSRF):** session-bound HMAC `X-CSRF-Token` synchronizer token
+  enforced on cookie-authenticated unsafe requests (pre-auth endpoints exempt),
+  exposed via `GET /auth/csrf`; frontend stores it only in memory, lazily
+  fetches it, and retries once on CSRF rejection. OAuth state also validates a
+  browser nonce cookie.
+- **F-12/F-13 (session inventory):** `GET /auth/sessions` returns the caller's
+  sessions with sanitized metadata (hashed IP, truncated user-agent,
+  timestamps, current marker); `DELETE /auth/sessions/{id}` revokes an owned
+  session; `POST /auth/logout-all` revokes all sessions. Migration
+  `d5e6f7a8b9c0` (down from `c4d5e6f7a8b9`) adds MFA, password-changed, and
+  session metadata columns. MFA secrets are encrypted; recovery codes and IP
+  metadata are hashed.
+- **F-15 (browser/API headers):** Next.js emits `nosniff`, `X-Frame-Options:
+  DENY`, `Referrer-Policy`, `Permissions-Policy`, CSP (API/WS origins derived
+  from `NEXT_PUBLIC_API_URL`), and production-only HSTS; the backend adds
+  matching response headers.
+- Verification: frontend Vitest **1906 passed / 84 files** and `next build`
+  succeeded; backend hardening suite 46 tests passed; CI-scope backend
+  **941 passed, 2 skipped**; Pylint **10.00/10**; workflow script tests 53 OK.
+  Full-suite comparison and fresh-head CI results are recorded in PR #225.
+  No shared/production/live database was migrated and no manual staging or
+  production deployment was performed. Automatic Vercel PR previews may occur
+  on push and are not production deployments.
+
+
 ### 2026-12 — P0 Account Security Remediation (F-01, F-02, F-03, F-04, F-16)
 
 - **F-01 (pre-hijacking / account verification):** email registration now creates

@@ -96,6 +96,8 @@ Core identity models include:
 - `BrokerConnection`
 - `BrokerToken`
 
+Browser sessions are carried in an `HttpOnly`, `Secure`, `SameSite=None` cookie only (no session ID in JS/storage/URLs/WebSocket subprotocols); unsafe cookie-auth requests require the session-bound `X-CSRF-Token` CSRF header. Account security includes email verification/claim, password reset/change, TOTP MFA + single-use recovery codes (passkeys/WebAuthn are not implemented), and session inventory/revocation. See `SECURITY.md` A5.4-A5.5 and A12, `DECISIONS.md` ADR-021/ADR-022.
+
 ### Broker
 
 StrikeNova follows the BYOB model. Broker connections are user-scoped and provider-specific behavior belongs behind the broker abstraction/adapter boundary.
@@ -139,7 +141,7 @@ Backend:
 - import/startup verification
 - targeted domain/security/migration tests
 
-CI is defined under `options-dashboard-project/.github/workflows/`.
+CI is defined at repository-root `.github/workflows/ci.yml` and `.github/workflows/pylint.yml`.
 
 Browser/runtime verification is required when the change affects rendered behavior, routing, interaction, authentication handoff, or runtime integration.
 

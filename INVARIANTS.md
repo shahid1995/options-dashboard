@@ -140,6 +140,16 @@ Broker account identification must not be used as a substitute for StrikeNova id
 - Limiter memory must be bounded (idle pruning + tracked-key cap).
 - Rate-limit state is process-local in memory; restart loss and lack of cross-worker sharing are acknowledged deployment limits until a shared store is introduced.
 
+### INV-038 - Browser session transport, CSRF, password, and MFA rules must remain fail-closed
+
+- Browser authentication uses only the `HttpOnly`, `Secure`, `SameSite=None` session cookie. Session identifiers must not appear in JSON response bodies, localStorage/sessionStorage, URL fragments, or WebSocket subprotocols. Legacy `X-Session-Id` header transport is disabled unless `SESSION_HEADER_TRANSPORT_ENABLED=true`.
+- Cookie-authenticated unsafe requests require a valid session-bound `X-CSRF-Token`; invalid/missing tokens fail closed with `403`. Pre-auth endpoints must not act on an existing session.
+- Passwords are 12-128 characters with context checks; new hashes use salted scrypt, and legacy PBKDF2 hashes are verified and upgraded on sign-in.
+- Password reset tokens are hashed, single-use, expiring, issued generically, and fail-safe on delivery failure; a successful reset revokes all sessions. A password change revokes other sessions.
+- MFA logins for MFA-enabled accounts issue no session until a valid TOTP or single-use recovery code is verified through the short-lived single-use challenge. TOTP secrets are encrypted; recovery codes are stored only as hashes.
+- Session inventory exposes only the caller's own sessions with sanitized metadata (hashed IP, truncated user-agent); raw session identifiers and IPs are never returned.
+- Passkeys/WebAuthn are not implemented in this baseline; do not claim they are supported.
+
 ---
 
 ## 4. Paper-trading execution invariants

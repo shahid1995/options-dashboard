@@ -39,6 +39,7 @@ jobs:
       - name: Run account security, auth, identity, session, OAuth and ownership tests
         run: >-
           python -m pytest
+          tests/test_account_security_hardening.py
           tests/test_auth_security_p0.py
           tests/test_auth_router.py
           tests/test_google_auth.py
