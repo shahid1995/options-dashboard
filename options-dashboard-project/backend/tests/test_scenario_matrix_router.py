@@ -23,11 +23,32 @@ def client():
     return TestClient(app)
 
 
-@pytest.fixture
-def logged_in(client):
-    session_id = token_store.set_token("tok-xyz")
+def _create_broker_session(client, *, user_status="active"):
+    Base.metadata.create_all(bind=SessionLocal().get_bind())
+    session_id = token_store.set_token("tok-xyz", persist_to_db=True)
+    db = SessionLocal()
+    try:
+        user = User(
+            id=str(uuid4()),
+            email=f"broker-{uuid4().hex}@example.test",
+            status=user_status,
+            identity_source="upstox",
+            broker_provider="UPSTOX",
+            broker_user_id=f"broker-{uuid4().hex}",
+        )
+        db.add(user)
+        db.flush()
+        create_session_record(db, user.id, session_id)
+        db.commit()
+    finally:
+        db.close()
     client.cookies.set("session_id", session_id)
     return session_id
+
+
+@pytest.fixture
+def logged_in(client):
+    return _create_broker_session(client)
 
 
 def fake_payload():
@@ -66,6 +87,31 @@ def test_matrix_requires_login(client):
     resp = client.get("/chains/NIFTY/scenario-matrix", params={"expiry_date": EXPIRY})
     assert resp.status_code == 401
     assert "Not logged in" in resp.json()["detail"]
+
+
+def test_matrix_suspended_user_with_broker_token_returns_403_without_side_effects(client):
+    session_id = _create_broker_session(client, user_status="suspended")
+    service_mock = AsyncMock(wraps=chains._scenario_matrix_service.get_matrix)
+    rate_limit_mock = MagicMock()
+    budget_mock = MagicMock(wraps=matrix_upstream_budget.try_acquire)
+    with (
+        patch.object(chains._scenario_matrix_service, "get_matrix", service_mock),
+        patch.object(chains.rate_limiter, "check", rate_limit_mock),
+        patch.object(matrix_upstream_budget, "try_acquire", budget_mock),
+        patch("httpx.AsyncClient.request", new_callable=AsyncMock) as request_mock,
+    ):
+        resp = client.get(
+            "/chains/NIFTY/scenario-matrix",
+            params={"expiry_date": EXPIRY},
+        )
+
+    assert resp.status_code == 403
+    assert "account is not active" in resp.json()["detail"]
+    service_mock.assert_not_awaited()
+    rate_limit_mock.assert_not_called()
+    budget_mock.assert_not_called()
+    request_mock.assert_not_awaited()
+    assert token_store.get_token(session_id) == "tok-xyz"
 
 
 def _assert_matrix_marker_rejected_without_side_effects(client, session_id, marker):

@@ -10,7 +10,7 @@ from app.brokers.adapters.upstox.mapper import (
 from app.brokers.domain.enums import BROKER_ID_UPSTOX
 from app.brokers.domain.errors import BrokerError, BrokerErrorCode
 from app.brokers.gateway import gateway
-from app.routers.deps import get_session_id
+from app.routers.deps import AuthenticatedUser, CurrentUser, get_session_id
 from app.services import token_store
 from app.services.rate_limiter import rate_limiter
 from app.services.scenario_matrix_service import ScenarioMatrixService
@@ -124,6 +124,7 @@ async def list_expiries(symbol: str, session_id: str | None = Depends(get_sessio
 async def get_scenario_matrix(
     symbol: str,
     expiry_date: str = Query(..., description="YYYY-MM-DD"),
+    _user: AuthenticatedUser = Depends(CurrentUser()),
     session_id: str | None = Depends(get_session_id),
 ):
     """Top two-row x six-column scenario matrix (ADR-023).
