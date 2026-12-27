@@ -45,15 +45,26 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def require_owner_id(owner_id: str | None) -> str:
+    """Return an explicit non-blank owner id, rejecting before any DB access."""
+    if not isinstance(owner_id, str) or not owner_id.strip():
+        raise ValueError("owner_id is required and must be non-blank")
+    return owner_id
+
+
 def record_gex_snapshot(
     db: Session,
     snapshot: dict,
-    owner_id: str | None = None,
+    owner_id: str,
     *,
     connection_id: str | None = None,
     data_source: str | None = None,
 ) -> int:
     """Persist one GEX snapshot; return 1 if stored, 0 if invalid.
+
+    Every new snapshot requires an explicit non-blank ``owner_id`` before any
+    database access, regardless of provenance source. Missing/blank owners
+    raise ``ValueError``; ownerless rows are never created.
 
     Uses explicit commit with rollback-on-failure for transaction safety.
 
@@ -63,8 +74,8 @@ def record_gex_snapshot(
       - data_source: "analytics_token", "broker_oauth", or "api_upload"
 
     User-authorized GEX sources (Analytics Token / Broker OAuth) require an
-    owning user and exact broker connection. API uploads are the explicit
-    provenance case where connection_id is not applicable.
+    exact broker connection. API uploads are the explicit provenance case
+    where connection_id is not applicable.
 
     Expected shape::
 
@@ -89,6 +100,7 @@ def record_gex_snapshot(
 
     Invalid / incomplete snapshots are skipped at the boundary.
     """
+    owner_id = require_owner_id(owner_id)
     if not snapshot:
         return 0
 
@@ -105,8 +117,6 @@ def record_gex_snapshot(
     if data_source is not None:
         data_source = str(data_source).strip().lower()
         if data_source not in VALID_DATA_SOURCES:
-            return 0
-        if not owner_id:
             return 0
         if data_source in _CONNECTION_REQUIRED_SOURCES:
             if not connection_id:
@@ -166,12 +176,14 @@ def get_gex_snapshots(
     expiry: str | None = None,
     limit: int = 200,
     since: datetime | None = None,
-    owner_id: str | None = None,
+    *,
+    owner_id: str,
 ) -> list[dict]:
     """Query the most recent stored GEX snapshots, oldest-first.
 
-    Phase 8F: when ``owner_id`` is provided, only returns snapshots
-    belonging to that authenticated session.
+    Requires an explicit non-blank ``owner_id`` before any query and always
+    returns only snapshots belonging to that owner. Missing/blank owners raise
+    ``ValueError``; there is no all-owner fallback.
 
     ``since`` filters to snapshots captured after the given datetime.
     ``limit`` selects the newest matching window (descending by captured_at,
@@ -179,13 +191,13 @@ def get_gex_snapshots(
     oldest-first so consumers can still treat the last element as the latest
     capture and compute sequential ΔGEX.
     """
+    owner_id = require_owner_id(owner_id)
     stmt = select(GexSnapshot).where(GexSnapshot.symbol == symbol.upper())
     if expiry:
         stmt = stmt.where(GexSnapshot.expiry == expiry)
     if since:
         stmt = stmt.where(GexSnapshot.captured_at >= since)
-    if owner_id:
-        stmt = stmt.where(GexSnapshot.owner_id == owner_id)
+    stmt = stmt.where(GexSnapshot.owner_id == owner_id)
     stmt = stmt.order_by(
         GexSnapshot.captured_at.desc(), GexSnapshot.id.desc(),
     ).limit(max(1, limit))
@@ -198,18 +210,20 @@ def get_latest_snapshot(
     db: Session,
     symbol: str,
     expiry: str | None = None,
-    owner_id: str | None = None,
+    *,
+    owner_id: str,
 ) -> dict | None:
-    """Get the most recent GEX snapshot for a symbol/expiry.
+    """Get the most recent GEX snapshot for a symbol/expiry and explicit owner.
 
-    Phase 8F: when ``owner_id`` is provided, only returns snapshots
-    belonging to that authenticated session.
+    Requires an explicit non-blank ``owner_id`` before any query and always
+    filters by that owner. Missing/blank owners raise ``ValueError``; there is
+    no all-owner fallback.
     """
+    owner_id = require_owner_id(owner_id)
     stmt = select(GexSnapshot).where(GexSnapshot.symbol == symbol.upper())
     if expiry:
         stmt = stmt.where(GexSnapshot.expiry == expiry)
-    if owner_id:
-        stmt = stmt.where(GexSnapshot.owner_id == owner_id)
+    stmt = stmt.where(GexSnapshot.owner_id == owner_id)
     stmt = stmt.order_by(
         GexSnapshot.captured_at.desc(), GexSnapshot.id.desc(),
     ).limit(1)
@@ -217,14 +231,29 @@ def get_latest_snapshot(
     return _row_to_dict(row) if row else None
 
 
-def prune_gex_snapshots(db: Session, retention_days: int = 90) -> int:
-    """Delete snapshots older than ``retention_days``; return rows deleted.
+def prune_gex_snapshots(
+    db: Session,
+    retention_days: int = 90,
+    *,
+    owner_id: str,
+) -> int:
+    """Delete one owner's snapshots older than ``retention_days``.
+
+    Requires an explicit non-blank ``owner_id`` before any DB access and
+    constrains the delete to both the cutoff and that owner. Missing/blank
+    owners raise ``ValueError``; there is no all-owner fallback. Other owners'
+    snapshots and ownerless legacy rows are never touched.
 
     Uses explicit commit with rollback-on-failure for safety.
     """
+    owner_id = require_owner_id(owner_id)
     cutoff = _utcnow() - timedelta(days=max(1, retention_days))
     try:
-        result = db.execute(delete(GexSnapshot).where(GexSnapshot.captured_at < cutoff))
+        result = db.execute(
+            delete(GexSnapshot)
+            .where(GexSnapshot.captured_at < cutoff)
+            .where(GexSnapshot.owner_id == owner_id)
+        )
         db.commit()
         return result.rowcount or 0
     except Exception:
@@ -232,13 +261,23 @@ def prune_gex_snapshots(db: Session, retention_days: int = 90) -> int:
         raise
 
 
-def count_gex_snapshots(db: Session, symbol: str | None = None, owner_id: str | None = None) -> int:
-    """Count stored snapshots, optionally filtered by symbol and owner."""
+def count_gex_snapshots(
+    db: Session,
+    symbol: str | None = None,
+    *,
+    owner_id: str,
+) -> int:
+    """Count stored snapshots for an explicit owner, optionally by symbol.
+
+    Requires an explicit non-blank ``owner_id`` before any query and always
+    filters by that owner. Missing/blank owners raise ``ValueError``; there is
+    no all-owner fallback.
+    """
+    owner_id = require_owner_id(owner_id)
     stmt = select(func.count(GexSnapshot.id))
     if symbol:
         stmt = stmt.where(GexSnapshot.symbol == symbol.upper())
-    if owner_id:
-        stmt = stmt.where(GexSnapshot.owner_id == owner_id)
+    stmt = stmt.where(GexSnapshot.owner_id == owner_id)
     return db.scalar(stmt) or 0
 
 

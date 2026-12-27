@@ -58,7 +58,14 @@ def db():
     Base.metadata.create_all(bind=engine)
     Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
     session = Session()
-    yield session
+    from app.services.historical_data_governance import (
+        approve_catalog_for_private_tests, seed_governance_catalog,
+    )
+    from tests.test_helpers import authorized_pipeline_gate
+    seed_governance_catalog(session)
+    approve_catalog_for_private_tests(session)
+    with authorized_pipeline_gate():
+        yield session
     session.close()
     engine.dispose()
 
@@ -176,6 +183,63 @@ class TestArchitecture:
         db_inst = MagicMock()
         pipeline = DailyIngestionPipeline(db_inst, client)
         assert pipeline.client is client
+
+    @pytest.mark.parametrize(
+        ("status", "expected_code"),
+        [
+            ("SUCCESS", 0),
+            ("SKIPPED", 0),
+            ("BLOCKED", 1),
+            ("FAILED", 1),
+            ("PARTIAL", 1),
+        ],
+    )
+    def test_cli_exit_code_reflects_pipeline_status(
+        self, monkeypatch, status, expected_code,
+    ):
+        from types import SimpleNamespace
+        import run_daily
+
+        db = MagicMock()
+        monkeypatch.setattr(run_daily, "_get_db_session", lambda: db)
+        monkeypatch.setattr(run_daily, "TokenBridge", lambda session_id: MagicMock())
+        monkeypatch.setattr(
+            run_daily, "UpstoxClient", lambda token_provider: MagicMock(),
+        )
+        monkeypatch.setattr(run_daily, "_print_result", lambda result: None)
+        monkeypatch.setattr(run_daily, "_print_status", lambda session: None)
+        result = SimpleNamespace(status=status, metadata={}, errors=[])
+
+        class FakePipeline:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def run(self):
+                return result
+
+        monkeypatch.setattr(run_daily, "DailyIngestionPipeline", FakePipeline)
+        args = SimpleNamespace(
+            status=False, dry_run=False, date="2026-08-24",
+            skip_nifty=False, skip_contracts=False, skip_options=False,
+            skip_greeks=False, skip_gex=False, session_id=None,
+        )
+        code = asyncio.run(run_daily._run(args))
+        assert code == expected_code
+        db.close.assert_called_once()
+
+    def test_main_propagates_exit_code(self, monkeypatch):
+        import run_daily
+
+        async def fake_run(args):
+            return 1
+
+        monkeypatch.setattr(run_daily, "_run", fake_run)
+        monkeypatch.setattr(
+            "sys.argv", ["run_daily.py", "--date", "2026-08-24"],
+        )
+        with pytest.raises(SystemExit) as exc:
+            run_daily.main()
+        assert exc.value.code == 1
 
 
 # ---------------------------------------------------------------------------
@@ -372,6 +436,7 @@ class TestFullPipeline:
         client = _mock_client()
         pipeline = DailyIngestionPipeline(
             db, client, target_date=date(2026, 8, 24),  # Monday
+            skip_gex=True,
         )
         result = await pipeline.run()
 
@@ -404,6 +469,7 @@ class TestFullPipeline:
 
         pipeline = DailyIngestionPipeline(
             db, real_client, target_date=date(2026, 8, 24),  # Monday
+            skip_gex=True,
         )
         result = await pipeline.run()
 
@@ -417,6 +483,7 @@ class TestFullPipeline:
         pipeline = DailyIngestionPipeline(
             db, client, target_date=date(2026, 8, 24),  # Monday
             skip_nifty=True, skip_contracts=True,
+            skip_greeks=True, skip_gex=True,
         )
         result = await pipeline.run()
 
@@ -509,6 +576,7 @@ class TestIngestionLogging:
         client = _mock_client()
         pipeline = DailyIngestionPipeline(
             db, client, target_date=date(2026, 8, 24),  # Monday
+            skip_gex=True,
         )
         await pipeline.run()
 
@@ -523,6 +591,7 @@ class TestIngestionLogging:
         client = _mock_client()
         pipeline = DailyIngestionPipeline(
             db, client, target_date=date(2026, 8, 24),  # Monday
+            skip_gex=True,
         )
         await pipeline.run()
 

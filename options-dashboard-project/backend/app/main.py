@@ -172,7 +172,7 @@ async def _gex_capture_loop(user_id: str | None = None):
                     )
 
                 # Retention cleanup — always safe and idempotent
-                run_retention_cleanup(db)
+                run_retention_cleanup(db, owner_id=owner_id)
 
             finally:
                 with suppress(SQLAlchemyError):

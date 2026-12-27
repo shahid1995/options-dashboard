@@ -28,6 +28,9 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.models import Base
 
 
+TEST_OWNER = "test-owner"
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -330,7 +333,7 @@ class TestCaptureResilience:
         session = _make_session(engine)
         chain = _make_chain()
 
-        result = service.capture_once(session, chain, expiry="2026-08-28")
+        result = service.capture_once(session, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
         assert result["status"] == "captured"
         assert service._consecutive_failures == 0
 
@@ -347,7 +350,7 @@ class TestCaptureResilience:
 
         # Pass a valid chain (not empty) so it reaches the calculation
         chain = _make_chain()
-        result = service.capture_once(session, chain, expiry="2026-08-28")
+        result = service.capture_once(session, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
         assert result["status"] == "error"
         assert result["reason"] == "calculation_error"
         assert service._consecutive_failures == 1
@@ -363,7 +366,7 @@ class TestCaptureResilience:
         session.close()
 
         chain = _make_chain()
-        result = service.capture_once(session, chain, expiry="2026-08-28")
+        result = service.capture_once(session, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
         # Should not crash — returns error
         assert result["status"] in ("error", "captured")
         # Failure count may or may not increment depending on how the DB error manifests
@@ -374,7 +377,7 @@ class TestCaptureResilience:
         engine = _make_engine()
         session = _make_session(engine)
 
-        result = service.capture_once(session, None)
+        result = service.capture_once(session, None, owner_id=TEST_OWNER)
         assert result["status"] == "skipped"
         assert result["reason"] == "missing_chain"
 
@@ -384,7 +387,7 @@ class TestCaptureResilience:
         engine = _make_engine()
         session = _make_session(engine)
 
-        result = service.capture_once(session, {"chain": []})
+        result = service.capture_once(session, {"chain": []}, owner_id=TEST_OWNER)
         assert result["status"] == "skipped"
         assert result["reason"] == "empty_chain"
 
@@ -409,7 +412,7 @@ class TestDatabaseTransactionSafety:
             "spot": 24000.0,
             "availabilityStatus": "available",
             "capturedAt": datetime.now(timezone.utc).isoformat(),
-        })
+        }, owner_id=TEST_OWNER)
         assert result == 1
 
         # Corrupt the session — insert should fail and rollback
@@ -423,7 +426,9 @@ class TestDatabaseTransactionSafety:
         session = _make_session(engine)
 
         # Prune on empty table — should succeed (0 deleted)
-        deleted = prune_gex_snapshots(session, retention_days=90)
+        deleted = prune_gex_snapshots(
+            session, retention_days=90, owner_id=TEST_OWNER,
+        )
         assert deleted == 0
 
     def test_historical_gex_not_modified_by_capture(self):
@@ -459,7 +464,7 @@ class TestDatabaseTransactionSafety:
         # Run capture
         service = GexCaptureService()
         chain = _make_chain()
-        result = service.capture_once(session, chain, expiry="2026-08-28")
+        result = service.capture_once(session, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
 
         count_after = session.query(HistoricalGexSnapshot).count()
         assert count_before == count_after, "Capture must not modify historical_gex"
@@ -701,12 +706,12 @@ class TestSnapshotDeduplication:
             "strikeData": [],
             "expiryData": [],
             "methodologyMetadata": {},
-        })
+        }, owner_id=TEST_OWNER)
 
         # Capture with same timestamp — should be deduplicated
         service = GexCaptureService()
         chain = _make_chain()
-        result = service.capture_once(session, chain, expiry="2026-08-28")
+        result = service.capture_once(session, chain, expiry="2026-08-28", owner_id=TEST_OWNER)
         assert result["status"] == "duplicate"
 
     def test_different_expiry_not_duplicate(self):
@@ -726,12 +731,12 @@ class TestSnapshotDeduplication:
             "strikeData": [],
             "expiryData": [],
             "methodologyMetadata": {},
-        })
+        }, owner_id=TEST_OWNER)
 
         # Capture with different expiry — should NOT be deduplicated
         service = GexCaptureService()
         chain = _make_chain()
-        result = service.capture_once(session, chain, expiry="2026-09-04")
+        result = service.capture_once(session, chain, expiry="2026-09-04", owner_id=TEST_OWNER)
         assert result["status"] == "captured"
 
 

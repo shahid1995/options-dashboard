@@ -1,0 +1,4 @@
+# CI-only PostgreSQL 16 governance rehearsal driver.
+# Ubuntu x86_64, Python 3.13 wheel. Never a production dependency.
+psycopg2-binary==2.9.10 \
+    --hash=sha256:8608c078134f0b3cbd9f89b34bd60a943b23fd33cc5f065e8d5f840061bd0673

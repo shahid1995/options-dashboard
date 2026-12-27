@@ -497,12 +497,15 @@ The database can be understood as several domains.
 - `ingestion_log`
 - `data_completeness`
 - `ingestion_checkpoint`
+- `historical_dataset_governance` (acquisition-rights catalog; Alembic-owned)
+- `historical_ingestion_runs` (per-invocation manifest + frozen policy snapshot; Alembic-owned)
+- `historical_ingestion_run_items` (durable per-run evidence ledger; Alembic-owned)
 
 ### 7.4 Ownership
 
 User-owned records must remain user-scoped.
 
-Shared market/reference data may be shared where intentionally designed, but ownership must never be inferred from the table name alone.
+Shared market/reference data may be shared where intentionally designed, but ownership must never be inferred from the table name alone. Historical-data ownership and usage rights are explicit catalog metadata and are evaluated fail-closed before acquisition and API read access; derived datasets inherit the most restrictive upstream rights. A catalog `ownership_enforced` flag is not proof of ownership: private/personal datasets require a verified owner-scoped storage/read mechanism and an explicit owner identity, authentication is not ownership, and cross-owner access is denied. Datasets without a verified owner-scoped mechanism (including the Upstox/global-table historical datasets and `historical_gex`) stay blocked for acquisition and read access.
 
 ---
 
@@ -609,7 +612,14 @@ Important architectural properties:
 - rate limiting and upstream failure are explicit concerns;
 - source limitations must remain visible;
 - derived analytics must not overwrite raw source records;
-- historical collection must remain bounded by configuration and retention policy.
+- historical collection must remain bounded by configuration and retention policy;
+- a fail-closed acquisition-rights gate runs before any provider fetch/write, with one manifest per top-level invocation sharing a frozen policy snapshot across nested stages;
+- run-scoped item evidence is durable, immutable after terminal finalization (writes for unknown or terminal runs raise `RunEvidenceError`), and separate from the mutable ingestion checkpoint; finalization and evidence writes are serialized by the run row lock on PostgreSQL;
+- run completeness is computed only from that run's declared evidence in observation/data-record terms (unknown expectations stay `None`; empty successful responses and skipped items are not coverage), grouped by `(dataset_key, pipeline)` stage without summing counts across stages, and derived Greeks/GEX counts never imply raw-source completeness;
+- unverified owner-scoped historical datasets fail closed on acquisition and read routes; only `gex_snapshots` has a verified owner-scoped read/write path;
+- dry-run/no-provider paths do not start acquisition manifests, and failures never leave a run `RUNNING`.
+
+Governance schema ownership is exclusive to Alembic: operational CLI schema setup uses `create_legacy_schema()` and excludes the governance tables.
 
 ---
 

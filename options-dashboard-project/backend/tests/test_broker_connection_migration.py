@@ -30,7 +30,7 @@ def alembic_cfg(tmp_path):
 class TestBrokerConnectionMigration:
     """Full upgrade/downgrade/re-upgrade cycle for the broker connection migration."""
 
-    def test_upgrade_downgrade_reupgrade(self, alembic_cfg):
+    def test_upgrade_downgrade_reupgrade(self, alembic_cfg, monkeypatch):
         """Upgrade, downgrade, re-upgrade must all succeed cleanly."""
         # --- 1. Upgrade to head ---
         command.upgrade(alembic_cfg, "head")
@@ -65,7 +65,11 @@ class TestBrokerConnectionMigration:
         print("PASS: upgrade — tables, indexes, server_defaults, FK verified")
 
         # --- 2. Downgrade to base ---
+        # Disposable temp SQLite DB: explicitly opt in to dropping the seeded
+        # governance catalog rows during the destructive full downgrade.
+        monkeypatch.setenv("GOVERNANCE_ALLOW_DESTRUCTIVE_DOWNGRADE", "1")
         command.downgrade(alembic_cfg, "base")
+        monkeypatch.delenv("GOVERNANCE_ALLOW_DESTRUCTIVE_DOWNGRADE", raising=False)
 
         engine2 = create_engine(db_url)
         insp2 = inspect(engine2)

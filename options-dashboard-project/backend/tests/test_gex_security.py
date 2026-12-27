@@ -27,6 +27,9 @@ from sqlalchemy.orm import sessionmaker
 from app.models import Base
 
 
+TEST_OWNER = "test-owner"
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -268,14 +271,20 @@ class TestSnapshotOwnership:
         assert count_gex_snapshots(session, "NIFTY", owner_id="user_a") == 3
         assert count_gex_snapshots(session, "NIFTY", owner_id="user_b") == 0
 
-    def test_snapshot_without_owner_still_works(self):
-        """Backward compatibility: snapshots without owner_id are still stored."""
-        from app.services.gex_history import record_gex_snapshot, get_gex_snapshots
+    def test_snapshot_without_owner_is_rejected(self):
+        """Ownerless writes and reads fail closed and never persist rows."""
+        from app.models import GexSnapshot
+        from app.services.gex_history import (
+            count_gex_snapshots,
+            get_gex_snapshots,
+            get_latest_snapshot,
+            record_gex_snapshot,
+        )
         engine = _make_engine()
         session = _make_session(engine)
 
         now = datetime.now(timezone.utc)
-        result = record_gex_snapshot(session, {
+        snapshot = {
             "symbol": "NIFTY",
             "expiry": "2026-08-28",
             "spot": 24000.0,
@@ -284,13 +293,20 @@ class TestSnapshotOwnership:
             "strikeData": [],
             "expiryData": [],
             "methodologyMetadata": {},
-        })
-        assert result == 1
+        }
+        for owner in (None, "", "   "):
+            with pytest.raises(ValueError):
+                record_gex_snapshot(session, snapshot, owner_id=owner)
+            with pytest.raises(ValueError):
+                get_gex_snapshots(session, "NIFTY", owner_id=owner)
+            with pytest.raises(ValueError):
+                get_latest_snapshot(session, "NIFTY", owner_id=owner)
+            with pytest.raises(ValueError):
+                count_gex_snapshots(session, "NIFTY", owner_id=owner)
 
-        # Query without owner_id — should still find it
-        snapshots = get_gex_snapshots(session, "NIFTY")
-        assert len(snapshots) == 1
-        assert snapshots[0]["owner_id"] is None
+        assert session.query(GexSnapshot).count() == 0
+        assert count_gex_snapshots(session, "NIFTY", owner_id=TEST_OWNER) == 0
+        assert get_gex_snapshots(session, "NIFTY", owner_id=TEST_OWNER) == []
 
 
 # ---------------------------------------------------------------------------

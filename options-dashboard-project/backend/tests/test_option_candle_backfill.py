@@ -17,6 +17,8 @@ from sqlalchemy.pool import StaticPool
 
 from app.db import Base
 from app.models import ContractSpec, OptionCandle
+from app.services import historical_data_governance as gov
+from tests.test_helpers import authorized_pipeline_gate
 from app.services.contract_metadata import upsert_contract_spec, SOURCE_UPSTOX_EXPIRED
 from app.services.option_candles import record_option_candles, count_option_candles
 
@@ -35,8 +37,12 @@ def db():
     Base.metadata.create_all(engine)
     Session = sessionmaker(bind=engine)
     session = Session()
+    gov.seed_governance_catalog(session)
+    gov.approve_catalog_for_private_tests(session)
+    session.commit()
     try:
-        yield session
+        with authorized_pipeline_gate():
+            yield session
     finally:
         session.close()
         Base.metadata.drop_all(engine)

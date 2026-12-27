@@ -934,3 +934,13 @@ class HistoricalGexSnapshot(Base):
             name="uq_historical_gex_identity",
         ),
     )
+
+# Historical-data governance models (Phase 1, Issue #114).
+# Imported for Base.metadata/Alembic registration only; operational create_all
+# call sites exclude these tables via app.db.create_legacy_schema.
+from app.governance_models import (  # noqa: E402,F401  pylint: disable=wrong-import-position,unused-import
+    HistoricalDatasetGovernance,
+    HistoricalIngestionRun,
+    HistoricalIngestionRunItem,
+)
+

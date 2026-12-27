@@ -41,25 +41,30 @@ import logging
 import sys
 import time
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.config import settings
-from app.db import Base, _DEFAULT_DB_PATH
+from app.db import _DEFAULT_DB_PATH, create_legacy_schema
 from app.models import ContractSpec, OptionCandle
+from app.services import historical_data_governance as governance
 from app.services.candle_retry import fetch_with_retry
 from app.services.candle_validation import validate_candle
 from app.services.option_candles import (
     normalize_option_candles,
     record_option_candles,
 )
+from app.services.token_store import get_token
 from app.services.upstox import (
     get_expired_historical_candles,
     UpstoxError,
 )
 
 logger = logging.getLogger(__name__)
+
+PIPELINE_TOOL_OPTION_CANDLES = "tool_option_candles"
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -91,7 +96,7 @@ def _make_db_session():
     url = settings.DATABASE_URL or f"sqlite:///{_DEFAULT_DB_PATH}"
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
     engine = create_engine(url, connect_args=connect_args)
-    Base.metadata.create_all(bind=engine)
+    create_legacy_schema(engine)
     Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
     return Session()
 
@@ -220,7 +225,7 @@ async def backfill_contract(
 
 
 async def run_backfill(
-    token: str,
+    token: str | None = None,
     expiry: str | None = None,
     underlying: str = "NIFTY",
     interval: str = DEFAULT_INTERVAL,
@@ -232,8 +237,9 @@ async def run_backfill(
 
     Parameters
     ----------
-    token : str
-        Upstox access token.
+    token : str | None
+        Upstox access token. If omitted, the CLI token is retrieved only
+        after governance authorization confirms acquisition work is pending.
     expiry : str | None
         If provided, only backfill this specific expiry.
     underlying : str
@@ -253,6 +259,7 @@ async def run_backfill(
         Summary of the backfill run.
     """
     db = _make_db_session()
+    manifest_run_id = f"tool_option_candles_{uuid4().hex}"
 
     stats = {
         "contracts_discovered": 0,
@@ -263,72 +270,211 @@ async def run_backfill(
         "total_candles_persisted": 0,
         "elapsed_seconds": 0,
         "errors": [],
+        "status": "FAILED",
+        "governance_manifest_run_id": manifest_run_id,
     }
 
     start_time = time.time()
 
-    try:
-        # 1. Discover contracts
-        contracts = discover_contracts(db, expiry=expiry, underlying=underlying)
-        stats["contracts_discovered"] = len(contracts)
-
-        if not contracts:
-            logger.info("No contracts found for backfill.")
-            return stats
-
-        # 2. Filter already-completed contracts
-        if skip_existing:
-            completed = get_completed_instruments(db)
-            remaining = [c for c in contracts if c["instrument_key"] not in completed]
-            stats["contracts_skipped"] = len(contracts) - len(remaining)
-            contracts = remaining
-
-        if max_contracts:
-            contracts = contracts[:max_contracts]
-
-        logger.info(
-            "Backfill: %d contracts to process (skipped %d existing)",
-            len(contracts), stats["contracts_skipped"],
+    def _finalize_with_status(
+        status: str,
+        *,
+        error_category: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        finalization_error = governance.finalize_run_safely(
+            db,
+            manifest_run_id,
+            status=status,
+            error_category=error_category,
+            error_message=error_message,
         )
+        if finalization_error:
+            stats["errors"].append(finalization_error)
+            stats["status"] = "FAILED"
+        else:
+            stats["status"] = status
 
-        if dry_run:
-            for c in contracts:
-                logger.info("  [DRY RUN] %s (%s %s)", c["instrument_key"], c["strike_price"], c["instrument_type"])
+    try:
+        # Authorization must precede every protected contract/candle read.
+        run, decision, setup_error = governance.prepare_standalone_run(
+            db,
+            run_id=manifest_run_id,
+            pipeline=PIPELINE_TOOL_OPTION_CANDLES,
+            datasets=["option_candles"],
+            start_running=False,
+        )
+        if setup_error or run is None or decision is None:
+            message = setup_error or "Governance manifest setup failed"
+            logger.error("Governance gate unavailable: %s", message)
+            stats["status"] = "FAILED"
+            stats["errors"].append(message)
+            stats["elapsed_seconds"] = round(time.time() - start_time, 2)
+            return stats
+        if not decision.allowed:
+            message = (
+                "Acquisition blocked by historical data governance: "
+                + "; ".join(decision.reasons)
+            )
+            logger.error("%s", message)
+            stats["status"] = "BLOCKED"
+            stats["errors"].append(message)
             stats["elapsed_seconds"] = round(time.time() - start_time, 2)
             return stats
 
-        # 3. Process each contract
-        for i, contract in enumerate(contracts, 1):
-            ik = contract["instrument_key"]
+        try:
+            # 1. Discover contracts only after the allowed decision.
+            contracts = discover_contracts(db, expiry=expiry, underlying=underlying)
+            stats["contracts_discovered"] = len(contracts)
+
+            if not contracts:
+                logger.info("No contracts found for backfill.")
+                _finalize_with_status("SKIPPED")
+                stats["elapsed_seconds"] = round(time.time() - start_time, 2)
+                return stats
+
+            # 2. Filter already-completed contracts.
+            if skip_existing:
+                completed = get_completed_instruments(db)
+                remaining = [
+                    c for c in contracts if c["instrument_key"] not in completed
+                ]
+                stats["contracts_skipped"] = len(contracts) - len(remaining)
+                contracts = remaining
+
+            if max_contracts:
+                contracts = contracts[:max_contracts]
+
             logger.info(
-                "[%d/%d] %s (strike=%s, type=%s, lot=%s)",
-                i, len(contracts), ik, contract["strike_price"],
-                contract["instrument_type"], contract["lot_size"],
+                "Backfill: %d contracts to process (skipped %d existing)",
+                len(contracts), stats["contracts_skipped"],
             )
 
-            result = await backfill_contract(
-                db, token, contract,
-                interval=interval,
-            )
+            if dry_run:
+                for c in contracts:
+                    logger.info(
+                        "  [DRY RUN] %s (%s %s)",
+                        c["instrument_key"], c["strike_price"], c["instrument_type"],
+                    )
+                _finalize_with_status("SKIPPED")
+                stats["elapsed_seconds"] = round(time.time() - start_time, 2)
+                return stats
 
-            if result["status"] == "ok":
-                stats["contracts_fetched"] += 1
-                stats["total_candles_persisted"] += result["candles_persisted"]
-                logger.info(
-                    "  -> %d candles fetched, %d persisted",
-                    result["candles_fetched"], result["candles_persisted"],
+            if not contracts:
+                logger.info("All discovered contracts already have candle data.")
+                _finalize_with_status("SKIPPED")
+                stats["elapsed_seconds"] = round(time.time() - start_time, 2)
+                return stats
+
+            # Credential retrieval is deferred until after authorization and
+            # only when acquisition work is actually pending.
+            resolved_token = token
+            if resolved_token is None:
+                resolved_token = get_token(None)
+            if not resolved_token:
+                message = "No active Upstox session. Please log in first."
+                logger.error("%s", message)
+                _finalize_with_status(
+                    "BLOCKED",
+                    error_category="NO_SESSION",
+                    error_message="No active Upstox session",
                 )
-            elif result["status"] == "empty":
-                stats["contracts_empty"] += 1
-                logger.info("  -> no candle data available")
-            elif result["status"] == "error":
-                stats["contracts_error"] += 1
-                stats["errors"].append(result["error"])
-                logger.warning("  -> ERROR: %s", result["error"])
+                stats["errors"].append(message)
+                stats["elapsed_seconds"] = round(time.time() - start_time, 2)
+                return stats
 
-            # Rate limiting: delay between requests
-            if i < len(contracts):
-                time.sleep(REQUEST_DELAY_SECONDS)
+            governance.mark_run_running(db, manifest_run_id)
+            db.commit()
+
+            governance.initialize_run_items(
+                db,
+                run_id=manifest_run_id,
+                dataset_key="option_candles",
+                pipeline=PIPELINE_TOOL_OPTION_CANDLES,
+                instrument_keys=[c["instrument_key"] for c in contracts],
+                expected_count=None,
+            )
+            db.commit()
+
+            # 3. Process each contract
+            for i, contract in enumerate(contracts, 1):
+                ik = contract["instrument_key"]
+                logger.info(
+                    "[%d/%d] %s (strike=%s, type=%s, lot=%s)",
+                    i, len(contracts), ik, contract["strike_price"],
+                    contract["instrument_type"], contract["lot_size"],
+                )
+
+                result = await backfill_contract(
+                    db, resolved_token, contract,
+                    interval=interval,
+                )
+
+                if result["status"] == "ok":
+                    stats["contracts_fetched"] += 1
+                    stats["total_candles_persisted"] += result["candles_persisted"]
+                    item_status = "SUCCESS"
+                    item_actual = result["candles_persisted"]
+                    logger.info(
+                        "  -> %d candles fetched, %d persisted",
+                        result["candles_fetched"], result["candles_persisted"],
+                    )
+                elif result["status"] == "empty":
+                    stats["contracts_empty"] += 1
+                    item_status = "SKIPPED"
+                    item_actual = 0
+                    logger.info("  -> no candle data available")
+                elif result["status"] == "error":
+                    db.rollback()
+                    stats["contracts_error"] += 1
+                    stats["errors"].append(result["error"])
+                    item_status = "FAILED"
+                    item_actual = 0
+                    logger.warning("  -> ERROR: %s", result["error"])
+                else:
+                    item_status = "SKIPPED"
+                    item_actual = 0
+
+                governance.record_run_item(
+                    db,
+                    run_id=manifest_run_id,
+                    dataset_key="option_candles",
+                    pipeline=PIPELINE_TOOL_OPTION_CANDLES,
+                    instrument_key=ik,
+                    status=item_status,
+                    expected_count=None,
+                    actual_count=item_actual,
+                    error_category="INGESTION_FAILED" if item_status == "FAILED" else None,
+                    error_message=result.get("error") if item_status == "FAILED" else None,
+                )
+                db.commit()
+
+                # Rate limiting: delay between requests
+                if i < len(contracts):
+                    time.sleep(REQUEST_DELAY_SECONDS)
+
+            if stats["contracts_error"] and not (
+                stats["contracts_fetched"] or stats["contracts_empty"]
+            ):
+                final_status = "FAILED"
+            elif stats["contracts_error"]:
+                final_status = "PARTIAL"
+            else:
+                final_status = "SUCCESS"
+
+            first_error = stats["errors"][0] if stats["errors"] else None
+            _finalize_with_status(
+                final_status,
+                error_category="INGESTION_FAILED" if final_status == "FAILED" else None,
+                error_message=first_error,
+            )
+
+        except BaseException as exc:
+            governance.recover_failed_run(
+                db, manifest_run_id, f"Unhandled exception: {exc}",
+                category="UNHANDLED_EXCEPTION",
+            )
+            raise
 
     finally:
         db.close()
@@ -342,9 +488,22 @@ async def run_backfill(
 # ---------------------------------------------------------------------------
 
 def report_status():
-    """Print current backfill progress."""
+    """Print current backfill progress after fail-closed read authorization."""
     db = _make_db_session()
     try:
+        # The standalone CLI has no authenticated user; never infer an owner.
+        decision = governance.authorize_read_access(
+            db,
+            ["contract_specs", "option_candles"],
+            owner_id=None,
+        )
+        if not decision.allowed:
+            print("Option candle backfill status: BLOCKED")
+            print("  Historical data governance denied read access:")
+            for reason in decision.reasons:
+                print(f"    - {reason}")
+            return
+
         total_contracts = db.scalar(
             select(func.count(ContractSpec.id))
             .where(ContractSpec.underlying == "NIFTY")
@@ -417,19 +576,9 @@ def main():
         print("\nERROR: Specify --all or --expiry")
         sys.exit(1)
 
-    # CLI tools run without an HTTP session, so no session_id is available here;
-    # get_token(None) keeps the tool fail-closed with an actionable message
-    # (same pattern as app/tools/candle_backfill.py).
-    from app.services.token_store import get_token
-
-    token = get_token(None)
-    if not token:
-        print("Error: No active Upstox session. Please log in first.", file=sys.stderr)
-        sys.exit(1)
-
-    # Run backfill
+    # Token retrieval happens inside run_backfill only after governance
+    # authorization and only when acquisition work is actually pending.
     stats = asyncio.run(run_backfill(
-        token,
         expiry=args.expiry if args.expiry else None,
         dry_run=args.dry_run,
         skip_existing=not args.no_skip,

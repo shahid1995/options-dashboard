@@ -35,7 +35,8 @@ from app.services.candle_coverage import (
     MIN_VALIDATION,
     MIN_ROBUST,
 )
-from app.services.token_store import set_token, clear_token
+from app.services.token_store import clear_token
+from tests.test_helpers import create_test_identity
 
 
 # ---------------------------------------------------------------------------
@@ -61,25 +62,15 @@ def db():
 
 @pytest.fixture
 def client(db):
-    """FastAPI test client with DB override and session."""
-    session_id = set_token("test-token-78E")
+    """FastAPI test client with DB override and canonical authenticated session."""
+    session_id, _ = create_test_identity(db, "test-token-78E")
+    db.commit()
     app.dependency_overrides[get_db] = lambda: db
-
-    class _Headers:
-        def __init__(self, sid):
-            self._sid = sid
-
-        def __enter__(self):
-            return {"X-Session-Id": self._sid}
-
-        def __exit__(self, *args):
-            pass
-
-    with _Headers(session_id) as headers:
-        yield TestClient(app), headers
-
-    app.dependency_overrides.clear()
-    clear_token()
+    try:
+        yield TestClient(app), {"X-Session-Id": session_id}
+    finally:
+        app.dependency_overrides.clear()
+        clear_token()
 
 
 # ---------------------------------------------------------------------------
@@ -322,29 +313,31 @@ class TestTradingDay:
 class TestCandleAPI:
     """§12.3 — Candle data API endpoints."""
 
-    def test_list_candles(self, client):
+    def test_list_candles_fails_closed(self, client):
         c, headers = client
         resp = c.get("/candles", headers=headers)
-        assert resp.status_code == 200
+        assert resp.status_code == 403
         data = resp.json()
-        assert "candles" in data
-        assert "count" in data
-        assert data["symbol"] == "NIFTY"
+        assert "candles" not in data
+        assert "count" not in data
+        assert "governance" in data["detail"].lower()
 
-    def test_candle_count(self, client):
+    def test_candle_count_fails_closed(self, client):
         c, headers = client
         resp = c.get("/candles/count", headers=headers)
-        assert resp.status_code == 200
-        assert "count" in resp.json()
+        assert resp.status_code == 403
+        assert "count" not in resp.json()
+        assert "governance" in resp.json()["detail"].lower()
 
-    def test_candle_coverage(self, client):
+    def test_candle_coverage_fails_closed(self, client):
         c, headers = client
         resp = c.get("/candles/coverage", headers=headers)
-        assert resp.status_code == 200
+        assert resp.status_code == 403
         data = resp.json()
-        assert "total_candles" in data
-        assert "summary" in data
-        assert "research_readiness" in data
+        assert "total_candles" not in data
+        assert "summary" not in data
+        assert "research_readiness" not in data
+        assert "governance" in data["detail"].lower()
 
     def test_unauthenticated(self, client):
         c, _ = client
@@ -361,27 +354,31 @@ class TestCandleAPI:
         resp = c.get("/candles?since=not-a-date", headers=headers)
         assert resp.status_code == 400
 
-    def test_list_with_data(self, client, db):
+    def test_list_with_data_does_not_leak_private_origin(self, client, db):
         c, headers = client
         _populate(db, _make_full_day(22)[:3])
         resp = c.get("/candles?limit=10", headers=headers)
-        assert resp.status_code == 200
+        assert resp.status_code == 403
         data = resp.json()
-        assert data["count"] == 3
+        assert "candles" not in data
+        assert "25500" not in resp.text
 
-    def test_count_with_data(self, client, db):
+    def test_count_with_data_does_not_leak_private_origin(self, client, db):
         c, headers = client
         _populate(db, _make_full_day(22)[:5])
         resp = c.get("/candles/count", headers=headers)
-        assert resp.json()["count"] == 5
+        assert resp.status_code == 403
+        assert "count" not in resp.json()
 
-    def test_coverage_with_data(self, client, db):
+    def test_coverage_with_data_does_not_leak_private_origin(self, client, db):
         c, headers = client
         _populate(db, _make_full_day(22))
         resp = c.get("/candles/coverage", headers=headers)
+        assert resp.status_code == 403
         data = resp.json()
-        assert data["total_candles"] == 125
-        assert data["research_readiness"]["status"] == "NOT_READY"  # only 1 day
+        assert "total_candles" not in data
+        assert "research_readiness" not in data
+        assert "25500" not in resp.text
 
 
 # ===================================================================
@@ -406,7 +403,8 @@ class TestLotSizeIndependence:
         c, headers = client
         _populate(db, _make_full_day(22)[:3])
         resp = c.get("/candles", headers=headers)
+        assert resp.status_code == 403
         data = resp.json()
-        for candle in data["candles"]:
-            for key in ("lot_size", "minimum_lot", "freeze_quantity", "tick_size"):
-                assert key not in candle
+        assert "candles" not in data
+        for key in ("lot_size", "minimum_lot", "freeze_quantity", "tick_size"):
+            assert key not in resp.text
