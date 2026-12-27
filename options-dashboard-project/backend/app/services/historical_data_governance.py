@@ -1143,8 +1143,14 @@ def start_governed_run(
     purpose: str = "PRIVATE_ANALYSIS",
     owner_id: str | None = None,
     exposure: str = "PRIVATE",
+    start_running: bool = True,
 ) -> tuple[HistoricalIngestionRun, EffectiveRightsDecision]:
-    """Create manifest, evaluate rights from the frozen snapshot, and start."""
+    """Create manifest, evaluate rights from the frozen snapshot, and start.
+
+    When ``start_running`` is false, an allowed manifest remains PENDING so a
+    caller can confirm work actually exists before transitioning to RUNNING
+    or finalizing it as SKIPPED without inventing a status transition.
+    """
     dataset_keys = list(dict.fromkeys(datasets))
     run = create_ingestion_run(
         db, run_id=run_id, pipeline=pipeline, datasets=dataset_keys,
@@ -1161,7 +1167,8 @@ def start_governed_run(
         exposure=exposure, entries=entries,
     )
     if decision.allowed:
-        mark_run_running(db, run_id)
+        if start_running:
+            mark_run_running(db, run_id)
     else:
         mark_run_blocked(db, run_id, decision.reasons)
     db.flush()
@@ -1482,11 +1489,14 @@ def prepare_standalone_run(
     run_id: str,
     pipeline: str,
     datasets: Iterable[str],
+    start_running: bool = True,
 ) -> tuple[HistoricalIngestionRun | None, EffectiveRightsDecision | None, str | None]:
     """Start a governed manifest for a standalone CLI tool, fail closed.
 
     Returns ``(run, decision, setup_error)``. On schema or setup failure the
     session is rolled back and no provider call or data write may proceed.
+    With ``start_running=False`` an allowed manifest stays PENDING until the
+    caller confirms work and marks it RUNNING or finalizes it SKIPPED.
     """
     try:
         run, decision = start_governed_run(
@@ -1497,6 +1507,7 @@ def prepare_standalone_run(
             purpose="PRIVATE_ANALYSIS",
             owner_id=None,
             exposure="PRIVATE",
+            start_running=start_running,
         )
         db.commit()
         return run, decision, None
