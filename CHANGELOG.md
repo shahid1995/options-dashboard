@@ -46,12 +46,19 @@ Do not add entries for:
   account; authenticated `/auth/google/link` handles verified-email linking;
   legacy unverified password accounts and historical Google links require the
   owner-claim flow with a new password, session revocation, and untrusted link
-  clearing. Email sends through a pluggable boundary (default no-op sender;
-  real provider configuration is a deployment follow-up).
-- **F-02 (auth anti-automation):** progressive per-account (keyed HMAC) and
-  per-IP rate limiting on auth entry points with trusted-proxy-aware IP
-  resolution, `429` + `Retry-After`, and fail-closed `503` on limiter failure.
-  State is process-local in memory.
+  clearing. Email sends through a pluggable boundary with an explicit
+  delivery-result contract: the default no-op sender reports `not_configured`
+  and is never treated as success; failed delivery revokes the issued token
+  (and removes a just-created pending registration); `/readiness` reports
+  non-sensitive email status. Real provider configuration is a deployment
+  follow-up.
+- **F-02 (auth anti-automation):** progressive source-scoped per-account
+  (keyed HMAC of endpoint + account + client IP) and per-IP rate limiting on
+  auth entry points with trusted-proxy-aware IP resolution, `429` +
+  `Retry-After`, and fail-closed `503` on limiter failure. Source scoping
+  prevents third-party email-only lockout; successful auth clears that
+  source's account failure state; idle pruning and a tracked-key cap bound
+  memory. State is process-local in memory.
 - **F-03/F-04 (DB-backed session validity):** platform identity is separated
   from broker tokens; `/chains/*` REST/WS, `/gex/live`, `/candles/*`,
   `/auth/status`, `/auth/me`, and `/auth/logout` resolve DB session/user status
@@ -61,13 +68,18 @@ Do not add entries for:
   logout works after restart and is idempotent.
 - **F-16 (tests/CI):** implemented missing
   `app/services/backfill_benchmark.py`; repaired stale backfill/rate-limiter
-  tests and broker-token test fixtures; added 38-test
-  `tests/test_auth_security_p0.py` suite and wired auth/security/ownership/CORS
-  tests into CI; updated frontend auth flows for pending/verify/claim,
-  resend, and authenticated Google linking.
+  tests and broker-token test fixtures; expanded
+  `tests/test_auth_security_p0.py` with P0, email-delivery, readiness, and
+  rate-limit regressions; moved CI to the discovered repository-root
+  `.github/workflows/ci.yml` with auth/security/ownership/CORS coverage,
+  hash-locked dependencies, and pinned actions; fixed Pylint warnings; updated
+  frontend auth flows for pending/verify/claim, resend, and authenticated
+  Google linking.
 - Migration `c4d5e6f7a8b9` (down from `b2c3d4e5f6a7`) adds
   `email_verification_tokens` and Google-link provenance columns. No shared,
-  production, or live database was migrated; no deployment was performed.
+  production, or live database was migrated; no manual staging or production
+  deployment was performed. Automatic Vercel preview builds occurred during
+  PR review and are not production deployments.
 
 ### 2026-12 — Issue #211: historical option data and GEX Intelligence truthfulness
 

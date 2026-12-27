@@ -110,7 +110,7 @@ GitHub Actions currently verifies:
 - full frontend Vitest suite;
 - frontend Next.js production build.
 
-The workflow is defined in options-dashboard-project/.github/workflows/ci.yml.
+The workflow is defined at repository-root `.github/workflows/ci.yml` (GitHub Actions does not discover workflows nested under `options-dashboard-project/`).
 
 ---
 
@@ -199,7 +199,8 @@ Account security (F-01–F-04) verification additionally covers:
 - generic non-enumerating register/resend/claim responses and safe `IntegrityError` handling;
 - legacy unverified password account / historical Google link must complete owner-claim with a new password, session revocation, and untrusted Google link clearing;
 - Google login/link strict claims (`email_verified`, `sub`, `iss`, `aud`, `exp`, `nonce`) and no silent link to an existing account;
-- progressive per-account/keyed and per-IP rate limiting with `429` + `Retry-After`, trusted-proxy XFF handling, and fail-closed `503` on limiter failure;
+- explicit/fail-safe email delivery: no-op/unconfigured/rejected/exception results are never success, failed delivery leaves no usable token (and no stranded pending registration), logs never contain raw tokens/recipients, and `/readiness` reports non-sensitive email status;
+- progressive source-scoped per-account/keyed and per-IP rate limiting with `429` + `Retry-After`, third-party lockout resistance, success reset for the source, bounded/pruned memory, trusted-proxy XFF handling, and fail-closed `503` on limiter failure;
 - DB-backed session validity even with a populated cache, platform markers rejected as broker tokens, cross-user token denial, suspended/expired/revoked session rejection, and chains WebSocket handshake + periodic revalidation;
 - `/auth/status`, `/auth/me`, `/auth/logout` working after process restart/cache loss, with idempotent logout.
 
@@ -326,7 +327,9 @@ GitHub Actions is the repository's automated verification layer.
 - application import verification;
 - selected GEX tests;
 - selected candle tests;
-- selected account security, auth, identity, session, OAuth, ownership, migration, and CORS tests (including `tests/test_auth_security_p0.py`).
+- selected account security, auth, identity, session, OAuth, ownership, migration, and CORS tests (including `tests/test_auth_security_p0.py`), plus hash-locked `requirements-dev.txt` installation and pinned actions.
+
+The workflow is registered from repository-root `.github/workflows/ci.yml`.
 
 ### Pylint CI
 

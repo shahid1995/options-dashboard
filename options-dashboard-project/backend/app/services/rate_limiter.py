@@ -520,13 +520,22 @@ class AuthRateLimiter:
         )
 
     @staticmethod
-    def _hash_account(endpoint: str, identifier: str) -> str:
-        """Keyed HMAC hash — raw emails/tokens/user IDs are never stored."""
+    def _account_key(endpoint: str, ip: str, identifier: str) -> str:
+        """Source-scoped, keyed HMAC account bucket key.
+
+        Raw emails/tokens/user IDs/IPs are never stored as keys.  Binding the
+        bucket to the request source prevents a third party on another IP
+        from exhausting the account bucket and locking out the real owner
+        (email-only global lockout DoS).
+        """
         from app.config import settings
 
         pepper = getattr(settings, "TOKEN_ENCRYPTION_KEY", "") or "striknova-auth-rate-limit"
-        message = f"{endpoint}:{identifier.strip().lower()}".encode("utf-8")
-        return hmac.new(pepper.encode("utf-8"), message, hashlib.sha256).hexdigest()
+        message = (
+            f"{endpoint}:{identifier.strip().lower()}:{ip or 'unknown'}"
+        ).encode("utf-8")
+        digest = hmac.new(pepper.encode("utf-8"), message, hashlib.sha256).hexdigest()
+        return f"{endpoint}|acct|{digest}"
 
     def _get_bucket(self, store: dict[str, _AuthBucket], key: str) -> _AuthBucket:
         bucket = store.get(key)
@@ -571,7 +580,7 @@ class AuthRateLimiter:
         now = self._clock()
         ip_key = f"{endpoint}|ip|{ip or 'unknown'}"
         account_key = (
-            f"{endpoint}|acct|{self._hash_account(endpoint, account_identifier)}"
+            self._account_key(endpoint, ip, account_identifier)
             if account_identifier
             else None
         )
@@ -612,22 +621,66 @@ class AuthRateLimiter:
                     bucket.blocked_until = now + backoff
                     bucket.hits.clear()
                     worst_retry = max(worst_retry, backoff)
-                self._bound_memory()
+                self._bound_memory(now)
                 raise self._too_many(worst_retry, endpoint)
 
             for bucket, _limit, _window in buckets:
                 bucket.hits.append(now)
-            self._bound_memory()
+            self._bound_memory(now)
 
-    def _bound_memory(self) -> None:
-        """Best-effort bound on tracked keys (oldest idle entries evicted)."""
+    def record_success(
+        self,
+        endpoint: str,
+        *,
+        ip: str,
+        account_identifier: str | None = None,
+    ) -> None:
+        """Clear source-scoped account failure state after successful auth.
+
+        IP buckets are deliberately retained so successful logins cannot be
+        used to bypass pre-auth IP throttling.
+        """
+        if not account_identifier:
+            return
+        key = self._account_key(endpoint, ip, account_identifier)
+        with self._lock:
+            self._account_buckets.pop(key, None)
+
+    @staticmethod
+    def _prune_store(
+        store: dict[str, _AuthBucket], now: float, idle_ttl: float
+    ) -> None:
+        stale = [
+            key
+            for key, bucket in store.items()
+            if bucket.blocked_until <= now and now - bucket.last_seen > idle_ttl
+        ]
+        for key in stale:
+            store.pop(key, None)
+
+    def _bound_memory(self, now: float | None = None) -> None:
+        """Prune idle entries and enforce a hard cap on tracked keys.
+
+        Memory is bounded in two ways: entries idle for longer than their
+        window/backoff are removed, and any remaining overflow evicts the
+        least-recently-seen entries.
+        """
+        from app.config import settings
+
+        raw_limit = getattr(settings, "AUTH_RATE_LIMIT_MAX_TRACKED_KEYS", 10000)
         try:
-            from app.config import settings
-
-            limit = max(32, int(settings.AUTH_RATE_LIMIT_MAX_TRACKED_KEYS))
-        except Exception:  # pragma: no cover - config fallback
+            limit = max(32, int(raw_limit))
+        except (TypeError, ValueError):
             limit = 10000
+        current = now if now is not None else self._clock()
+        rule = self._current_rule()
+        idle_ttl = max(
+            rule.ip_window_seconds,
+            rule.account_window_seconds,
+            rule.backoff_max_seconds,
+        ) * 2
         for store in (self._ip_buckets, self._account_buckets):
+            self._prune_store(store, current, idle_ttl)
             if len(store) <= limit:
                 continue
             overflow = len(store) - limit
@@ -726,3 +779,26 @@ def enforce_auth_rate_limit(
             detail={"error": "rate_limit_unavailable"},
             headers={"Retry-After": "5"},
         ) from exc
+
+
+def record_auth_success(
+    endpoint: str,
+    request,
+    *,
+    account_identifier: str | None = None,
+) -> None:
+    """Best-effort reset of account failure state after successful auth."""
+    if not account_identifier:
+        return
+    try:
+        auth_rate_limiter.record_success(
+            endpoint,
+            ip=get_client_ip(request),
+            account_identifier=account_identifier,
+        )
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # success path must not fail auth
+        logger.error(
+            "Auth rate limiter success-reset failed: %s",
+            type(exc).__name__,
+            extra={"event": "auth.rate_limit.reset_failed"},
+        )

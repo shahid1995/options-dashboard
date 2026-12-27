@@ -416,6 +416,20 @@ def readiness():
         checks["token_store"] = f"error: {type(e).__name__}"
         all_ok = False
 
+    # Email delivery readiness (non-sensitive: configuration/status only — never
+    # recipient addresses, tokens, credentials, or provider secrets).
+    try:
+        from app.services.email_delivery import get_email_delivery_readiness
+
+        email_readiness = get_email_delivery_readiness()
+        checks["email_delivery"] = email_readiness
+        if email_readiness.get("status") == "unavailable":
+            all_ok = False
+    except Exception as e:  # pylint: disable=broad-exception-caught  # readiness probe reports failures instead of raising
+        checks["email_delivery"] = {"configured": False, "status": "unavailable"}
+        checks["email_delivery_error"] = type(e).__name__
+        all_ok = False
+
     status_code = 200 if all_ok else 503
     from fastapi.responses import JSONResponse
     return JSONResponse(

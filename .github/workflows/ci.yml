@@ -2,9 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/*]
+    branches: [main, develop, feat/*, ci/*, security/*]
   pull_request:
-    branches: [main]
+    branches: [main, develop]
+
+permissions:
+  contents: read
 
 jobs:
   backend:
@@ -13,12 +16,20 @@ jobs:
       run:
         working-directory: options-dashboard-project/backend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Bootstrap pip
+        run: |
+          # Bootstrap pip itself as a pinned, wheel-only, hash-verified install.
+          python -m pip install --upgrade --only-binary :all: --require-hashes -r .github/requirements-pip.txt
+      - name: Install hash-locked test dependencies
+        run: |
+          # upstox-python-sdk==2.23.0 and its uuid==1.30 dependency publish no
+          # wheels; every other package must be a hash-verified wheel.
+          pip install --only-binary :all: --no-binary upstox-python-sdk,uuid --require-hashes -r requirements-dev.txt
       - name: Verify imports
         run: python -c "from app.main import app; print('App starts OK, routes:', len(list(app.openapi()['paths'].keys())))"
       - name: Run GEX tests
@@ -55,10 +66,13 @@ jobs:
       run:
         working-directory: options-dashboard-project/frontend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Node 20
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "20"
+          cache: npm
+          cache-dependency-path: options-dashboard-project/frontend/package-lock.json
       - name: Install dependencies
         run: npm ci
       - name: Run tests

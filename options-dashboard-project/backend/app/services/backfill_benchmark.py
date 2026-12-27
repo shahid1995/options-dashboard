@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import ContractSpec, NiftyCandle
@@ -266,7 +266,7 @@ def get_representative_instruments(
 
 async def benchmark_single_instrument(
     client: Any,
-    db: Session,
+    _db: Session,
     spec: ContractSpec,
     dry_run: bool = False,
 ) -> InstrumentBenchmark:
@@ -327,7 +327,7 @@ def _p95(values: list[float]) -> float:
 
 async def benchmark_concurrency(
     client: Any,
-    db: Session,
+    _db: Session,
     instruments: list[ContractSpec],
     concurrency: int = 2,
     *,
@@ -485,7 +485,7 @@ def benchmark_db_write(
 
 async def benchmark_date_range_efficiency(
     client: Any,
-    db: Session,
+    _db: Session,
     spec: ContractSpec,
     *,
     lookback_days: int = 90,

@@ -294,6 +294,28 @@ def issue_email_token(
     return raw
 
 
+def revoke_email_tokens(db: Session, user_id: str, purpose: str) -> int:
+    """Revoke all active tokens of ``purpose`` for ``user_id``.
+
+    Used when delivery of a freshly issued token fails so an undelivered
+    token can never be consumed.  Serialized transactionally by the caller
+    via commit/rollback.
+    """
+    now = _utcnow()
+    result = db.execute(
+        update(EmailVerificationToken)
+        .where(
+            EmailVerificationToken.user_id == user_id,
+            EmailVerificationToken.purpose == purpose,
+            EmailVerificationToken.used_at.is_(None),
+            EmailVerificationToken.revoked_at.is_(None),
+        )
+        .values(revoked_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    return int(result.rowcount or 0)
+
+
 def consume_email_token(db: Session, raw_token: str | None, purpose: str) -> str | None:
     """Atomically consume a single-use token and return its user_id.
 

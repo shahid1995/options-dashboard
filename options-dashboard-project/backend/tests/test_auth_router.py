@@ -15,17 +15,26 @@ from app.identity import User, UserSession, hash_password
 from app.main import app
 from app.routers.auth import GENERIC_REGISTER_RESPONSE
 from app.services import token_store, upstox
-from app.services.email_delivery import set_email_sender
+from app.services.email_delivery import (
+    EmailDeliveryResult,
+    EmailDeliveryStatus,
+    set_email_sender,
+)
 
 
 class _RecordingEmailSender:
     """In-memory capture sender for verification/claim emails (no real email)."""
+
+    configured = True
 
     def __init__(self):
         self.messages = []
 
     def send(self, message):
         self.messages.append(message)
+        return EmailDeliveryResult(
+            accepted=True, status=EmailDeliveryStatus.ACCEPTED
+        )
 
     def last_token(self) -> str | None:
         for message in reversed(self.messages):

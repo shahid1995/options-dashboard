@@ -73,7 +73,15 @@ from app.routers.auth import (
     GENERIC_RESEND_RESPONSE,
 )
 from app.services import token_store
-from app.services.email_delivery import set_email_sender
+from app.services.email_delivery import (
+    EmailDeliveryResult,
+    EmailDeliveryStatus,
+    EmailMessage,
+    deliver_email,
+    get_email_delivery_readiness,
+    reset_email_sender,
+    set_email_sender,
+)
 from app.services.rate_limiter import (
     AuthRateLimiter,
     AuthRateLimitRule,
@@ -91,11 +99,46 @@ from app.services.rate_limiter import (
 class _RecordingEmailSender:
     """In-memory capture sender for verification/claim emails (no real email)."""
 
+    configured = True
+
     def __init__(self):
         self.messages = []
 
     def send(self, message):
         self.messages.append(message)
+        return EmailDeliveryResult(
+            accepted=True, status=EmailDeliveryStatus.ACCEPTED
+        )
+
+    def last_token(self) -> str | None:
+        for message in reversed(self.messages):
+            match = re.search(r"#token=([A-Za-z0-9_\-]+)", message.text_body)
+            if match:
+                return match.group(1)
+        return None
+
+
+class _RejectingEmailSender:
+    """Captures the message but reports delivery rejection (no real email)."""
+
+    configured = True
+
+    def __init__(self, *, raise_error: bool = False, raw_result=None):
+        self.messages = []
+        self.raise_error = raise_error
+        self.raw_result = raw_result
+
+    def send(self, message):
+        self.messages.append(message)
+        if self.raise_error:
+            raise RuntimeError("provider unavailable")
+        if self.raw_result is not None:
+            return self.raw_result
+        return EmailDeliveryResult(
+            accepted=False,
+            status=EmailDeliveryStatus.FAILED,
+            error_type="ProviderRejected",
+        )
 
     def last_token(self) -> str | None:
         for message in reversed(self.messages):
@@ -408,6 +451,164 @@ class TestF01RegistrationAndVerification:
         env.db.commit()
         # Second consumption of the same raw token fails (conditional update).
         assert consume_email_token(env.db, raw2, VERIFY_EMAIL_PURPOSE) is None
+
+
+class TestF01EmailDeliveryContract:
+    def test_noop_sender_is_never_success_and_reports_not_configured(self):
+        reset_email_sender()
+        assert get_email_delivery_readiness() == {
+            "configured": False,
+            "status": "not_configured",
+        }
+        result = deliver_email(
+            EmailMessage(to="user@example.com", subject="s", text_body="b")
+        )
+        assert result.accepted is False
+        assert result.status is EmailDeliveryStatus.NOT_CONFIGURED
+
+    def test_register_with_noop_sender_leaves_no_token_or_pending_account(self, env):
+        reset_email_sender()
+        resp = _register(env.client, "noop@example.com", "Password123!")
+        assert resp.status_code == 200
+        assert resp.json() == GENERIC_REGISTER_RESPONSE
+        assert (
+            env.db.query(User).filter(User.email == "noop@example.com").one_or_none()
+            is None
+        )
+        assert env.db.query(EmailVerificationToken).all() == []
+
+    def test_register_failed_delivery_leaves_no_token_or_pending_account(self, env):
+        rejecting = _RejectingEmailSender(raise_error=True)
+        set_email_sender(rejecting)
+        resp = _register(env.client, "failed@example.com", "Password123!")
+        assert resp.status_code == 200
+        assert resp.json() == GENERIC_REGISTER_RESPONSE
+        assert rejecting.last_token()  # a token was generated...
+        assert (
+            env.db.query(User).filter(User.email == "failed@example.com").one_or_none()
+            is None
+        )
+        assert env.db.query(EmailVerificationToken).all() == []  # ...but not left usable
+
+    def test_resend_failed_delivery_revokes_new_token(self, env):
+        _register(env.client, "resendfail@example.com", "Password123!")
+        old_token = env.sender.last_token()
+        assert old_token
+
+        rejecting = _RejectingEmailSender()
+        set_email_sender(rejecting)
+        resp = env.client.post(
+            "/auth/resend-verification", json={"email": "resendfail@example.com"}
+        )
+        assert resp.status_code == 200
+        assert resp.json() == GENERIC_RESEND_RESPONSE
+        new_token = rejecting.last_token()
+        assert new_token and new_token != old_token
+        assert env.client.post("/auth/verify-email", json={"token": new_token}).status_code == 400
+        assert env.client.post("/auth/verify-email", json={"token": old_token}).status_code == 400
+        rows = env.db.query(EmailVerificationToken).all()
+        assert rows and all(row.revoked_at is not None for row in rows)
+
+    def test_claim_failed_delivery_revokes_new_token(self, env):
+        user = _seed_user(
+            env.db,
+            email="claimfail@example.com",
+            password="OldPass123!",
+            status="active",
+            email_verified=False,
+        )
+        env.db.commit()
+        rejecting = _RejectingEmailSender()
+        set_email_sender(rejecting)
+        resp = env.client.post(
+            "/auth/claim/request", json={"email": "claimfail@example.com"}
+        )
+        assert resp.status_code == 200
+        assert resp.json() == GENERIC_CLAIM_RESPONSE
+        token = rejecting.last_token()
+        assert token
+        complete = env.client.post(
+            "/auth/claim/complete",
+            json={"token": token, "new_password": "BrandNewPass123!"},
+        )
+        assert complete.status_code == 400
+        rows = (
+            env.db.query(EmailVerificationToken)
+            .filter(EmailVerificationToken.user_id == user.id)
+            .all()
+        )
+        assert rows and all(row.revoked_at is not None for row in rows)
+
+    def test_sender_exception_missing_or_malformed_result_is_failure(self, env):
+        rejecting = _RejectingEmailSender(raise_error=True)
+        set_email_sender(rejecting)
+        failed = deliver_email(
+            EmailMessage(to="u@example.com", subject="s", text_body="SECRET-RAW-TOKEN")
+        )
+        assert failed.accepted is False
+        assert failed.status is EmailDeliveryStatus.FAILED
+        assert failed.error_type == "RuntimeError"
+
+        class _NoneResultSender:
+            configured = True
+
+            def send(self, message):
+                return None
+
+        set_email_sender(_NoneResultSender())
+        result = deliver_email(
+            EmailMessage(to="u@example.com", subject="s", text_body="b")
+        )
+        assert result.accepted is False
+        assert result.status is EmailDeliveryStatus.FAILED
+        assert result.error_type == "InvalidSenderResult"
+
+        class _FalseSuccessSender:
+            configured = True
+
+            def send(self, message):
+                # Claims accepted while reporting not_configured: must fail.
+                return EmailDeliveryResult(
+                    accepted=True, status=EmailDeliveryStatus.NOT_CONFIGURED
+                )
+
+        set_email_sender(_FalseSuccessSender())
+        result = deliver_email(
+            EmailMessage(to="u@example.com", subject="s", text_body="b")
+        )
+        assert result.accepted is False
+        assert result.status is not EmailDeliveryStatus.ACCEPTED
+
+    def test_delivery_failure_logs_do_not_leak_token_or_body(self, env, caplog):
+        set_email_sender(_RejectingEmailSender(raise_error=True))
+        with caplog.at_level("DEBUG"):
+            deliver_email(
+                EmailMessage(
+                    to="u@example.com",
+                    subject="s",
+                    text_body="SECRET-RAW-TOKEN-VALUE",
+                )
+            )
+        assert "SECRET-RAW-TOKEN-VALUE" not in caplog.text
+        assert "u@example.com" not in caplog.text
+
+    def test_readiness_reports_email_status_without_secrets(self, env):
+        resp = env.client.get("/readiness")
+        assert resp.status_code == 200
+        data = resp.json()
+        email_readiness = data["checks"]["email_delivery"]
+        assert set(email_readiness) == {"configured", "status"}
+        assert email_readiness == {"configured": True, "status": "configured"}
+        assert "resendfail" not in resp.text
+        assert "@example.com" not in resp.text
+
+        reset_email_sender()
+        resp = env.client.get("/readiness")
+        assert resp.status_code == 200
+        assert resp.json()["checks"]["email_delivery"] == {
+            "configured": False,
+            "status": "not_configured",
+        }
 
 
 class TestF01LegacyClaimFlow:
@@ -858,34 +1059,135 @@ class TestF02AuthRateLimiter:
         assert exc.value.detail["error"] == "rate_limit_exceeded"
         assert exc.value.detail["retry_after_seconds"] == 2
 
-        # Hashed key: raw account identifier is never stored.
+        # Hashed source-scoped keys: raw account identifier/IP are never stored.
         keys = list(limiter._account_buckets.keys())
-        assert keys and all("victim" not in k and "@" not in k for k in keys)
+        assert keys and all(
+            "victim" not in k and "@" not in k and "1.1.1.1" not in k for k in keys
+        )
 
         # Different account from the same IP is not blocked.
         limiter.check("/auth/login-email", ip="1.1.1.1", account_identifier="other@example.com")
 
-        # Same account from another IP is still throttled (per-account bucket).
-        with pytest.raises(HTTPException) as exc:
-            limiter.check("/auth/login-email", ip="2.2.2.2", account_identifier="victim@example.com")
-        assert exc.value.status_code == 429
-
-        # After the backoff expires the account is not permanently locked out.
-        now[0] = 1000.0 + 2.05
+        # A different source (e.g. the real owner) is not locked out by the
+        # first source's account bucket.
         for _ in range(3):
             limiter.check("/auth/login-email", ip="3.3.3.3", account_identifier="victim@example.com")
-        # Next violation escalates the backoff (strike 2 -> 4s, capped at max).
         with pytest.raises(HTTPException) as exc:
             limiter.check("/auth/login-email", ip="3.3.3.3", account_identifier="victim@example.com")
+        assert exc.value.status_code == 429
+        assert exc.value.headers["Retry-After"] == "2"
+
+        # After the backoff expires the same source is not permanently locked.
+        now[0] = 1000.0 + 2.05
+        for _ in range(3):
+            limiter.check("/auth/login-email", ip="1.1.1.1", account_identifier="victim@example.com")
+        # Next violation escalates the backoff (strike 2 -> 4s, capped at max).
+        with pytest.raises(HTTPException) as exc:
+            limiter.check("/auth/login-email", ip="1.1.1.1", account_identifier="victim@example.com")
         assert exc.value.headers["Retry-After"] == "4"
 
         # After a long quiet period strikes reset (progressive, not permanent).
         now[0] += 10000.0
         for _ in range(3):
-            limiter.check("/auth/login-email", ip="4.4.4.4", account_identifier="victim@example.com")
+            limiter.check("/auth/login-email", ip="1.1.1.1", account_identifier="victim@example.com")
         with pytest.raises(HTTPException) as exc:
-            limiter.check("/auth/login-email", ip="4.4.4.4", account_identifier="victim@example.com")
+            limiter.check("/auth/login-email", ip="1.1.1.1", account_identifier="victim@example.com")
         assert exc.value.headers["Retry-After"] == "2"
+
+    def test_third_party_cannot_lock_out_account_from_other_ip(self):
+        now = [1000.0]
+        rule = AuthRateLimitRule(
+            ip_max_requests=100,
+            ip_window_seconds=60,
+            account_max_requests=2,
+            account_window_seconds=60,
+            backoff_base_seconds=30,
+            backoff_max_seconds=300,
+        )
+        limiter = AuthRateLimiter(rule, clock=lambda: now[0])
+
+        # Attacker source burns the account budget for victim@example.com.
+        limiter.check("/auth/login-email", ip="203.0.113.10", account_identifier="victim@example.com")
+        limiter.check("/auth/login-email", ip="203.0.113.10", account_identifier="victim@example.com")
+        with pytest.raises(HTTPException) as exc:
+            limiter.check(
+                "/auth/login-email",
+                ip="203.0.113.10",
+                account_identifier="victim@example.com",
+            )
+        assert exc.value.status_code == 429
+
+        # The owner from another IP still has their full source-scoped budget.
+        limiter.check("/auth/login-email", ip="198.51.100.20", account_identifier="victim@example.com")
+        limiter.check("/auth/login-email", ip="198.51.100.20", account_identifier="victim@example.com")
+        with pytest.raises(HTTPException) as exc:
+            limiter.check(
+                "/auth/login-email",
+                ip="198.51.100.20",
+                account_identifier="victim@example.com",
+            )
+        assert exc.value.status_code == 429
+
+    def test_successful_auth_resets_source_account_failure_state(self):
+        now = [1000.0]
+        rule = AuthRateLimitRule(
+            ip_max_requests=100,
+            ip_window_seconds=60,
+            account_max_requests=2,
+            account_window_seconds=60,
+            backoff_base_seconds=10,
+            backoff_max_seconds=60,
+        )
+        limiter = AuthRateLimiter(rule, clock=lambda: now[0])
+        limiter.check("/auth/login-email", ip="198.51.100.5", account_identifier="user@example.com")
+        limiter.check("/auth/login-email", ip="198.51.100.5", account_identifier="user@example.com")
+        # At the limit: next attempt would be throttled until success resets it.
+        limiter.record_success(
+            "/auth/login-email",
+            ip="198.51.100.5",
+            account_identifier="user@example.com",
+        )
+        limiter.check("/auth/login-email", ip="198.51.100.5", account_identifier="user@example.com")
+        limiter.check("/auth/login-email", ip="198.51.100.5", account_identifier="user@example.com")
+        with pytest.raises(HTTPException) as exc:
+            limiter.check(
+                "/auth/login-email",
+                ip="198.51.100.5",
+                account_identifier="user@example.com",
+            )
+        assert exc.value.status_code == 429
+        # IP bucket is retained (pre-auth IP throttling is not reset by success).
+        assert len(limiter._ip_buckets["/auth/login-email|ip|198.51.100.5"].hits) == 4
+
+    def test_memory_is_bounded_and_idle_entries_pruned(self, monkeypatch):
+        monkeypatch.setattr(settings, "AUTH_RATE_LIMIT_MAX_TRACKED_KEYS", 32)
+        now = [100.0]
+        rule = AuthRateLimitRule(
+            ip_max_requests=1000,
+            ip_window_seconds=60,
+            account_max_requests=1000,
+            account_window_seconds=60,
+            backoff_base_seconds=1,
+            backoff_max_seconds=10,
+        )
+        limiter = AuthRateLimiter(rule, clock=lambda: now[0])
+        for i in range(100):
+            limiter.check("/auth/register", ip=f"10.0.0.{i}")
+        assert len(limiter._ip_buckets) <= 32
+
+        for i in range(100):
+            limiter.check(
+                "/auth/register",
+                ip="198.51.100.1",
+                account_identifier=f"user{i}@example.com",
+            )
+        assert len(limiter._account_buckets) <= 32
+
+        # After a long idle period unused entries are pruned on next activity.
+        now[0] += 10000.0
+        limiter.check("/auth/register", ip="203.0.113.1")
+        assert len(limiter._ip_buckets) == 1
+        assert len(limiter._account_buckets) == 0
 
     def test_ip_throttle_and_endpoint_isolation(self):
         now = [100.0]
@@ -958,6 +1260,20 @@ class TestF02AuthRateLimiter:
         assert resp.status_code == 429
         assert int(resp.headers["retry-after"]) >= 1
         assert resp.json()["detail"]["error"] == "rate_limit_exceeded"
+
+    def test_successful_login_resets_source_account_failures(self, env, monkeypatch):
+        _seed_user(env.db, email="resetme@example.com", password="Password123!")
+        env.db.commit()
+        monkeypatch.setattr(settings, "AUTH_RATE_LIMIT_ACCOUNT_MAX", 2)
+        monkeypatch.setattr(settings, "AUTH_RATE_LIMIT_IP_MAX", 100)
+        auth_rate_limiter.reset()
+
+        assert _login(env.client, "resetme@example.com", "WrongPass123!").status_code == 401
+        assert _login(env.client, "resetme@example.com", "Password123!").status_code == 200
+        # Success cleared the source-scoped account failure budget.
+        assert _login(env.client, "resetme@example.com", "WrongPass123!").status_code == 401
+        assert _login(env.client, "resetme@example.com", "WrongPass123!").status_code == 401
+        assert _login(env.client, "resetme@example.com", "WrongPass123!").status_code == 429
 
     def test_auth_endpoints_wired_to_rate_limiter(self, env, monkeypatch):
         calls = []

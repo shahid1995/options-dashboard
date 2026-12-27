@@ -654,14 +654,18 @@ A read-only account security audit found pre-hijacking and silent-linking weakne
 1. Email/password accounts remain `pending` until email verification; verification/claim tokens are hashed, single-use, expiring, atomically consumed, and reissuing revokes prior tokens. Register/resend/claim return generic non-enumerating responses (this supersedes the generic `409` registration response described in earlier `SECURITY.md` §12.1).
 2. Legacy unverified password accounts and historical Google links are untrusted and must use the owner-claim flow with a new password; claiming verifies the account, revokes sessions, and clears untrusted legacy Google links. Legacy accounts are never backfilled as verified.
 3. Google sign-in requires strict claims (`email_verified === true`, `sub`, `iss`, `aud`, `exp`, `nonce` state binding). Existing accounts are not silently linked; authenticated `POST /auth/google/link` handles linking for verified matching emails.
-4. Auth entry points use a process-local progressive rate limiter with keyed HMAC account identifiers, trusted-proxy-aware IP resolution, `429` + `Retry-After`, and fail-closed `503` on limiter failure.
+4. Auth entry points use a process-local progressive rate limiter with source-scoped keyed HMAC account identifiers (endpoint + account + client IP), trusted-proxy-aware IP resolution, `429` + `Retry-After`, and fail-closed `503` on limiter failure. Pre-auth IP throttling is retained; successful auth clears that source's account failure state; idle pruning and a tracked-key cap bound memory. Account buckets are source-scoped specifically to prevent third-party email-only lockout DoS.
 5. Platform identity stays separate from broker tokens. DB-backed `UserSession` + active `User` + owned/connected `BrokerConnection` + unexpired broker token checks govern `/chains/*` (REST/WS), `/gex/live`, `/candles/*`, and `/auth/status|me|logout`; platform markers are rejected as broker tokens. WebSocket sessions revalidate every `WS_AUTH_REVALIDATE_SECONDS` (5 s) and before polling fetches.
-6. Email delivery goes through `services/email_delivery.py`; the default sender is a no-op, so configuring a real provider is a deployment follow-up. No new infrastructure (Redis/CAPTCHA) is introduced.
+6. Email delivery goes through `services/email_delivery.py` with an explicit `EmailDeliveryResult` contract; exceptions, missing results, and rejected results are failures. The default sender is a no-op that reports `not_configured` and is never treated as success. Failed delivery revokes the issued token (and deletes a just-created pending account on registration); readiness reports only non-sensitive configuration/status. Configuring a real provider remains a deployment follow-up. No new infrastructure (Redis/CAPTCHA) is introduced.
 
 ### Consequences
 
-- Unverified or legacy accounts cannot sign in until ownership is verified; verification emails require a configured sender in real deployments.
-- Rate limiting is not durable across restarts and not shared across workers; a shared store is a future operational decision.
+- Unverified or legacy accounts cannot sign in until ownership is verified; verification emails require a configured sender in real deployments. Unconfigured or failing delivery never leaves a usable token behind.
+- Rate limiting is not durable across restarts and not shared across workers; a shared store is a future operational decision. Source scoping prevents third-party email-only lockout at the cost of not globally throttling distributed attempts against one account (per-IP throttling still applies).
+
+### CI correction
+
+The CI workflow lives at repository-root `.github/workflows/ci.yml` (the earlier nested `options-dashboard-project/.github/workflows/ci.yml` was not discovered by GitHub Actions). It retains the backend GEX/candle jobs and frontend Vitest/Next build, adds account security/auth/identity/session/OAuth/ownership/migration/CORS tests, uses hash-locked `requirements-dev.txt`, and pins actions consistently.
 - Existing tests that fabricated broker tokens without an owned `BrokerConnection` were updated to match the ownership invariant.
 - Migration `c4d5e6f7a8b9` adds `email_verification_tokens` and Google-link provenance columns; no shared/production database was migrated as part of this change.
 

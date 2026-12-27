@@ -17,6 +17,7 @@ from app.identity import (
     CLAIM_ACCOUNT_PURPOSE,
     VERIFY_EMAIL_PURPOSE,
     BrokerConnection,
+    EmailVerificationToken,
     GoogleAccountLinkRequiredError,
     GoogleLinkUntrustedError,
     User,
@@ -32,6 +33,7 @@ from app.identity import (
     remove_analytics_token,
     resolve_user_credentials,
     revoke_all_user_sessions,
+    revoke_email_tokens,
     revoke_session,
     store_analytics_token,
     store_credentials,
@@ -39,7 +41,10 @@ from app.identity import (
 )
 from app.routers.deps import CurrentUser, AuthenticatedUser, get_session_id
 from app.services import token_store
-from app.services.rate_limiter import enforce_auth_rate_limit
+from app.services.rate_limiter import (
+    enforce_auth_rate_limit,
+    record_auth_success,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,24 +53,33 @@ logger = logging.getLogger(__name__)
 # race-condition accounts.
 GENERIC_REGISTER_RESPONSE = {
     "ok": True,
-    "message": "If this email can be registered, check your inbox to verify your account.",
+    "message": (
+        "If this email can be registered, verification instructions will be "
+        "sent to it."
+    ),
 }
 
 GENERIC_RESEND_RESPONSE = {
     "ok": True,
-    "message": "If this account needs verification, a new email has been sent.",
+    "message": (
+        "If this account needs verification, verification instructions will "
+        "be sent."
+    ),
 }
 
 GENERIC_CLAIM_RESPONSE = {
     "ok": True,
-    "message": "If this account is eligible, a claim email has been sent.",
+    "message": (
+        "If this account is eligible, claim instructions will be sent."
+    ),
 }
 
 
-def _deliver_action_email(email: str, raw_token: str, purpose: str, ttl_minutes: int) -> None:
+def _deliver_action_email(email: str, raw_token: str, purpose: str, ttl_minutes: int):
     """Send a verification/claim link through the pluggable delivery boundary.
 
-    Raw tokens are never logged.
+    Returns the explicit delivery result.  Raw tokens are never logged and the
+    caller must not treat a non-accepted result as delivered.
     """
     from app.services.email_delivery import EmailMessage, build_action_link, deliver_email
 
@@ -83,7 +97,7 @@ def _deliver_action_email(email: str, raw_token: str, purpose: str, ttl_minutes:
             f"Use this link within {ttl_minutes} minutes to verify your email:\n\n"
             f"{link}\n\nIf you did not request this, you can ignore this email."
         )
-    deliver_email(EmailMessage(to=email, subject=subject, text_body=body))
+    return deliver_email(EmailMessage(to=email, subject=subject, text_body=body))
 
 def _serialize_utc(dt) -> str | None:
     """Serialize a datetime to ISO 8601 with explicit UTC offset.
@@ -414,7 +428,17 @@ def register(
         db.rollback()
         return dict(GENERIC_REGISTER_RESPONSE)
 
-    _deliver_action_email(email, raw_token, VERIFY_EMAIL_PURPOSE, ttl_minutes)
+    delivery = _deliver_action_email(
+        email, raw_token, VERIFY_EMAIL_PURPOSE, ttl_minutes
+    )
+    if not delivery.accepted:
+        # Failed/no-op delivery must not leave a usable undelivered token (or
+        # a stranded pending account that could be squatted).
+        db.query(EmailVerificationToken).filter(
+            EmailVerificationToken.user_id == user.id
+        ).delete(synchronize_session=False)
+        db.delete(user)
+        db.commit()
     return dict(GENERIC_REGISTER_RESPONSE)
 
 
@@ -473,7 +497,12 @@ def resend_verification(
             db, user.id, VERIFY_EMAIL_PURPOSE, timedelta(minutes=ttl_minutes)
         )
         db.commit()
-        _deliver_action_email(email, raw_token, VERIFY_EMAIL_PURPOSE, ttl_minutes)
+        delivery = _deliver_action_email(
+            email, raw_token, VERIFY_EMAIL_PURPOSE, ttl_minutes
+        )
+        if not delivery.accepted:
+            revoke_email_tokens(db, user.id, VERIFY_EMAIL_PURPOSE)
+            db.commit()
     return dict(GENERIC_RESEND_RESPONSE)
 
 
@@ -509,7 +538,12 @@ def claim_request(
             db, user.id, CLAIM_ACCOUNT_PURPOSE, timedelta(minutes=ttl_minutes)
         )
         db.commit()
-        _deliver_action_email(email, raw_token, CLAIM_ACCOUNT_PURPOSE, ttl_minutes)
+        delivery = _deliver_action_email(
+            email, raw_token, CLAIM_ACCOUNT_PURPOSE, ttl_minutes
+        )
+        if not delivery.accepted:
+            revoke_email_tokens(db, user.id, CLAIM_ACCOUNT_PURPOSE)
+            db.commit()
     return dict(GENERIC_CLAIM_RESPONSE)
 
 
@@ -615,6 +649,9 @@ def login_email(
     )
     create_session_record(db, user.id, session_id)
     db.commit()
+    record_auth_success(
+        "/auth/login-email", request, account_identifier=email or None
+    )
 
     return {
         "ok": True,
@@ -827,7 +864,7 @@ def _verify_google_token(credential: str, expected_nonce: str) -> dict | None:
     """
     import binascii
     import json
-    from urllib.request import Request, urlopen
+    from urllib.request import Request as UrlRequest, urlopen
     import base64 as _b64
 
     client_id = settings.GOOGLE_CLIENT_ID
@@ -907,7 +944,7 @@ def _verify_google_token(credential: str, expected_nonce: str) -> dict | None:
 
         # Fetch Google's public keys
         jwks_url = "https://www.googleapis.com/oauth2/v3/certs"
-        req = Request(jwks_url, headers={"User-Agent": "StrikeNova/1.0"})
+        req = UrlRequest(jwks_url, headers={"User-Agent": "StrikeNova/1.0"})
         with urlopen(req, timeout=10) as resp:
             jwks = json.loads(resp.read())
 

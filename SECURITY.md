@@ -281,7 +281,9 @@ Google ID-token verification additionally requires `email_verified === true` and
 - An unauthenticated Google sign-in that matches an existing email does not silently link; it returns conflict guidance to sign in through the existing method and use the authenticated `POST /auth/google/link` flow (verified email must match and the user must have an active session).
 - Historical Google links (`google_linked_at IS NULL`) are untrusted. Legacy unverified accounts must complete the owner-claim flow, and claiming clears any untrusted legacy Google link.
 - Legacy password accounts are never backfilled as verified; they require the owner-claim flow with a new password, which also revokes all existing sessions.
-- Verification and claim emails are sent through the pluggable `email_delivery` boundary. The default sender is a no-op, so a real provider must be configured before verification emails can leave the system.
+- Verification and claim emails are sent through the pluggable `email_delivery` boundary. Senders must return an explicit `EmailDeliveryResult`; a missing/malformed result, an exception, or a non-accepted result is treated as failed delivery. The default no-op sender reports `not_configured` and is never treated as successful delivery, so a real provider must be configured before verification emails can leave the system.
+- Failed delivery must not leave a usable undelivered token: a failed registration deletes the just-created pending account and its tokens, and failed resend/claim delivery revokes the newly issued token. Raw tokens are never logged; failed-delivery logs contain only the error class. Generic responses never assert that delivery succeeded.
+- `/readiness` exposes non-sensitive email-delivery readiness (`configured` and `status`: `configured`, `not_configured`, or `unavailable`) and never exposes tokens, recipient addresses, credentials, or provider secrets.
 
 ### 7.4 OAuth failure behavior
 
@@ -448,10 +450,13 @@ Linking a local password to an OAuth-created account requires a separate, explic
 
 All unauthenticated auth entry points (`/auth/register`, `/auth/login-email`, `/auth/google`, `/auth/google/state`, `/auth/login`, `/auth/callback`, verify/resend/claim endpoints) and authenticated `/auth/google/link` are rate-limited through `services/rate_limiter.py`:
 
-- separate progressive per-account and per-IP buckets with backoff and automatic recovery (no permanent lockout);
-- account identifiers are keyed HMAC hashes, never stored raw in limiter keys;
+- separate progressive per-account and per-IP buckets with backoff and automatic recovery (no permanent lockout); pre-auth IP throttling always applies;
+- account buckets are **source-scoped**: the keyed HMAC input binds endpoint, account identifier, and client IP, so an attacker on another source cannot exhaust the victim's account bucket and cause an email-only global lockout DoS;
+- account failure state is reset after successful authentication for that source/account; IP buckets are retained so success cannot bypass pre-auth IP throttling;
+- account identifiers and source IPs are never stored raw in account limiter keys;
 - client IP trusts `X-Forwarded-For` only when the direct peer is in `TRUSTED_PROXY_IPS`, walking the chain right-to-left;
 - excess requests return `429` with `Retry-After`; limiter failure fails closed with `503` and `Retry-After`;
+- memory is bounded: idle entries are pruned and a hard tracked-key cap evicts the least-recently-seen entries;
 - state is process-local in memory. It is lost on restart and not shared across multiple workers, so a shared limiter store is a deployment follow-up if horizontally scaled.
 
 ---

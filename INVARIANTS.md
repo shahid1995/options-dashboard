@@ -118,7 +118,8 @@ Broker account identification must not be used as a substitute for StrikeNova id
 
 - Email/password registration creates a pending account; sign-in is impossible until the email is verified.
 - Verification/claim tokens are stored hashed, are single-use with an expiry, are consumed atomically, and reissuing revokes prior active tokens of the same purpose.
-- Register/resend/claim responses must be generic and non-enumerating (no existence, status, user ID, session, or cookie leakage).
+- Register/resend/claim responses must be generic and non-enumerating (no existence, status, user ID, session, or cookie leakage) and must not assert delivery success.
+- Email delivery must be explicit and fail-safe: a no-op/unconfigured sender is never success; failed delivery must not leave a usable undelivered token; readiness exposes only non-sensitive configuration/status.
 - An unauthenticated Google sign-in must not silently link to an existing password account; linking requires the authenticated `/auth/google/link` flow with a strictly verified Google email matching a verified account and an active session.
 - Legacy unverified password accounts and historical Google links are untrusted; they require the owner-claim flow with a new password and session revocation, and are never backfilled as verified.
 
@@ -132,9 +133,11 @@ Broker account identification must not be used as a substitute for StrikeNova id
 
 ### INV-037 — Auth endpoints must be rate-limited fail-closed
 
-- Authentication entry points enforce progressive per-account (keyed HMAC) and per-IP throttling with `429` and `Retry-After`; no permanent lockout.
+- Authentication entry points enforce progressive per-account (source-scoped keyed HMAC) and per-IP throttling with `429` and `Retry-After`; no permanent lockout.
+- Pre-auth IP throttling is retained; account buckets are scoped to the request source so a third party cannot cause an email-only global lockout, and successful authentication clears only that source's account failure state.
 - Client IP resolution honours forwarded headers only from trusted proxies.
 - Limiter failure must fail closed (`503` + `Retry-After`).
+- Limiter memory must be bounded (idle pruning + tracked-key cap).
 - Rate-limit state is process-local in memory; restart loss and lack of cross-worker sharing are acknowledged deployment limits until a shared store is introduced.
 
 ---
