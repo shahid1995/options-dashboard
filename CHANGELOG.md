@@ -61,16 +61,20 @@ Do not add entries for:
   fetches Upstox V3 3-minute candles (India VIX, Nifty spot, and option
   contracts resolved to the requested expiry via live `/option/contract`);
   `NIFTY` only initially, other symbols return `unavailable` with
-  `unsupported_symbol`.
+  `unsupported_symbol`. Platform-only `email:`/`google:` session identity
+  markers are rejected with 403 before matrix rate limiting, service, Upstox,
+  or budget work, without clearing the platform session.
 - Implements the approved two-row (`previous`, `reference` — last two aligned
   bars) × six-column scenario-count contract: VIX-vs-summed-CE/PE comparisons
-  (strict `<`/`>`, decimal arithmetic, ties excluded), window = last aligned
-  bar of the prior session plus all prior bars of the evaluated session, and
-  a universe of ATM (nearest listed strike) plus next four higher CE / four
-  lower PE strikes fixed for both rows.
+  use decimal arithmetic; CE/PE use strict `>`/`<` (equal CE/PE values do not
+  match), while VIX uses inclusive `>=`/`<=` (equal VIX values match both
+  comparisons). Window = last aligned bar of the prior session plus all prior
+  bars of the evaluated session, and a universe of ATM (nearest listed strike)
+  plus next four higher CE / four lower PE strikes fixed for both rows.
 - Adds no schema, migration, persistence, snapshot store, or shared
-  collection. Invalid/missing/zero closes are excluded, entitlement failures
-  (`UDAPI1149`) fail closed as `entitlement_required`, and unavailable
+  collection. Missing, zero, negative, or non-finite (NaN/Infinity) closes are
+  excluded; entitlement failures (`UDAPI1149`) fail closed as
+  `entitlement_required`, and unavailable
   responses return an explicit `reason`/`message` with no half-computed rows.
 - Added `getScenarioMatrix` API client, a one-shot `useScenarioMatrix` hook
   (fetches only while Dashboard Analytics is active, keyed by symbol+expiry,
