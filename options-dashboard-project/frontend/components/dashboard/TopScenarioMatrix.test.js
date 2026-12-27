@@ -162,6 +162,47 @@ describe("TopScenarioMatrix", () => {
     expect(staleHtml).toContain("Refresh failed: Could not reach the server.");
   });
 
+  it("keeps a failed-load error visible while retrying instead of showing a blank area", () => {
+    const html = render(buildScenarioMatrixModel(null), {
+      loading: true,
+      error: "Could not reach the server.",
+      onRefresh: () => {},
+    });
+    expect(html).toContain("Scenario matrix unavailable: Could not reach the server.");
+    expect(html).toContain('data-state="error"');
+    expect(html).toContain("Refreshing…");
+    expect(html).not.toContain("Loading scenario matrix…");
+    expect(html).not.toContain('data-state="loading"');
+  });
+
+  it("renders scoped session-expired and missing-broker messages inside the panel", () => {
+    const expired = render(buildScenarioMatrixModel(null), {
+      sessionExpired: true,
+      onRefresh: () => {},
+    });
+    expect(expired).toContain("Broker session expired. Log in again to refresh the scenario matrix.");
+    expect(expired).toContain('data-state="error"');
+    expect(expired).toContain("Refresh");
+    expect(expired).not.toContain("Loading scenario matrix…");
+
+    const noBroker = render(buildScenarioMatrixModel(null), {
+      noBrokerToken: true,
+      onRefresh: () => {},
+    });
+    expect(noBroker).toContain(
+      "No broker token is available. Connect Upstox in Settings to load the scenario matrix."
+    );
+    expect(noBroker).toContain("Refresh");
+    expect(noBroker).not.toContain("No Broker Connected");
+  });
+
+  it("keeps an available matrix visible with a refresh-auth alert when refresh auth fails", () => {
+    const html = render(buildScenarioMatrixModel(makePayload()), { sessionExpired: true });
+    expect(html).toContain("<table");
+    expect(html).toContain("Broker session expired. Log in again to refresh the scenario matrix.");
+    expect(html).toMatch(/role="alert"/);
+  });
+
   it("renders a refresh button only when a handler is provided", () => {
     expect(render(buildScenarioMatrixModel(makePayload()))).not.toContain("Refresh scenario matrix");
     const html = render(buildScenarioMatrixModel(makePayload()), { onRefresh: () => {} });

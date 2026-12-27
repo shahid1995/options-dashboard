@@ -182,7 +182,9 @@ export default function Dashboard() {
   // Phase A fix: Distinguish StrikeNova session expiry from broker token absence.
   // - noBrokerToken/expiryNoBrokerToken: valid session, no broker → show Connect Broker
   // - sessionExpired/expirySessionExpired: StrikeNova session invalid → show SessionExpired
-  if (noBrokerToken || expiryNoBrokerToken || matrixNoBrokerToken) {
+  // Matrix-only auth failures stay scoped to the analytics panel (ADR-023) so
+  // the chain view and view switch remain available.
+  if (noBrokerToken || expiryNoBrokerToken) {
     return (
       <Centered>
         <div style={{ textAlign: "center", maxWidth: 400 }}>
@@ -213,7 +215,7 @@ export default function Dashboard() {
       </Centered>
     );
   }
-  if (sessionExpired || expirySessionExpired || matrixSessionExpired) return <SessionExpired />;
+  if (sessionExpired || expirySessionExpired) return <SessionExpired />;
   if ((error || expiryError) && !chain) return <Centered>Something went wrong: {error || expiryError}</Centered>;
   if (!chain) return <Centered>Loading chain…</Centered>;
 
@@ -324,6 +326,8 @@ export default function Dashboard() {
           matrix={scenarioMatrix}
           matrixLoading={matrixLoading}
           matrixError={matrixError}
+          matrixSessionExpired={matrixSessionExpired}
+          matrixNoBrokerToken={matrixNoBrokerToken}
           onRefreshMatrix={reloadScenarioMatrix}
         />
       ) : (

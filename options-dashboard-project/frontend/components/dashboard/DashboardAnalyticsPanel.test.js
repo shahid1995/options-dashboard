@@ -141,6 +141,36 @@ describe("DashboardAnalyticsPanel", () => {
     expect(html).not.toContain("undefined");
   });
 
+  it("scopes matrix session-expired and missing-broker states to the matrix panel", () => {
+    const expired = render(
+      <DashboardAnalyticsPanel
+        data={data}
+        symbol="NIFTY"
+        matrixSessionExpired
+        onRefreshMatrix={() => {}}
+      />
+    );
+    expect(expired).toContain("Broker session expired. Log in again to refresh the scenario matrix.");
+    expect(expired).toContain("Dashboard summary");
+    expect(expired).toContain("Per-strike chain analytics");
+    expect(expired).toContain("Refresh scenario matrix");
+
+    const noBroker = render(
+      <DashboardAnalyticsPanel
+        data={data}
+        symbol="NIFTY"
+        matrixNoBrokerToken
+        onRefreshMatrix={() => {}}
+      />
+    );
+    expect(noBroker).toContain(
+      "No broker token is available. Connect Upstox in Settings to load the scenario matrix."
+    );
+    expect(noBroker).toContain("Dashboard summary");
+    expect(noBroker).toContain("Per-strike chain analytics");
+    expect(noBroker).not.toContain("No Broker Connected");
+  });
+
   it("renders an empty state message when no chain data is supplied", () => {
     const html = render(<DashboardAnalyticsPanel data={null} lastUpdated={null} symbol="NIFTY" />);
     expect(html).toContain("No chain data available");

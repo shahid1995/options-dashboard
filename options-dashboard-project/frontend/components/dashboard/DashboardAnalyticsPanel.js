@@ -1,7 +1,6 @@
 "use client";
 import { useMemo } from "react";
 import { C } from "@/lib/ui";
-import { AppPanel } from "@/components/app/styles";
 import { buildDashboardModel } from "@/lib/dashboard/chainModel";
 import { buildScenarioMatrixModel } from "@/lib/dashboard/scenarioMatrix";
 import TopScenarioMatrix from "./TopScenarioMatrix";
@@ -17,6 +16,8 @@ export default function DashboardAnalyticsPanel({
   matrix = null,
   matrixLoading = false,
   matrixError = null,
+  matrixSessionExpired = false,
+  matrixNoBrokerToken = false,
   onRefreshMatrix = null,
 }) {
   const model = useMemo(() => buildDashboardModel(data), [data]);
@@ -41,6 +42,8 @@ export default function DashboardAnalyticsPanel({
         model={matrixModel}
         loading={matrixLoading}
         error={matrixError}
+        sessionExpired={matrixSessionExpired}
+        noBrokerToken={matrixNoBrokerToken}
         onRefresh={onRefreshMatrix}
       />
       {!hasChain ? (

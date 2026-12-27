@@ -5,7 +5,9 @@
 export const DASH = "—";
 
 export function toFiniteNumber(value) {
-  if (value === null || value === undefined || value === "" || typeof value === "boolean") {
+  if (typeof value === "string") {
+    if (value.trim() === "") return null;
+  } else if (typeof value !== "number") {
     return null;
   }
   const n = typeof value === "number" ? value : Number(value);

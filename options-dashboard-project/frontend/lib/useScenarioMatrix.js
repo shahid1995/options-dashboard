@@ -31,13 +31,16 @@ export function useScenarioMatrix(symbol, expiry, enabled) {
       // A different symbol/expiry must never show the previous payload.
       activeKeyRef.current = key;
       setPayload(null);
-      setSessionExpired(false);
-      setNoBrokerToken(false);
     }
 
     let cancelled = false;
     setLoading(true);
     setError(null);
+    // Every request starts from a clean auth state so a successful retry or a
+    // different failure cannot keep an old banner stuck. The page also keeps
+    // these matrix-only states inside the analytics panel.
+    setSessionExpired(false);
+    setNoBrokerToken(false);
 
     getScenarioMatrix(symbol, expiry).then(
       (data) => {
@@ -45,17 +48,23 @@ export function useScenarioMatrix(symbol, expiry, enabled) {
         setPayload(data);
         setLoading(false);
         setError(null);
+        setSessionExpired(false);
+        setNoBrokerToken(false);
       },
       (err) => {
         if (cancelled) return;
         setLoading(false);
         if (isAuthError(err)) {
           setSessionExpired(true);
+          setNoBrokerToken(false);
           setError(null);
         } else if (err?.response?.status === 403) {
+          setSessionExpired(false);
           setNoBrokerToken(true);
           setError(null);
         } else {
+          setSessionExpired(false);
+          setNoBrokerToken(false);
           setError(err?.message || "Scenario matrix unavailable.");
         }
       }

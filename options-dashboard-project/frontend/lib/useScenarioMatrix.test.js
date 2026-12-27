@@ -112,6 +112,125 @@ describe("useScenarioMatrix", () => {
     });
     await flush();
     expect(probe.getState().error).toBe("Could not reach the server.");
+    expect(probe.getState().noBrokerToken).toBe(false);
+    expect(probe.getState().sessionExpired).toBe(false);
+  });
+
+  it("clears sessionExpired when a retry starts and when it succeeds", async () => {
+    api.getScenarioMatrix.mockRejectedValueOnce({ response: { status: 401 } });
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-29", enabled: true });
+    await flush();
+    expect(probe.getState().sessionExpired).toBe(true);
+
+    let resolveNext;
+    api.getScenarioMatrix.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveNext = resolve; })
+    );
+    act(() => {
+      probe.getState().reload();
+    });
+    expect(probe.getState().loading).toBe(true);
+    expect(probe.getState().sessionExpired).toBe(false);
+    expect(probe.getState().noBrokerToken).toBe(false);
+
+    await act(async () => {
+      resolveNext({ status: "ok", symbol: "NIFTY" });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(probe.getState().loading).toBe(false);
+    expect(probe.getState().payload).toEqual({ status: "ok", symbol: "NIFTY" });
+    expect(probe.getState().sessionExpired).toBe(false);
+    expect(probe.getState().noBrokerToken).toBe(false);
+  });
+
+  it("clears noBrokerToken when a retry starts and when it succeeds", async () => {
+    api.getScenarioMatrix.mockRejectedValueOnce({ response: { status: 403 } });
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-29", enabled: true });
+    await flush();
+    expect(probe.getState().noBrokerToken).toBe(true);
+
+    api.getScenarioMatrix.mockResolvedValueOnce({ status: "unavailable", reason: "no_data" });
+    act(() => {
+      probe.getState().reload();
+    });
+    expect(probe.getState().loading).toBe(true);
+    expect(probe.getState().noBrokerToken).toBe(false);
+    await flush();
+    expect(probe.getState().noBrokerToken).toBe(false);
+    expect(probe.getState().sessionExpired).toBe(false);
+    expect(probe.getState().payload.reason).toBe("no_data");
+  });
+
+  it("keeps 401 and 403 mutually exclusive across retries", async () => {
+    api.getScenarioMatrix.mockRejectedValueOnce({ response: { status: 401 } });
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-29", enabled: true });
+    await flush();
+    expect(probe.getState().sessionExpired).toBe(true);
+    expect(probe.getState().noBrokerToken).toBe(false);
+
+    api.getScenarioMatrix.mockRejectedValueOnce({ response: { status: 403 } });
+    act(() => {
+      probe.getState().reload();
+    });
+    await flush();
+    expect(probe.getState().sessionExpired).toBe(false);
+    expect(probe.getState().noBrokerToken).toBe(true);
+  });
+
+  it("ignores a stale auth failure after the key changes", async () => {
+    let rejectFirst;
+    api.getScenarioMatrix.mockImplementationOnce(
+      () => new Promise((_, reject) => { rejectFirst = reject; })
+    );
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-29", enabled: true });
+    await flush();
+    expect(probe.getState().loading).toBe(true);
+
+    api.getScenarioMatrix.mockResolvedValueOnce({ status: "ok", symbol: "BANKNIFTY" });
+    probe.rerender({ symbol: "BANKNIFTY", expiry: "2026-12-31", enabled: true });
+    await flush();
+    expect(probe.getState().payload.symbol).toBe("BANKNIFTY");
+
+    await act(async () => {
+      rejectFirst({ response: { status: 401 } });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(probe.getState().sessionExpired).toBe(false);
+    expect(probe.getState().noBrokerToken).toBe(false);
+    expect(probe.getState().error).toBeNull();
+    expect(probe.getState().payload.symbol).toBe("BANKNIFTY");
+  });
+
+  it("ignores a stale success after the key changes", async () => {
+    let resolveFirst;
+    api.getScenarioMatrix.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveFirst = resolve; })
+    );
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-29", enabled: true });
+    await flush();
+
+    let resolveSecond;
+    api.getScenarioMatrix.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSecond = resolve; })
+    );
+    probe.rerender({ symbol: "BANKNIFTY", expiry: "2026-12-31", enabled: true });
+    await flush();
+    await act(async () => {
+      resolveFirst({ status: "ok", symbol: "NIFTY" });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(probe.getState().payload).toBeNull();
+    expect(probe.getState().loading).toBe(true);
+
+    await act(async () => {
+      resolveSecond({ status: "ok", symbol: "BANKNIFTY" });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(probe.getState().payload.symbol).toBe("BANKNIFTY");
   });
 
   it("clears and refetches when symbol or expiry changes", async () => {
@@ -147,5 +266,28 @@ describe("useScenarioMatrix", () => {
     expect(api.getScenarioMatrix).toHaveBeenCalledTimes(1);
     expect(probe.getState().payload).toBeNull();
     expect(probe.getState().loading).toBe(false);
+    expect(probe.getState().error).toBeNull();
+    expect(probe.getState().sessionExpired).toBe(false);
+    expect(probe.getState().noBrokerToken).toBe(false);
+  });
+
+  it("clears auth flags and payload when disabled after an auth failure", async () => {
+    api.getScenarioMatrix.mockRejectedValueOnce({ response: { status: 401 } });
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-29", enabled: true });
+    await flush();
+    expect(probe.getState().sessionExpired).toBe(true);
+
+    probe.rerender({ symbol: "NIFTY", expiry: "2026-12-29", enabled: false });
+    expect(probe.getState().sessionExpired).toBe(false);
+    expect(probe.getState().noBrokerToken).toBe(false);
+    expect(probe.getState().loading).toBe(false);
+    expect(probe.getState().payload).toBeNull();
+  });
+
+  it("does not fetch when expiry is missing", async () => {
+    api.getScenarioMatrix.mockResolvedValue({ status: "ok" });
+    mountProbe({ symbol: "NIFTY", expiry: null, enabled: true });
+    await flush();
+    expect(api.getScenarioMatrix).not.toHaveBeenCalled();
   });
 });

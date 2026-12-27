@@ -22,6 +22,8 @@ export default function TopScenarioMatrix({
   model = null,
   loading = false,
   error = null,
+  sessionExpired = false,
+  noBrokerToken = false,
   onRefresh = null,
 }) {
   const safeModel = model && typeof model === "object" ? model : null;
@@ -32,11 +34,17 @@ export default function TopScenarioMatrix({
       : MATRIX_COLUMNS;
   const rows = available ? safeModel.rows : [];
   const universe = available ? safeModel.universe : null;
+  const authMessage = sessionExpired
+    ? "Broker session expired. Log in again to refresh the scenario matrix."
+    : noBrokerToken
+      ? "No broker token is available. Connect Upstox in Settings to load the scenario matrix."
+      : null;
+  const hasErrorState = !!error || !!authMessage;
 
   let state = "unavailable";
   if (available) state = "ok";
+  else if (hasErrorState) state = "error";
   else if (loading) state = "loading";
-  else if (error) state = "error";
 
   return (
     <section
@@ -94,19 +102,19 @@ export default function TopScenarioMatrix({
         )}
       </div>
 
-      {loading && !available && !error && (
+      {loading && !available && !hasErrorState && (
         <div role="status" style={{ fontSize: 12.5, color: C.muted, padding: "6px 2px" }}>
           Loading scenario matrix…
         </div>
       )}
 
-      {!available && !loading && (
+      {!available && (!loading || hasErrorState) && (
         <div
           role="status"
-          data-state={error ? "error" : "unavailable"}
+          data-state={hasErrorState ? "error" : "unavailable"}
           style={{
             fontSize: 12.5,
-            color: error ? C.gold : C.muted,
+            color: hasErrorState ? C.gold : C.muted,
             border: `1px dashed ${C.border}`,
             borderRadius: 8,
             padding: "10px 12px",
@@ -115,13 +123,13 @@ export default function TopScenarioMatrix({
         >
           {error
             ? `Scenario matrix unavailable: ${error}`
-            : safeModel?.message || MATRIX_UNAVAILABLE_MESSAGE}
+            : authMessage || safeModel?.message || MATRIX_UNAVAILABLE_MESSAGE}
         </div>
       )}
 
       {available && (
         <>
-          {error && (
+          {(error || authMessage) && (
             <div
               role="alert"
               style={{
@@ -132,7 +140,7 @@ export default function TopScenarioMatrix({
                 padding: "6px 10px",
               }}
             >
-              {`Refresh failed: ${error}`}
+              {error ? `Refresh failed: ${error}` : authMessage}
             </div>
           )}
           <div
