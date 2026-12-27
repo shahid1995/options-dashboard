@@ -958,3 +958,66 @@ class TestRequestBudget:
             for _ in range(5):
                 await client.get_intraday_candles("NSE_INDEX|Nifty 50")
         assert mock_request.await_count == 5
+
+
+class TestAsyncRetryDelay:
+    """Matrix/async callers can await retries without blocking the loop."""
+
+    @pytest.mark.asyncio
+    async def test_async_sleep_fn_is_awaited_instead_of_blocking_sleep(self, token_provider):
+        policy = RetryPolicy(
+            max_attempts=2, base_delay=0.01, max_delay=0.1, jitter=0.0
+        )
+        delays = []
+
+        async def fake_async_sleep(delay):
+            delays.append(delay)
+
+        def sync_sleep(_delay):
+            raise AssertionError("synchronous sleep must not run")
+
+        c = UpstoxClient(
+            token_provider=token_provider,
+            retry_policy=policy,
+            sleep_fn=sync_sleep,
+            async_sleep_fn=fake_async_sleep,
+        )
+        error_resp = _mock_response(500, _upstox_error([{"message": "boom"}]))
+        ok_resp = _mock_response(200, _upstox_success({"candles": []}))
+        with patch.object(
+            httpx.AsyncClient,
+            "request",
+            new_callable=AsyncMock,
+            side_effect=[error_resp, ok_resp],
+        ):
+            await c.get_historical_candles("NSE_INDEX|Nifty 50", "2026-12-23")
+
+        assert len(delays) == 1
+        assert 0.0 < delays[0] <= 0.1
+
+    @pytest.mark.asyncio
+    async def test_retry_after_is_bounded_by_max_delay(self, token_provider):
+        policy = RetryPolicy(
+            max_attempts=2, base_delay=0.01, max_delay=0.25, jitter=0.0
+        )
+        delays = []
+        c = UpstoxClient(
+            token_provider=token_provider,
+            retry_policy=policy,
+            sleep_fn=delays.append,
+        )
+        rate_limited = _mock_response(
+            429,
+            _upstox_error([{"message": "Rate limit"}]),
+            headers={"Retry-After": "9999"},
+        )
+        ok_resp = _mock_response(200, _upstox_success(["2026-12-29"]))
+        with patch.object(
+            httpx.AsyncClient,
+            "request",
+            new_callable=AsyncMock,
+            side_effect=[rate_limited, ok_resp],
+        ):
+            await c.get_expiries("NSE_INDEX|Nifty 50")
+
+        assert delays == [0.25]

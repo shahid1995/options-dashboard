@@ -63,8 +63,9 @@ class UpstreamRequestBudget:
     outbound request and does not record an attempt.
 
     State memory is bounded by ``max_tracked_keys`` token/category pairs.  On
-    capacity pressure, stale buckets are pruned first and then the
-    least-recently-used bucket is evicted.
+    capacity pressure, stale buckets are pruned first.  If the tracker is still
+    full, new token/category buckets are denied (fail closed) so live windows
+    are never discarded and a token cannot regain budget by eviction.
     """
 
     def __init__(
@@ -106,7 +107,8 @@ class UpstreamRequestBudget:
         with self._lock:
             timestamps = self._attempts.get(key)
             if timestamps is None:
-                self._ensure_capacity(now)
+                if not self._ensure_capacity(now):
+                    return False
                 timestamps = deque()
                 self._attempts[key] = timestamps
             else:
@@ -127,18 +129,17 @@ class UpstreamRequestBudget:
         while timestamps and timestamps[0] <= oldest_allowed:
             timestamps.popleft()
 
-    def _ensure_capacity(self, now: float) -> None:
+    def _ensure_capacity(self, now: float) -> bool:
         if len(self._attempts) < self._max_tracked_keys:
-            return
+            return True
         for key in list(self._attempts):
             timestamps = self._attempts[key]
             self._prune_bucket(timestamps, now)
             if not timestamps:
                 del self._attempts[key]
                 if len(self._attempts) < self._max_tracked_keys:
-                    return
-        while len(self._attempts) >= self._max_tracked_keys:
-            self._attempts.popitem(last=False)
+                    return True
+        return len(self._attempts) < self._max_tracked_keys
 
     def prune_expired(self, now: float | None = None) -> int:
         """Drop buckets with no attempts inside the 30-minute window.

@@ -434,6 +434,14 @@ async def test_service_maps_budget_exhaustion_to_unavailable_without_partial_row
     )
 
 
+async def test_default_matrix_client_uses_async_retry_sleep():
+    from app.services.scenario_matrix_service import _default_client_factory
+
+    client = _default_client_factory("caller-token", UpstreamRequestBudget())
+
+    assert client._async_sleep is asyncio.sleep
+
+
 async def test_service_attaches_budget_to_default_client_before_http():
     budget = UpstreamRequestBudget(rules={"option_contracts": BudgetRule(0, 0, 0)})
     service = ScenarioMatrixService(now=lambda: FIXED_NOW, request_budget=budget)
@@ -538,10 +546,10 @@ def test_budget_uses_sha256_token_fingerprint_and_never_stores_raw_token():
     assert len(keys[0][0]) == 64
 
 
-def test_budget_bounds_tracked_keys_and_evicts_least_recently_used():
+def test_budget_full_tracker_denies_new_buckets_and_preserves_live_windows():
     clock = _FakeClock(1000.0)
     budget = UpstreamRequestBudget(
-        rules={"historical_candles": BudgetRule(100, 100, 100)},
+        rules={"historical_candles": BudgetRule(1, 1, 1)},
         clock=clock,
         max_tracked_keys=2,
     )
@@ -550,15 +558,32 @@ def test_budget_bounds_tracked_keys_and_evicts_least_recently_used():
     assert budget.try_acquire("token-b", "historical_candles") is True
     assert budget.tracked_key_count == 2
 
-    # Touch token-a so token-b becomes the least recently used bucket.
-    assert budget.try_acquire("token-a", "historical_candles") is True
-    assert budget.try_acquire("token-c", "historical_candles") is True
+    # A third live bucket is denied rather than evicting token-a/token-b.
+    assert budget.try_acquire("token-c", "historical_candles") is False
     assert budget.tracked_key_count == 2
-
     tracked = {fingerprint for fingerprint, _ in budget._attempts}
-    assert token_fingerprint("token-b") not in tracked
     assert token_fingerprint("token-a") in tracked
+    assert token_fingerprint("token-b") in tracked
+    assert token_fingerprint("token-c") not in tracked
+
+    # token-a's live window was not reset by capacity pressure.
+    assert budget.try_acquire("token-a", "historical_candles") is False
+
+    # Once old buckets expire, capacity is reclaimed for new buckets without
+    # discarding live state.
+    clock.now += 1800.0
+    assert budget.try_acquire("token-c", "historical_candles") is True
+    tracked = {fingerprint for fingerprint, _ in budget._attempts}
     assert token_fingerprint("token-c") in tracked
+    assert len(tracked) < 3  # an expired bucket was pruned to make room
+    # The new bucket's own window is enforced normally.
+    assert budget.try_acquire("token-c", "historical_candles") is False
+    # Remaining expired buckets are pruned; the live token-c bucket survives.
+    assert budget.prune_expired() >= 1
+    assert budget.tracked_key_count == 1
+    assert {fingerprint for fingerprint, _ in budget._attempts} == {
+        token_fingerprint("token-c")
+    }
 
 
 def test_budget_prunes_expired_buckets():

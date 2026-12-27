@@ -54,6 +54,9 @@ def _default_client_factory(
     return UpstoxClient(
         token_provider=_StaticTokenProvider(token),
         request_budget=request_budget or matrix_upstream_budget,
+        # The matrix route is async; retry delays must suspend only this
+        # coroutine instead of blocking the worker event loop.
+        async_sleep_fn=asyncio.sleep,
     )
 
 

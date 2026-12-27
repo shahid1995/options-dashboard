@@ -34,7 +34,7 @@ import random
 import time
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Protocol
+from typing import Any, Awaitable, Callable, Protocol
 
 import httpx
 
@@ -325,12 +325,14 @@ class UpstoxClient:
         read_timeout: float = 30.0,
         sleep_fn: Callable[[float], None] | None = None,
         request_budget: Any | None = None,
+        async_sleep_fn: Callable[[float], Awaitable[None]] | None = None,
     ):
         self._token_provider = token_provider
         self._retry = retry_policy or RetryPolicy()
         self._connect_timeout = connect_timeout
         self._read_timeout = read_timeout
         self._sleep = sleep_fn or time.sleep
+        self._async_sleep = async_sleep_fn
         self._request_budget = request_budget
         self.metrics = ApiMetrics()
 
@@ -423,12 +425,20 @@ class UpstoxClient:
                 if resp.status_code == 429:
                     self.metrics.rate_limit_count += 1
                     retry_after = self._parse_retry_after(resp)
+                    if retry_after is not None:
+                        # Bound a server-supplied delay so a large Retry-After
+                        # cannot pin a worker or an event-loop coroutine.
+                        retry_after = min(max(retry_after, 0.0), self._retry.max_delay)
                     self._log_request(method, path, resp.status_code, elapsed, attempt,
                                        retry_after=retry_after)
                     if attempt < self._retry.max_attempts:
                         self.metrics.retry_count += 1
-                        delay = retry_after or self._compute_backoff(attempt)
-                        self._sleep(delay)
+                        delay = (
+                            retry_after
+                            if retry_after is not None
+                            else self._compute_backoff(attempt)
+                        )
+                        await self._wait_before_retry(delay)
                         continue
                     self.metrics.failed_requests += 1
                     raise UpstoxRateLimitError(
@@ -459,7 +469,7 @@ class UpstoxClient:
                     if attempt < self._retry.max_attempts:
                         self.metrics.retry_count += 1
                         delay = self._compute_backoff(attempt)
-                        self._sleep(delay)
+                        await self._wait_before_retry(delay)
                         continue
                     self.metrics.failed_requests += 1
                     raise UpstoxServerError(
@@ -485,7 +495,7 @@ class UpstoxClient:
                 if attempt < self._retry.max_attempts and self._retry.retry_on_network_error:
                     self.metrics.retry_count += 1
                     delay = self._compute_backoff(attempt)
-                    self._sleep(delay)
+                    await self._wait_before_retry(delay)
                     continue
 
             except httpx.RequestError as e:
@@ -497,7 +507,7 @@ class UpstoxClient:
                 if attempt < self._retry.max_attempts and self._retry.retry_on_network_error:
                     self.metrics.retry_count += 1
                     delay = self._compute_backoff(attempt)
-                    self._sleep(delay)
+                    await self._wait_before_retry(delay)
                     continue
 
             # UpstoxResponseError is a subclass of UpstoxClientError, so the
@@ -517,6 +527,13 @@ class UpstoxClient:
         if last_exception:
             raise last_exception
         raise UpstoxServerError(f"All {self._retry.max_attempts} attempts failed")
+
+    async def _wait_before_retry(self, delay: float) -> None:
+        """Wait between attempts without blocking the event loop when configured."""
+        if self._async_sleep is not None:
+            await self._async_sleep(delay)
+        else:
+            self._sleep(delay)
 
     # ------------------------------------------------------------------
     # Backoff computation
