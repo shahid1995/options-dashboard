@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -29,7 +30,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -220,6 +221,114 @@ def _login_email(client, email, password=PASSWORD):
     return resp
 
 
+def _create_file_backed_test_db(tmp_path, filename):
+    """Create an isolated file-backed SQLite DB for multi-connection tests."""
+    db_path = tmp_path / filename
+    url = f"sqlite:///{db_path.as_posix()}"
+    engine = create_engine(
+        url,
+        connect_args={"check_same_thread": False, "timeout": 30},
+    )
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(
+        bind=engine,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    return url, engine, session_factory
+
+
+def _race_state_consumption(url, table_name, consume):
+    """Run two real consumers on independent SQLite connections.
+
+    Each consumer uses its own engine/connection.  A barrier after the initial
+    SELECT makes both consumers observe the unconsumed row before either
+    conditional UPDATE executes, reproducing the production check-then-update
+    race window.  A non-atomic implementation would allow two winners.
+
+    This exercises SQLite behavior on an isolated local file; it does not by
+    itself prove PostgreSQL row-level locking semantics.
+    """
+    consumer_engines = [
+        create_engine(
+            url,
+            connect_args={"check_same_thread": False, "timeout": 30},
+        )
+        for _ in range(2)
+    ]
+    consumer_sessions = [
+        sessionmaker(
+            bind=engine,
+            autocommit=False,
+            autoflush=False,
+            expire_on_commit=False,
+        )
+        for engine in consumer_engines
+    ]
+    start_barrier = threading.Barrier(2)
+    select_barrier = threading.Barrier(2)
+    local = threading.local()
+    results = [None, None]
+    errors = [None, None]
+
+    def _after_cursor_execute(
+        _conn, _cursor, statement, _parameters, _context, _executemany
+    ):
+        if (
+            table_name in statement
+            and statement.lstrip().upper().startswith("SELECT")
+            and not getattr(local, "waited_after_initial_select", False)
+        ):
+            local.waited_after_initial_select = True
+            select_barrier.wait(timeout=10)
+
+    for engine in consumer_engines:
+        event.listen(engine, "after_cursor_execute", _after_cursor_execute)
+
+    def _worker(index):
+        db = consumer_sessions[index]()
+        try:
+            start_barrier.wait(timeout=10)
+            row = consume(db)
+            if row is None:
+                db.rollback()
+                results[index] = None
+            else:
+                results[index] = {
+                    "id": row.id,
+                    "consumed_at": row.consumed_at,
+                    "broker": row.broker,
+                    "user_id": getattr(row, "user_id", None),
+                    "session_hash": getattr(row, "session_hash", None),
+                    "connection_id": getattr(row, "connection_id", None),
+                }
+                db.commit()
+        except Exception as exc:  # recorded and asserted by the caller
+            errors[index] = f"{type(exc).__name__}: {exc}"
+            try:
+                db.rollback()
+            except Exception:  # pragma: no cover - defensive cleanup
+                pass
+        finally:
+            db.close()
+
+    threads = [
+        threading.Thread(target=_worker, args=(index,), daemon=True)
+        for index in range(2)
+    ]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+        assert not any(thread.is_alive() for thread in threads), "race worker hung"
+        return results, errors
+    finally:
+        for engine in consumer_engines:
+            engine.dispose()
+
+
 # ---------------------------------------------------------------------------
 # Priority A: dedicated platform-login OAuth state
 # ---------------------------------------------------------------------------
@@ -294,10 +403,9 @@ class TestPlatformOAuthState:
             is None
         )
 
-    def test_concurrent_consumption_only_one_wins(self, db):
+    def test_sequential_replay_only_one_wins(self, db):
         raw, nonce = create_platform_login_state(db, "UPSTOX")
         db.commit()
-        # Two sequential callers race on the same raw state; only one wins.
         first = consume_platform_login_state(
             db, raw, nonce, require_browser_binding=True
         )
@@ -307,6 +415,67 @@ class TestPlatformOAuthState:
         )
         assert first is not None
         assert second is None
+
+    def test_threaded_concurrent_consumption_single_winner_no_side_effects(
+        self, tmp_path
+    ):
+        url, seed_engine, SeedSession = _create_file_backed_test_db(
+            tmp_path, "platform_oauth_race.db"
+        )
+        try:
+            seed = SeedSession()
+            raw, nonce = create_platform_login_state(
+                seed, "UPSTOX", return_path="/dashboard"
+            )
+            seed.commit()
+            before_counts = {
+                model.__tablename__: seed.query(model).count()
+                for model in (
+                    User,
+                    UserSession,
+                    BrokerConnection,
+                    BrokerToken,
+                    BrokerConnectOAuthState,
+                )
+            }
+            seed.close()
+
+            results, errors = _race_state_consumption(
+                url,
+                "platform_login_oauth_states",
+                lambda db: consume_platform_login_state(
+                    db, raw, nonce, require_browser_binding=True
+                ),
+            )
+
+            assert errors == [None, None]
+            winners = [result for result in results if result is not None]
+            assert len(winners) == 1
+            assert sum(result is None for result in results) == 1
+
+            check = SeedSession()
+            try:
+                stored = check.query(PlatformLoginOAuthState).one()
+                assert stored.consumed_at is not None
+                assert stored.consumed_at == winners[0]["consumed_at"]
+                assert stored.state_hash == hashlib.sha256(raw.encode()).hexdigest()
+                assert stored.return_path == "/dashboard"
+                after_counts = {
+                    model.__tablename__: check.query(model).count()
+                    for model in (
+                        User,
+                        UserSession,
+                        BrokerConnection,
+                        BrokerToken,
+                        BrokerConnectOAuthState,
+                    )
+                }
+                assert after_counts == before_counts
+            finally:
+                check.close()
+        finally:
+            Base.metadata.drop_all(seed_engine)
+            seed_engine.dispose()
 
     def test_no_generic_oauth_state_table_used(self, env):
         # /auth/login must persist only into platform_login_oauth_states and
@@ -494,6 +663,114 @@ class TestBrokerConnectOAuthState:
             )
             is None
         )
+
+    def test_threaded_concurrent_consumption_single_winner_no_side_effects(
+        self, tmp_path
+    ):
+        url, seed_engine, SeedSession = _create_file_backed_test_db(
+            tmp_path, "broker_oauth_race.db"
+        )
+        try:
+            seed = SeedSession()
+            user = _seed_user(seed, email="broker-race@example.com")
+            sid = _seed_session(seed, user)
+            conn = store_credentials(
+                seed,
+                user.id,
+                "UPSTOX",
+                "race-api-key",
+                "race-api-secret",
+            )
+            seed.commit()
+            raw, nonce = create_broker_connect_state(
+                seed,
+                user_id=user.id,
+                session_id=sid,
+                broker="UPSTOX",
+                connection_id=conn.id,
+                return_path="/settings",
+            )
+            seed.commit()
+            user_id = user.id
+            connection_id = conn.id
+            expected_session_hash = hash_session_id(sid)
+            before_conn = (
+                conn.status,
+                conn.broker_account_id,
+                conn.broker_api_key_encrypted,
+                conn.broker_api_secret_encrypted,
+            )
+            before_counts = {
+                model.__tablename__: seed.query(model).count()
+                for model in (
+                    User,
+                    UserSession,
+                    BrokerConnection,
+                    BrokerToken,
+                    PlatformLoginOAuthState,
+                )
+            }
+            seed.close()
+
+            results, errors = _race_state_consumption(
+                url,
+                "broker_connect_oauth_states",
+                lambda db: consume_broker_connect_state(
+                    db,
+                    raw,
+                    nonce,
+                    user_id=user_id,
+                    session_id=sid,
+                    require_browser_binding=True,
+                ),
+            )
+
+            assert errors == [None, None]
+            winners = [result for result in results if result is not None]
+            assert len(winners) == 1
+            assert sum(result is None for result in results) == 1
+            assert winners[0]["user_id"] == user_id
+            assert winners[0]["session_hash"] == expected_session_hash
+            assert winners[0]["connection_id"] == connection_id
+
+            check = SeedSession()
+            try:
+                stored = check.query(BrokerConnectOAuthState).one()
+                assert stored.consumed_at is not None
+                assert stored.consumed_at == winners[0]["consumed_at"]
+                assert stored.user_id == user_id
+                assert stored.session_hash == expected_session_hash
+                assert stored.connection_id == connection_id
+                assert stored.broker == "UPSTOX"
+                assert stored.return_path == "/settings"
+                after_counts = {
+                    model.__tablename__: check.query(model).count()
+                    for model in (
+                        User,
+                        UserSession,
+                        BrokerConnection,
+                        BrokerToken,
+                        PlatformLoginOAuthState,
+                    )
+                }
+                assert after_counts == before_counts
+                refreshed_conn = (
+                    check.query(BrokerConnection)
+                    .filter(BrokerConnection.id == connection_id)
+                    .one()
+                )
+                assert (
+                    refreshed_conn.status,
+                    refreshed_conn.broker_account_id,
+                    refreshed_conn.broker_api_key_encrypted,
+                    refreshed_conn.broker_api_secret_encrypted,
+                ) == before_conn
+                assert check.query(BrokerToken).count() == 0
+            finally:
+                check.close()
+        finally:
+            Base.metadata.drop_all(seed_engine)
+            seed_engine.dispose()
 
 
 class TestBrokerConnectRoutes:

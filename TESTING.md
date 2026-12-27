@@ -143,6 +143,15 @@ These tests are appropriate for:
 
 Coverage helps identify untested areas. Coverage percentage is not, by itself, a correctness criterion.
 
+As verified during the PR #225 investigation, this repository does not
+currently generate/upload coverage reports to SonarCloud and SonarCloud PR
+automatic analysis imports no coverage report. SonarCloud therefore reports no
+executable lines to cover (`new_lines_to_cover = 0`), and a displayed `0.0%`
+coverage on new code or a green quality gate (whose conditions do not include
+coverage) is not evidence of test coverage or of zero tested behavior. Do not
+fabricate coverage reports or change SonarCloud organization/project settings
+without explicit authorization.
+
 ### 3.3 Build
 
     cd options-dashboard-project/frontend
@@ -220,7 +229,7 @@ Regression suite: `options-dashboard-project/backend/tests/test_account_security
 
 P0 account security remediation follow-up verification additionally covers:
 
-- dedicated `platform_login_oauth_states` / `broker_connect_oauth_states` tables: CSPRNG state stored as hash only, protected browser nonce cookie, short expiry, atomic single-use consumption, replay/expiry/browser-mismatch rejection (single-use consumption is enforced by an atomic conditional update and verified sequentially; no threaded race test), safe relative return paths, no raw state/code/token logging; migration chain `e1f2a3b4c5d6` → `f2a3b4c5d6e7` on an isolated local SQLite database with conservative downgrade refusal when state rows or TOTP counters exist;
+- dedicated `platform_login_oauth_states` / `broker_connect_oauth_states` tables: CSPRNG state stored as hash only, protected browser nonce cookie, short expiry, atomic single-use consumption, replay/expiry/browser-mismatch rejection. Single-use consumption is enforced by an atomic conditional update and verified both sequentially and with two-connection threaded race tests on isolated file-backed SQLite for the platform-login and broker-connect paths separately (both consumers pause after the initial SELECT; exactly one wins, the loser returns no consumed state and causes no session/connection/token side effects). SQLite file-locking behavior does not by itself prove PostgreSQL row-level locking semantics. Also covered: safe relative return paths, no raw state/code/token logging; migration chain `e1f2a3b4c5d6` → `f2a3b4c5d6e7` on an isolated local SQLite database with conservative downgrade refusal when state rows or TOTP counters exist;
 - anonymous platform Upstox login is identity/session-only (no broker connection, credential, token store entry, or market-data/trading capability; no email-based account linking); authenticated BYO broker connect uses only the user's own stored credentials, fails closed when missing/invalid, and binds callback completion to the initiating user/session/connection;
 - TOTP replay prevention via persisted `users.last_totp_counter`, rejection of counters `<=` the stored value, atomic updates, and no consumption on failure; account-level rate limiting on login verification, enrollment, enablement, disablement, and recovery-code use;
 - recovery codes with 128-bit CSPRNG entropy, hash-only storage, atomic single-use consumption, one-time display, legacy 8-hex verification compatibility, and invalidation on regeneration/disable; password minimum 15 / maximum 128, local blocklist, no composition rules, no trimming/logging, legacy hashes still valid, policy enforced on registration/reset/change (including `/auth/reset-password` and `/auth/change-password`) while login accepts legacy shorter passwords; all password-setting UI flows (registration, reset, claim account, signup modal) display and enforce 15;
@@ -313,6 +322,14 @@ When a change touches concurrent state:
 3. verify locking, constraints, and transactions;
 4. test duplicate and competing requests;
 5. inspect final persisted state.
+
+For single-use OAuth state consumption, `test_p0_account_security_remediation.py`
+runs two independent consumers on separate file-backed SQLite connections for
+both the platform-login and broker-connect paths, synchronizing after the
+initial SELECT so the competing conditional UPDATEs overlap. This verifies the
+single-winner behavior on SQLite but is not a substitute for a local PostgreSQL
+16 concurrency test when PostgreSQL locking semantics are the behavior under
+review.
 
 ---
 
