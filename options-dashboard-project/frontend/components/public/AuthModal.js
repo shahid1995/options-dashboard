@@ -1,7 +1,15 @@
 "use client";
 import { useState, useEffect, useRef, useCallback } from "react";
 import { C } from "@/lib/ui";
-import { loginUrl, registerEmail, loginEmail, loginGoogle, getGoogleState } from "@/lib/api";
+import {
+  loginUrl,
+  registerEmail,
+  loginEmail,
+  loginGoogle,
+  getGoogleState,
+  resendVerification,
+  requestClaim,
+} from "@/lib/api";
 import { setSessionId } from "@/lib/session";
 import { useRouter } from "next/navigation";
 
@@ -324,13 +332,65 @@ export default function AuthModal({ open, onClose, onAuth, mode = "signin" }) {
         const data = await loginEmail(email, password);
         handleAuthSuccess(data);
       } else {
-        // Register first, then auto-login so the user gets a session.
-        await registerEmail(email, password, displayName);
-        const data = await loginEmail(email, password);
-        handleAuthSuccess(data);
+        // F-01: registration never signs the user in and returns the same
+        // generic message for new, duplicate, and existing accounts. The
+        // account becomes usable only after the email is verified.
+        const data = await registerEmail(email, password, displayName);
+        setSuccess(
+          data?.message ||
+            "If this email can be registered, check your inbox to verify your account."
+        );
+        setPassword("");
+        setLoading(false);
       }
     } catch (err) {
       setError(err.message || "Authentication failed. Please try again.");
+      setLoading(false);
+    }
+  };
+
+  const requireEmailForAction = () => {
+    const value = email.trim();
+    if (!value) {
+      setError("Enter your email address first.");
+      setSuccess("");
+      return null;
+    }
+    return value;
+  };
+
+  const handleResendVerification = async () => {
+    const value = requireEmailForAction();
+    if (!value) return;
+    setError("");
+    setSuccess("");
+    setLoading(true);
+    try {
+      const data = await resendVerification(value);
+      setSuccess(
+        data?.message || "If this account needs verification, a new email has been sent."
+      );
+    } catch (err) {
+      setError(err.message || "Could not request a verification email.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRequestClaim = async () => {
+    const value = requireEmailForAction();
+    if (!value) return;
+    setError("");
+    setSuccess("");
+    setLoading(true);
+    try {
+      const data = await requestClaim(value);
+      setSuccess(
+        data?.message || "If this account is eligible, a claim email has been sent."
+      );
+    } catch (err) {
+      setError(err.message || "Could not request an account claim email.");
+    } finally {
       setLoading(false);
     }
   };
@@ -571,6 +631,54 @@ export default function AuthModal({ open, onClose, onAuth, mode = "signin" }) {
           >
             {loading ? "Please wait…" : tab === "signin" ? "Sign In" : "Create Account"}
           </button>
+
+          {/* F-01: resend verification and legacy account owner-claim */}
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              gap: 12,
+              marginTop: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <button
+              type="button"
+              data-testid="auth-resend-verification"
+              onClick={handleResendVerification}
+              disabled={loading}
+              style={{
+                background: "none",
+                border: "none",
+                padding: 0,
+                color: C.gold,
+                fontSize: 12,
+                cursor: "pointer",
+                fontFamily: "inherit",
+                textDecoration: "underline",
+              }}
+            >
+              Resend verification email
+            </button>
+            <button
+              type="button"
+              data-testid="auth-request-claim"
+              onClick={handleRequestClaim}
+              disabled={loading}
+              style={{
+                background: "none",
+                border: "none",
+                padding: 0,
+                color: C.muted,
+                fontSize: 12,
+                cursor: "pointer",
+                fontFamily: "inherit",
+                textDecoration: "underline",
+              }}
+            >
+              Claim an existing account
+            </button>
+          </div>
         </form>
 
         {/* Divider */}

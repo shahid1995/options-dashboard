@@ -8,6 +8,9 @@ vi.mock("./session", () => ({
   setSessionId: vi.fn(),
   clearSessionId: vi.fn(),
   captureSessionFromUrl: vi.fn(),
+  captureGoogleIdTokenFromUrl: vi.fn(() => null),
+  consumeGoogleLinkIntent: vi.fn(() => null),
+  setGoogleLinkResult: vi.fn(),
 }));
 
 // Mock API helpers
@@ -17,6 +20,8 @@ vi.mock("./api", () => ({
   logoutUser: vi.fn(),
   loginEmail: vi.fn(),
   registerEmail: vi.fn(),
+  loginGoogle: vi.fn(),
+  linkGoogle: vi.fn(),
 }));
 
 import { useAuth } from "./useAuth";

@@ -8,11 +8,14 @@ vi.mock("@/components/public/AuthModalContext", async () => (await import("@/tes
 
 vi.mock("@/lib/session", () => ({
   captureGoogleIdTokenFromUrl: () => null,
+  consumeGoogleLinkIntent: () => null,
+  setGoogleLinkResult: () => {},
   setSessionId: () => {},
 }));
 
 vi.mock("@/lib/api", () => ({
   loginGoogle: () => Promise.resolve({}),
+  linkGoogle: () => Promise.resolve({}),
 }));
 
 import PublicLayout from "./PublicLayout";

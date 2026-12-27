@@ -49,11 +49,21 @@ def _create_user(db, identity_source="google"):
 def _create_session_and_token(db, user_id, broker_token_value="real-broker-token-abc"):
     """Create UserSession + BrokerToken (simulates broker OAuth login)."""
     session_id = secrets.token_urlsafe(32)
-    create_session_record(db, user_id, session_id)
+    # F-03: broker token must belong to a BrokerConnection owned by the user.
+    conn_id = "conn-" + user_id[:8]
+    db.add(
+        BrokerConnection(
+            id=conn_id, user_id=user_id, broker="UPSTOX",
+            broker_account_id="acct-" + user_id[:8], status="connected",
+            is_default=True,
+        )
+    )
+    db.flush()
+    create_session_record(db, user_id, session_id, broker_connection_id=conn_id)
 
     # Also create a BrokerToken (simulates set_token with persist_to_db=True)
     bt = BrokerToken(
-        connection_id="conn-" + user_id[:8],
+        connection_id=conn_id,
         session_hash=hash_session_id(session_id),
         broker_token_encrypted=encrypt(broker_token_value),
         created_at=datetime.now(timezone.utc),

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { isAuthError, chainWsUrl, submitPaperFill, closePaperLeg, getPaperJournal, getMarketStatus, getPaperAnalytics, getBrokerProfile, api, getStrategyTemplates, createStrategyTemplate, updateStrategyTemplate, duplicateStrategyTemplate, deleteStrategyTemplate, registerEmail, loginEmail, getMe, logoutUser, connectBroker, connectAnalyticsToken, getAnalyticsTokenStatus, removeAnalyticsToken } from "./api";
+import { isAuthError, chainWsUrl, submitPaperFill, closePaperLeg, getPaperJournal, getMarketStatus, getPaperAnalytics, getBrokerProfile, api, getStrategyTemplates, createStrategyTemplate, updateStrategyTemplate, duplicateStrategyTemplate, deleteStrategyTemplate, registerEmail, loginEmail, verifyEmail, resendVerification, requestClaim, completeClaim, loginGoogle, linkGoogle, getMe, logoutUser, connectBroker, connectAnalyticsToken, getAnalyticsTokenStatus, removeAnalyticsToken } from "./api";
 
 beforeEach(() => {
   vi.stubEnv("NEXT_PUBLIC_API_URL", "http://localhost:8000");
@@ -158,6 +158,57 @@ describe("auth API (Phase 10.2B-5)", () => {
     const result = await loginEmail("test@example.com", "password123");
     expect(spy).toHaveBeenCalledWith("/auth/login-email", { email: "test@example.com", password: "password123" });
     expect(result.session_id).toBe("sess-123");
+    spy.mockRestore();
+  });
+
+  it("verifies email via POST /auth/verify-email", async () => {
+    const spy = vi.spyOn(api, "post").mockResolvedValue({ data: { ok: true } });
+    await verifyEmail("verify-token");
+    expect(spy).toHaveBeenCalledWith("/auth/verify-email", { token: "verify-token" });
+    spy.mockRestore();
+  });
+
+  it("resends verification via POST /auth/resend-verification", async () => {
+    const spy = vi.spyOn(api, "post").mockResolvedValue({ data: { ok: true } });
+    await resendVerification("test@example.com");
+    expect(spy).toHaveBeenCalledWith("/auth/resend-verification", { email: "test@example.com" });
+    spy.mockRestore();
+  });
+
+  it("requests account claim via POST /auth/claim/request", async () => {
+    const spy = vi.spyOn(api, "post").mockResolvedValue({ data: { ok: true } });
+    await requestClaim("test@example.com");
+    expect(spy).toHaveBeenCalledWith("/auth/claim/request", { email: "test@example.com" });
+    spy.mockRestore();
+  });
+
+  it("completes account claim via POST /auth/claim/complete", async () => {
+    const spy = vi.spyOn(api, "post").mockResolvedValue({ data: { ok: true } });
+    await completeClaim("claim-token", "newpassword123");
+    expect(spy).toHaveBeenCalledWith("/auth/claim/complete", {
+      token: "claim-token",
+      new_password: "newpassword123",
+    });
+    spy.mockRestore();
+  });
+
+  it("logs in with Google via POST /auth/google with state", async () => {
+    const spy = vi.spyOn(api, "post").mockResolvedValue({ data: { ok: true } });
+    await loginGoogle("id-token", "signed-state");
+    expect(spy).toHaveBeenCalledWith("/auth/google", {
+      credential: "id-token",
+      state: "signed-state",
+    });
+    spy.mockRestore();
+  });
+
+  it("links Google via POST /auth/google/link", async () => {
+    const spy = vi.spyOn(api, "post").mockResolvedValue({ data: { ok: true, linked: true } });
+    await linkGoogle("id-token", "signed-state");
+    expect(spy).toHaveBeenCalledWith("/auth/google/link", {
+      credential: "id-token",
+      state: "signed-state",
+    });
     spy.mockRestore();
   });
 

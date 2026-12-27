@@ -25,7 +25,6 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.routers.deps import get_session_id
-from app.services import token_store
 from app.services.candle_coverage import generate_coverage_report
 from app.services.nifty_candles import count_candles, get_candles
 
@@ -42,11 +41,21 @@ MAX_QUERY_RANGE_DAYS = 365
 # Auth helper
 # ---------------------------------------------------------------------------
 
-def _require_session(session_id: str | None) -> str:
-    """Validate the session and return the session_id."""
-    token = token_store.get_token(session_id) if session_id else None
-    if not token:
+def _require_session(session_id: str | None, db: Session) -> str:
+    """Validate the session from the database and return the session_id (F-03).
+
+    Uses DB-backed session + active-user status checks (never the in-memory
+    token cache).  Platform-only accounts with an active session may read
+    candle data; revoked/expired sessions and inactive users are rejected.
+    """
+    from app.identity import resolve_session
+
+    resolved = resolve_session(db, session_id)
+    if resolved is None:
         raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
+    if not resolved.user_active:
+        raise HTTPException(status_code=403, detail="StrikeNova account is not active.")
+    assert session_id is not None
     return session_id
 
 
@@ -90,7 +99,7 @@ def list_candles(
     db: Session = Depends(get_db),
 ):
     """GET /candles — Query stored candles (oldest-first)."""
-    _require_session(session_id)
+    _require_session(session_id, db)
 
     # Validate interval
     if interval not in VALID_INTERVALS:
@@ -125,7 +134,7 @@ def candle_count(
     db: Session = Depends(get_db),
 ):
     """GET /candles/count — Count stored candles."""
-    _require_session(session_id)
+    _require_session(session_id, db)
 
     if interval not in VALID_INTERVALS:
         raise HTTPException(status_code=400, detail=f"Invalid interval '{interval}'. Valid: {sorted(VALID_INTERVALS)}")
@@ -141,7 +150,7 @@ def candle_coverage(
     db: Session = Depends(get_db),
 ):
     """GET /candles/coverage — Data coverage report."""
-    _require_session(session_id)
+    _require_session(session_id, db)
 
     if interval not in VALID_INTERVALS:
         raise HTTPException(status_code=400, detail=f"Invalid interval '{interval}'. Valid: {sorted(VALID_INTERVALS)}")

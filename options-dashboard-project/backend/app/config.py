@@ -63,6 +63,23 @@ class Settings(BaseSettings):
 
     GOOGLE_CLIENT_ID: str = ""
 
+    # F-01: email ownership verification and legacy account claim tokens.
+    EMAIL_VERIFICATION_TOKEN_TTL_MINUTES: int = 60
+    ACCOUNT_CLAIM_TOKEN_TTL_MINUTES: int = 60
+
+    # F-02: auth anti-automation.  Process-local only (single-process honesty).
+    AUTH_RATE_LIMIT_ENABLED: bool = True
+    AUTH_RATE_LIMIT_IP_MAX: int = 20
+    AUTH_RATE_LIMIT_IP_WINDOW_SECONDS: int = 300
+    AUTH_RATE_LIMIT_ACCOUNT_MAX: int = 5
+    AUTH_RATE_LIMIT_ACCOUNT_WINDOW_SECONDS: int = 300
+    AUTH_RATE_LIMIT_BACKOFF_BASE_SECONDS: int = 2
+    AUTH_RATE_LIMIT_BACKOFF_MAX_SECONDS: int = 900
+    AUTH_RATE_LIMIT_MAX_TRACKED_KEYS: int = 10000
+    # Comma-separated reverse-proxy IPs/CIDRs trusted for X-Forwarded-For.
+    # Empty means never trust forwarded headers (use the direct peer IP).
+    TRUSTED_PROXY_IPS: str = ""
+
     # Phase 10.2B-6: Optional backend URL for auto-deriving UPSTOX_REDIRECT_URI
     BACKEND_URL: str = ""
 

@@ -46,6 +46,21 @@ export const registerEmail = (email, password, displayName) =>
 export const loginEmail = (email, password) =>
   api.post("/auth/login-email", { email, password }).then((r) => r.data);
 
+// F-01: email verification, resend, and legacy account owner-claim flows.
+export const verifyEmail = (token) =>
+  api.post("/auth/verify-email", { token }).then((r) => r.data);
+
+export const resendVerification = (email) =>
+  api.post("/auth/resend-verification", { email }).then((r) => r.data);
+
+export const requestClaim = (email) =>
+  api.post("/auth/claim/request", { email }).then((r) => r.data);
+
+export const completeClaim = (token, newPassword) =>
+  api
+    .post("/auth/claim/complete", { token, new_password: newPassword })
+    .then((r) => r.data);
+
 export const getMe = () => api.get("/auth/me").then((r) => r.data);
 
 export const logoutUser = () => api.post("/auth/logout").then((r) => r.data);
@@ -62,6 +77,12 @@ export const getGoogleState = () =>
 // Phase A security: state parameter binds the nonce to the auth attempt.
 export const loginGoogle = (credential, state) =>
   api.post("/auth/google", { credential, state }).then((r) => r.data);
+
+// F-01: authenticated linking of a verified Google identity to the signed-in
+// account.  Requires the current session (X-Session-Id header) and a fresh
+// backend state/nonce.
+export const linkGoogle = (credential, state) =>
+  api.post("/auth/google/link", { credential, state }).then((r) => r.data);
 
 // ---- Analytics Token (Phase 10.2B-4 frontend integration) ----
 

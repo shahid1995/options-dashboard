@@ -117,9 +117,19 @@ class TestWebSocketAuthorization:
     def test_broker_session_returns_token(self, db_session):
         uid = _create_user(db_session)
         sid = secrets.token_urlsafe(32)
-        create_session_record(db_session, uid, sid)
+        # F-03: a broker token must belong to an owned BrokerConnection.
+        conn_id = "conn-" + uid[:8]
+        db_session.add(
+            BrokerConnection(
+                id=conn_id, user_id=uid, broker="UPSTOX",
+                broker_account_id="acct-" + uid[:8], status="connected",
+                is_default=True,
+            )
+        )
+        db_session.flush()
+        create_session_record(db_session, uid, sid, broker_connection_id=conn_id)
         bt = BrokerToken(
-            connection_id="conn-" + uid[:8],
+            connection_id=conn_id,
             session_hash=hash_session_id(sid),
             broker_token_encrypted=encrypt("real-ws-broker-token"),
             created_at=datetime.now(timezone.utc),
@@ -277,4 +287,8 @@ class TestPlatformSessionConsolidation:
     def test_deps_resolve_user_uses_canonical_path(self):
         from app.routers.deps import _resolve_user
         source = inspect.getsource(_resolve_user)
-        assert "get_active_session" in source
+        # F-03: the canonical DB-backed resolver (session + active user + owned
+        # broker token) replaces any token_store cache lookup.
+        assert "resolve_session" in source
+        assert "token_store.get_token" not in source
+        assert "token_store" not in source.replace("in-memory token_store cache", "")

@@ -114,6 +114,29 @@ Broker connection records must remain associated with the correct StrikeNova use
 
 Broker account identification must not be used as a substitute for StrikeNova identity without an explicit identity-design decision.
 
+### INV-035 — Accounts must be ownership-verified before activation and never silently linked
+
+- Email/password registration creates a pending account; sign-in is impossible until the email is verified.
+- Verification/claim tokens are stored hashed, are single-use with an expiry, are consumed atomically, and reissuing revokes prior active tokens of the same purpose.
+- Register/resend/claim responses must be generic and non-enumerating (no existence, status, user ID, session, or cookie leakage).
+- An unauthenticated Google sign-in must not silently link to an existing password account; linking requires the authenticated `/auth/google/link` flow with a strictly verified Google email matching a verified account and an active session.
+- Legacy unverified password accounts and historical Google links are untrusted; they require the owner-claim flow with a new password and session revocation, and are never backfilled as verified.
+
+### INV-036 — Broker tokens resolve only through DB-backed active-session, active-user and owned-connection checks
+
+- A platform session marker is never treated as a broker token.
+- Session validity is authoritative in the database; a cache entry or platform marker must not bypass session revocation, expiry, user suspension, connection ownership, or broker-token expiry.
+- Cross-user broker token retrieval and missing-token fallback to another user's connection are forbidden.
+- `/chains/*` (REST and WebSocket), `/gex/live`, `/candles/*`, `/auth/status`, `/auth/me`, and `/auth/logout` resolve DB-backed session validity.
+- WebSocket revocation is re-checked at most every `WS_AUTH_REVALIDATE_SECONDS` (5 s) and before each polling fetch; per-message re-authentication is not claimed.
+
+### INV-037 — Auth endpoints must be rate-limited fail-closed
+
+- Authentication entry points enforce progressive per-account (keyed HMAC) and per-IP throttling with `429` and `Retry-After`; no permanent lockout.
+- Client IP resolution honours forwarded headers only from trusted proxies.
+- Limiter failure must fail closed (`503` + `Retry-After`).
+- Rate-limit state is process-local in memory; restart loss and lack of cross-worker sharing are acknowledged deployment limits until a shared store is introduced.
+
 ---
 
 ## 4. Paper-trading execution invariants

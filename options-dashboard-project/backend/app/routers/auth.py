@@ -4,7 +4,8 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from fastapi.responses import JSONResponse, RedirectResponse
 
@@ -13,16 +14,24 @@ from app.brokers.gateway import gateway
 from app.config import settings
 from app.db import SessionLocal, get_db
 from app.identity import (
+    CLAIM_ACCOUNT_PURPOSE,
+    VERIFY_EMAIL_PURPOSE,
     BrokerConnection,
+    GoogleAccountLinkRequiredError,
+    GoogleLinkUntrustedError,
     User,
+    consume_email_token,
     create_session_record,
     get_active_session,
     get_or_create_connection,
     get_or_create_user_from_google,
     get_or_create_user_from_upstox,
     hash_password,
+    issue_email_token,
+    link_google_to_user,
     remove_analytics_token,
     resolve_user_credentials,
+    revoke_all_user_sessions,
     revoke_session,
     store_analytics_token,
     store_credentials,
@@ -30,8 +39,51 @@ from app.identity import (
 )
 from app.routers.deps import CurrentUser, AuthenticatedUser, get_session_id
 from app.services import token_store
+from app.services.rate_limiter import enforce_auth_rate_limit
 
 logger = logging.getLogger(__name__)
+
+# F-01: byte-for-byte identical response for every registration outcome so an
+# anonymous caller cannot distinguish new, duplicate, OAuth-existing, or
+# race-condition accounts.
+GENERIC_REGISTER_RESPONSE = {
+    "ok": True,
+    "message": "If this email can be registered, check your inbox to verify your account.",
+}
+
+GENERIC_RESEND_RESPONSE = {
+    "ok": True,
+    "message": "If this account needs verification, a new email has been sent.",
+}
+
+GENERIC_CLAIM_RESPONSE = {
+    "ok": True,
+    "message": "If this account is eligible, a claim email has been sent.",
+}
+
+
+def _deliver_action_email(email: str, raw_token: str, purpose: str, ttl_minutes: int) -> None:
+    """Send a verification/claim link through the pluggable delivery boundary.
+
+    Raw tokens are never logged.
+    """
+    from app.services.email_delivery import EmailMessage, build_action_link, deliver_email
+
+    link = build_action_link(raw_token, purpose, settings.FRONTEND_ORIGIN)
+    if purpose == CLAIM_ACCOUNT_PURPOSE:
+        subject = "Claim your StrikeNova account"
+        body = (
+            f"Use this link within {ttl_minutes} minutes to verify ownership of "
+            f"your StrikeNova account and set a new password:\n\n{link}\n\n"
+            "If you did not request this, you can ignore this email."
+        )
+    else:
+        subject = "Verify your StrikeNova email"
+        body = (
+            f"Use this link within {ttl_minutes} minutes to verify your email:\n\n"
+            f"{link}\n\nIf you did not request this, you can ignore this email."
+        )
+    deliver_email(EmailMessage(to=email, subject=subject, text_body=body))
 
 def _serialize_utc(dt) -> str | None:
     """Serialize a datetime to ISO 8601 with explicit UTC offset.
@@ -57,6 +109,7 @@ SESSION_COOKIE = "session_id"
 
 @router.get("/login")
 def login(
+    request: Request,
     broker: str = Query(default="UPSTOX"),
     session_id: str | None = Depends(get_session_id),
 ):
@@ -70,31 +123,34 @@ def login(
     BYOB OAuth.  This avoids the OAuth-state-to-user-identity problem
     entirely (authenticated-first flow).
     """
+    enforce_auth_rate_limit("/auth/login", request)
     broker_id = broker.upper()
 
-    # Try to resolve user's per-user credentials (BYOB path)
+    # F-03: authentication for OAuth initiation is DB session validity, never
+    # the broker-token cache (a platform marker is not a broker token).
     user_credentials: dict = {}
+    authenticated = False
     if session_id:
-        token = token_store.get_token(session_id)
-        if token is not None:
-            # User is authenticated — try to find their broker credentials
-            db = SessionLocal()
-            try:
-                session = get_active_session(db, session_id)
-                if session is not None:
+        db = SessionLocal()
+        try:
+            session = get_active_session(db, session_id)
+            if session is not None:
+                account = db.query(User).filter(User.id == session.user_id).one_or_none()
+                if account is not None and account.status == "active":
+                    authenticated = True
                     try:
                         user_credentials = resolve_user_credentials(
                             session.user_id, broker_id, db
                         )
                     except ValueError:
                         pass  # No stored credentials — fall back to platform key
-            finally:
-                db.close()
+        finally:
+            db.close()
 
     # Phase 10.2B-3: Embed session_id in signed OAuth state for callback binding.
     # This eliminates the race condition where the callback couldn't identify
     # which user initiated the OAuth flow.
-    if session_id and token_store.get_token(session_id):
+    if authenticated and session_id:
         state = token_store.create_oauth_state(session_id=session_id, broker=broker_id)
     else:
         state = token_store.create_oauth_state()  # fallback: no session binding
@@ -109,6 +165,7 @@ def login(
 
 @router.get("/callback")
 async def callback(
+    request: Request,
     code: str | None = None,
     error: str | None = None,
     state: str | None = None,
@@ -119,6 +176,7 @@ async def callback(
     Both the authorization-code exchange AND the profile fetch use the
     SAME user's API key/secret.  No shared platform credentials in BYOB path.
     """
+    enforce_auth_rate_limit("/auth/callback", request)
     if error:
         return RedirectResponse(f"{settings.FRONTEND_ORIGIN}?login_error={quote(error)}")
     # Phase 10.2B-3: Extract session_id + broker from signed OAuth state.
@@ -300,6 +358,7 @@ def connect_broker(
 
 @router.post("/register")
 def register(
+    request: Request,
     email: str = Body(..., embed=True),
     password: str = Body(..., embed=True),
     display_name: str | None = Body(default=None, embed=True),
@@ -310,7 +369,8 @@ def register(
     This is a minimal registration endpoint for manual verification.
     The primary auth flow remains Upstox OAuth.
     """
-    email = email.strip().lower()
+    email = email.strip().lower() if isinstance(email, str) else ""
+    enforce_auth_rate_limit("/auth/register", request, account_identifier=email or None)
     if not email or "@" not in email:
         raise HTTPException(status_code=422, detail="A valid email address is required")
     if len(email) > 320:
@@ -322,34 +382,176 @@ def register(
     if len(password) > 128:
         raise HTTPException(status_code=422, detail="Password must be 128 characters or fewer")
 
-    # An anonymous registration request proves nothing about ownership of an
-    # existing account, so it must never attach or replace local credentials.
-    # Every pre-existing account shape fails closed with the same generic
-    # response: otherwise the route both enables account takeover (an attacker
-    # supplies an OAuth user's email and chooses their password) and leaks
-    # whether the address belongs to an OAuth or a local account.
-    # Linking a local password to an existing account requires a separate
-    # authenticated + recent-authentication (or verified single-use token)
-    # flow, which this endpoint deliberately does not implement.
+    # F-01: an anonymous registration request proves nothing about ownership of
+    # an existing account.  Every outcome (new, duplicate, OAuth-existing,
+    # concurrent IntegrityError) returns the same generic response with no
+    # user_id, no session and no cookie — preventing both pre-hijacking and
+    # account enumeration.
     existing = db.query(User).filter(User.email == email).one_or_none()
     if existing is not None:
-        raise HTTPException(
-            status_code=409, detail="An account with this email already exists"
-        )
+        return dict(GENERIC_REGISTER_RESPONSE)
 
+    ttl_minutes = settings.EMAIL_VERIFICATION_TOKEN_TTL_MINUTES
     user = User(
         id=str(uuid4()),
         email=email,
         password_hash=hash_password(password),
         display_name=display_name or email.split("@")[0],
-        status="active",
+        status="pending",
         identity_source="email",
+        email_verified_at=None,
     )
     db.add(user)
-    db.commit()
-    db.refresh(user)
+    try:
+        db.flush()
+        raw_token = issue_email_token(
+            db, user.id, VERIFY_EMAIL_PURPOSE, timedelta(minutes=ttl_minutes)
+        )
+        db.commit()
+    except IntegrityError:
+        # Concurrent registration for the same email — fail closed with the
+        # same generic response and do not send a verification email.
+        db.rollback()
+        return dict(GENERIC_REGISTER_RESPONSE)
 
-    return {"ok": True, "message": "Account created", "user_id": user.id}
+    _deliver_action_email(email, raw_token, VERIFY_EMAIL_PURPOSE, ttl_minutes)
+    return dict(GENERIC_REGISTER_RESPONSE)
+
+
+@router.post("/verify-email")
+def verify_email(
+    request: Request,
+    token: str = Body(..., embed=True),
+    db: Session = Depends(get_db),
+):
+    """Consume a single-use verification token and activate a pending account."""
+    enforce_auth_rate_limit("/auth/verify-email", request, account_identifier=token or None)
+    user_id = consume_email_token(db, token, VERIFY_EMAIL_PURPOSE)
+    if user_id is None:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Invalid or expired verification token")
+
+    user = db.query(User).filter(User.id == user_id).one_or_none()
+    if user is None:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Invalid or expired verification token")
+
+    if user.email_verified_at is None:
+        user.email_verified_at = datetime.now(timezone.utc)
+    if user.status == "pending":
+        user.status = "active"
+    db.commit()
+    return {"ok": True, "message": "Email verified. You can now sign in."}
+
+
+@router.post("/resend-verification")
+def resend_verification(
+    request: Request,
+    email: str = Body(..., embed=True),
+    db: Session = Depends(get_db),
+):
+    """Re-issue a verification email, invalidating any previous token.
+
+    Always returns the same generic response (no account enumeration).
+    """
+    email = email.strip().lower() if isinstance(email, str) else ""
+    enforce_auth_rate_limit("/auth/resend-verification", request, account_identifier=email or None)
+    if not email or "@" not in email:
+        raise HTTPException(status_code=422, detail="A valid email address is required")
+    if len(email) > 320:
+        raise HTTPException(status_code=422, detail="Email must be 320 characters or fewer")
+
+    user = db.query(User).filter(User.email == email).one_or_none()
+    if (
+        user is not None
+        and user.email_verified_at is None
+        and user.password_hash is not None
+        and user.status == "pending"
+    ):
+        ttl_minutes = settings.EMAIL_VERIFICATION_TOKEN_TTL_MINUTES
+        raw_token = issue_email_token(
+            db, user.id, VERIFY_EMAIL_PURPOSE, timedelta(minutes=ttl_minutes)
+        )
+        db.commit()
+        _deliver_action_email(email, raw_token, VERIFY_EMAIL_PURPOSE, ttl_minutes)
+    return dict(GENERIC_RESEND_RESPONSE)
+
+
+@router.post("/claim/request")
+def claim_request(
+    request: Request,
+    email: str = Body(..., embed=True),
+    db: Session = Depends(get_db),
+):
+    """Request an owner-claim email for a legacy/unverified account.
+
+    F-01: legacy accounts are never silently upgraded or linked.  The owner
+    must prove control of the account email, set a new password, and have all
+    existing sessions/broker tokens invalidated.  Always returns the same
+    generic response.
+    """
+    email = email.strip().lower() if isinstance(email, str) else ""
+    enforce_auth_rate_limit("/auth/claim/request", request, account_identifier=email or None)
+    if not email or "@" not in email:
+        raise HTTPException(status_code=422, detail="A valid email address is required")
+    if len(email) > 320:
+        raise HTTPException(status_code=422, detail="Email must be 320 characters or fewer")
+
+    user = db.query(User).filter(User.email == email).one_or_none()
+    eligible = (
+        user is not None
+        and user.email_verified_at is None
+        and (user.password_hash is not None or user.google_sub is not None)
+    )
+    if eligible:
+        ttl_minutes = settings.ACCOUNT_CLAIM_TOKEN_TTL_MINUTES
+        raw_token = issue_email_token(
+            db, user.id, CLAIM_ACCOUNT_PURPOSE, timedelta(minutes=ttl_minutes)
+        )
+        db.commit()
+        _deliver_action_email(email, raw_token, CLAIM_ACCOUNT_PURPOSE, ttl_minutes)
+    return dict(GENERIC_CLAIM_RESPONSE)
+
+
+@router.post("/claim/complete")
+def claim_complete(
+    request: Request,
+    token: str = Body(..., embed=True),
+    new_password: str = Body(..., embed=True),
+    db: Session = Depends(get_db),
+):
+    """Consume a claim token: verify email, set a new password, revoke sessions."""
+    enforce_auth_rate_limit("/auth/claim/complete", request, account_identifier=token or None)
+    if not new_password:
+        raise HTTPException(status_code=422, detail="Password must not be empty")
+    if len(new_password) < 8:
+        raise HTTPException(status_code=422, detail="Password must be at least 8 characters")
+    if len(new_password) > 128:
+        raise HTTPException(status_code=422, detail="Password must be 128 characters or fewer")
+
+    user_id = consume_email_token(db, token, CLAIM_ACCOUNT_PURPOSE)
+    if user_id is None:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Invalid or expired claim token")
+    user = db.query(User).filter(User.id == user_id).one_or_none()
+    if user is None:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Invalid or expired claim token")
+
+    now = datetime.now(timezone.utc)
+    user.password_hash = hash_password(new_password)
+    if user.email_verified_at is None:
+        user.email_verified_at = now
+    if user.status == "pending":
+        user.status = "active"
+    # Historical Google links (google_linked_at IS NULL) are untrusted: clear
+    # them so the owner must re-link through the authenticated flow.
+    if user.google_linked_at is None:
+        user.google_sub = None
+        user.google_email_verified = None
+    revoke_all_user_sessions(db, user.id)
+    db.commit()
+    return {"ok": True, "message": "Account claim complete. Sign in with your new password."}
 
 
 # ---------------------------------------------------------------------------
@@ -358,6 +560,7 @@ def register(
 
 @router.post("/login-email")
 def login_email(
+    request: Request,
     email: str = Body(..., embed=True),
     password: str = Body(..., embed=True),
     db: Session = Depends(get_db),
@@ -367,17 +570,35 @@ def login_email(
     Returns session_id in the response body (not in a cookie) so the
     frontend can store it in localStorage and send as X-Session-Id.
     """
-    email = email.strip().lower()
+    email = email.strip().lower() if isinstance(email, str) else ""
+    enforce_auth_rate_limit("/auth/login-email", request, account_identifier=email or None)
     if not email or not password:
         raise HTTPException(status_code=422, detail="Email and password are required")
 
     user = db.query(User).filter(User.email == email).one_or_none()
-    if user is None or not user.password_hash:
+    # F-01: verify the password BEFORE revealing status/verification state so
+    # the endpoint is not an account-state oracle.
+    if (
+        user is None
+        or not user.password_hash
+        or not verify_password(password, user.password_hash)
+    ):
         raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    if user.status == "pending":
+        raise HTTPException(
+            status_code=403,
+            detail="Email verification required. Check your inbox or request a new verification email.",
+        )
+    if user.email_verified_at is None:
+        # Legacy password account (pre-F-01).  Owner must complete the claim
+        # flow and set a new password; existing credentials do not sign in.
+        raise HTTPException(
+            status_code=403,
+            detail="Account verification required. Request an account claim email to set a new password.",
+        )
     if user.status != "active":
         raise HTTPException(status_code=403, detail="StrikeNova account is not active")
-    if not verify_password(password, user.password_hash):
-        raise HTTPException(status_code=401, detail="Invalid email or password")
 
     # Create session — generate a unique session-bound token (not a broker
     # access token; email login has no broker token).  Each login gets a
@@ -411,7 +632,7 @@ def login_email(
 # ---------------------------------------------------------------------------
 
 @router.post("/google/state")
-def google_oauth_state():
+def google_oauth_state(request: Request):
     """Generate an HMAC-signed state value for Google OAuth nonce binding.
 
     The frontend calls this before redirecting to Google.  It stores a
@@ -420,6 +641,7 @@ def google_oauth_state():
     When Google redirects back, the frontend sends the state alongside
     the id_token to POST /auth/google.
     """
+    enforce_auth_rate_limit("/auth/google/state", request)
     state = token_store.create_google_oauth_state()
     # Return both state and nonce.  The frontend must use the nonce value
     # (not generate its own) as the Google OAuth nonce parameter, so the
@@ -434,6 +656,7 @@ def google_oauth_state():
 
 @router.post("/google")
 def google_auth(
+    request: Request,
     credential: str = Body(..., embed=True),
     state: str | None = Body(default=None, embed=True),
     db: Session = Depends(get_db),
@@ -444,13 +667,16 @@ def google_auth(
     keys, extracts the user's identity, and creates or links a StrikeNova
     account.
 
-    Account linking:
-    - If a user with this Google sub exists → login.
-    - If a user with this email exists → link Google to existing account.
-    - Otherwise → create new account.
+    F-01 rules:
+    - Trusted Google link (created under the verified-email linking policy) → login.
+    - Legacy Google link → rejected as untrusted (owner must claim/re-link).
+    - Email matches an existing account → rejected with guidance to sign in
+      through the existing method and use authenticated POST /auth/google/link.
+    - Otherwise → create a new verified Google account.
 
     Returns session_id and user info (same shape as /auth/login-email).
     """
+    enforce_auth_rate_limit("/auth/google", request)
     if not credential:
         raise HTTPException(status_code=422, detail="Google credential is required")
 
@@ -474,6 +700,9 @@ def google_auth(
     google_user = _verify_google_token(credential, expected_nonce=expected_nonce)
     if google_user is None:
         raise HTTPException(status_code=401, detail="Invalid or expired Google credential")
+    # Defense in depth: only a strictly verified Google email may proceed.
+    if google_user.get("email_verified") is not True:
+        raise HTTPException(status_code=401, detail="Invalid or expired Google credential")
 
     # Get or create the StrikeNova user
     try:
@@ -483,6 +712,27 @@ def google_auth(
             email=google_user.get("email"),
             display_name=google_user.get("name"),
         )
+    except GoogleAccountLinkRequiredError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "An account with this email already exists. Sign in with your "
+                "existing method and link Google from your account settings."
+            ),
+        ) from exc
+    except GoogleLinkUntrustedError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This Google link requires re-verification. Request an account "
+                "claim email, set a new password, then link Google from your account."
+            ),
+        ) from exc
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=401, detail="Invalid or expired Google credential") from exc
     except Exception as exc:
         db.rollback()
         logger.exception("Failed to create/link Google user")
@@ -512,6 +762,58 @@ def google_auth(
             "identity_source": user.identity_source,
         },
     }
+
+
+@router.post("/google/link")
+def google_link(
+    request: Request,
+    credential: str = Body(..., embed=True),
+    state: str | None = Body(default=None, embed=True),
+    user: AuthenticatedUser = Depends(CurrentUser()),
+    db: Session = Depends(get_db),
+):
+    """Authenticated linking of a verified Google identity to the current user.
+
+    F-01: replaces silent auto-linking.  Requires a valid platform session,
+    a fresh Google state/nonce, and a verified Google email that matches the
+    authenticated account.  Legacy unverified accounts must complete the
+    owner-claim flow first.
+    """
+    enforce_auth_rate_limit("/auth/google/link", request, account_identifier=user.user_id)
+    if not credential:
+        raise HTTPException(status_code=422, detail="Google credential is required")
+    if not state:
+        raise HTTPException(
+            status_code=401,
+            detail="Google OAuth state is required. Please restart the link flow.",
+        )
+    expected_nonce = token_store.consume_google_oauth_state(state)
+    if expected_nonce is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired Google OAuth state")
+    google_user = _verify_google_token(credential, expected_nonce=expected_nonce)
+    if google_user is None or google_user.get("email_verified") is not True:
+        raise HTTPException(status_code=401, detail="Invalid or expired Google credential")
+
+    db_user = db.query(User).filter(User.id == user.user_id).one_or_none()
+    if db_user is None or db_user.status != "active":
+        raise HTTPException(status_code=403, detail="StrikeNova account is not active")
+    try:
+        link_google_to_user(
+            db,
+            db_user,
+            google_sub=google_user["sub"],
+            email=google_user.get("email"),
+            display_name=google_user.get("name"),
+        )
+        db.commit()
+    except GoogleAccountLinkRequiredError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {"ok": True, "linked": True, "email": db_user.email}
 
 
 def _verify_google_token(credential: str, expected_nonce: str) -> dict | None:
@@ -571,6 +873,20 @@ def _verify_google_token(credential: str, expected_nonce: str) -> dict | None:
             )
             return None
 
+        # F-01: require verified email address (strict boolean True), a
+        # non-empty subject and a non-empty email before any network fetch.
+        pre_sub = payload_pre.get("sub")
+        pre_email = payload_pre.get("email")
+        if not isinstance(pre_sub, str) or not pre_sub.strip():
+            logger.warning("Google token rejected: missing sub claim")
+            return None
+        if not isinstance(pre_email, str) or not pre_email.strip():
+            logger.warning("Google token rejected: missing email claim")
+            return None
+        if payload_pre.get("email_verified") is not True:
+            logger.warning("Google token rejected: email not verified")
+            return None
+
         # Nonce validation — MANDATORY.
         # The expected_nonce comes from the HMAC-signed state (required by
         # POST /auth/google).  The JWT nonce MUST match exactly.
@@ -612,12 +928,31 @@ def _verify_google_token(credential: str, expected_nonce: str) -> dict | None:
             rsa_key,
             algorithms=["RS256"],
             audience=client_id,
-            options={"verify_exp": True},
+            options={
+                "verify_exp": True,
+                "verify_aud": True,
+                "require": ["exp", "iss", "aud", "sub", "nonce"],
+            },
         )
 
+        # Post-decode re-validation (defense in depth against preflight drift).
+        if payload.get("iss") not in valid_issuers:
+            return None
+        if payload.get("nonce") != expected_nonce:
+            return None
+        if payload.get("email_verified") is not True:
+            return None
+        sub = payload.get("sub")
+        email = payload.get("email")
+        if not isinstance(sub, str) or not sub.strip():
+            return None
+        if not isinstance(email, str) or not email.strip():
+            return None
+
         return {
-            "sub": payload["sub"],
-            "email": payload.get("email"),
+            "sub": sub,
+            "email": email,
+            "email_verified": True,
             "name": payload.get("name"),
             "picture": payload.get("picture"),
         }
@@ -637,17 +972,26 @@ def _verify_google_token(credential: str, expected_nonce: str) -> dict | None:
 # ---------------------------------------------------------------------------
 
 @router.get("/status")
-def status(session_id: str | None = Depends(get_session_id)):
-    """Frontend calls this to check if the current session is valid."""
-    return {"logged_in": token_store.get_token(session_id) is not None}
+def status(
+    session_id: str | None = Depends(get_session_id),
+    db: Session = Depends(get_db),
+):
+    """Frontend calls this to check if the current session is valid.
+
+    F-04: DB session validity + active account status, never the broker-token
+    cache, so revoked/expired sessions and disabled accounts are reported
+    correctly after a restart or cache miss.
+    """
+    session = get_active_session(db, session_id)
+    if session is None:
+        return {"logged_in": False}
+    user = db.query(User).filter(User.id == session.user_id).one_or_none()
+    return {"logged_in": bool(user is not None and user.status == "active")}
 
 
 @router.get("/me")
 def me(session_id: str | None = Depends(get_session_id), db: Session = Depends(get_db)):
     """Return the authenticated StrikeNova account without broker secrets."""
-    if token_store.get_token(session_id) is None:
-        raise HTTPException(status_code=401, detail="Not logged in")
-
     session = get_active_session(db, session_id)
     if session is None:
         raise HTTPException(status_code=401, detail="StrikeNova session is invalid or expired")
@@ -670,13 +1014,16 @@ def me(session_id: str | None = Depends(get_session_id), db: Session = Depends(g
 
 @router.post("/logout")
 def logout(session_id: str | None = Depends(get_session_id), db: Session = Depends(get_db)):
-    if token_store.get_token(session_id) is None:
-        raise HTTPException(status_code=401, detail="Not logged in")
+    """Revoke the DB session and clear cached token state.
 
-    revoke_session(db, session_id)
-    db.commit()
+    F-04: works after restart/cache miss (DB-backed), revokes the durable
+    record and is idempotent for already-invalid/missing sessions.
+    """
+    if session_id:
+        revoke_session(db, session_id)
+        db.commit()
+        token_store.clear_token(session_id)
 
-    token_store.clear_token(session_id)
     response = JSONResponse({"ok": True})
     response.delete_cookie(SESSION_COOKIE, httponly=True, secure=True, samesite="none")
     return response

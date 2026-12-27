@@ -10,12 +10,17 @@ from __future__ import annotations
 
 import hashlib
 import hmac as _hmac
+import logging
 import os
+import secrets
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+logger = logging.getLogger(__name__)
+
 from cryptography.fernet import InvalidToken
-from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, UniqueConstraint, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -23,6 +28,28 @@ from app.db import Base
 
 
 SESSION_TTL = timedelta(hours=24)
+
+# Email-verification / account-claim token purposes.
+VERIFY_EMAIL_PURPOSE = "verify_email"
+CLAIM_ACCOUNT_PURPOSE = "claim_account"
+
+
+class GoogleAccountLinkRequiredError(Exception):
+    """Raised when Google sign-in matches an existing account by email.
+
+    Linking requires an authenticated, explicit re-authentication flow; an
+    anonymous Google sign-in must never attach a new google_sub to an existing
+    password or legacy account.
+    """
+
+
+class GoogleLinkUntrustedError(Exception):
+    """Raised when a historical Google link cannot be trusted.
+
+    Accounts linked before email-verified Google linking was enforced have
+    ``google_linked_at IS NULL`` and must be treated as unlinked until the
+    owner completes the claim/link flow.
+    """
 
 
 def _utcnow() -> datetime:
@@ -70,6 +97,12 @@ class User(Base):
     broker_provider: Mapped[str | None] = mapped_column(String(32), nullable=True)
     broker_user_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     google_sub: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    # F-01: email ownership and Google-link provenance.  NULL means the
+    # address/link was never verified under the current policy; legacy rows
+    # are never backfilled as verified.
+    email_verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    google_email_verified: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    google_linked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -91,6 +124,29 @@ class UserSession(Base):
     broker_connection_id: Mapped[str | None] = mapped_column(
         ForeignKey("broker_connections.id"), nullable=True
     )
+
+
+class EmailVerificationToken(Base):
+    """Hashed, single-use, expiring email-ownership token (F-01).
+
+    Only the SHA-256 hash of the raw token is stored.  A token is consumable
+    once via an atomic conditional UPDATE; issuing a new token for the same
+    user/purpose revokes all prior unconsumed tokens.  Purposes:
+      - ``verify_email``  : activate a pending email/password account
+      - ``claim_account`` : prove ownership of a legacy account, set a new
+                            password and invalidate existing sessions
+    """
+
+    __tablename__ = "email_verification_tokens"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    purpose: Mapped[str] = mapped_column(String(32), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class BrokerConnection(Base):
@@ -197,6 +253,111 @@ def hash_session_id(session_id: str) -> str:
     return hashlib.sha256(session_id.encode("utf-8")).hexdigest()
 
 
+def hash_email_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def issue_email_token(
+    db: Session,
+    user_id: str,
+    purpose: str,
+    ttl: timedelta,
+) -> str:
+    """Issue a new raw email token, revoking active tokens for this purpose.
+
+    Returns the raw token (never stored); callers must deliver it to the
+    account email and must not log it.
+    """
+    now = _utcnow()
+    db.execute(
+        update(EmailVerificationToken)
+        .where(
+            EmailVerificationToken.user_id == user_id,
+            EmailVerificationToken.purpose == purpose,
+            EmailVerificationToken.used_at.is_(None),
+            EmailVerificationToken.revoked_at.is_(None),
+        )
+        .values(revoked_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    raw = secrets.token_urlsafe(32)
+    db.add(
+        EmailVerificationToken(
+            user_id=user_id,
+            token_hash=hash_email_token(raw),
+            purpose=purpose,
+            created_at=now,
+            expires_at=now + ttl,
+        )
+    )
+    db.flush()
+    return raw
+
+
+def consume_email_token(db: Session, raw_token: str | None, purpose: str) -> str | None:
+    """Atomically consume a single-use token and return its user_id.
+
+    The conditional UPDATE guarantees that two concurrent consumers cannot
+    both succeed.  Returns None for unknown, revoked, expired, already-used
+    or wrong-purpose tokens.
+    """
+    if not raw_token:
+        return None
+    now = _utcnow()
+    token_hash = hash_email_token(raw_token)
+    result = db.execute(
+        update(EmailVerificationToken)
+        .where(
+            EmailVerificationToken.token_hash == token_hash,
+            EmailVerificationToken.purpose == purpose,
+            EmailVerificationToken.used_at.is_(None),
+            EmailVerificationToken.revoked_at.is_(None),
+            EmailVerificationToken.expires_at > now,
+        )
+        .values(used_at=now)
+        # Avoid SQLAlchemy's in-Python criteria re-evaluation against
+        # SQLite's naive datetimes (aware/naive comparison error); the
+        # conditional UPDATE itself remains the atomic consume guard.
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        return None
+    row = (
+        db.query(EmailVerificationToken)
+        .filter(EmailVerificationToken.token_hash == token_hash)
+        .execution_options(populate_existing=True)
+        .one_or_none()
+    )
+    return row.user_id if row is not None else None
+
+
+def revoke_all_user_sessions(db: Session, user_id: str) -> int:
+    """Revoke every active session for a user and null broker token ciphertext.
+
+    Used on account claim/password reset.  Returns the number of sessions
+    revoked.
+    """
+    now = _utcnow()
+    sessions = (
+        db.query(UserSession)
+        .filter(UserSession.user_id == user_id, UserSession.revoked_at.is_(None))
+        .all()
+    )
+    hashes = [s.session_hash for s in sessions]
+    for session in sessions:
+        session.revoked_at = now
+    if hashes:
+        db.query(BrokerToken).filter(BrokerToken.session_hash.in_(hashes)).update(
+            {
+                "broker_token_encrypted": None,
+                "broker_refresh_token_encrypted": None,
+            },
+            synchronize_session=False,
+        )
+    db.flush()
+    return len(sessions)
+
+
 def get_or_create_user_from_upstox(db: Session, profile: dict) -> User:
     """Map the authenticated Upstox identity to one durable StrikeNova user."""
     data = profile.get("data") if isinstance(profile, dict) else None
@@ -300,16 +461,137 @@ def get_active_session(db: Session, session_id: str | None) -> UserSession | Non
 # Platform session / broker token resolution
 # ---------------------------------------------------------------------------
 
+# Platform identity markers must never be interpreted as broker access tokens.
+PLATFORM_SESSION_MARKER_PREFIXES = ("email:", "google:")
+
+
+def is_platform_session_marker(value: str | None) -> bool:
+    """Return True when *value* is a platform identity marker, not a broker token."""
+    return isinstance(value, str) and value.startswith(PLATFORM_SESSION_MARKER_PREFIXES)
+
+
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+@dataclass(frozen=True)
+class ResolvedSession:
+    """Authoritative DB-backed session resolution result (F-03)."""
+
+    session: UserSession
+    user: User | None
+    user_active: bool
+    broker_token: str | None
+
+
+def resolve_broker_token_for_session(
+    db: Session,
+    session: UserSession,
+    user: User | None,
+) -> str | None:
+    """Resolve a broker token from the DB for a validated session/user pair.
+
+    F-03 security properties:
+    - The database is authoritative; the in-memory token_store cache is never
+      consulted, so revoking a session/account takes effect even on a cache hit.
+    - The user must be active.
+    - ``BrokerToken.connection_id`` must reference a ``BrokerConnection`` owned
+      by the resolved user.  Tokens attached to another user's connection are
+      denied (cross-user token retrieval).
+    - When the session is bound to a ``broker_connection_id``, the token must
+      belong to that exact connection.
+    - Platform markers (``email:``/``google:``) are never returned as broker
+      tokens.
+    - Expired broker tokens are denied.
+    """
+    if user is None or user.status != "active":
+        return None
+    now = _utcnow()
+    query = (
+        db.query(BrokerToken)
+        .join(BrokerConnection, BrokerToken.connection_id == BrokerConnection.id)
+        .filter(
+            BrokerToken.session_hash == session.session_hash,
+            BrokerToken.broker_token_encrypted.isnot(None),
+            BrokerConnection.user_id == user.id,
+            BrokerConnection.status == "connected",
+        )
+    )
+    if session.broker_connection_id is not None:
+        query = query.filter(BrokerToken.connection_id == session.broker_connection_id)
+    row = query.first()
+    if row is None:
+        return None
+    expires_at = _as_utc(row.broker_token_expires_at)
+    if expires_at is not None and expires_at <= now:
+        return None
+    try:
+        from app.crypto import decrypt
+
+        token = decrypt(row.broker_token_encrypted)
+    except (InvalidToken, ValueError, AttributeError, UnicodeError):
+        logger.warning(
+            "Broker token could not be decrypted during session resolution",
+            extra={"event": "auth.broker_token.resolve_failed"},
+        )
+        return None
+    if not token or is_platform_session_marker(token):
+        return None
+    return token
+
+
+def resolve_session(db: Session, session_id: str | None) -> ResolvedSession | None:
+    """Resolve session_id → DB-backed session, user status, and broker token.
+
+    Returns None only when the session itself is missing/expired/revoked.
+    A resolved session may carry ``user_active=False`` (suspended/disabled or
+    missing user) or ``broker_token=None`` (platform-only / no owned broker).
+    """
+    session = get_active_session(db, session_id)
+    if session is None:
+        return None
+    user = db.query(User).filter(User.id == session.user_id).one_or_none()
+    active = bool(user is not None and user.status == "active")
+    broker_token = (
+        resolve_broker_token_for_session(db, session, user) if active else None
+    )
+    return ResolvedSession(
+        session=session,
+        user=user,
+        user_active=active,
+        broker_token=broker_token,
+    )
+
+
+def resolve_session_by_id(session_id: str | None) -> ResolvedSession | None:
+    """DB-backed resolution using a short-lived SessionLocal (WS/token helpers)."""
+    if not session_id:
+        return None
+    try:
+        from app.db import SessionLocal
+
+        db = SessionLocal()
+        try:
+            return resolve_session(db, session_id)
+        finally:
+            db.close()
+    except (ImportError, SQLAlchemyError):
+        return None
+
 
 def resolve_platform_session(session_id: str | None) -> str | None:
     """Resolve session_id → user_id for a valid platform session.
 
-    Returns the user_id if the session exists, is not expired, and is not
-    revoked.  Returns None otherwise.
+    Returns the user_id if the session exists, is not expired/revoked, and the
+    owning user is active.  Returns None otherwise.
 
     This is the canonical platform-identity resolver — it NEVER returns a
-    broker token.  Use resolve_broker_token_by_session_hash() for broker
-    authorization.
+    broker token.  Use resolve_session()/resolve_broker_token_for_session() for
+    broker authorization.
     """
     if not session_id:
         return None
@@ -321,10 +603,12 @@ def resolve_platform_session(session_id: str | None) -> str | None:
         try:
             us = (
                 db.query(UserSession)
+                .join(User, User.id == UserSession.user_id)
                 .filter(
                     UserSession.session_hash == hash_session_id(session_id),
                     UserSession.revoked_at.is_(None),
                     UserSession.expires_at > now,
+                    User.status == "active",
                 )
                 .first()
             )
@@ -362,21 +646,26 @@ def resolve_broker_token_by_session_hash(session_hash: str | None) -> str | None
                     UserSession,
                     BrokerToken.session_hash == UserSession.session_hash,
                 )
+                .join(User, User.id == UserSession.user_id)
                 .filter(
                     BrokerToken.session_hash == session_hash,
                     BrokerToken.broker_token_encrypted.isnot(None),
                     UserSession.revoked_at.is_(None),
                     UserSession.expires_at > now,
+                    User.status == "active",
                 )
                 .first()
             )
             if row is not None:
                 bt, _us = row
-                return decrypt(bt.broker_token_encrypted)
+                token = decrypt(bt.broker_token_encrypted)
+                if not token or is_platform_session_marker(token):
+                    return None
+                return token
             return None
         finally:
             db.close()
-    except (ImportError, InvalidToken, SQLAlchemyError):
+    except (ImportError, InvalidToken, ValueError, AttributeError, UnicodeError, SQLAlchemyError):
         # Undecryptable/absent credentials resolve to "no token", never an error.
         return None
 
@@ -586,18 +875,29 @@ def get_or_create_user_from_google(
     email: str | None,
     display_name: str | None,
 ) -> User:
-    """Map a Google-authenticated identity to a durable StrikeNova user.
+    """Map a verified Google identity to a durable StrikeNova user (F-01).
 
-    Account linking rules:
-    1. If a user with this google_sub exists → update and return.
-    2. If a user with this email exists (email/password or Upstox) → link Google.
-    3. Otherwise → create a new user.
+    Rules:
+    1. Existing user with this google_sub:
+       - trusted only when ``google_linked_at`` and ``google_email_verified``
+         were set by the current linking policy; legacy links raise
+         ``GoogleLinkUntrustedError``.
+    2. Existing user with the same email (password, Upstox, pending, legacy):
+       never auto-link; raise ``GoogleAccountLinkRequiredError`` so the owner
+       must sign in through the existing method and use the authenticated
+       ``/auth/google/link`` flow.
+    3. Otherwise create a new active Google-verified account.
 
-    This prevents duplicate accounts when the same person uses multiple
-    sign-in methods.
+    Callers must only pass identity data from a Google ID token whose
+    ``email_verified`` claim was strictly ``True``.
     """
+    google_sub = (google_sub or "").strip()
     email = (email or "").strip().lower() or None
     display_name = (display_name or "").strip() or None
+    if not google_sub:
+        raise ValueError("Google identity did not contain a subject")
+    if not email:
+        raise ValueError("Google identity did not contain a verified email")
 
     # 1. Existing Google user
     existing = (
@@ -606,42 +906,92 @@ def get_or_create_user_from_google(
         .one_or_none()
     )
     if existing is not None:
-        existing.email = email or existing.email
+        if existing.google_linked_at is None or existing.google_email_verified is not True:
+            raise GoogleLinkUntrustedError(
+                "This Google link predates verified linking and must be re-established."
+            )
+        # Never overwrite an address owned by another account.
+        if email and existing.email != email:
+            other = db.query(User).filter(User.email == email).one_or_none()
+            if other is not None and other.id != existing.id:
+                raise GoogleAccountLinkRequiredError(
+                    "An account with this email already exists."
+                )
+            existing.email = email
         existing.display_name = display_name or existing.display_name
         existing.last_login_at = _utcnow()
         db.flush()
         return existing
 
-    # 2. Existing user with same email — link Google to existing account
-    if email:
-        existing = (
-            db.query(User)
-            .filter(User.email == email)
-            .one_or_none()
+    # 2. Existing user with same email — never silently link.
+    existing_email = (
+        db.query(User)
+        .filter(User.email == email)
+        .one_or_none()
+    )
+    if existing_email is not None:
+        raise GoogleAccountLinkRequiredError(
+            "An account with this email already exists."
         )
-        if existing is not None:
-            existing.google_sub = google_sub
-            existing.display_name = display_name or existing.display_name
-            existing.last_login_at = _utcnow()
-            # Update identity_source to reflect multi-provider
-            if existing.identity_source == "email":
-                existing.identity_source = "google"
-            db.flush()
-            return existing
 
-    # 3. New user
+    # 3. New user — Google has verified ownership of this email.
+    now = _utcnow()
     user = User(
         id=str(uuid4()),
         email=email,
         google_sub=google_sub,
+        google_email_verified=True,
+        google_linked_at=now,
+        email_verified_at=now,
         display_name=display_name,
         status="active",
         identity_source="google",
-        last_login_at=_utcnow(),
+        last_login_at=now,
     )
     db.add(user)
     db.flush()
     db.refresh(user)
+    return user
+
+
+def link_google_to_user(
+    db: Session,
+    user: User,
+    google_sub: str,
+    email: str | None,
+    display_name: str | None,
+) -> User:
+    """Authenticated linking of a verified Google identity to an account.
+
+    Requires the Google email to match the account's verified email and the
+    google_sub not to be attached to any other account.  Does not alter
+    verification state for legacy unverified accounts (those must complete
+    the owner-claim flow first).
+    """
+    google_sub = (google_sub or "").strip()
+    email = (email or "").strip().lower() or None
+    if not google_sub:
+        raise ValueError("Google identity did not contain a subject")
+    if not email or not user.email or email != user.email.strip().lower():
+        raise ValueError("Google email does not match the authenticated account")
+    if user.email_verified_at is None:
+        raise ValueError("Account email must be verified before linking Google")
+    conflict = (
+        db.query(User)
+        .filter(User.google_sub == google_sub, User.id != user.id)
+        .one_or_none()
+    )
+    if conflict is not None:
+        raise GoogleAccountLinkRequiredError("This Google account is already linked elsewhere")
+    if user.google_sub and user.google_sub != google_sub and user.google_linked_at is not None:
+        raise ValueError("A different Google account is already linked")
+
+    now = _utcnow()
+    user.google_sub = google_sub
+    user.google_email_verified = True
+    user.google_linked_at = now
+    user.display_name = (display_name or "").strip() or user.display_name
+    db.flush()
     return user
 
 

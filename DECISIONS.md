@@ -62,6 +62,7 @@ Do not rewrite historical decisions to make the history look cleaner. When direc
 | ADR-010 | Keep the public website and authenticated application as separate application/deployment concerns | Active |
 | ADR-011 | Preserve GitHub as implementation/project authority and keep durable knowledge outside implementation state | Active |
 | ADR-020 | Historical market data is entitlement-gated, bounded and owner-scoped; captured snapshots are not reconstructed history | Active |
+| ADR-021 | P0 account security remediation: verified accounts, non-enumerating registration, authenticated Google linking, auth rate limiting, DB-backed session/token validity | Active |
 | ADR-017 | PostgreSQL migration-lease protocol, versioned bootstrap/barrier and guarded operator migration path (see `docs/ADR-017-018-POSTGRES-LEASE-DESIGN.md`) | Approved |
 | ADR-018 | Dedicated migration identity and zero runtime privilege on migration infrastructure (see `docs/ADR-017-018-POSTGRES-LEASE-DESIGN.md`) | Approved |
 | ADR-019 | Clean-slate Neon PostgreSQL target; CockroachDB retired (`docs/ADR-019-NEON-CLEAN-SLATE.md`) | Active |
@@ -635,6 +636,45 @@ discrete uploaded captures, not reconstructed history.
 - `options-dashboard-project/backend/app/services/upstox_client.py`
 - `options-dashboard-project/backend/app/services/rate_limiter.py`
 - `options-dashboard-project/backend/tests/test_issue211_historical_range_and_entitlement.py`
+
+---
+
+## ADR-021 — P0 Account Security Remediation
+
+**Status:** Active
+**Date:** 2026-12
+**Category:** Security / Identity / Sessions
+
+### Context
+
+A read-only account security audit found pre-hijacking and silent-linking weaknesses in registration/Google auth (F-01), missing anti-automation controls on auth endpoints (F-02), in-memory/platform-marker session paths that bypassed DB revocation and ownership (F-03), `/auth/status`/`/auth/me`/`/auth/logout` depending on the token cache (F-04), and a missing `backfill_benchmark` module plus stale tests/CI gaps (F-16).
+
+### Decision
+
+1. Email/password accounts remain `pending` until email verification; verification/claim tokens are hashed, single-use, expiring, atomically consumed, and reissuing revokes prior tokens. Register/resend/claim return generic non-enumerating responses (this supersedes the generic `409` registration response described in earlier `SECURITY.md` §12.1).
+2. Legacy unverified password accounts and historical Google links are untrusted and must use the owner-claim flow with a new password; claiming verifies the account, revokes sessions, and clears untrusted legacy Google links. Legacy accounts are never backfilled as verified.
+3. Google sign-in requires strict claims (`email_verified === true`, `sub`, `iss`, `aud`, `exp`, `nonce` state binding). Existing accounts are not silently linked; authenticated `POST /auth/google/link` handles linking for verified matching emails.
+4. Auth entry points use a process-local progressive rate limiter with keyed HMAC account identifiers, trusted-proxy-aware IP resolution, `429` + `Retry-After`, and fail-closed `503` on limiter failure.
+5. Platform identity stays separate from broker tokens. DB-backed `UserSession` + active `User` + owned/connected `BrokerConnection` + unexpired broker token checks govern `/chains/*` (REST/WS), `/gex/live`, `/candles/*`, and `/auth/status|me|logout`; platform markers are rejected as broker tokens. WebSocket sessions revalidate every `WS_AUTH_REVALIDATE_SECONDS` (5 s) and before polling fetches.
+6. Email delivery goes through `services/email_delivery.py`; the default sender is a no-op, so configuring a real provider is a deployment follow-up. No new infrastructure (Redis/CAPTCHA) is introduced.
+
+### Consequences
+
+- Unverified or legacy accounts cannot sign in until ownership is verified; verification emails require a configured sender in real deployments.
+- Rate limiting is not durable across restarts and not shared across workers; a shared store is a future operational decision.
+- Existing tests that fabricated broker tokens without an owned `BrokerConnection` were updated to match the ownership invariant.
+- Migration `c4d5e6f7a8b9` adds `email_verification_tokens` and Google-link provenance columns; no shared/production database was migrated as part of this change.
+
+### Evidence
+
+- `options-dashboard-project/backend/app/identity.py`
+- `options-dashboard-project/backend/app/routers/auth.py`
+- `options-dashboard-project/backend/app/services/rate_limiter.py`
+- `options-dashboard-project/backend/app/services/email_delivery.py`
+- `options-dashboard-project/backend/app/services/token_store.py`
+- `options-dashboard-project/backend/app/routers/chains.py`, `live_gex.py`, `candles.py`, `deps.py`
+- `options-dashboard-project/backend/alembic/versions/c4d5e6f7a8b9_add_email_verification_and_google_link_provenance.py`
+- `options-dashboard-project/backend/tests/test_auth_security_p0.py`
 
 ---
 

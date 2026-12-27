@@ -21,10 +21,14 @@ vi.mock("@/lib/api", () => ({
   loginEmail: vi.fn(() => Promise.resolve({ session_id: "test-session" })),
   loginGoogle: vi.fn(() => Promise.resolve({})),
   getGoogleState: vi.fn(() => Promise.resolve({ state: "state", nonce: "nonce" })),
+  resendVerification: vi.fn(() => Promise.resolve({})),
+  requestClaim: vi.fn(() => Promise.resolve({})),
 }));
 vi.mock("@/lib/session", () => ({
   setSessionId: vi.fn(),
   captureGoogleIdTokenFromUrl: vi.fn(() => null),
+  consumeGoogleLinkIntent: vi.fn(() => null),
+  setGoogleLinkResult: vi.fn(),
 }));
 
 import AuthModal from "./AuthModal";

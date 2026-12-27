@@ -47,29 +47,27 @@ def _extract_session_id(
 def _resolve_user(db: Session, sid: str) -> AuthenticatedUser:
     """Core resolution: session_id → (user_id, access_token|None).
 
-    Two distinct lookups:
-    - token_store.get_token(sid) → broker access token (None if no broker)
-    - identity.get_active_session(db, sid) → platform session validity
+    F-03: both the platform session/user status and the broker token are
+    resolved from the database (``identity.resolve_session``), never from the
+    in-memory token_store cache.  A broker token is only returned when it is
+    stored against a BrokerConnection owned by the resolved user.
 
     Raises 401/403 on any failure.  Pure logic, no DI.
     """
-    from app.identity import get_active_session, User
-    from app.services import token_store
+    from app.identity import resolve_session
 
-    # Broker token: None for platform-only sessions, real token for broker sessions
-    broker_token = token_store.get_token(sid)
-
-    # Platform session validity: must exist and be active
-    session = get_active_session(db, sid)
-    if session is None:
+    resolved = resolve_session(db, sid)
+    if resolved is None:
         raise HTTPException(status_code=401, detail="Session is invalid or expired.")
 
-    user = db.query(User).filter(User.id == session.user_id).one_or_none()
-    if user is None or user.status != "active":
+    if not resolved.user_active or resolved.user is None:
         raise HTTPException(status_code=403, detail="StrikeNova account is not active.")
 
-    # access_token is None for platform-only sessions (no broker connected)
-    return AuthenticatedUser(user_id=user.id, access_token=broker_token)
+    # access_token is None for platform-only sessions (no owned broker token)
+    return AuthenticatedUser(
+        user_id=resolved.user.id,
+        access_token=resolved.broker_token,
+    )
 
 
 def get_current_user(

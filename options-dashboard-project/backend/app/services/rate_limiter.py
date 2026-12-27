@@ -16,7 +16,12 @@ Limits are configurable per endpoint. Default: 60 requests/minute.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import ipaddress
 import logging
+import math
+import threading
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
@@ -449,3 +454,275 @@ class GlobalRateLimiter:
             m.total_requests, m.successful_requests, m.rate_limit_429s,
             m.instruments_completed, m.instruments_total,
         )
+
+
+# ---------------------------------------------------------------------------
+# F-02: auth anti-automation rate limiter
+#
+# Process-local, thread-safe, progressive per-IP and per-account throttling
+# with bounded exponential backoff and automatic recovery (never a permanent
+# lockout).  State is lost on restart and is NOT shared across processes —
+# this is honest single-process behaviour; a shared store is a deployment
+# follow-up, not required for this remediation.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class AuthRateLimitRule:
+    """Limits and backoff for an auth endpoint group."""
+
+    ip_max_requests: int = 20
+    ip_window_seconds: int = 300
+    account_max_requests: int = 5
+    account_window_seconds: int = 300
+    backoff_base_seconds: int = 2
+    backoff_max_seconds: int = 900
+
+
+class _AuthBucket:
+    __slots__ = ("hits", "strikes", "blocked_until", "last_violation", "last_seen")
+
+    def __init__(self) -> None:
+        self.hits: deque[float] = deque()
+        self.strikes = 0
+        self.blocked_until = 0.0
+        self.last_violation = 0.0
+        self.last_seen = 0.0
+
+
+class AuthRateLimiter:
+    """Progressive per-IP + hashed per-account auth rate limiter."""
+
+    def __init__(
+        self,
+        rule: AuthRateLimitRule | None = None,
+        *,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._rule = rule
+        self._clock = clock or time.monotonic
+        self._lock = threading.Lock()
+        self._ip_buckets: dict[str, _AuthBucket] = {}
+        self._account_buckets: dict[str, _AuthBucket] = {}
+
+    def _current_rule(self) -> AuthRateLimitRule:
+        if self._rule is not None:
+            return self._rule
+        from app.config import settings
+
+        return AuthRateLimitRule(
+            ip_max_requests=max(1, int(settings.AUTH_RATE_LIMIT_IP_MAX)),
+            ip_window_seconds=max(1, int(settings.AUTH_RATE_LIMIT_IP_WINDOW_SECONDS)),
+            account_max_requests=max(1, int(settings.AUTH_RATE_LIMIT_ACCOUNT_MAX)),
+            account_window_seconds=max(1, int(settings.AUTH_RATE_LIMIT_ACCOUNT_WINDOW_SECONDS)),
+            backoff_base_seconds=max(1, int(settings.AUTH_RATE_LIMIT_BACKOFF_BASE_SECONDS)),
+            backoff_max_seconds=max(1, int(settings.AUTH_RATE_LIMIT_BACKOFF_MAX_SECONDS)),
+        )
+
+    @staticmethod
+    def _hash_account(endpoint: str, identifier: str) -> str:
+        """Keyed HMAC hash — raw emails/tokens/user IDs are never stored."""
+        from app.config import settings
+
+        pepper = getattr(settings, "TOKEN_ENCRYPTION_KEY", "") or "striknova-auth-rate-limit"
+        message = f"{endpoint}:{identifier.strip().lower()}".encode("utf-8")
+        return hmac.new(pepper.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+    def _get_bucket(self, store: dict[str, _AuthBucket], key: str) -> _AuthBucket:
+        bucket = store.get(key)
+        if bucket is None:
+            bucket = _AuthBucket()
+            store[key] = bucket
+        return bucket
+
+    def _prune(self, bucket: _AuthBucket, now: float, window: int) -> None:
+        cutoff = now - window
+        while bucket.hits and bucket.hits[0] <= cutoff:
+            bucket.hits.popleft()
+        # Recover from accumulated strikes after a quiet period so throttling
+        # is progressive, never a permanent lockout.
+        if bucket.strikes and bucket.blocked_until <= now and (
+            now - bucket.last_violation > max(window * 2, 300)
+        ):
+            bucket.strikes = 0
+
+    @staticmethod
+    def _too_many(retry_after: float, endpoint: str) -> HTTPException:
+        seconds = max(1, int(math.ceil(retry_after)))
+        return HTTPException(
+            status_code=429,
+            detail={
+                "error": "rate_limit_exceeded",
+                "endpoint": endpoint,
+                "retry_after_seconds": seconds,
+            },
+            headers={"Retry-After": str(seconds)},
+        )
+
+    def check(
+        self,
+        endpoint: str,
+        *,
+        ip: str,
+        account_identifier: str | None = None,
+    ) -> None:
+        """Consume one auth attempt or raise 429 with Retry-After."""
+        rule = self._current_rule()
+        now = self._clock()
+        ip_key = f"{endpoint}|ip|{ip or 'unknown'}"
+        account_key = (
+            f"{endpoint}|acct|{self._hash_account(endpoint, account_identifier)}"
+            if account_identifier
+            else None
+        )
+
+        with self._lock:
+            buckets: list[tuple[_AuthBucket, int, int]] = []
+            ip_bucket = self._get_bucket(self._ip_buckets, ip_key)
+            buckets.append((ip_bucket, rule.ip_max_requests, rule.ip_window_seconds))
+            account_bucket = None
+            if account_key is not None:
+                account_bucket = self._get_bucket(self._account_buckets, account_key)
+                buckets.append(
+                    (account_bucket, rule.account_max_requests, rule.account_window_seconds)
+                )
+
+            worst_retry = 0.0
+            for bucket, _limit, window in buckets:
+                self._prune(bucket, now, window)
+                bucket.last_seen = now
+                if bucket.blocked_until > now:
+                    worst_retry = max(worst_retry, bucket.blocked_until - now)
+            if worst_retry > 0:
+                raise self._too_many(worst_retry, endpoint)
+
+            violated = [
+                (bucket, limit, window)
+                for bucket, limit, window in buckets
+                if len(bucket.hits) >= limit
+            ]
+            if violated:
+                for bucket, _limit, _window in violated:
+                    bucket.strikes += 1
+                    bucket.last_violation = now
+                    backoff = min(
+                        float(rule.backoff_base_seconds) * (2 ** (bucket.strikes - 1)),
+                        float(rule.backoff_max_seconds),
+                    )
+                    bucket.blocked_until = now + backoff
+                    bucket.hits.clear()
+                    worst_retry = max(worst_retry, backoff)
+                self._bound_memory()
+                raise self._too_many(worst_retry, endpoint)
+
+            for bucket, _limit, _window in buckets:
+                bucket.hits.append(now)
+            self._bound_memory()
+
+    def _bound_memory(self) -> None:
+        """Best-effort bound on tracked keys (oldest idle entries evicted)."""
+        try:
+            from app.config import settings
+
+            limit = max(32, int(settings.AUTH_RATE_LIMIT_MAX_TRACKED_KEYS))
+        except Exception:  # pragma: no cover - config fallback
+            limit = 10000
+        for store in (self._ip_buckets, self._account_buckets):
+            if len(store) <= limit:
+                continue
+            overflow = len(store) - limit
+            oldest = sorted(store.items(), key=lambda kv: kv[1].last_seen)[:overflow]
+            for key, _bucket in oldest:
+                store.pop(key, None)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._ip_buckets.clear()
+            self._account_buckets.clear()
+
+
+def _trusted_proxy_networks() -> list:
+    from app.config import settings
+
+    raw = (getattr(settings, "TRUSTED_PROXY_IPS", "") or "").strip()
+    if not raw:
+        return []
+    networks = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            logger.warning("Ignoring invalid TRUSTED_PROXY_IPS entry")
+    return networks
+
+
+def _is_trusted_proxy(ip_text: str, networks: list) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_text)
+    except ValueError:
+        return False
+    return any(addr in network for network in networks)
+
+
+def get_client_ip(request) -> str:
+    """Resolve the client IP, honouring X-Forwarded-For only from trusted peers.
+
+    The direct peer is never overridden unless it is in TRUSTED_PROXY_IPS.
+    The rightmost untrusted hop in the forwarded chain is returned.
+    """
+    direct = getattr(getattr(request, "client", None), "host", None) or "unknown"
+    networks = _trusted_proxy_networks()
+    if not networks or not _is_trusted_proxy(direct, networks):
+        return direct
+    headers = getattr(request, "headers", None)
+    forwarded = headers.get("x-forwarded-for") if headers is not None else None
+    if not forwarded:
+        return direct
+    hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
+    for hop in reversed(hops + [direct]):
+        if not _is_trusted_proxy(hop, networks):
+            return hop
+    return hops[0] if hops else direct
+
+
+# Global process-local instance for auth endpoints.
+auth_rate_limiter = AuthRateLimiter()
+
+
+def enforce_auth_rate_limit(
+    endpoint: str,
+    request,
+    *,
+    account_identifier: str | None = None,
+) -> None:
+    """Apply auth rate limiting, failing closed if the limiter errors.
+
+    Fail-closed is intentional: if the limiter store/check cannot execute, the
+    auth request is refused (503 + Retry-After) rather than allowed unlimited.
+    """
+    from app.config import settings
+
+    if not getattr(settings, "AUTH_RATE_LIMIT_ENABLED", True):
+        return
+    try:
+        auth_rate_limiter.check(
+            endpoint,
+            ip=get_client_ip(request),
+            account_identifier=account_identifier,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # fail-closed boundary
+        logger.error(
+            "Auth rate limiter unavailable; failing closed: %s",
+            type(exc).__name__,
+            extra={"event": "auth.rate_limit.fail_closed", "endpoint": endpoint},
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "rate_limit_unavailable"},
+            headers={"Retry-After": "5"},
+        ) from exc

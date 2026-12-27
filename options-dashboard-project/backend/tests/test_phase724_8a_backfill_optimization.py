@@ -521,12 +521,13 @@ class TestFailureIsolation:
         strikes = [25000, 25050]
         _add_specs_for_expiry(db, "2024-10-03", strikes)
 
-        call_count = 0
+        # Each instrument is fetched across multiple bounded chunks, so fail
+        # every chunk of the second instrument rather than a global call count.
+        first_ik = "NSE_FO|250000|2024-10-03"
+        second_ik = "NSE_FO|250001|2024-10-03"
 
-        async def fail_second(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 2:
+        async def fail_second(instrument_key, *args, **kwargs):
+            if instrument_key == second_ik:
                 raise Exception("Instrument B failed")
             return [
                 ["2024-10-03T09:15:00+05:30", 150.0, 155.0, 148.0, 152.0, 5000, 325000],
@@ -539,7 +540,6 @@ class TestFailureIsolation:
         result = await orch.run_options()
 
         # First instrument's data should still be in DB
-        first_ik = "NSE_FO|250000|2024-10-03"
         candle_count = db.scalar(
             select(func.count(OptionCandle.id))
             .where(OptionCandle.instrument_key == first_ik)
@@ -685,12 +685,10 @@ class TestDatabaseTransactionIsolation:
         first_ik = all_specs[0].instrument_key
         second_ik = all_specs[1].instrument_key
 
-        call_count = 0
-
-        async def fail_after_first(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 2:
+        # Chunked contract-lifetime fetching issues several requests per
+        # instrument; target the second instrument by key, not global call #2.
+        async def fail_after_first(instrument_key, *args, **kwargs):
+            if instrument_key == second_ik:
                 raise Exception("Simulated failure for second instrument")
             return [
                 ["2024-10-03T09:15:00+05:30", 150.0, 155.0, 148.0, 152.0, 5000, 325000],

@@ -6,8 +6,18 @@ import {
   clearSessionId,
   captureSessionFromUrl,
   captureGoogleIdTokenFromUrl,
+  consumeGoogleLinkIntent,
+  setGoogleLinkResult,
 } from "./session";
-import { getStatus, getMe, logoutUser, loginEmail, registerEmail, loginGoogle } from "./api";
+import {
+  getStatus,
+  getMe,
+  logoutUser,
+  loginEmail,
+  registerEmail,
+  loginGoogle,
+  linkGoogle,
+} from "./api";
 
 /**
  * Central auth hook for the StrikeNova frontend.
@@ -25,15 +35,6 @@ export function useAuth() {
   // Capture session from OAuth callback URL fragment on mount
   useEffect(() => {
     captureSessionFromUrl();
-
-    // Handle Google OAuth redirect callback
-    const googleResult = captureGoogleIdTokenFromUrl();
-    if (googleResult) {
-      // Send the Google id_token to our backend
-      loginWithGoogle(googleResult.idToken).catch(() => {
-        // Error is already handled by loginWithGoogle
-      });
-    }
   }, []);
 
   // Check auth status on mount and when session changes
@@ -113,6 +114,35 @@ export function useAuth() {
       throw new Error(msg);
     }
   }, []);
+
+  // Handle Google OAuth redirect callback on authenticated pages.
+  // F-01: state/nonce must be forwarded to the backend, and a link-intent
+  // redirect calls the authenticated /auth/google/link endpoint instead of
+  // silently attempting a login.
+  useEffect(() => {
+    const googleResult = captureGoogleIdTokenFromUrl();
+    if (!googleResult) return;
+
+    const linkRedirect = consumeGoogleLinkIntent();
+    if (linkRedirect) {
+      linkGoogle(googleResult.idToken, googleResult.state)
+        .then(() => {
+          setGoogleLinkResult({ success: true, message: "Google account linked." });
+          window.location.assign(linkRedirect);
+        })
+        .catch((e) => {
+          const msg =
+            e?.response?.data?.detail || e.message || "Google link failed. Please try again.";
+          setGoogleLinkResult({ success: false, message: msg });
+          window.location.assign(linkRedirect);
+        });
+      return;
+    }
+
+    loginWithGoogle(googleResult.idToken, googleResult.state).catch(() => {
+      // Error is already handled by loginWithGoogle
+    });
+  }, [loginWithGoogle]);
 
   const logout = useCallback(async () => {
     try {

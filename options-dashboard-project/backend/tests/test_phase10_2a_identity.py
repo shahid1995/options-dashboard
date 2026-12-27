@@ -9,6 +9,7 @@ Covers the acceptance criteria from PHASE_10_2_IDENTITY_HARDENING.md §12:
   6. Same-user multi-session behavior
 """
 
+import secrets
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -380,18 +381,30 @@ class TestTokenStoreIntegration:
             _resolve_user(db_session, "orphan-session-id")
         assert exc_info.value.status_code == 401
 
-    def test_session_record_but_no_token_raises_401(self, db_session):
-        """Session record exists but no token in store → 401."""
+    def test_session_record_but_no_token_resolves_platform_identity(self, db_session):
+        """F-03/F-16: a valid DB session without a broker token is a valid
+        platform identity; resolution succeeds with access_token=None rather
+        than treating cache/token absence as an invalid session."""
         from app.routers.deps import _resolve_user
-        from fastapi import HTTPException
 
-        session_id, user_id = create_test_identity(db_session, "tok-gone")
-        # Clear the token (simulating restart)
-        token_store.clear_token()
+        user_id = str(uuid4())
+        db_session.add(
+            User(
+                id=user_id,
+                status="active",
+                identity_source="email",
+                broker_provider=None,
+            )
+        )
+        db_session.flush()
+        session_id = secrets.token_urlsafe(32)
+        create_session_record(db_session, user_id, session_id)
+        db_session.commit()
+        token_store._sessions.pop(session_id, None)
 
-        with pytest.raises(HTTPException) as exc_info:
-            _resolve_user(db_session, session_id)
-        assert exc_info.value.status_code == 401
+        result = _resolve_user(db_session, session_id)
+        assert result.user_id == user_id
+        assert result.access_token is None
 
     def test_revoke_session_blocks_resolution(self, db_session):
         """Revoking a session prevents future resolution."""

@@ -41,6 +41,16 @@ _sessions: dict[str, dict] = {}
 # Session TTL (24 hours) — matches the cookie max_age set in auth.py
 _SESSION_TTL_SECONDS = 60 * 60 * 24
 
+# Platform identity markers (email/password and Google sessions) are stored in
+# the session cache under their session_id for session creation bookkeeping,
+# but they are NEVER broker access tokens (F-03).  get_token() must reject
+# them so no endpoint can pass a marker to a broker adapter.
+PLATFORM_SESSION_MARKER_PREFIXES = ("email:", "google:")
+
+
+def is_platform_session_marker(value: str | None) -> bool:
+    return isinstance(value, str) and value.startswith(PLATFORM_SESSION_MARKER_PREFIXES)
+
 # ---------------------------------------------------------------------------
 # OAuth state management — signed with HMAC
 # ---------------------------------------------------------------------------
@@ -134,7 +144,11 @@ def get_token(session_id: str | None) -> str | None:
     if entry is not None:
         age = time.time() - entry["created_at"]
         if age <= _SESSION_TTL_SECONDS:
-            return entry["access_token"]
+            cached = entry.get("access_token")
+            if is_platform_session_marker(cached):
+                # Platform identity markers are never broker tokens.
+                return None
+            return cached
         # Expired — remove from memory
         _sessions.pop(session_id, None)
         logger.info(
@@ -485,8 +499,15 @@ def _load_token_from_db(session_id: str) -> str | None:
     Platform sessions never create BrokerToken rows.
     """
     from datetime import datetime, timezone
+    from sqlalchemy import or_
     from app.db import SessionLocal
-    from app.identity import BrokerToken, UserSession, hash_session_id
+    from app.identity import (
+        BrokerConnection,
+        BrokerToken,
+        User,
+        UserSession,
+        hash_session_id,
+    )
     from app.crypto import decrypt, get_fernet
 
     session_hash = hash_session_id(session_id)
@@ -494,18 +515,33 @@ def _load_token_from_db(session_id: str) -> str | None:
     try:
         now = datetime.now(timezone.utc)
 
-        # Path 1: Broker session — find BrokerToken + valid UserSession
+        # Path 1: Broker session — find BrokerToken + valid UserSession whose
+        # owning user is active and whose BrokerConnection is owned by that
+        # same user and connected (F-03: cross-user token retrieval denied).
         row = (
             db.query(BrokerToken, UserSession)
             .join(
                 UserSession,
                 BrokerToken.session_hash == UserSession.session_hash,
             )
+            .join(User, User.id == UserSession.user_id)
+            .join(BrokerConnection, BrokerToken.connection_id == BrokerConnection.id)
             .filter(
                 BrokerToken.session_hash == session_hash,
                 BrokerToken.broker_token_encrypted.isnot(None),
                 UserSession.revoked_at.is_(None),
                 UserSession.expires_at > now,
+                User.status == "active",
+                BrokerConnection.user_id == User.id,
+                BrokerConnection.status == "connected",
+                or_(
+                    BrokerToken.broker_token_expires_at.is_(None),
+                    BrokerToken.broker_token_expires_at > now,
+                ),
+                or_(
+                    UserSession.broker_connection_id.is_(None),
+                    BrokerToken.connection_id == UserSession.broker_connection_id,
+                ),
             )
             .first()
         )
@@ -527,7 +563,10 @@ def _load_token_from_db(session_id: str) -> str | None:
                 )
                 return None
             try:
-                return decrypt(bt.broker_token_encrypted)
+                token = decrypt(bt.broker_token_encrypted)
+                if not token or is_platform_session_marker(token):
+                    return None
+                return token
             except InvalidToken:
                 logger.warning(
                     "Stored broker token could not be decrypted (invalid token)",
@@ -565,24 +604,27 @@ def has_platform_session(session_id: str | None) -> bool:
     Use this in require_token() to distinguish 'platform-only session'
     from 'broker session' or 'no session'.
 
-    Returns True if a non-expired, non-revoked UserSession exists.
+    Returns True if a non-expired, non-revoked UserSession exists for an
+    active user (F-03: user status is part of validity).
     """
     if not session_id:
         return False
     try:
         from datetime import datetime, timezone
         from app.db import SessionLocal
-        from app.identity import UserSession, hash_session_id
+        from app.identity import User, UserSession, hash_session_id
 
         now = datetime.now(timezone.utc)
         db = SessionLocal()
         try:
             us = (
                 db.query(UserSession)
+                .join(User, User.id == UserSession.user_id)
                 .filter(
                     UserSession.session_hash == hash_session_id(session_id),
                     UserSession.revoked_at.is_(None),
                     UserSession.expires_at > now,
+                    User.status == "active",
                 )
                 .first()
             )

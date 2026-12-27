@@ -8,7 +8,13 @@ import {
   connectAnalyticsToken,
   getAnalyticsTokenStatus,
   removeAnalyticsToken,
+  getGoogleState,
+  resendVerification,
+  requestClaim,
 } from "@/lib/api";
+import { consumeGoogleLinkResult, setGoogleLinkIntent } from "@/lib/session";
+
+const GOOGLE_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID || "";
 
 /**
  * Phase 10.2B-5 — Settings / Account verification page (polished UX).
@@ -210,8 +216,13 @@ function AuthForm({ authLogin, authRegister }) {
     setIsError(false);
     try {
       if (mode === "register") {
-        await authRegister(email, password, displayName);
-        setMessage("Account created. You can now sign in.");
+        const result = await authRegister(email, password, displayName);
+        // F-01: registration is non-committal until the email is verified.
+        setMessage(
+          result?.message ||
+            "If this email can be registered, check your inbox to verify your account."
+        );
+        setIsError(false);
         setMode("login");
         setPassword("");
       } else {
@@ -222,6 +233,44 @@ function AuthForm({ authLogin, authRegister }) {
       setIsError(true);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleResend = async () => {
+    setMessage(null);
+    setIsError(false);
+    if (!email.trim()) {
+      setMessage("Enter your email address first.");
+      setIsError(true);
+      return;
+    }
+    try {
+      const data = await resendVerification(email.trim());
+      setMessage(
+        data?.message || "If this account needs verification, a new email has been sent."
+      );
+    } catch (err) {
+      setMessage(err.message || "Could not request a verification email.");
+      setIsError(true);
+    }
+  };
+
+  const handleClaim = async () => {
+    setMessage(null);
+    setIsError(false);
+    if (!email.trim()) {
+      setMessage("Enter your email address first.");
+      setIsError(true);
+      return;
+    }
+    try {
+      const data = await requestClaim(email.trim());
+      setMessage(
+        data?.message || "If this account is eligible, a claim email has been sent."
+      );
+    } catch (err) {
+      setMessage(err.message || "Could not request an account claim email.");
+      setIsError(true);
     }
   };
 
@@ -350,6 +399,54 @@ function AuthForm({ authLogin, authRegister }) {
           >
             {loading ? "Working…" : mode === "login" ? "Sign In" : "Create Account"}
           </button>
+
+          {mode === "login" && (
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                gap: 12,
+                flexWrap: "wrap",
+              }}
+            >
+              <button
+                type="button"
+                data-testid="settings-resend-verification"
+                onClick={handleResend}
+                disabled={loading}
+                style={{
+                  background: "none",
+                  border: "none",
+                  padding: 0,
+                  color: C.gold,
+                  fontSize: 11,
+                  cursor: "pointer",
+                  fontFamily: "inherit",
+                  textDecoration: "underline",
+                }}
+              >
+                Resend verification email
+              </button>
+              <button
+                type="button"
+                data-testid="settings-request-claim"
+                onClick={handleClaim}
+                disabled={loading}
+                style={{
+                  background: "none",
+                  border: "none",
+                  padding: 0,
+                  color: C.muted,
+                  fontSize: 11,
+                  cursor: "pointer",
+                  fontFamily: "inherit",
+                  textDecoration: "underline",
+                }}
+              >
+                Claim an existing account
+              </button>
+            </div>
+          )}
         </form>
 
         {/* Divider */}
@@ -401,6 +498,46 @@ function AuthForm({ authLogin, authRegister }) {
 // ─── Account section ───────────────────────────────────────────────────────
 
 function AccountSection({ user, onLogout }) {
+  const [linkMessage, setLinkMessage] = useState(null);
+  const [linkIsError, setLinkIsError] = useState(false);
+
+  useEffect(() => {
+    const result = consumeGoogleLinkResult();
+    if (result?.message) {
+      setLinkMessage(result.message);
+      setLinkIsError(!result.success);
+    }
+  }, []);
+
+  const handleLinkGoogle = async () => {
+    setLinkMessage(null);
+    setLinkIsError(false);
+    if (!GOOGLE_CLIENT_ID) {
+      setLinkMessage("Google Sign-In not configured.");
+      setLinkIsError(true);
+      return;
+    }
+    try {
+      const { state, nonce } = await getGoogleState();
+      setGoogleLinkIntent("/settings");
+      const params = new URLSearchParams({
+        client_id: GOOGLE_CLIENT_ID,
+        redirect_uri: window.location.origin,
+        response_type: "id_token",
+        scope: "openid email profile",
+        nonce,
+        state,
+        prompt: "select_account",
+      });
+      window.location.href = `https://accounts.google.com/o/oauth2/v2/auth?${params}`;
+    } catch (err) {
+      setLinkMessage(
+        err.message || "Failed to initialize Google account linking. Please try again."
+      );
+      setLinkIsError(true);
+    }
+  };
+
   return (
     <div style={card}>
       {/* Header row */}
@@ -417,6 +554,29 @@ function AccountSection({ user, onLogout }) {
           Sign Out
         </button>
       </div>
+
+      {linkMessage && (
+        <div style={{ marginBottom: 12 }}>
+          <FlashMessage text={linkMessage} isError={linkIsError} />
+        </div>
+      )}
+
+      {user.identity_source !== "google" && (
+        <div style={{ marginBottom: 12 }}>
+          <button
+            type="button"
+            data-testid="account-link-google"
+            onClick={handleLinkGoogle}
+            style={btnOutline}
+          >
+            Link Google account
+          </button>
+          <div style={{ fontSize: 10, color: C.faint, marginTop: 6, lineHeight: 1.4 }}>
+            Requires a verified account and a Google account with the same email.
+            You will be asked to sign in with Google, then returned here.
+          </div>
+        </div>
+      )}
 
       {/* Info grid */}
       <div

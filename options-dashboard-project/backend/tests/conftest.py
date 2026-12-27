@@ -46,6 +46,33 @@ if "PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules:
 @pytest.fixture(autouse=True)
 def reset_token_store():
     token_store.clear_token()
+    # F-02: auth rate-limiter state is process-local; reset between tests so
+    # one test's auth attempts cannot cause 429s in an unrelated test.
+    try:
+        from app.services.rate_limiter import auth_rate_limiter
+
+        auth_rate_limiter.reset()
+    except Exception:  # pragma: no cover - defensive for minimal test imports
+        pass
+    # F-01: never leak a captured email sender between tests.
+    try:
+        from app.services.email_delivery import reset_email_sender
+
+        reset_email_sender()
+    except Exception:  # pragma: no cover - defensive for minimal test imports
+        pass
     yield
     token_store.clear_token()
+    try:
+        from app.services.rate_limiter import auth_rate_limiter
+
+        auth_rate_limiter.reset()
+    except Exception:  # pragma: no cover
+        pass
+    try:
+        from app.services.email_delivery import reset_email_sender
+
+        reset_email_sender()
+    except Exception:  # pragma: no cover
+        pass
 

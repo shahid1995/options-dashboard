@@ -201,9 +201,11 @@ class TestWebSocketIntegration:
         """Broker session → get_token returns real broker token."""
         uid = _create_user(db_session)
         sid = secrets.token_urlsafe(32)
-        create_session_record(db_session, uid, sid)
+        # F-03: broker token must belong to an owned BrokerConnection.
+        conn = _create_connection(db_session, uid)
+        create_session_record(db_session, uid, sid, broker_connection_id=conn.id)
         bt = BrokerToken(
-            connection_id="conn-" + uid[:8],
+            connection_id=conn.id,
             session_hash=hash_session_id(sid),
             broker_token_encrypted=encrypt("ws-real-token"),
             created_at=datetime.now(timezone.utc),
@@ -244,10 +246,11 @@ class TestWebSocketIntegration:
         uid_b = _create_user(db_session)
         sid_a = secrets.token_urlsafe(32)
         sid_b = secrets.token_urlsafe(32)
+        conn_b = _create_connection(db_session, uid_b)
         create_session_record(db_session, uid_a, sid_a)
-        create_session_record(db_session, uid_b, sid_b)
+        create_session_record(db_session, uid_b, sid_b, broker_connection_id=conn_b.id)
         bt_b = BrokerToken(
-            connection_id="conn-b",
+            connection_id=conn_b.id,
             session_hash=hash_session_id(sid_b),
             broker_token_encrypted=encrypt("token-b"),
             created_at=datetime.now(timezone.utc),
@@ -287,10 +290,11 @@ class TestWebSocketIntegration:
         """live_gex must accept broker sessions."""
         from app.routers.live_gex import _require_token
         uid = _create_user(db_session)
+        conn = _create_connection(db_session, uid)
         sid = secrets.token_urlsafe(32)
-        create_session_record(db_session, uid, sid)
+        create_session_record(db_session, uid, sid, broker_connection_id=conn.id)
         bt = BrokerToken(
-            connection_id="conn-" + uid[:8],
+            connection_id=conn.id,
             session_hash=hash_session_id(sid),
             broker_token_encrypted=encrypt("live-gex-tok"),
             created_at=datetime.now(timezone.utc),

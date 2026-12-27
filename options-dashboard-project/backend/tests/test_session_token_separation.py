@@ -16,7 +16,13 @@ from uuid import uuid4
 from sqlalchemy.orm import sessionmaker
 
 from app.db import Base, SessionLocal
-from app.identity import User, UserSession, create_session_record, hash_session_id
+from app.identity import (
+    BrokerConnection,
+    User,
+    UserSession,
+    create_session_record,
+    hash_session_id,
+)
 from app.services import token_store
 
 
@@ -76,14 +82,25 @@ def _create_broker_session(db, broker_token_value="upstox_real_token_abc123"):
     )
     db.add(user)
     db.flush()
+    # F-03: the broker token must belong to a BrokerConnection owned by the user.
+    connection = BrokerConnection(
+        id=f"conn-{user_id[:8]}",
+        user_id=user_id,
+        broker="UPSTOX",
+        broker_account_id=f"acct-{user_id[:8]}",
+        status="connected",
+        is_default=True,
+    )
+    db.add(connection)
+    db.flush()
     # set_token creates the session_id AND persists the BrokerToken to DB
     session_id = token_store.set_token(
         broker_token_value,
-        connection_id=f"conn-{user_id[:8]}",
+        connection_id=connection.id,
         persist_to_db=True,
     )
     # Create matching UserSession DB record with the SAME session_id
-    create_session_record(db, user_id, session_id)
+    create_session_record(db, user_id, session_id, broker_connection_id=connection.id)
     db.commit()
     return session_id, user_id
 

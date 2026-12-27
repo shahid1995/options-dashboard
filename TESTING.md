@@ -193,6 +193,18 @@ Verify, where applicable:
 
 OAuth changes should additionally verify valid, tampered, expired, replayed, and incorrectly bound state.
 
+Account security (F-01–F-04) verification additionally covers:
+
+- pending account cannot sign in before verification; verification token is hashed, single-use, expiring, purpose-bound, and atomically consumed; resend revokes prior tokens;
+- generic non-enumerating register/resend/claim responses and safe `IntegrityError` handling;
+- legacy unverified password account / historical Google link must complete owner-claim with a new password, session revocation, and untrusted Google link clearing;
+- Google login/link strict claims (`email_verified`, `sub`, `iss`, `aud`, `exp`, `nonce`) and no silent link to an existing account;
+- progressive per-account/keyed and per-IP rate limiting with `429` + `Retry-After`, trusted-proxy XFF handling, and fail-closed `503` on limiter failure;
+- DB-backed session validity even with a populated cache, platform markers rejected as broker tokens, cross-user token denial, suspended/expired/revoked session rejection, and chains WebSocket handshake + periodic revalidation;
+- `/auth/status`, `/auth/me`, `/auth/logout` working after process restart/cache loss, with idempotent logout.
+
+Regression suite: `options-dashboard-project/backend/tests/test_auth_security_p0.py`.
+
 ### Broker integration
 
 Verify provider registration, adapter creation, capability mapping, provider error mapping, authentication failure behavior, token isolation, and unsupported capability behavior.
@@ -313,7 +325,8 @@ GitHub Actions is the repository's automated verification layer.
 - dependency installation;
 - application import verification;
 - selected GEX tests;
-- selected candle tests.
+- selected candle tests;
+- selected account security, auth, identity, session, OAuth, ownership, migration, and CORS tests (including `tests/test_auth_security_p0.py`).
 
 ### Pylint CI
 

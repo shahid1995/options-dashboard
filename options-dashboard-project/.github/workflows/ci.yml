@@ -25,6 +25,29 @@ jobs:
         run: python -m pytest tests/test_live_gex.py tests/test_gex_capture.py tests/test_gex_reliability.py tests/test_gex_security.py tests/test_historical_gex.py tests/test_historical_gex_analytics.py tests/test_gex_data_quality.py tests/test_upstox_market_feed.py -q
       - name: Run candle tests
         run: python -m pytest tests/test_candle_validation.py tests/test_candle_normalization.py tests/test_candle_coverage.py -q
+      - name: Run account security, auth, identity, session, OAuth and ownership tests
+        run: >-
+          python -m pytest
+          tests/test_auth_security_p0.py
+          tests/test_auth_router.py
+          tests/test_google_auth.py
+          tests/test_hardening_v3.py
+          tests/test_identity_hardening.py
+          tests/test_identity_hardening_v2.py
+          tests/test_identity_foundation.py
+          tests/test_phase9_security.py
+          tests/test_db_migration.py
+          tests/test_alembic_migrations.py
+          tests/test_broker_connection_migration.py
+          tests/test_phase10_2a_identity.py
+          tests/test_session_token_separation.py
+          tests/test_chains_router.py
+          tests/test_gex_ownership.py
+          tests/test_gex_final.py
+          tests/test_hardening_final.py
+          tests/test_gex_api.py
+          tests/test_cors.py
+          -q
 
   frontend:
     runs-on: ubuntu-latest

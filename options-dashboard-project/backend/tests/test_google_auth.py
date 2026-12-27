@@ -67,7 +67,7 @@ def _fake_google_credential(sub="google-user-123", email="test@gmail.com", name=
     _verify_google_token in the auth router to bypass that.
     """
     header = {"alg": "RS256", "typ": "JWT", "kid": "fake-key-id"}
-    payload = {"sub": sub, "email": email, "name": name, "aud": "fake-client-id"}
+    payload = {"sub": sub, "email": email, "name": name, "email_verified": True, "aud": "fake-client-id"}
     # We don't actually need a valid signature since we mock verification
     import base64
     h = base64.urlsafe_b64encode(json.dumps(header).encode()).decode().rstrip("=")
@@ -88,6 +88,7 @@ class TestGoogleAuthNewUser:
             "sub": "google-sub-001",
             "email": "newuser@gmail.com",
             "name": "New User",
+            "email_verified": True,
         }
         resp = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
         assert resp.status_code == 200
@@ -106,19 +107,29 @@ class TestGoogleAuthNewUser:
 
     @patch("app.routers.auth._verify_google_token")
     def test_new_google_user_no_email(self, mock_verify, client, db):
-        """Google account without public email."""
+        """F-01: Google identities without a verified email are rejected."""
         mock_verify.return_value = {
             "sub": "google-sub-no-email",
             "email": None,
             "name": "Anonymous",
+            "email_verified": True,
         }
         resp = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["ok"] is True
-        user = db.query(User).filter(User.google_sub == "google-sub-no-email").first()
-        assert user is not None
-        assert user.email is None
+        assert resp.status_code == 401
+        assert db.query(User).filter(User.google_sub == "google-sub-no-email").first() is None
+
+    @patch("app.routers.auth._verify_google_token")
+    def test_google_unverified_email_rejected(self, mock_verify, client, db):
+        """F-01: Google email_verified must be strictly True."""
+        mock_verify.return_value = {
+            "sub": "google-sub-unverified",
+            "email": "unverified@gmail.com",
+            "name": "Unverified",
+            "email_verified": False,
+        }
+        resp = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
+        assert resp.status_code == 401
+        assert db.query(User).filter(User.google_sub == "google-sub-unverified").first() is None
 
 
 # ---------------------------------------------------------------------------
@@ -126,11 +137,11 @@ class TestGoogleAuthNewUser:
 # ---------------------------------------------------------------------------
 
 class TestGoogleAccountLinking:
-    """Google auth links to existing email/password account."""
+    """F-01: anonymous Google sign-in never silently links to an existing account."""
 
     @patch("app.routers.auth._verify_google_token")
     def test_link_google_to_existing_email_user(self, mock_verify, client, db):
-        """User registered with email, later signs in with Google."""
+        """Existing email account + Google login → 409 guidance, no silent link."""
         from app.identity import hash_password
 
         # Create an existing email/password user
@@ -151,16 +162,16 @@ class TestGoogleAccountLinking:
             "sub": "google-sub-link",
             "email": "linktest@gmail.com",
             "name": "Google User",
+            "email_verified": True,
         }
         resp = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["ok"] is True
+        assert resp.status_code == 409
+        assert "link Google" in resp.json()["detail"]
 
-        # Same user should be returned (linked, not duplicated)
+        # Existing account is unchanged: no sub attached, no source rewrite.
         db.refresh(user)
-        assert user.google_sub == "google-sub-link"
-        assert user.identity_source == "google"  # Updated from "email"
+        assert user.google_sub is None
+        assert user.identity_source == "email"
         assert user.password_hash is not None  # Password preserved
 
     @patch("app.routers.auth._verify_google_token")
@@ -170,6 +181,7 @@ class TestGoogleAccountLinking:
             "sub": "google-sub-repeat",
             "email": "repeat@gmail.com",
             "name": "Repeat User",
+            "email_verified": True,
         }
         resp1 = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
         assert resp1.status_code == 200
@@ -210,9 +222,10 @@ class TestDuplicateAccountProtection:
             "sub": "google-nodup",
             "email": "nodup@gmail.com",
             "name": "No Dup",
+            "email_verified": True,
         }
         resp = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
-        assert resp.status_code == 200
+        assert resp.status_code == 409
 
         # Count should not increase
         new_count = db.query(User).count()
@@ -220,7 +233,7 @@ class TestDuplicateAccountProtection:
 
     @patch("app.routers.auth._verify_google_token")
     def test_google_does_not_duplicate_with_upstox_user(self, mock_verify, client, db):
-        """Upstox user with same email should be linked, not duplicated."""
+        """Upstox user with same email is not silently linked or duplicated."""
         user = User(
             id=str(uuid4()),
             email="upstoxuser@gmail.com",
@@ -232,18 +245,21 @@ class TestDuplicateAccountProtection:
         )
         db.add(user)
         db.commit()
+        original_count = db.query(User).count()
 
         mock_verify.return_value = {
             "sub": "google-sub-upstox",
             "email": "upstoxuser@gmail.com",
             "name": "Upstox Google",
+            "email_verified": True,
         }
         resp = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
-        assert resp.status_code == 200
+        assert resp.status_code == 409
+        assert db.query(User).count() == original_count
 
-        # Upstox user should now have google_sub
+        # Upstox user remains unlinked until authenticated /auth/google/link.
         db.refresh(user)
-        assert user.google_sub == "google-sub-upstox"
+        assert user.google_sub is None
 
 
 # ---------------------------------------------------------------------------
@@ -284,6 +300,7 @@ class TestGoogleSessionManagement:
             "sub": "google-me-test",
             "email": "metest@gmail.com",
             "name": "ME Test",
+            "email_verified": True,
         }
         resp = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
         session_id = resp.json()["session_id"]
@@ -302,6 +319,7 @@ class TestGoogleSessionManagement:
             "sub": "google-logout-test",
             "email": "logout@gmail.com",
             "name": "Logout Test",
+            "email_verified": True,
         }
         resp = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
         session_id = resp.json()["session_id"]
@@ -320,6 +338,7 @@ class TestGoogleSessionManagement:
             "sub": "google-unique-session",
             "email": "unique@gmail.com",
             "name": "Unique Session",
+            "email_verified": True,
         }
         resp1 = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
         resp2 = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
@@ -342,6 +361,7 @@ class TestAuthMe:
             "sub": "google-me-data",
             "email": "medata@gmail.com",
             "name": "ME Data",
+            "email_verified": True,
         }
         resp = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
         session_id = resp.json()["session_id"]
@@ -374,6 +394,7 @@ class TestIdentitySourceTracking:
             "sub": "src-google",
             "email": "src@gmail.com",
             "name": "Src Test",
+            "email_verified": True,
         }
         resp = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
         assert resp.json()["user"]["identity_source"] == "google"
@@ -396,12 +417,14 @@ class TestIdentitySourceTracking:
             "sub": "src-update-google",
             "email": "srcupdate@gmail.com",
             "name": "Source Update",
+            "email_verified": True,
         }
         resp = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
-        assert resp.status_code == 200
+        assert resp.status_code == 409
 
         db.refresh(user)
-        assert user.identity_source == "google"
+        assert user.identity_source == "email"
+        assert user.google_sub is None
 
 
 # ---------------------------------------------------------------------------
@@ -413,14 +436,16 @@ class TestGoogleAuthEdgeCases:
 
     @patch("app.routers.auth._verify_google_token")
     def test_inactive_user_rejected(self, mock_verify, client, db):
-        from app.identity import hash_password
-
+        now = datetime.now(timezone.utc)
         user = User(
             id=str(uuid4()),
             email="inactive@gmail.com",
-            password_hash=hash_password("TestPass123!"),
+            google_sub="google-inactive",
+            google_email_verified=True,
+            google_linked_at=now,
+            email_verified_at=now,
             status="suspended",
-            identity_source="email",
+            identity_source="google",
         )
         db.add(user)
         db.commit()
@@ -429,6 +454,7 @@ class TestGoogleAuthEdgeCases:
             "sub": "google-inactive",
             "email": "inactive@gmail.com",
             "name": "Inactive",
+            "email_verified": True,
         }
         resp = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
         assert resp.status_code == 403
@@ -436,19 +462,21 @@ class TestGoogleAuthEdgeCases:
 
     @patch("app.routers.auth._verify_google_token")
     def test_google_sub_case_sensitive(self, mock_verify, client, db):
-        """Google subs are case-sensitive (they shouldn't be, but verify behavior)."""
+        """Google subs are case-sensitive."""
         mock_verify.return_value = {
             "sub": "CASE-SENSITIVE-SUB",
-            "email": None,
+            "email": "case1@gmail.com",
             "name": "Case Test",
+            "email_verified": True,
         }
         resp1 = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
         assert resp1.status_code == 200
 
         mock_verify.return_value = {
             "sub": "case-sensitive-sub",  # Different case
-            "email": None,
+            "email": "case2@gmail.com",
             "name": "Case Test 2",
+            "email_verified": True,
         }
         resp2 = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
         assert resp2.status_code == 200
@@ -463,6 +491,7 @@ class TestGoogleAuthEdgeCases:
             "sub": "sub-upper",
             "email": "UPPER@GMAIL.COM",
             "name": "Upper",
+            "email_verified": True,
         }
         resp = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
         assert resp.status_code == 200
@@ -488,6 +517,7 @@ class TestGoogleNonceValidation:
         payload = {
             "sub": "123",
             "email": "test@gmail.com",
+            "email_verified": True,
             "iss": "https://accounts.google.com",
             "aud": "test",
             "exp": int(time.time()) + 3600,
@@ -497,7 +527,7 @@ class TestGoogleNonceValidation:
         p = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
         token = f"{h}.{p}.fake-sig"
 
-        with patch("app.config.settings.GOOGLE_CLIENT_ID", "test"):
+        with patch("app.routers.auth.settings.GOOGLE_CLIENT_ID", "test"):
             result = _verify_google_token(token, expected_nonce="any")
             assert result is None  # Rejected: missing nonce in JWT
 
@@ -510,6 +540,7 @@ class TestGoogleNonceValidation:
         payload = {
             "sub": "123",
             "email": "test@gmail.com",
+            "email_verified": True,
             "iss": "https://evil.com",
             "aud": "test",
             "exp": int(time.time()) + 3600,
@@ -519,7 +550,7 @@ class TestGoogleNonceValidation:
         p = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
         token = f"{h}.{p}.fake-sig"
 
-        with patch("app.config.settings.GOOGLE_CLIENT_ID", "test"):
+        with patch("app.routers.auth.settings.GOOGLE_CLIENT_ID", "test"):
             result = _verify_google_token(token, expected_nonce="valid-nonce")
             assert result is None  # Rejected: wrong issuer
 
@@ -530,6 +561,7 @@ class TestGoogleNonceValidation:
             "sub": "google-no-persist",
             "email": "nopersist@gmail.com",
             "name": "No Persist",
+            "email_verified": True,
         }
         resp = client.post("/auth/google", json={"credential": "fake-jwt", "state": _make_valid_state()})
         assert resp.status_code == 200
@@ -560,6 +592,7 @@ class TestGoogleNonceValidation:
             "sub": "google-nonce-test",
             "email": "nonce@gmail.com",
             "name": "Nonce Test",
+            "email_verified": True,
         }
         resp = client.post("/auth/google", json={
             "credential": "fake-jwt",
@@ -621,6 +654,7 @@ class TestGoogleNonceValidation:
         payload = {
             "sub": "123",
             "email": "test@gmail.com",
+            "email_verified": True,
             "iss": "https://accounts.google.com",
             "aud": "test",
             "exp": int(time.time()) + 3600,
@@ -630,7 +664,7 @@ class TestGoogleNonceValidation:
         p = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
         token = f"{h}.{p}.fake-sig"
 
-        with patch("app.config.settings.GOOGLE_CLIENT_ID", "test"):
+        with patch("app.routers.auth.settings.GOOGLE_CLIENT_ID", "test"):
             result = _verify_google_token(token, expected_nonce=nonce_a)
             assert result is None  # Rejected: nonce mismatch
 
@@ -723,6 +757,7 @@ class TestGoogleMandatoryNonceBinding:
             "sub": "google-reuse-test",
             "email": "reuse@gmail.com",
             "name": "Reuse Test",
+            "email_verified": True,
         }
 
         # First use — should succeed
@@ -755,6 +790,7 @@ class TestGoogleMandatoryNonceBinding:
         payload = {
             "sub": "123",
             "email": "test@gmail.com",
+            "email_verified": True,
             "iss": "https://accounts.google.com",
             "aud": "test",
             "exp": int(time.time()) + 3600,
@@ -764,7 +800,7 @@ class TestGoogleMandatoryNonceBinding:
         p = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
         token = f"{h}.{p}.fake-sig"
 
-        with patch("app.config.settings.GOOGLE_CLIENT_ID", "test"):
+        with patch("app.routers.auth.settings.GOOGLE_CLIENT_ID", "test"):
             result = _verify_google_token(token, expected_nonce=nonce_a)
             assert result is None  # Rejected: nonce mismatch
 
@@ -781,6 +817,7 @@ class TestGoogleMandatoryNonceBinding:
             "sub": "google-nonce-match",
             "email": "match@gmail.com",
             "name": "Match Test",
+            "email_verified": True,
         }
         resp = client.post("/auth/google", json={
             "credential": "fake-jwt",
@@ -805,6 +842,7 @@ class TestGoogleMandatoryNonceBinding:
         payload = {
             "sub": "123",
             "email": "test@gmail.com",
+            "email_verified": True,
             "iss": "https://accounts.google.com",
             "aud": "test",
             "exp": int(time.time()) + 3600,
@@ -814,7 +852,7 @@ class TestGoogleMandatoryNonceBinding:
         p = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
         token = f"{h}.{p}.fake-sig"
 
-        with patch("app.config.settings.GOOGLE_CLIENT_ID", "test"):
+        with patch("app.routers.auth.settings.GOOGLE_CLIENT_ID", "test"):
             result = _verify_google_token(token, expected_nonce=nonce)
             assert result is None  # Rejected: missing nonce in JWT
 
@@ -828,6 +866,7 @@ class TestGoogleMandatoryNonceBinding:
         payload = {
             "sub": "123",
             "email": "test@gmail.com",
+            "email_verified": True,
             "iss": "https://evil.com",
             "aud": "test",
             "exp": int(time.time()) + 3600,
@@ -837,7 +876,7 @@ class TestGoogleMandatoryNonceBinding:
         p = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
         token = f"{h}.{p}.fake-sig"
 
-        with patch("app.config.settings.GOOGLE_CLIENT_ID", "test"):
+        with patch("app.routers.auth.settings.GOOGLE_CLIENT_ID", "test"):
             result = _verify_google_token(token, expected_nonce="valid-nonce")
             assert result is None  # Rejected: wrong issuer
 
@@ -851,6 +890,7 @@ class TestGoogleMandatoryNonceBinding:
         payload = {
             "sub": "123",
             "email": "test@gmail.com",
+            "email_verified": True,
             "iss": "https://accounts.google.com",
             "aud": "wrong-client-id",
             "exp": int(time.time()) + 3600,
@@ -860,7 +900,7 @@ class TestGoogleMandatoryNonceBinding:
         p = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
         token = f"{h}.{p}.fake-sig"
 
-        with patch("app.config.settings.GOOGLE_CLIENT_ID", "correct-client-id"):
+        with patch("app.routers.auth.settings.GOOGLE_CLIENT_ID", "correct-client-id"):
             # This will fail at PyJWT audience check (wrong aud vs GOOGLE_CLIENT_ID)
             # The nonce check passes, issuer check passes, but JWT verification fails
             result = _verify_google_token(token, expected_nonce="valid-nonce")
@@ -876,6 +916,7 @@ class TestGoogleMandatoryNonceBinding:
         payload = {
             "sub": "123",
             "email": "test@gmail.com",
+            "email_verified": True,
             "iss": "https://accounts.google.com",
             "aud": "test",
             "exp": int(time.time()) - 3600,  # Expired 1 hour ago
@@ -885,7 +926,7 @@ class TestGoogleMandatoryNonceBinding:
         p = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
         token = f"{h}.{p}.fake-sig"
 
-        with patch("app.config.settings.GOOGLE_CLIENT_ID", "test"):
+        with patch("app.routers.auth.settings.GOOGLE_CLIENT_ID", "test"):
             # This will pass nonce/issuer pre-flight checks but fail at PyJWT exp check
             result = _verify_google_token(token, expected_nonce="valid-nonce")
             assert result is None  # Rejected: expired JWT

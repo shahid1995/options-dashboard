@@ -38,22 +38,28 @@ _live_gex_service = LiveGexService()
 # ---------------------------------------------------------------------------
 
 def _require_token(session_id: str | None) -> str:
-    """Validate session and return the broker access token.
+    """Validate session and return the broker access token (DB-backed, F-03).
+
+    The database is authoritative (never the token_store cache): the session
+    must be active for an active user and the broker token must belong to a
+    BrokerConnection owned by that user.  Platform markers are never accepted.
 
     Raises 401 if session is invalid/expired (not logged in).
-    Raises 403 if session is valid but no broker token is available.
+    Raises 403 if the account is inactive, or no owned broker token exists.
     """
-    token = token_store.get_token(session_id) if session_id else None
-    if token:
-        return token
+    from app.identity import resolve_session_by_id
 
-    # No broker token — check if session is valid at all
-    if session_id and token_store.has_platform_session(session_id):
-        raise HTTPException(
-            status_code=403,
-            detail="No broker token available. Connect your broker to view market data.",
-        )
-    raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
+    resolved = resolve_session_by_id(session_id)
+    if resolved is None:
+        raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
+    if not resolved.user_active:
+        raise HTTPException(status_code=403, detail="StrikeNova account is not active.")
+    if resolved.broker_token:
+        return resolved.broker_token
+    raise HTTPException(
+        status_code=403,
+        detail="No broker token available. Connect your broker to view market data.",
+    )
 
 
 def _resolve_symbol(symbol: str) -> str:

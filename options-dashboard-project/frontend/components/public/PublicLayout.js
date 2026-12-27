@@ -6,9 +6,13 @@ import { PUBLIC_DS_CSS } from "./motion";
 import PublicHeader from "./PublicHeader";
 import PublicFooter from "./PublicFooter";
 import AuthModalProvider from "./AuthModalContext";
-import { captureGoogleIdTokenFromUrl } from "@/lib/session";
-import { loginGoogle } from "@/lib/api";
-import { setSessionId } from "@/lib/session";
+import {
+  captureGoogleIdTokenFromUrl,
+  consumeGoogleLinkIntent,
+  setGoogleLinkResult,
+  setSessionId,
+} from "@/lib/session";
+import { linkGoogle, loginGoogle } from "@/lib/api";
 
 /**
  * Handles Google OAuth redirect callback on public pages.
@@ -22,6 +26,23 @@ function GoogleRedirectHandler() {
     const result = captureGoogleIdTokenFromUrl();
     if (result) {
       const { idToken, redirectPath, state } = result;
+      const linkRedirect = consumeGoogleLinkIntent();
+      if (linkRedirect) {
+        // F-01: authenticated Google linking (signed-in user). The backend
+        // requires the existing session header and a verified matching email.
+        linkGoogle(idToken, state)
+          .then(() => {
+            setGoogleLinkResult({ success: true, message: "Google account linked." });
+            router.push(linkRedirect);
+          })
+          .catch((err) => {
+            const msg =
+              err?.response?.data?.detail || err.message || "Google link failed. Please try again.";
+            setGoogleLinkResult({ success: false, message: msg });
+            router.push(linkRedirect);
+          });
+        return;
+      }
       loginGoogle(idToken, state)
         .then((data) => {
           if (data?.session_id) {

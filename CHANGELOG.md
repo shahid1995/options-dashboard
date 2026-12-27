@@ -36,6 +36,39 @@ Do not add entries for:
 
 ## Current baseline
 
+### 2026-12 — P0 Account Security Remediation (F-01, F-02, F-03, F-04, F-16)
+
+- **F-01 (pre-hijacking / account verification):** email registration now creates
+  pending accounts verified through hashed, single-use, expiring tokens
+  (`email_verification_tokens`); register/resend/claim return generic
+  non-enumerating responses; resend revokes prior tokens; Google sign-in
+  requires strict verified claims and never silently links to an existing
+  account; authenticated `/auth/google/link` handles verified-email linking;
+  legacy unverified password accounts and historical Google links require the
+  owner-claim flow with a new password, session revocation, and untrusted link
+  clearing. Email sends through a pluggable boundary (default no-op sender;
+  real provider configuration is a deployment follow-up).
+- **F-02 (auth anti-automation):** progressive per-account (keyed HMAC) and
+  per-IP rate limiting on auth entry points with trusted-proxy-aware IP
+  resolution, `429` + `Retry-After`, and fail-closed `503` on limiter failure.
+  State is process-local in memory.
+- **F-03/F-04 (DB-backed session validity):** platform identity is separated
+  from broker tokens; `/chains/*` REST/WS, `/gex/live`, `/candles/*`,
+  `/auth/status`, `/auth/me`, and `/auth/logout` resolve DB session/user status
+  rather than trusting cache entries; broker-token lookup requires an active
+  user, owned/connected `BrokerConnection`, unexpired token, and rejects
+  platform markers; chains WebSocket revalidates every ≤5s and before polls;
+  logout works after restart and is idempotent.
+- **F-16 (tests/CI):** implemented missing
+  `app/services/backfill_benchmark.py`; repaired stale backfill/rate-limiter
+  tests and broker-token test fixtures; added 38-test
+  `tests/test_auth_security_p0.py` suite and wired auth/security/ownership/CORS
+  tests into CI; updated frontend auth flows for pending/verify/claim,
+  resend, and authenticated Google linking.
+- Migration `c4d5e6f7a8b9` (down from `b2c3d4e5f6a7`) adds
+  `email_verification_tokens` and Google-link provenance columns. No shared,
+  production, or live database was migrated; no deployment was performed.
+
 ### 2026-12 — Issue #211: historical option data and GEX Intelligence truthfulness
 
 - Fixed expired option-candle ingestion to request a bounded, contiguous

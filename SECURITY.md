@@ -153,6 +153,19 @@ Authenticated requests must validate:
 
 An invalid or expired session must fail closed.
 
+### 5.3.1 Database-backed session validity (F-03/F-04)
+
+Platform identity is separate from broker credentials. A platform session marker (email/Google sessions) is never a broker token.
+
+Session validity is authoritative in the database, not in the in-memory token cache:
+
+- `/auth/status`, `/auth/me`, and `/auth/logout` resolve the `UserSession` record and owning `User` status directly; logout works after a restart or cache miss, revokes the DB record, and is idempotent;
+- `/chains/*` (REST and WebSocket), `/gex/live`, and `/candles/*` resolve the session from `UserSession` plus an active `User` on every request, even when a cache entry exists;
+- broker token resolution (`token_store.get_token` and the DB resolvers) rejects platform markers and requires an active user, a `BrokerConnection` owned by that user with `status="connected"`, an unexpired broker token, and the session's bound connection where one is recorded;
+- a missing owned token is a failure, never a fallback to another user's connection or token.
+
+WebSocket note: the chains stream re-validates the DB session on connect, at most every `WS_AUTH_REVALIDATE_SECONDS` (5 seconds) in the feed loop, and before each polling fetch; invalid/revoked sessions close with 4401. It does not re-query the database per streamed message, so revocation can take up to ~5 seconds to terminate an already-open stream.
+
 ### 5.4 Session transport
 
 The current backend accepts the session identifier through:
@@ -259,6 +272,16 @@ The callback must resolve the same user/connection context rather than guessing 
 The current authentication design includes backend-generated, HMAC-signed Google OAuth state containing a nonce.
 
 The nonce returned to the frontend is later checked against the Google identity token's nonce so an ID token from an unrelated authentication attempt cannot silently satisfy the current login flow.
+
+Google ID-token verification additionally requires `email_verified === true` and non-empty `sub`/`email`, valid `iss`/`aud`/`exp`, and a `nonce` claim matching the consumed backend state. The frontend forwards the state alongside the credential for both login and authenticated linking.
+
+### 7.3.1 Account linking and verification (F-01)
+
+- Email/password registration creates a `pending` account with `email_verified_at = NULL`; no session is issued until the email is verified.
+- An unauthenticated Google sign-in that matches an existing email does not silently link; it returns conflict guidance to sign in through the existing method and use the authenticated `POST /auth/google/link` flow (verified email must match and the user must have an active session).
+- Historical Google links (`google_linked_at IS NULL`) are untrusted. Legacy unverified accounts must complete the owner-claim flow, and claiming clears any untrusted legacy Google link.
+- Legacy password accounts are never backfilled as verified; they require the owner-claim flow with a new password, which also revokes all existing sessions.
+- Verification and claim emails are sent through the pluggable `email_delivery` boundary. The default sender is a no-op, so a real provider must be configured before verification emails can leave the system.
 
 ### 7.4 OAuth failure behavior
 
@@ -407,14 +430,29 @@ Password verification failures must not leak whether an account or credential co
 
 ### 12.1 Anonymous registration cannot link credentials
 
-An unauthenticated registration request is not proof of ownership of an existing account. `POST /auth/register` therefore fails closed for every pre-existing email address with the same generic `409` response, regardless of the account's identity source (local email/password, Google, or broker OAuth):
+An unauthenticated registration request is not proof of ownership of an existing account. `POST /auth/register` therefore returns the same non-enumerating generic `200` response (`GENERIC_REGISTER_RESPONSE`) for every outcome — new, duplicate, OAuth-existing, or concurrent `IntegrityError` — regardless of the account's identity source:
 
-- it does not create or replace `password_hash`;
+- new accounts are created `pending` with `email_verified_at = NULL` and no session;
+- it never creates or replaces `password_hash` on an existing account;
 - it does not overwrite `display_name`, status, identity source, verification state, or broker associations;
-- it does not create a session;
+- it does not create a session or set a cookie;
 - it does not reveal whether the address belongs to a local or OAuth-created account.
 
+Verification/resend/claim endpoints also return generic responses that do not reveal account existence.
+
+Verification tokens are stored only as hashes, are single-use with an expiry, and are consumed atomically; reissuing a token revokes prior active tokens of the same purpose. Legacy unverified accounts (including pre-F-01 password accounts and historical Google links) require the owner-claim flow (`POST /auth/claim/request` + `/auth/claim/complete`) with a new password, which verifies the email, activates the account, revokes all existing sessions, and clears untrusted legacy Google links. Legacy accounts are never backfilled as verified.
+
 Linking a local password to an OAuth-created account requires a separate, explicitly designed flow that proves ownership — authenticated plus recent authentication, or a verified single-use, expiry-bound token. Supplying an existing address is never sufficient proof on its own.
+
+### 12.2 Authentication anti-automation (F-02)
+
+All unauthenticated auth entry points (`/auth/register`, `/auth/login-email`, `/auth/google`, `/auth/google/state`, `/auth/login`, `/auth/callback`, verify/resend/claim endpoints) and authenticated `/auth/google/link` are rate-limited through `services/rate_limiter.py`:
+
+- separate progressive per-account and per-IP buckets with backoff and automatic recovery (no permanent lockout);
+- account identifiers are keyed HMAC hashes, never stored raw in limiter keys;
+- client IP trusts `X-Forwarded-For` only when the direct peer is in `TRUSTED_PROXY_IPS`, walking the chain right-to-left;
+- excess requests return `429` with `Retry-After`; limiter failure fails closed with `503` and `Retry-After`;
+- state is process-local in memory. It is lost on restart and not shared across multiple workers, so a shared limiter store is a deployment follow-up if horizontally scaled.
 
 ---
 

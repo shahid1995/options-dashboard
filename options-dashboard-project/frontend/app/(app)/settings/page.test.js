@@ -13,6 +13,9 @@ vi.mock("@/lib/api", () => ({
   connectAnalyticsToken: vi.fn(),
   getAnalyticsTokenStatus: vi.fn(),
   removeAnalyticsToken: vi.fn(),
+  getGoogleState: vi.fn(),
+  resendVerification: vi.fn(),
+  requestClaim: vi.fn(),
 }));
 
 import SettingsPage from "./page";
