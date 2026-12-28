@@ -332,6 +332,15 @@ class TestPytestGate:
         assert result.returncode == 0, result.stdout + result.stderr
         assert "unit: 22 passed" in result.stdout
 
+    def test_zero_failed_error_and_skipped_counts_do_not_fail(self, tmp_path):
+        result = self._run(
+            tmp_path,
+            "120 passed, 0 failed, 0 errors, 0 skipped in 4.66s\\n",
+            minimum=120,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "unit: 120 passed" in result.stdout
+
     def test_all_skipped_log_fails(self, tmp_path):
         result = self._run(tmp_path, "22 skipped, 3 warnings in 4.10s\n")
         assert result.returncode == 1
