@@ -2379,7 +2379,7 @@ def test_startup_refuses_mismatched_runtime_role_before_any_work(pg_ready):
     _assert_startup_refused(
         pg_ready,
         pg_ready.migrator_url,
-        "not the configured runtime identity",
+        "does not match STRIKENOVA_RUNTIME_ROLE",
         STRIKENOVA_RUNTIME_ROLE=f"{pg_ready.prefix}_other_runtime",
     )
 
@@ -2512,14 +2512,10 @@ def test_runtime_engine_rejects_query_overridden_migrator_login(pg, monkeypatch)
     )
     monkeypatch.setattr(settings, "DATABASE_URL", runtime_url)
     monkeypatch.setattr(settings, "STRIKENOVA_RUNTIME_ROLE", pg.app_role)
-    engine = db_module._engine()
-    try:
-        with pytest.raises(LeaseError) as exc:
-            engine.connect()
-        _assert_sqlstate(exc, "45004")
-        assert "unexpected database identity" in str(exc.value)
-    finally:
-        engine.dispose()
+    with pytest.raises(LeaseError) as exc:
+        db_module._engine()
+    _assert_sqlstate(exc, "45004")
+    assert "query-string login override" in str(exc.value)
 
 
 def test_verifier_refuses_a_non_login_migration_identity(pg_ready):

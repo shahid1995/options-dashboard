@@ -61,11 +61,39 @@ def _runtime_expected_role(url: str) -> str:
     ADR-018 requires the runtime identity to be named explicitly whenever
     DATABASE_URL targets PostgreSQL. A missing, empty or whitespace-only
     setting fails closed, the URL authority login must match it exactly, and
-    a query-string login override is refused.
+    a query-string login override is refused. This runs during module import
+    when the runtime engine is built, so it must not call helpers defined
+    later in this module.
     """
-    configured = _configured_runtime_role()
-    target = _parse_migration_target(url, label="DATABASE_URL")
-    if target.role != configured:
+    from sqlalchemy.engine import make_url
+
+    configured_value = getattr(settings, "STRIKENOVA_RUNTIME_ROLE", None)
+    configured = (
+        configured_value.strip() if isinstance(configured_value, str) else ""
+    )
+    if not configured:
+        raise _runtime_config_error(
+            "STRIKENOVA_RUNTIME_ROLE is not configured: the runtime login "
+            "cannot be proven to be the intended identity without a role name"
+        )
+    try:
+        parsed = make_url(url)
+    except Exception:  # noqa: BLE001 - never echo the URL in the error
+        raise _runtime_config_error(
+            "DATABASE_URL is not a usable SQLAlchemy database URL"
+        ) from None
+    if any(str(key).lower() in {"user", "username"} for key in parsed.query):
+        raise _runtime_config_error(
+            "DATABASE_URL contains a query-string login override; the "
+            "authenticated role must be named only in the URL authority"
+        )
+    authority_login = (parsed.username or "").strip()
+    if not authority_login:
+        raise _runtime_config_error(
+            "DATABASE_URL must name the runtime login so the authenticated "
+            "database identity can be verified"
+        )
+    if authority_login != configured:
         raise _runtime_config_error(
             "DATABASE_URL authority login does not match STRIKENOVA_RUNTIME_ROLE"
         )
