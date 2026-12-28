@@ -765,6 +765,27 @@ def test_expired_lease_takeover_and_superseded_entry(pg_ready):
 # ---------------------------------------------------------------------------
 
 
+
+def test_mixed_case_role_lookup_uses_catalog_oids(pg):
+    mixed_role = f"{pg.prefix}_MiXeD"
+    member_role = f"{pg.prefix}_Member"
+    with psycopg.connect(pg.admin_url, autocommit=True) as conn:
+        conn.execute(f'CREATE ROLE "{mixed_role}" NOLOGIN')
+        conn.execute(f'CREATE ROLE "{member_role}" NOLOGIN')
+        conn.execute(f'GRANT "{mixed_role}" TO "{member_role}"')
+    try:
+        with psycopg.connect(pg.admin_database_url) as conn:
+            role_oid = lease_mod._role_oid(conn, mixed_role)
+            assert role_oid is not None
+            assert lease_mod._membership_grants(conn, member_role) == [mixed_role]
+            assert lease_mod._incoming_members(conn, mixed_role) == [member_role]
+    finally:
+        with psycopg.connect(pg.admin_url, autocommit=True) as conn:
+            conn.execute(f'DROP ROLE IF EXISTS "{member_role}"')
+            conn.execute(f'DROP ROLE IF EXISTS "{mixed_role}"')
+
+
+
 def test_runtime_identity_has_zero_access_to_migration_infrastructure(pg_ready):
     with psycopg.connect(pg_ready.app_url) as conn:
         attempts = [
