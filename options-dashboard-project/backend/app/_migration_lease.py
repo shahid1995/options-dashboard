@@ -705,6 +705,11 @@ def verify_installation(
     if int(schema.tables) != 2:
         problems.append(f"schema has {schema.tables} tables, expected 2")
 
+    # pg_get_expr output depends on quote_all_identifiers. Pin the
+    # session-local deparser setting for this transaction so a role-level
+    # setting cannot change the comparison text of a valid constraint.
+    conn.execute(text("SELECT set_config('quote_all_identifiers', 'off', true)"))
+
     for table in EXPECTED_COLUMNS:
         row = conn.execute(
             text(

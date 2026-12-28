@@ -158,6 +158,7 @@ class TestGuardedTargetIdentity:
     def test_omitted_runtime_role_is_refused(self, monkeypatch):
         monkeypatch.delenv("STRIKENOVA_RUNTIME_ROLE", raising=False)
         settings_obj = Settings(
+            _env_file=None,
             DATABASE_URL=self.RUNTIME,
             STRIKENOVA_MIGRATION_DATABASE_URL=self.MIGRATOR,
             STRIKENOVA_MIGRATOR_ROLE="strikenova_migrator",
@@ -352,6 +353,42 @@ class TestGuardedTargetIdentity:
             ),
             "different SQLite target",
         )
+
+    def test_sqlite_equivalent_file_paths_are_accepted(self):
+        settings_obj = self._settings(
+            DATABASE_URL="sqlite:///./runtime.db",
+            STRIKENOVA_MIGRATION_DATABASE_URL="sqlite:///runtime.db",
+            STRIKENOVA_RUNTIME_ROLE="",
+            STRIKENOVA_MIGRATOR_ROLE="",
+        )
+        with patch("app.db.settings", settings_obj):
+            assert (
+                assert_guarded_migration_configuration() == "sqlite:///runtime.db"
+            )
+
+    def test_unset_runtime_url_with_a_different_sqlite_target_is_refused(self):
+        self._assert_refused(
+            self._settings(
+                DATABASE_URL=None,
+                STRIKENOVA_MIGRATION_DATABASE_URL="sqlite:///./other.db",
+                STRIKENOVA_RUNTIME_ROLE="",
+                STRIKENOVA_MIGRATOR_ROLE="",
+            ),
+            "different SQLite target",
+        )
+
+    def test_unset_runtime_url_accepts_the_default_sqlite_target(self):
+        from app.db import _DEFAULT_DB_PATH
+
+        default_url = f"sqlite:///{_DEFAULT_DB_PATH}"
+        settings_obj = self._settings(
+            DATABASE_URL=None,
+            STRIKENOVA_MIGRATION_DATABASE_URL=default_url,
+            STRIKENOVA_RUNTIME_ROLE="",
+            STRIKENOVA_MIGRATOR_ROLE="",
+        )
+        with patch("app.db.settings", settings_obj):
+            assert assert_guarded_migration_configuration() == default_url
 
     def test_postgres_runtime_with_cockroachdb_migration_target_is_refused(self):
         self._assert_refused(

@@ -1397,6 +1397,18 @@ def test_verifier_refuses_same_named_constraint_with_wrong_definition(pg):
         engine.dispose()
 
 
+def test_verifier_accepts_quote_all_identifiers_deparser_setting(pg):
+    _bootstrap(pg)
+    try:
+        _admin_exec(
+            pg, f"ALTER ROLE {pg.migrator_role} SET quote_all_identifiers = on"
+        )
+        _assert_verified(pg)
+    finally:
+        _admin_exec(pg, f"ALTER ROLE {pg.migrator_role} RESET quote_all_identifiers")
+    _assert_verified(pg)
+
+
 def test_verifier_refuses_wrong_lease_function_output_signature(pg):
     _bootstrap(pg)
     engine = _engine(pg)

@@ -260,6 +260,37 @@ def _is_postgres_url(url: str) -> bool:
     return url.split(":", 1)[0].startswith(("postgres", "cockroachdb"))
 
 
+def _sqlite_target_identity(url: str) -> tuple[str, object] | None:
+    """Return a conservative target identity for a SQLite URL.
+
+    Ordinary file paths are resolved to one absolute real path so
+    ``sqlite:///./runtime.db`` and ``sqlite:///runtime.db`` name the same
+    file. In-memory names, URI filenames and URLs with options are compared
+    byte-for-byte because their meaning depends on options this helper does
+    not resolve; matching paths alone must not accept a VFS override.
+    """
+    from sqlalchemy.engine import make_url
+
+    normalized = normalize_database_url(url.strip())
+    try:
+        parsed = make_url(normalized)
+    except Exception:  # noqa: BLE001 - callers treat an unknown target as different
+        return None
+    if parsed.get_backend_name() != "sqlite":
+        return None
+    database = parsed.database
+    if (
+        not database
+        or database == ":memory:"
+        or database.startswith("file:")
+        or parsed.query
+        or parsed.host
+        or parsed.username
+    ):
+        return ("exact", normalized)
+    return ("file", os.path.realpath(os.path.abspath(os.path.expanduser(database))))
+
+
 @dataclass(frozen=True)
 class _MigrationTarget:
     """One parsed PostgreSQL endpoint: role, host, port and database.
@@ -501,15 +532,22 @@ def assert_guarded_migration_configuration(
                 "DATABASE_URL is not: a migration identity without a PostgreSQL "
                 "runtime database has no proven target"
             )
-        if (
-            runtime_url
-            and migration_url
-            and normalize_database_url(runtime_url) != normalize_database_url(migration_url)
-        ):
-            raise _config_error(
-                "STRIKENOVA_MIGRATION_DATABASE_URL addresses a different SQLite "
-                "target than DATABASE_URL; SQLite keeps the single runtime target"
-            )
+        if migration_url:
+            effective_runtime_url = runtime_url or f"sqlite:///{_DEFAULT_DB_PATH}"
+            runtime_identity = _sqlite_target_identity(effective_runtime_url)
+            migration_identity = _sqlite_target_identity(migration_url)
+            if runtime_identity is None or migration_identity is None:
+                same_target = normalize_database_url(
+                    effective_runtime_url
+                ) == normalize_database_url(migration_url)
+            else:
+                same_target = runtime_identity == migration_identity
+            if not same_target:
+                raise _config_error(
+                    "STRIKENOVA_MIGRATION_DATABASE_URL addresses a different SQLite "
+                    "target than the runtime database; SQLite keeps the single "
+                    "runtime target"
+                )
         return migration_url
 
     explicit = (
