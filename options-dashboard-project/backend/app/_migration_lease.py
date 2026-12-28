@@ -947,16 +947,12 @@ def _schema_acl_problems(conn: Connection, runtime_role: str | None) -> list[str
                     f"runtime role {runtime_role} effectively has {privilege} on {SCHEMA}"
                 )
 
-        for row in conn.execute(
-            text(
-                "SELECT rolname, rolsuper FROM pg_roles "
-                "WHERE rolname = :runtime  OR oid = "
-                "  (SELECT nspowner FROM pg_namespace WHERE nspname = :schema)"
-            ),
-            {"runtime": runtime_role, "schema": SCHEMA},
-        ):
-            if row.rolname == runtime_role and row.rolsuper:
-                problems.append(f"runtime role {runtime_role} is a superuser")
+        runtime_superuser = conn.execute(
+            text("SELECT rolsuper FROM pg_roles WHERE oid = :runtime_oid"),
+            {"runtime_oid": runtime_oid},
+        ).scalar()
+        if runtime_superuser:
+            problems.append(f"runtime role {runtime_role} is a superuser")
 
         owner_reach = conn.execute(
             text(
@@ -1359,15 +1355,19 @@ def verify_application_privileges(
     problems: list[str] = []
     owner_role = (owner_role or "").strip() or None
 
+    role_names = [migrator_role] + ([runtime_role] if runtime_role else []) + ([owner_role] if owner_role else [])
+    requested_role_oids = {
+        role_name: _role_oid(conn, role_name) for role_name in role_names
+    }
     roles = {
         row.rolname: row
         for row in conn.execute(
             text(
                 "SELECT rolname, rolsuper, rolcanlogin, rolcreaterole, rolcreatedb, "
                 "       rolbypassrls, rolreplication "
-                "FROM pg_roles WHERE rolname = ANY(:roles)"
+                "FROM pg_roles WHERE oid = ANY(:role_oids)"
             ),
-            {"roles": [migrator_role] + ([runtime_role] if runtime_role else []) + ([owner_role] if owner_role else [])},
+            {"role_oids": [oid for oid in requested_role_oids.values() if oid is not None]},
         )
     }
     migrator = roles.get(migrator_role)
@@ -1472,10 +1472,12 @@ def verify_application_privileges(
             )
 
     if runtime_role:
+        runtime_oid = requested_role_oids.get(runtime_role)
         for elevated in [migrator_role] + ([owner_role] if owner_role else []):
-            if conn.execute(
-                text("SELECT pg_has_role(:runtime, :elevated, 'MEMBER')"),
-                {"runtime": runtime_role, "elevated": elevated},
+            elevated_oid = requested_role_oids.get(elevated)
+            if runtime_oid is not None and elevated_oid is not None and conn.execute(
+                text("SELECT pg_has_role(:runtime_oid, :elevated_oid, 'MEMBER')"),
+                {"runtime_oid": runtime_oid, "elevated_oid": elevated_oid},
             ).scalar():
                 problems.append(
                     f"runtime role {runtime_role} is a member of {elevated}"
@@ -1487,9 +1489,9 @@ def verify_application_privileges(
             problems.append(
                 f"runtime role {runtime_role} is a member of {granted}"
             )
-        if conn.execute(
-            text("SELECT has_schema_privilege(:role, 'public', 'CREATE')"),
-            {"role": runtime_role},
+        if runtime_oid is not None and conn.execute(
+            text("SELECT has_schema_privilege(:role_oid, 'public', 'CREATE')"),
+            {"role_oid": runtime_oid},
         ).scalar():
             problems.append(
                 f"runtime role {runtime_role} effectively has CREATE on schema public"
@@ -1501,18 +1503,19 @@ def verify_application_privileges(
                 f"owner role {owner_role} is a member of {granted}; Topology B "
                 "allows no membership path from the owner"
             )
-        if conn.execute(
-            text("SELECT pg_has_role(:owner, :migrator, 'MEMBER')"),
-            {"owner": owner_role, "migrator": migrator_role},
+        owner_oid = requested_role_oids.get(owner_role)
+        if owner_oid is not None and migrator_oid is not None and conn.execute(
+            text("SELECT pg_has_role(:owner_oid, :migrator_oid, 'MEMBER')"),
+            {"owner_oid": owner_oid, "migrator_oid": migrator_oid},
         ).scalar():
             problems.append(
                 f"owner role {owner_role} can reach the migrator role "
                 f"{migrator_role}"
             )
         for privilege in ("USAGE", "CREATE"):
-            if conn.execute(
-                text("SELECT has_schema_privilege(:owner, :schema, :priv)"),
-                {"owner": owner_role, "schema": SCHEMA, "priv": privilege},
+            if owner_oid is not None and conn.execute(
+                text("SELECT has_schema_privilege(:owner_oid, :schema, :priv)"),
+                {"owner_oid": owner_oid, "schema": SCHEMA, "priv": privilege},
             ).scalar():
                 problems.append(
                     f"owner role {owner_role} effectively has {privilege} on {SCHEMA}"
@@ -1522,9 +1525,9 @@ def verify_application_privileges(
                 "SELECT p.proname FROM pg_proc p "
                 "JOIN pg_namespace n ON n.oid = p.pronamespace "
                 "WHERE n.nspname = :schema "
-                "  AND has_function_privilege(:owner, p.oid, 'EXECUTE')"
+                "  AND has_function_privilege(:owner_oid, p.oid, 'EXECUTE')"
             ),
-            {"owner": owner_role, "schema": SCHEMA},
+            {"owner_oid": owner_oid, "schema": SCHEMA},
         ):
             problems.append(
                 f"owner role {owner_role} has EXECUTE on {SCHEMA}.{row.proname}"
