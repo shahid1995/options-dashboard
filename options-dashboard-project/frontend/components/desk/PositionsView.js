@@ -171,6 +171,7 @@ function PositionFilters({ filters, onFilterChange, isMobile }) {
       )}
     </FilterRow>
   );
+}
 // ---- Detail sections ----
 
 function DetailSection({ title, children }) {
