@@ -2,22 +2,30 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from fastapi import Cookie, Depends, Header, HTTPException
+from fastapi import Depends, Header, HTTPException, Request
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.db import get_db
 
 
 def get_session_id(
+    request: Request,
     x_session_id: str | None = Header(default=None),
-    session_id: str | None = Cookie(default=None),
 ) -> str | None:
-    """Session ID from the X-Session-Id header, falling back to the cookie.
+    """Resolve the session identifier from the request.
 
-    The header is the primary transport: the frontend and backend live on
-    different sites (Vercel/Railway), so browsers that block third-party
-    cookies would never send the session cookie cross-site."""
-    return x_session_id or session_id
+    The HttpOnly cookie is the browser transport.  The ``X-Session-Id``
+    header is honoured only when ``SESSION_HEADER_TRANSPORT_ENABLED`` is
+    explicitly enabled (legacy test/CLI clients); it is disabled by default so
+    a production browser can never authenticate with a JavaScript-readable
+    identifier.
+    """
+    cookie_name = getattr(settings, "SESSION_COOKIE_NAME", "session_id")
+    cookie_value = request.cookies.get(cookie_name)
+    if getattr(settings, "SESSION_HEADER_TRANSPORT_ENABLED", False) and x_session_id:
+        return x_session_id
+    return cookie_value
 
 
 @dataclass(frozen=True)
@@ -37,8 +45,14 @@ def _extract_session_id(
     x_session_id: str | None,
     session_id_cookie: str | None,
 ) -> str:
-    """Extract session ID from header/cookie, raising 401 if absent."""
-    sid = x_session_id or session_id_cookie
+    """Extract session ID from header/cookie, raising 401 if absent.
+
+    Retained for direct callers; honours the header transport setting.
+    """
+    if getattr(settings, "SESSION_HEADER_TRANSPORT_ENABLED", False):
+        sid = x_session_id or session_id_cookie
+    else:
+        sid = session_id_cookie
     if not sid:
         raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
     return sid
@@ -47,34 +61,32 @@ def _extract_session_id(
 def _resolve_user(db: Session, sid: str) -> AuthenticatedUser:
     """Core resolution: session_id → (user_id, access_token|None).
 
-    Two distinct lookups:
-    - token_store.get_token(sid) → broker access token (None if no broker)
-    - identity.get_active_session(db, sid) → platform session validity
+    F-03: both the platform session/user status and the broker token are
+    resolved from the database (``identity.resolve_session``), never from the
+    in-memory token_store cache.  A broker token is only returned when it is
+    stored against a BrokerConnection owned by the resolved user.
 
     Raises 401/403 on any failure.  Pure logic, no DI.
     """
-    from app.identity import get_active_session, User
-    from app.services import token_store
+    from app.identity import resolve_session
 
-    # Broker token: None for platform-only sessions, real token for broker sessions
-    broker_token = token_store.get_token(sid)
-
-    # Platform session validity: must exist and be active
-    session = get_active_session(db, sid)
-    if session is None:
+    resolved = resolve_session(db, sid)
+    if resolved is None:
         raise HTTPException(status_code=401, detail="Session is invalid or expired.")
 
-    user = db.query(User).filter(User.id == session.user_id).one_or_none()
-    if user is None or user.status != "active":
+    if not resolved.user_active or resolved.user is None:
         raise HTTPException(status_code=403, detail="StrikeNova account is not active.")
 
-    # access_token is None for platform-only sessions (no broker connected)
-    return AuthenticatedUser(user_id=user.id, access_token=broker_token)
+    # access_token is None for platform-only sessions (no owned broker token)
+    return AuthenticatedUser(
+        user_id=resolved.user.id,
+        access_token=resolved.broker_token,
+    )
 
 
 def get_current_user(
+    request: Request,
     x_session_id: str | None = Header(default=None),
-    session_id_cookie: str | None = Cookie(default=None, alias="session_id"),
 ) -> AuthenticatedUser:
     """Resolve session → user identity WITHOUT a shared DB session.
 
@@ -85,7 +97,9 @@ def get_current_user(
     Phase 10.2A canonical dependency — uses ``user.id`` (UUID) as the
     application-level identity.  ``session_id`` is transport-only.
     """
-    sid = _extract_session_id(x_session_id, session_id_cookie)
+    sid = get_session_id(request, x_session_id)
+    if not sid:
+        raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
     from app.db import SessionLocal
     own_db = SessionLocal()
     try:
@@ -111,9 +125,11 @@ class CurrentUser:
 
     def __call__(
         self,
+        request: Request,
         db: Session = Depends(get_db),
         x_session_id: str | None = Header(default=None),
-        session_id_cookie: str | None = Cookie(default=None, alias="session_id"),
     ) -> AuthenticatedUser:
-        sid = _extract_session_id(x_session_id, session_id_cookie)
+        sid = get_session_id(request, x_session_id)
+        if not sid:
+            raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
         return _resolve_user(db, sid)

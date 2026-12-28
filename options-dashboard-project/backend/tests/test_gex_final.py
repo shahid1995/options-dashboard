@@ -248,8 +248,9 @@ class TestWebSocketCrossUser:
         sid_b = secrets.token_urlsafe(32)
         create_session_record(db_session, uid_a, sid_a)
         create_session_record(db_session, uid_b, sid_b)
+        conn_b = _create_connection(db_session, uid_b, is_default=False)
         bt_b = BrokerToken(
-            connection_id="conn-b", session_hash=hash_session_id(sid_b),
+            connection_id=conn_b.id, session_hash=hash_session_id(sid_b),
             broker_token_encrypted=encrypt("token-b"),
             created_at=datetime.now(timezone.utc),
         )

@@ -8,11 +8,16 @@ vi.mock("@/components/public/AuthModalContext", async () => (await import("@/tes
 
 vi.mock("@/lib/session", () => ({
   captureGoogleIdTokenFromUrl: () => null,
-  setSessionId: () => {},
+  consumeGoogleLinkIntent: () => null,
+  setGoogleLinkResult: () => {},
+  setPendingMfaChallenge: () => {},
+  consumePendingMfaChallenge: () => null,
+  MFA_REQUIRED_EVENT: "striknova:mfa-required",
 }));
 
 vi.mock("@/lib/api", () => ({
   loginGoogle: () => Promise.resolve({}),
+  linkGoogle: () => Promise.resolve({}),
 }));
 
 import PublicLayout from "./PublicLayout";

@@ -1,3 +1,8 @@
+// The per-request CSP nonce is issued by middleware.js. Next.js can only apply
+// a nonce to its inline bootstrap/streaming scripts during dynamic rendering,
+// so all routes render per request instead of being prerendered at build time.
+export const dynamic = "force-dynamic";
+
 export const metadata = {
   title: {
     default: "Options Dashboard — Options Trading & Analysis Platform",

@@ -249,12 +249,32 @@ class TestHealthEndpoints:
         assert resp.json()["status"] == "ok"
 
     def test_readiness_returns_ok(self):
-        client = TestClient(app)
-        resp = client.get("/readiness")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["status"] == "ready"
-        assert data["checks"]["database"] == "ok"
+        from app.services.email_delivery import (
+            EmailDeliveryResult,
+            EmailDeliveryStatus,
+            reset_email_sender,
+            set_email_sender,
+        )
+
+        class _ConfiguredSender:
+            configured = True
+
+            def send(self, message):
+                return EmailDeliveryResult(
+                    accepted=True, status=EmailDeliveryStatus.ACCEPTED
+                )
+
+        set_email_sender(_ConfiguredSender())
+        try:
+            client = TestClient(app)
+            resp = client.get("/readiness")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["status"] == "ready"
+            assert data["checks"]["database"] == "ok"
+            assert data["checks"]["email_delivery"]["status"] == "configured"
+        finally:
+            reset_email_sender()
 
 
 # ---------------------------------------------------------------------------

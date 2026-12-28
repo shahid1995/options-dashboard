@@ -270,9 +270,19 @@ class TestWebSocketIntegration:
         """Broker session must produce a real token."""
         uid = _create_user(db_session)
         sid = secrets.token_urlsafe(32)
-        create_session_record(db_session, uid, sid)
+        # F-03: broker token must belong to an owned BrokerConnection.
+        conn_id = "conn-" + uid[:8]
+        db_session.add(
+            BrokerConnection(
+                id=conn_id, user_id=uid, broker="UPSTOX",
+                broker_account_id="acct-" + uid[:8], status="connected",
+                is_default=True,
+            )
+        )
+        db_session.flush()
+        create_session_record(db_session, uid, sid, broker_connection_id=conn_id)
         bt = BrokerToken(
-            connection_id="conn-" + uid[:8],
+            connection_id=conn_id,
             session_hash=hash_session_id(sid),
             broker_token_encrypted=encrypt("ws-broker-token"),
             created_at=datetime.now(timezone.utc),
@@ -320,10 +330,20 @@ class TestWebSocketIntegration:
         """live_gex must return real broker token."""
         from app.routers.live_gex import _require_token
         uid = _create_user(db_session)
+        conn = BrokerConnection(
+            id="conn-" + uid[:8],
+            user_id=uid,
+            broker="UPSTOX",
+            broker_account_id="acct-" + uid[:8],
+            status="connected",
+            is_default=True,
+        )
+        db_session.add(conn)
+        db_session.flush()
         sid = secrets.token_urlsafe(32)
-        create_session_record(db_session, uid, sid)
+        create_session_record(db_session, uid, sid, broker_connection_id=conn.id)
         bt = BrokerToken(
-            connection_id="conn-" + uid[:8],
+            connection_id=conn.id,
             session_hash=hash_session_id(sid),
             broker_token_encrypted=encrypt("live-gex-token"),
             created_at=datetime.now(timezone.utc),
@@ -353,9 +373,19 @@ class TestPlatformBrokerSeparation:
     def test_get_token_returns_broker_token(self, db_session):
         uid = _create_user(db_session)
         sid = secrets.token_urlsafe(32)
-        create_session_record(db_session, uid, sid)
+        # F-03: broker token must belong to an owned BrokerConnection.
+        conn_id = "conn-" + uid[:8]
+        db_session.add(
+            BrokerConnection(
+                id=conn_id, user_id=uid, broker="UPSTOX",
+                broker_account_id="acct-" + uid[:8], status="connected",
+                is_default=True,
+            )
+        )
+        db_session.flush()
+        create_session_record(db_session, uid, sid, broker_connection_id=conn_id)
         bt = BrokerToken(
-            connection_id="conn-" + uid[:8],
+            connection_id=conn_id,
             session_hash=hash_session_id(sid),
             broker_token_encrypted=encrypt("broker-token"),
             created_at=datetime.now(timezone.utc),

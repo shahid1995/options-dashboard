@@ -1088,9 +1088,28 @@ class TestRateLimiterOrchestratorIntegration:
         assert m2.successful_requests >= m1.successful_requests
 
     @pytest.mark.asyncio
-    async def test_no_server_startup_ingestion(self):
-        """init_db must not call any Upstox API."""
-        with patch("app.services.upstox_client.UpstoxClient") as MockCls:
-            from app.db import init_db
-            init_db()
-            MockCls.assert_not_called()
+    async def test_no_server_startup_ingestion(self, monkeypatch, tmp_path):
+        """init_db must not call any Upstox API.
+
+        Uses an isolated temporary database: init_db() runs Alembic, which
+        must not see tables left on the shared in-memory test engine by
+        earlier tests (order-dependent failure).
+        """
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        fresh_engine = create_engine(
+            f"sqlite:///{tmp_path / 'startup_test.db'}",
+            connect_args={"check_same_thread": False},
+        )
+        monkeypatch.setattr("app.db.engine", fresh_engine)
+        monkeypatch.setattr(
+            "app.db.SessionLocal", sessionmaker(bind=fresh_engine)
+        )
+        try:
+            with patch("app.services.upstox_client.UpstoxClient") as MockCls:
+                from app.db import init_db
+                init_db()
+                MockCls.assert_not_called()
+        finally:
+            fresh_engine.dispose()

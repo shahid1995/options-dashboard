@@ -1,8 +1,16 @@
 "use client";
 import { useState, useEffect, useRef, useCallback } from "react";
 import { C } from "@/lib/ui";
-import { loginUrl, registerEmail, loginEmail, loginGoogle, getGoogleState } from "@/lib/api";
-import { setSessionId } from "@/lib/session";
+import {
+  loginUrl,
+  registerEmail,
+  loginEmail,
+  getGoogleState,
+  resendVerification,
+  requestClaim,
+  forgotPassword,
+  verifyMfa,
+} from "@/lib/api";
 import { useRouter } from "next/navigation";
 
 const INPUT_STYLE = {
@@ -173,12 +181,15 @@ function getFocusable(container) {
   );
 }
 
-export default function AuthModal({ open, onClose, onAuth, mode = "signin" }) {
+export default function AuthModal({ open, onClose, onAuth, mode = "signin", mfaChallenge = null }) {
   const router = useRouter();
   const [tab, setTab] = useState(mode === "signup" ? "signup" : "signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState("");
+  const [mfaPanel, setMfaPanel] = useState(mfaChallenge || null);
+  const [mfaCode, setMfaCode] = useState("");
+  const [useRecoveryCode, setUseRecoveryCode] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
@@ -197,10 +208,13 @@ export default function AuthModal({ open, onClose, onAuth, mode = "signin" }) {
     setEmail("");
     setPassword("");
     setDisplayName("");
+    setMfaPanel(mfaChallenge || null);
+    setMfaCode("");
+    setUseRecoveryCode(false);
     setError("");
     setSuccess("");
     setLoading(false);
-  }, [open, mode]);
+  }, [open, mode, mfaChallenge]);
 
   // Initial focus, focus containment, Escape dismiss, and focus restoration.
   useEffect(() => {
@@ -296,22 +310,79 @@ export default function AuthModal({ open, onClose, onAuth, mode = "signin" }) {
     tabRefs.current[nextIndex]?.focus();
   };
 
-  const handleAuthSuccess = (data) => {
-    if (data?.session_id) setSessionId(data.session_id);
+  const handleAuthSuccess = (data, destination = "/dashboard") => {
+    if (data?.mfa_required) {
+      // F-07: password was valid but the account requires a second factor.
+      setMfaPanel({ challengeToken: data.challenge_token, redirectPath: destination });
+      setMfaCode("");
+      setUseRecoveryCode(false);
+      setError("");
+      setSuccess("");
+      setLoading(false);
+      return;
+    }
+    // The backend delivers the session only in an HttpOnly cookie; never
+    // place a session identifier in the URL or localStorage.
+    setMfaPanel(null);
     setSuccess("Authenticated! Redirecting…");
     setLoading(false);
     setTimeout(() => {
       onClose();
-      const appUrl = process.env.NEXT_PUBLIC_APP_URL || "";
-      if (data?.session_id && appUrl) {
-        // Cross-origin handoff: navigate to authenticated app with session in fragment
-        window.location.assign(`${appUrl}/dashboard#session_id=${encodeURIComponent(data.session_id)}`);
+      const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "").replace(/\/$/, "");
+      const target = destination.startsWith("/") ? destination : `/${destination}`;
+      if (appUrl) {
+        window.location.assign(`${appUrl}${target}`);
+      } else if (onAuth) {
+        onAuth();
       } else {
-        // Fallback: same-origin navigation
-        if (onAuth) onAuth();
-        else router.push("/dashboard");
+        router.push(target);
       }
     }, 400);
+  };
+
+  const handleMfaSubmit = async (e) => {
+    e.preventDefault();
+    setError("");
+    setSuccess("");
+    setLoading(true);
+    const challengeToken = mfaPanel?.challengeToken;
+    const redirectPath = mfaPanel?.redirectPath || "/dashboard";
+    try {
+      const trimmed = mfaCode.trim();
+      const data = await verifyMfa(
+        challengeToken,
+        useRecoveryCode ? { recoveryCode: trimmed } : { code: trimmed }
+      );
+      setMfaCode("");
+      handleAuthSuccess(data, redirectPath);
+    } catch (err) {
+      // Challenges are single-use: on failure the user must sign in again.
+      setMfaPanel(null);
+      setMfaCode("");
+      setError(
+        err.message || "Invalid authentication code. Please sign in again."
+      );
+      setLoading(false);
+    }
+  };
+
+  const handleForgotPassword = async () => {
+    const value = requireEmailForAction();
+    if (!value) return;
+    setError("");
+    setSuccess("");
+    setLoading(true);
+    try {
+      const data = await forgotPassword(value);
+      setSuccess(
+        data?.message ||
+          "If this email belongs to an account, a password reset link has been sent."
+      );
+    } catch (err) {
+      setError(err.message || "Could not request a password reset email.");
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleSubmit = async (e) => {
@@ -324,13 +395,65 @@ export default function AuthModal({ open, onClose, onAuth, mode = "signin" }) {
         const data = await loginEmail(email, password);
         handleAuthSuccess(data);
       } else {
-        // Register first, then auto-login so the user gets a session.
-        await registerEmail(email, password, displayName);
-        const data = await loginEmail(email, password);
-        handleAuthSuccess(data);
+        // F-01: registration never signs the user in and returns the same
+        // generic message for new, duplicate, and existing accounts. The
+        // account becomes usable only after the email is verified.
+        const data = await registerEmail(email, password, displayName);
+        setSuccess(
+          data?.message ||
+            "If this email can be registered, check your inbox to verify your account."
+        );
+        setPassword("");
+        setLoading(false);
       }
     } catch (err) {
       setError(err.message || "Authentication failed. Please try again.");
+      setLoading(false);
+    }
+  };
+
+  const requireEmailForAction = () => {
+    const value = email.trim();
+    if (!value) {
+      setError("Enter your email address first.");
+      setSuccess("");
+      return null;
+    }
+    return value;
+  };
+
+  const handleResendVerification = async () => {
+    const value = requireEmailForAction();
+    if (!value) return;
+    setError("");
+    setSuccess("");
+    setLoading(true);
+    try {
+      const data = await resendVerification(value);
+      setSuccess(
+        data?.message || "If this account needs verification, a new email has been sent."
+      );
+    } catch (err) {
+      setError(err.message || "Could not request a verification email.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRequestClaim = async () => {
+    const value = requireEmailForAction();
+    if (!value) return;
+    setError("");
+    setSuccess("");
+    setLoading(true);
+    try {
+      const data = await requestClaim(value);
+      setSuccess(
+        data?.message || "If this account is eligible, a claim email has been sent."
+      );
+    } catch (err) {
+      setError(err.message || "Could not request an account claim email.");
+    } finally {
       setLoading(false);
     }
   };
@@ -425,11 +548,16 @@ export default function AuthModal({ open, onClose, onAuth, mode = "signin" }) {
             id="auth-modal-title"
             style={{ fontSize: 18, fontWeight: 700, color: C.text, margin: "8px 0 0" }}
           >
-            {tab === "signin" ? "Welcome back" : "Create your account"}
+            {mfaPanel
+              ? "Two-factor verification"
+              : tab === "signin"
+                ? "Welcome back"
+                : "Create your account"}
           </h2>
         </div>
 
         {/* Tabs */}
+        {!mfaPanel && (
         <div
           role="tablist"
           aria-label="Authentication mode"
@@ -467,6 +595,7 @@ export default function AuthModal({ open, onClose, onAuth, mode = "signin" }) {
             </button>
           ))}
         </div>
+        )}
 
         <div role="tabpanel" id="auth-modal-panel" aria-labelledby={`auth-modal-tab-${tab}`}>
         {/* Error */}
@@ -505,6 +634,73 @@ export default function AuthModal({ open, onClose, onAuth, mode = "signin" }) {
           </div>
         )}
 
+        {/* F-07: second-factor verification (TOTP or single-use recovery code) */}
+        {mfaPanel ? (
+          <form onSubmit={handleMfaSubmit}>
+            <p style={{ margin: "0 0 14px", fontSize: 13, color: C.muted, lineHeight: 1.5 }}>
+              {useRecoveryCode
+                ? "Enter one of your single-use recovery codes."
+                : "Enter the 6-digit code from your authenticator app."}
+            </p>
+            <div style={{ marginBottom: 16 }}>
+              <label
+                htmlFor="auth-mfa-code"
+                style={{ display: "block", fontSize: 12, color: C.muted, marginBottom: 4 }}
+              >
+                {useRecoveryCode ? "Recovery code" : "Authentication code"}
+              </label>
+              <input
+                id="auth-mfa-code"
+                data-testid="auth-mfa-code"
+                type="text"
+                inputMode={useRecoveryCode ? "text" : "numeric"}
+                autoComplete="one-time-code"
+                value={mfaCode}
+                onChange={(e) => setMfaCode(e.target.value)}
+                placeholder={useRecoveryCode ? "Recovery code" : "6-digit code"}
+                required
+                style={INPUT_STYLE}
+                onFocus={(e) => { e.target.style.borderColor = C.gold; }}
+                onBlur={(e) => { e.target.style.borderColor = C.border; }}
+              />
+            </div>
+            <button
+              type="submit"
+              data-testid="auth-mfa-submit"
+              disabled={loading}
+              style={{ ...GOLD_BTN, opacity: loading ? 0.7 : 1 }}
+            >
+              {loading ? "Please wait…" : "Verify"}
+            </button>
+            <div style={{ marginTop: 12, textAlign: "center" }}>
+              <button
+                type="button"
+                data-testid="auth-mfa-toggle-recovery"
+                onClick={() => {
+                  setUseRecoveryCode((prev) => !prev);
+                  setMfaCode("");
+                  setError("");
+                }}
+                disabled={loading}
+                style={{
+                  background: "none",
+                  border: "none",
+                  padding: 0,
+                  color: C.gold,
+                  fontSize: 12,
+                  cursor: "pointer",
+                  fontFamily: "inherit",
+                  textDecoration: "underline",
+                }}
+              >
+                {useRecoveryCode
+                  ? "Use an authenticator code instead"
+                  : "Use a recovery code instead"}
+              </button>
+            </div>
+          </form>
+        ) : (
+        <>
         {/* Form */}
         <form onSubmit={handleSubmit}>
           {tab === "signup" && (
@@ -553,9 +749,9 @@ export default function AuthModal({ open, onClose, onAuth, mode = "signin" }) {
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder={tab === "signin" ? "Enter your password" : "Min. 8 characters"}
+              placeholder={tab === "signin" ? "Enter your password" : "Min. 15 characters"}
               required
-              minLength={tab === "signup" ? 8 : undefined}
+              minLength={tab === "signup" ? 15 : undefined}
               autoComplete={tab === "signin" ? "current-password" : "new-password"}
               style={INPUT_STYLE}
               onFocus={(e) => { e.target.style.borderColor = C.gold; }}
@@ -571,6 +767,74 @@ export default function AuthModal({ open, onClose, onAuth, mode = "signin" }) {
           >
             {loading ? "Please wait…" : tab === "signin" ? "Sign In" : "Create Account"}
           </button>
+
+          {/* F-01: resend verification and legacy account owner-claim */}
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              gap: 12,
+              marginTop: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <button
+              type="button"
+              data-testid="auth-resend-verification"
+              onClick={handleResendVerification}
+              disabled={loading}
+              style={{
+                background: "none",
+                border: "none",
+                padding: 0,
+                color: C.gold,
+                fontSize: 12,
+                cursor: "pointer",
+                fontFamily: "inherit",
+                textDecoration: "underline",
+              }}
+            >
+              Resend verification email
+            </button>
+            <button
+              type="button"
+              data-testid="auth-request-claim"
+              onClick={handleRequestClaim}
+              disabled={loading}
+              style={{
+                background: "none",
+                border: "none",
+                padding: 0,
+                color: C.muted,
+                fontSize: 12,
+                cursor: "pointer",
+                fontFamily: "inherit",
+                textDecoration: "underline",
+              }}
+            >
+              Claim an existing account
+            </button>
+            {tab === "signin" && (
+              <button
+                type="button"
+                data-testid="auth-forgot-password"
+                onClick={handleForgotPassword}
+                disabled={loading}
+                style={{
+                  background: "none",
+                  border: "none",
+                  padding: 0,
+                  color: C.muted,
+                  fontSize: 12,
+                  cursor: "pointer",
+                  fontFamily: "inherit",
+                  textDecoration: "underline",
+                }}
+              >
+                Forgot password?
+              </button>
+            )}
+          </div>
         </form>
 
         {/* Divider */}
@@ -580,21 +844,9 @@ export default function AuthModal({ open, onClose, onAuth, mode = "signin" }) {
           <div style={{ flex: 1, height: 1, background: C.border }} />
         </div>
 
-        {/* Google Sign-In */}
-        <GoogleSignInButton
-          onSuccess={async (credential) => {
-            setLoading(true);
-            setError("");
-            try {
-              const data = await loginGoogle(credential);
-              handleAuthSuccess(data);
-            } catch (err) {
-              setError(err.message || "Google login failed. Please try again.");
-              setLoading(false);
-            }
-          }}
-          onError={(msg) => setError(msg)}
-        />
+        {/* Google Sign-In (redirect flow; the callback handler on public
+            pages completes cookie-only sign-in or surfaces an MFA challenge) */}
+        <GoogleSignInButton onError={(msg) => setError(msg)} />
 
         {/* Upstox OAuth */}
         <a
@@ -614,13 +866,16 @@ export default function AuthModal({ open, onClose, onAuth, mode = "signin" }) {
           <span style={{ fontWeight: 800, color: "#4FACFE", fontSize: 15 }}>&#8593;</span>
           Connect with Upstox
         </a>
+        </>
+        )}
 
-        {/* Footer note — verified against backend identity.py and crypto.py */}
+        {/* Footer note — verified against backend account_security.py and crypto.py */}
         <div
           data-testid="auth-security-note"
           style={{ marginTop: 20, textAlign: "center", fontSize: 11, color: C.faint, lineHeight: 1.5 }}
         >
-          Passwords are stored as salted PBKDF2-HMAC-SHA256 hashes.
+          Passwords are stored as salted scrypt hashes; legacy PBKDF2-HMAC-SHA256 hashes are
+          upgraded on sign-in.
           <br />
           Broker credentials and tokens are encrypted at rest with server-side keys.
         </div>

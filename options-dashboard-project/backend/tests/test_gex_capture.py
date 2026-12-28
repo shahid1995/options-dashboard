@@ -517,18 +517,32 @@ class TestExistingApis:
         from app.main import app
         return TestClient(app)
 
-    @patch("app.routers.gex.token_store")
-    def test_post_snapshots_validates_input(self, mock_token_store):
-        """POST /gex/snapshots rejects invalid input."""
-        mock_token_store.get_token.return_value = "fake-token"
+    def test_post_snapshots_validates_input(self):
+        """POST /gex/snapshots rejects invalid input for a real DB session."""
+        from app.db import Base as _Base, SessionLocal
+        from app.identity import User, create_session_record
+        from uuid import uuid4
+
+        _Base.metadata.create_all(bind=SessionLocal().get_bind())
+        db = SessionLocal()
+        try:
+            uid = str(uuid4())
+            db.add(User(id=uid, status="active", identity_source="email", broker_provider=None))
+            db.flush()
+            sid = f"gex-test-session-{uuid4().hex}"
+            create_session_record(db, uid, sid)
+            db.commit()
+        finally:
+            db.close()
+
         client = self._make_client()
         resp = client.post(
             "/gex/snapshots",
             json={"symbol": ""},  # invalid: missing required fields
-            headers={"X-Session-Id": "test-session"},
+            headers={"X-Session-Id": sid},
         )
-        # Should return 400, 401 (auth gate), or 422 for invalid input
-        assert resp.status_code in (400, 401, 422)
+        # Should return 400 or 422 for invalid input (auth passes via DB session)
+        assert resp.status_code in (400, 422)
 
     @patch("app.routers.gex.token_store")
     def test_get_snapshots_requires_auth(self, mock_token_store):

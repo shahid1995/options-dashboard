@@ -114,6 +114,42 @@ Broker connection records must remain associated with the correct StrikeNova use
 
 Broker account identification must not be used as a substitute for StrikeNova identity without an explicit identity-design decision.
 
+### INV-035 — Accounts must be ownership-verified before activation and never silently linked
+
+- Email/password registration creates a pending account; sign-in is impossible until the email is verified.
+- Verification/claim tokens are stored hashed, are single-use with an expiry, are consumed atomically, and reissuing revokes prior active tokens of the same purpose.
+- Register/resend/claim responses must be generic and non-enumerating (no existence, status, user ID, session, or cookie leakage) and must not assert delivery success.
+- Email delivery must be explicit and fail-safe: a no-op/unconfigured sender is never success; failed delivery must not leave a usable undelivered token; readiness exposes only non-sensitive configuration/status.
+- An unauthenticated Google sign-in must not silently link to an existing password account; linking requires the authenticated `/auth/google/link` flow with a strictly verified Google email matching a verified account and an active session.
+- Legacy unverified password accounts and historical Google links are untrusted; they require the owner-claim flow with a new password and session revocation, and are never backfilled as verified.
+
+### INV-036 — Broker tokens resolve only through DB-backed active-session, active-user and owned-connection checks
+
+- A platform session marker is never treated as a broker token.
+- Session validity is authoritative in the database; a cache entry or platform marker must not bypass session revocation, expiry, user suspension, connection ownership, or broker-token expiry.
+- Cross-user broker token retrieval and missing-token fallback to another user's connection are forbidden.
+- `/chains/*` (REST and WebSocket), `/gex/live`, `/candles/*`, `/auth/status`, `/auth/me`, and `/auth/logout` resolve DB-backed session validity.
+- WebSocket revocation is re-checked at most every `WS_AUTH_REVALIDATE_SECONDS` (5 s) and before each polling fetch; per-message re-authentication is not claimed.
+
+### INV-037 — Auth endpoints must be rate-limited fail-closed
+
+- Authentication entry points enforce progressive per-account (source-scoped keyed HMAC) and per-IP throttling with `429` and `Retry-After`; no permanent lockout.
+- Pre-auth IP throttling is retained; account buckets are scoped to the request source so a third party cannot cause an email-only global lockout, and successful authentication clears only that source's account failure state.
+- Client IP resolution honours forwarded headers only from trusted proxies.
+- Limiter failure must fail closed (`503` + `Retry-After`).
+- Limiter memory must be bounded (idle pruning + tracked-key cap).
+- Rate-limit state is process-local in memory; restart loss and lack of cross-worker sharing are acknowledged deployment limits until a shared store is introduced.
+
+### INV-038 - Browser session transport, CSRF, password, and MFA rules must remain fail-closed
+
+- Browser authentication uses only the `HttpOnly`, `Secure`, `SameSite=None` session cookie. Session identifiers must not appear in JSON response bodies, localStorage/sessionStorage, URL fragments, or WebSocket subprotocols. Legacy `X-Session-Id` header transport is disabled unless `SESSION_HEADER_TRANSPORT_ENABLED=true`.
+- Cookie-authenticated unsafe requests require a valid session-bound `X-CSRF-Token`; invalid/missing tokens fail closed with `403`. Pre-auth endpoints must not act on an existing session.
+- Passwords are 12-128 characters with context checks; new hashes use salted scrypt, and legacy PBKDF2 hashes are verified and upgraded on sign-in.
+- Password reset tokens are hashed, single-use, expiring, issued generically, and fail-safe on delivery failure; a successful reset revokes all sessions. A password change revokes other sessions.
+- MFA logins for MFA-enabled accounts issue no session until a valid TOTP or single-use recovery code is verified through the short-lived single-use challenge. TOTP secrets are encrypted; recovery codes are stored only as hashes.
+- Session inventory exposes only the caller's own sessions with sanitized metadata (hashed IP, truncated user-agent); raw session identifiers and IPs are never returned.
+- Passkeys/WebAuthn are not implemented in this baseline; do not claim they are supported.
+
 ---
 
 ## 4. Paper-trading execution invariants

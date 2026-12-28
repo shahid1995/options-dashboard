@@ -107,7 +107,9 @@ describe("AuthModal — rendering", () => {
   it("renders verified security wording without unsupported sharing or terms claims", () => {
     const html = renderToStaticMarkup(React.createElement(AuthModal, defaultProps));
     expect(html).toContain("salt");
+    expect(html).toContain("scrypt");
     expect(html).toContain("PBKDF2-HMAC-SHA256");
+    expect(html).toContain("upgraded on sign-in");
     expect(html).toContain("encrypted at rest");
     expect(html).toContain("server-side keys");
     // Unsupported or destination-less claims must stay out.
@@ -155,21 +157,40 @@ describe("AuthModal — data attributes", () => {
   });
 });
 
-describe("AuthModal — Auth Handoff", () => {
-  it("uses NEXT_PUBLIC_APP_URL for cross-origin redirect when session_id is present", () => {
-    const originalAppUrl = process.env.NEXT_PUBLIC_APP_URL;
-    process.env.NEXT_PUBLIC_APP_URL = "https://example.com";
-    
-    // The component reads process.env.NEXT_PUBLIC_APP_URL at runtime
-    // We verify the env var is accessible
-    expect(process.env.NEXT_PUBLIC_APP_URL).toBe("https://example.com");
-    
-    // Restore
-    if (originalAppUrl === undefined) {
-      delete process.env.NEXT_PUBLIC_APP_URL;
-    } else {
-      process.env.NEXT_PUBLIC_APP_URL = originalAppUrl;
-    }
+describe("AuthModal — cookie-only session handoff", () => {
+  it("renders forgot-password in Sign In mode and the 12-character signup rule", () => {
+    const html = renderToStaticMarkup(React.createElement(AuthModal, defaultProps));
+    expect(html).toContain('data-testid="auth-forgot-password"');
+    expect(html).toContain("Forgot password?");
+    const signupHtml = renderToStaticMarkup(
+      React.createElement(AuthModal, { ...defaultProps, mode: "signup" })
+    );
+    expect(signupHtml).toContain("Min. 15 characters");
+    expect(signupHtml).toContain('minLength="15"');
+  });
+
+  it("renders the MFA verification step when a challenge is present", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(AuthModal, {
+        ...defaultProps,
+        mode: "mfa",
+        mfaChallenge: { challengeToken: "challenge-1", redirectPath: "/dashboard" },
+      })
+    );
+    expect(html).toContain("Two-factor verification");
+    expect(html).toContain('data-testid="auth-mfa-code"');
+    expect(html).toContain("Use a recovery code instead");
+    // The password form is not shown while completing MFA.
+    expect(html).not.toContain('data-testid="auth-submit"');
+  });
+
+  it("does not place session ids in URL fragments or localStorage", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const source = readFileSync(resolve(process.cwd(), "components/public/AuthModal.js"), "utf8");
+    expect(source).not.toMatch(/session_id\s*=/);
+    expect(source).not.toMatch(/localStorage\.(get|set|remove)Item/);
+    expect(source).not.toMatch(/window\.location\.hash\s*=\s*[`'"]\s*session_id/);
   });
 
   it("does not hard-code production app URL", () => {

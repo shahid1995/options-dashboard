@@ -1,6 +1,6 @@
-"""Multi-user token storage with per-session isolation and DB persistence.
+﻿"""Multi-user token storage with per-session isolation and DB persistence.
 
-Phase 10.2B-3: Dual-layer architecture — in-memory cache backed by PostgreSQL.
+Phase 10.2B-3: Dual-layer architecture â€” in-memory cache backed by PostgreSQL.
 Tokens survive server restarts via get_token() DB fallback on cache miss.
 
 Each session owns exactly one broker token.  Sessions are identified by
@@ -35,14 +35,24 @@ logger = logging.getLogger(__name__)
 # In-memory cache (fast path)
 # ---------------------------------------------------------------------------
 
-# session_id → {"access_token": str, "created_at": float}
+# session_id â†’ {"access_token": str, "created_at": float}
 _sessions: dict[str, dict] = {}
 
-# Session TTL (24 hours) — matches the cookie max_age set in auth.py
+# Session TTL (24 hours) â€” matches the cookie max_age set in auth.py
 _SESSION_TTL_SECONDS = 60 * 60 * 24
 
+# Platform identity markers (email/password and Google sessions) are stored in
+# the session cache under their session_id for session creation bookkeeping,
+# but they are NEVER broker access tokens (F-03).  get_token() must reject
+# them so no endpoint can pass a marker to a broker adapter.
+PLATFORM_SESSION_MARKER_PREFIXES = ("email:", "google:", "upstox:", "mfa:")
+
+
+def is_platform_session_marker(value: str | None) -> bool:
+    return isinstance(value, str) and value.startswith(PLATFORM_SESSION_MARKER_PREFIXES)
+
 # ---------------------------------------------------------------------------
-# OAuth state management — signed with HMAC
+# OAuth state management â€” signed with HMAC
 # ---------------------------------------------------------------------------
 
 _STATE_TTL_SECONDS = 600  # 10 minutes
@@ -67,8 +77,13 @@ def _get_state_hmac_key() -> bytes:
     return _state_hmac_key
 
 
+def get_signing_subkey(label: bytes) -> bytes:
+    """Derive a domain-separated subkey from the application signing key."""
+    return hmac.new(_get_state_hmac_key(), label, hashlib.sha256).digest()
+
+
 # ---------------------------------------------------------------------------
-# Token operations — dual-layer (memory + DB)
+# Token operations â€” dual-layer (memory + DB)
 # ---------------------------------------------------------------------------
 
 
@@ -102,7 +117,7 @@ def set_token(token: str, *, connection_id: str | None = None, expires_at=None, 
 
     # Phase A fix: only persist to DB when explicitly requested (broker sessions).
     # Email/password and Google sessions store identity tokens that are not
-    # broker access tokens — persisting them to DB is unnecessary and causes
+    # broker access tokens â€” persisting them to DB is unnecessary and causes
     # a misleading warning.
     if persist_to_db:
         try:
@@ -134,8 +149,12 @@ def get_token(session_id: str | None) -> str | None:
     if entry is not None:
         age = time.time() - entry["created_at"]
         if age <= _SESSION_TTL_SECONDS:
-            return entry["access_token"]
-        # Expired — remove from memory
+            cached = entry.get("access_token")
+            if is_platform_session_marker(cached):
+                # Platform identity markers are never broker tokens.
+                return None
+            return cached
+        # Expired â€” remove from memory
         _sessions.pop(session_id, None)
         logger.info(
             "Session expired",
@@ -205,7 +224,7 @@ def get_all_session_ids() -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Startup — DB token health check (no in-memory rehydration)
+# Startup â€” DB token health check (no in-memory rehydration)
 # ---------------------------------------------------------------------------
 
 # Phase 10.2B-3 design decision:
@@ -266,19 +285,24 @@ def startup_db_check() -> int:
 
 
 # ---------------------------------------------------------------------------
-# Signed OAuth state — HMAC-signed, carries session_id + broker
+# Signed OAuth state â€” HMAC-signed, carries session_id + broker
 # ---------------------------------------------------------------------------
 
 
-def create_oauth_state(
+def create_broker_state(
     session_id: str | None = None,
     broker: str = "UPSTOX",
+    browser_nonce: str | None = None,
 ) -> str:
     """Create a signed OAuth state value.
 
     When session_id is provided (authenticated-first flow), the state carries
     a signed {session_id, broker, timestamp} payload.  When omitted, falls back
     to CSRF-only state for backward compatibility.
+
+    ``browser_nonce`` binds the state to the initiating browser (the caller
+    sets the same nonce in an HttpOnly cookie and verifies it on callback).
+    Any state carrying a browser_nonce is always HMAC-signed.
 
     Old states are garbage-collected on each call.
     """
@@ -288,10 +312,15 @@ def create_oauth_state(
         if now - created_at > _STATE_TTL_SECONDS:
             del _pending_states[state_val]
 
-    if session_id:
-        # Signed state with session binding
+    if session_id or browser_nonce:
+        # Signed state with session/browser binding
         payload = json.dumps(
-            {"sid": session_id, "brk": broker.upper(), "ts": int(now)},
+            {
+                "sid": session_id or "",
+                "brk": broker.upper(),
+                "ts": int(now),
+                "bn": browser_nonce or "",
+            },
             separators=(",", ":"),
         )
         b64 = base64.urlsafe_b64encode(payload.encode()).decode()
@@ -305,7 +334,7 @@ def create_oauth_state(
     return state
 
 
-def consume_oauth_state(state: str | None) -> dict | None:
+def consume_broker_state(state: str | None) -> dict | None:
     """Validate and extract session_id + broker from signed OAuth state.
 
     Returns {"session_id": "...", "broker": "UPSTOX"} on success.
@@ -330,7 +359,7 @@ def consume_oauth_state(state: str | None) -> dict | None:
                 state_hmac_key, b64.encode(), hashlib.sha256
             ).hexdigest()[:32]
             if not hmac.compare_digest(sig, expected_sig):
-                return None  # Tampered — reject, do NOT fall through
+                return None  # Tampered â€” reject, do NOT fall through
             payload = json.loads(base64.urlsafe_b64decode(b64))
             if time.time() - payload.get("ts", 0) > _STATE_TTL_SECONDS:
                 return None  # Expired
@@ -340,27 +369,28 @@ def consume_oauth_state(state: str | None) -> dict | None:
             return {
                 "session_id": payload.get("sid", ""),
                 "broker": payload.get("brk", "UPSTOX"),
+                "browser_nonce": payload.get("bn", ""),
             }
         except (AttributeError, binascii.Error, TypeError, ValueError):
-            # Corrupted signed state — reject, do NOT fall through to legacy
+            # Corrupted signed state â€” reject, do NOT fall through to legacy
             return None
 
     # Legacy: unsigned CSRF-only state (no dot separator)
     created_at = _pending_states.pop(state, None)
     if created_at is not None and time.time() - created_at <= _STATE_TTL_SECONDS:
-        return {"session_id": "", "broker": "UPSTOX"}
+        return {"session_id": "", "broker": "UPSTOX", "browser_nonce": ""}
     return None
 
 
 # ---------------------------------------------------------------------------
-# Pending states (CSRF protection) — kept for backward compat
+# Pending states (CSRF protection) â€” kept for backward compat
 # ---------------------------------------------------------------------------
 
 _pending_states: dict[str, float] = {}
 
 
 # ---------------------------------------------------------------------------
-# Google OAuth nonce binding — HMAC-signed state carrying the nonce
+# Google OAuth nonce binding â€” HMAC-signed state carrying the nonce
 # ---------------------------------------------------------------------------
 #
 # Phase A security fix: The frontend generates a nonce and sends it to
@@ -374,7 +404,7 @@ _pending_states: dict[str, float] = {}
 #
 # This prevents replay of Google ID tokens from unrelated auth attempts.
 
-def peek_google_oauth_nonce(state: str) -> str | None:
+def peek_google_nonce(state: str) -> str | None:
     """Read the nonce from a signed Google OAuth state WITHOUT consuming it.
 
     Used by POST /auth/google/state to return the nonce to the frontend.
@@ -397,11 +427,14 @@ def peek_google_oauth_nonce(state: str) -> str | None:
         return None
 
 
-def create_google_oauth_state(nonce: str | None = None) -> str:
-    """Create an HMAC-signed state for Google OAuth nonce binding.
+def create_google_signin_state(
+    nonce: str | None = None,
+    browser_binding: str | None = None,
+) -> str:
+    """Create an HMAC-signed state for Google sign-in nonce/browser binding.
 
     Generates a random nonce if not provided.  The state carries
-    {nonce, ts} and is HMAC-signed with the same key as broker OAuth state.
+    {nonce, ts, bn} and is HMAC-signed with the same key as broker state.
 
     Returns the signed state string (base64.signature format).
     """
@@ -409,7 +442,7 @@ def create_google_oauth_state(nonce: str | None = None) -> str:
     if nonce is None:
         nonce = secrets.token_urlsafe(32)
     payload = json.dumps(
-        {"nonce": nonce, "ts": int(now)},
+        {"nonce": nonce, "ts": int(now), "bn": browser_binding or ""},
         separators=(",", ":"),
     )
     b64 = base64.urlsafe_b64encode(payload.encode()).decode()
@@ -419,10 +452,10 @@ def create_google_oauth_state(nonce: str | None = None) -> str:
     return state
 
 
-def consume_google_oauth_state(state: str | None) -> str | None:
-    """Validate and extract the expected nonce from a signed Google OAuth state.
+def consume_google_signin_state(state: str | None) -> dict | None:
+    """Validate and extract nonce + browser binding from a signed Google state.
 
-    Returns the nonce string on success.
+    Returns {"nonce": ..., "browser_binding": ...} on success.
     Returns None if state is invalid, expired, or already consumed.
     """
     if not state or "." not in state:
@@ -442,13 +475,16 @@ def consume_google_oauth_state(state: str | None) -> str | None:
         created_at = _pending_states.pop(state, None)
         if created_at is None:
             return None  # Already consumed or not from us
-        return payload.get("nonce")
+        return {
+            "nonce": payload.get("nonce"),
+            "browser_binding": payload.get("bn", ""),
+        }
     except (AttributeError, binascii.Error, TypeError, ValueError):
         return None
 
 
 # ---------------------------------------------------------------------------
-# DB persistence helpers — best-effort, never block the request
+# DB persistence helpers â€” best-effort, never block the request
 # ---------------------------------------------------------------------------
 
 
@@ -485,8 +521,15 @@ def _load_token_from_db(session_id: str) -> str | None:
     Platform sessions never create BrokerToken rows.
     """
     from datetime import datetime, timezone
+    from sqlalchemy import or_
     from app.db import SessionLocal
-    from app.identity import BrokerToken, UserSession, hash_session_id
+    from app.identity import (
+        BrokerConnection,
+        BrokerToken,
+        User,
+        UserSession,
+        hash_session_id,
+    )
     from app.crypto import decrypt, get_fernet
 
     session_hash = hash_session_id(session_id)
@@ -494,18 +537,33 @@ def _load_token_from_db(session_id: str) -> str | None:
     try:
         now = datetime.now(timezone.utc)
 
-        # Path 1: Broker session — find BrokerToken + valid UserSession
+        # Path 1: Broker session â€” find BrokerToken + valid UserSession whose
+        # owning user is active and whose BrokerConnection is owned by that
+        # same user and connected (F-03: cross-user token retrieval denied).
         row = (
             db.query(BrokerToken, UserSession)
             .join(
                 UserSession,
                 BrokerToken.session_hash == UserSession.session_hash,
             )
+            .join(User, User.id == UserSession.user_id)
+            .join(BrokerConnection, BrokerToken.connection_id == BrokerConnection.id)
             .filter(
                 BrokerToken.session_hash == session_hash,
                 BrokerToken.broker_token_encrypted.isnot(None),
                 UserSession.revoked_at.is_(None),
                 UserSession.expires_at > now,
+                User.status == "active",
+                BrokerConnection.user_id == User.id,
+                BrokerConnection.status == "connected",
+                or_(
+                    BrokerToken.broker_token_expires_at.is_(None),
+                    BrokerToken.broker_token_expires_at > now,
+                ),
+                or_(
+                    UserSession.broker_connection_id.is_(None),
+                    BrokerToken.connection_id == UserSession.broker_connection_id,
+                ),
             )
             .first()
         )
@@ -527,7 +585,10 @@ def _load_token_from_db(session_id: str) -> str | None:
                 )
                 return None
             try:
-                return decrypt(bt.broker_token_encrypted)
+                token = decrypt(bt.broker_token_encrypted)
+                if not token or is_platform_session_marker(token):
+                    return None
+                return token
             except InvalidToken:
                 logger.warning(
                     "Stored broker token could not be decrypted (invalid token)",
@@ -548,7 +609,7 @@ def _load_token_from_db(session_id: str) -> str | None:
                 return None
 
         # Path 2: Platform-only session (UserSession exists, no BrokerToken)
-        # get_token() is for BROKER tokens only — return None.
+        # get_token() is for BROKER tokens only â€” return None.
         # Use has_platform_session() for platform identity checks.
 
         return None
@@ -561,28 +622,31 @@ def _load_token_from_db(session_id: str) -> str | None:
 def has_platform_session(session_id: str | None) -> bool:
     """Check whether session_id has a valid UserSession DB record.
 
-    This is a DB-only check — it does NOT use the in-memory cache.
+    This is a DB-only check â€” it does NOT use the in-memory cache.
     Use this in require_token() to distinguish 'platform-only session'
     from 'broker session' or 'no session'.
 
-    Returns True if a non-expired, non-revoked UserSession exists.
+    Returns True if a non-expired, non-revoked UserSession exists for an
+    active user (F-03: user status is part of validity).
     """
     if not session_id:
         return False
     try:
         from datetime import datetime, timezone
         from app.db import SessionLocal
-        from app.identity import UserSession, hash_session_id
+        from app.identity import User, UserSession, hash_session_id
 
         now = datetime.now(timezone.utc)
         db = SessionLocal()
         try:
             us = (
                 db.query(UserSession)
+                .join(User, User.id == UserSession.user_id)
                 .filter(
                     UserSession.session_hash == hash_session_id(session_id),
                     UserSession.revoked_at.is_(None),
                     UserSession.expires_at > now,
+                    User.status == "active",
                 )
                 .first()
             )

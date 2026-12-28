@@ -110,7 +110,7 @@ GitHub Actions currently verifies:
 - full frontend Vitest suite;
 - frontend Next.js production build.
 
-The workflow is defined in options-dashboard-project/.github/workflows/ci.yml.
+The workflow is defined at repository-root `.github/workflows/ci.yml` (GitHub Actions does not discover workflows nested under `options-dashboard-project/`).
 
 ---
 
@@ -142,6 +142,15 @@ These tests are appropriate for:
     npm run test:coverage
 
 Coverage helps identify untested areas. Coverage percentage is not, by itself, a correctness criterion.
+
+As verified during the PR #225 investigation, this repository does not
+currently generate/upload coverage reports to SonarCloud and SonarCloud PR
+automatic analysis imports no coverage report. SonarCloud therefore reports no
+executable lines to cover (`new_lines_to_cover = 0`), and a displayed `0.0%`
+coverage on new code or a green quality gate (whose conditions do not include
+coverage) is not evidence of test coverage or of zero tested behavior. Do not
+fabricate coverage reports or change SonarCloud organization/project settings
+without explicit authorization.
 
 ### 3.3 Build
 
@@ -192,6 +201,42 @@ Verify, where applicable:
 - cross-user rejection.
 
 OAuth changes should additionally verify valid, tampered, expired, replayed, and incorrectly bound state.
+
+Account security (F-01–F-04) verification additionally covers:
+
+- pending account cannot sign in before verification; verification token is hashed, single-use, expiring, purpose-bound, and atomically consumed; resend revokes prior tokens;
+- generic non-enumerating register/resend/claim responses and safe `IntegrityError` handling;
+- legacy unverified password account / historical Google link must complete owner-claim with a new password, session revocation, and untrusted Google link clearing;
+- Google login/link strict claims (`email_verified`, `sub`, `iss`, `aud`, `exp`, `nonce`) and no silent link to an existing account;
+- explicit/fail-safe email delivery: no-op/unconfigured/rejected/exception results are never success, failed delivery leaves no usable token (and no stranded pending registration), logs never contain raw tokens/recipients, and `/readiness` reports non-sensitive email status;
+- progressive source-scoped per-account/keyed and per-IP rate limiting with `429` + `Retry-After`, third-party lockout resistance, success reset for the source, bounded/pruned memory, trusted-proxy XFF handling, and fail-closed `503` on limiter failure;
+- DB-backed session validity even with a populated cache, platform markers rejected as broker tokens, cross-user token denial, suspended/expired/revoked session rejection, and chains WebSocket handshake + periodic revalidation;
+- `/auth/status`, `/auth/me`, `/auth/logout` working after process restart/cache loss, with idempotent logout.
+
+Regression suite: `options-dashboard-project/backend/tests/test_auth_security_p0.py`.
+
+Account security hardening (F-05..F-15) verification additionally covers:
+
+- cookie-only browser transport: `HttpOnly`/`Secure`/`SameSite=None` session cookie, no session ID in JSON bodies, URL fragments, browser storage, or WebSocket subprotocols; legacy `X-Session-Id` disabled by default; OAuth browser nonce-cookie binding rejects missing/mismatched nonces;
+- CSRF: session-bound HMAC token verified in constant time, `403` on missing/invalid token for unsafe cookie-auth requests, pre-auth endpoints exempt, `GET /auth/csrf` returns the current token, frontend stores it only in memory and retries once;
+- password policy (min 12, max 128, email-local-part/denylist/distinct-character checks), scrypt hash format, legacy PBKDF2 verify + rehash on login, password reset generic responses/single-use hashed expiring token/all-session revocation/fail-safe delivery, change-password current-password check and other-session revocation;
+- TOTP RFC 6238 vectors/window handling, encrypted TOTP secret, hashed single-use recovery codes, MFA challenge token single-use/expiry, login responses with `mfa_required` issuing no session cookie, disable requiring password + second factor, passkeys explicitly not implemented;
+- session inventory ownership isolation (list/revoke/logout-all), sanitized metadata (hashed IP, truncated UA, timestamps), current-session marker, no raw session IDs/IPs;
+- browser/API security headers: `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, API/WS-origin CSP, production-only HSTS, CSRF header allowed in CORS;
+- migration `d5e6f7a8b9c0` upgrade/downgrade on an isolated local SQLite database (no shared/production database), plus existing migration tests.
+
+Regression suite: `options-dashboard-project/backend/tests/test_account_security_hardening.py` (plus frontend `lib/session.test.js` and expanded `lib/api.test.js`/`components/public/AuthModal.test.js`).
+
+P0 account security remediation follow-up verification additionally covers:
+
+- dedicated `platform_login_oauth_states` / `broker_connect_oauth_states` tables: CSPRNG state stored as hash only, protected browser nonce cookie, short expiry, atomic single-use consumption, replay/expiry/browser-mismatch rejection. Single-use consumption is enforced by an atomic conditional update and verified both sequentially and with two-connection threaded race tests on isolated file-backed SQLite for the platform-login and broker-connect paths separately (both consumers pause after the initial SELECT; exactly one wins, the loser returns no consumed state and causes no session/connection/token side effects). SQLite file-locking behavior does not by itself prove PostgreSQL row-level locking semantics. Also covered: safe relative return paths, no raw state/code/token logging; migration chain `e1f2a3b4c5d6` → `f2a3b4c5d6e7` on an isolated local SQLite database with conservative downgrade refusal when state rows or TOTP counters exist;
+- anonymous platform Upstox login is identity/session-only (no broker connection, credential, token store entry, or market-data/trading capability; no email-based account linking); authenticated BYO broker connect uses only the user's own stored credentials, fails closed when missing/invalid, and binds callback completion to the initiating user/session/connection;
+- TOTP replay prevention via persisted `users.last_totp_counter`, rejection of counters `<=` the stored value, atomic updates, and no consumption on failure; account-level rate limiting on login verification, enrollment, enablement, disablement, and recovery-code use;
+- recovery codes with 128-bit CSPRNG entropy, hash-only storage, atomic single-use consumption, one-time display, legacy 8-hex verification compatibility, and invalidation on regeneration/disable; password minimum 15 / maximum 128, local blocklist, no composition rules, no trimming/logging, legacy hashes still valid, policy enforced on registration/reset/change (including `/auth/reset-password` and `/auth/change-password`) while login accepts legacy shorter passwords; all password-setting UI flows (registration, reset, claim account, signup modal) display and enforce 15;
+- step-up proofs bound to user/session/purpose with `<=5` minute expiry, hash-only storage, atomic single-use consumption, header-only transport, primary + second factor for MFA-enabled accounts and required combined confirmation for disable, plus missing/invalid/expired/replayed/wrong-purpose/wrong-user/wrong-session rejection (including analytics-token store/delete and recovery-code regeneration) and frontend settings flows (cancel and failure both unlock the action and clear sensitive input; MFA status load failure falls back conservatively to requiring second factor);
+- email readiness reporting `not_configured`/`unavailable` with overall readiness degraded, sanitized OAuth callback error codes, and production CSP using a per-request script nonce with no `'unsafe-inline'`/`'unsafe-eval'` for scripts (development retains `'unsafe-eval'` only; inline styles remain documented). Middleware derives `connect-src` from `NEXT_PUBLIC_API_URL`, covered by `middleware.test.js`. Live checks against the built production server confirm the CSP header nonce matches all inline script nonces; the dev server CSP includes `'unsafe-eval'` and still omits `'unsafe-inline'` from `script-src`.
+
+Regression suites: `options-dashboard-project/backend/tests/test_p0_account_security_remediation.py`, `options-dashboard-project/backend/tests/test_p0_migrations.py`, plus frontend `lib/csp.test.js`, `middleware.test.js`, `lib/api.test.js`, `app/(app)/settings/page.test.js`, and `app/(app)/settings/stepUpFlow.test.js`.
 
 ### Broker integration
 
@@ -252,6 +297,10 @@ Security-sensitive changes require negative-path testing.
 | Area | Positive test | Negative test |
 |---|---|---|
 | Session | valid session succeeds | expired/revoked session rejected |
+| Session transport | cookie-only auth succeeds | session ID absent from body/URL/storage/WS; legacy header rejected by default |
+| CSRF | valid session-bound token accepted | missing/invalid token rejected with 403 |
+| Password recovery | valid single-use reset token works | invalid/expired/replayed token rejected; all sessions revoked |
+| MFA | valid TOTP or recovery code completes login | missing/invalid/replayed challenge or code rejected |
 | Ownership | owner can access | another user rejected |
 | OAuth | valid state accepted | tampered/replayed state rejected |
 | Broker credential | correct connection resolves | another user's credential cannot resolve |
@@ -273,6 +322,14 @@ When a change touches concurrent state:
 3. verify locking, constraints, and transactions;
 4. test duplicate and competing requests;
 5. inspect final persisted state.
+
+For single-use OAuth state consumption, `test_p0_account_security_remediation.py`
+runs two independent consumers on separate file-backed SQLite connections for
+both the platform-login and broker-connect paths, synchronizing after the
+initial SELECT so the competing conditional UPDATEs overlap. This verifies the
+single-winner behavior on SQLite but is not a substitute for a local PostgreSQL
+16 concurrency test when PostgreSQL locking semantics are the behavior under
+review.
 
 ---
 
@@ -313,7 +370,10 @@ GitHub Actions is the repository's automated verification layer.
 - dependency installation;
 - application import verification;
 - selected GEX tests;
-- selected candle tests.
+- selected candle tests;
+- selected account security, auth, identity, session, OAuth, ownership, migration, and CORS tests (including `tests/test_account_security_hardening.py` and `tests/test_auth_security_p0.py`), plus hash-locked `requirements-dev.txt` installation and pinned actions.
+
+The workflow is registered from repository-root `.github/workflows/ci.yml`.
 
 ### Pylint CI
 

@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop, feat/*, ci/*, security/*]
+  pull_request:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: options-dashboard-project/backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Bootstrap pip
+        run: |
+          # Bootstrap pip itself as a pinned, wheel-only, hash-verified install.
+          python -m pip install --upgrade --only-binary :all: --require-hashes -r ../../.github/requirements-pip.txt
+      - name: Install hash-locked test dependencies
+        run: |
+          # upstox-python-sdk==2.23.0 and its uuid==1.30 dependency publish no
+          # wheels; every other package must be a hash-verified wheel.
+          pip install --only-binary :all: --no-binary upstox-python-sdk,uuid --require-hashes -r requirements-dev.txt
+      - name: Verify imports
+        run: python -c "from app.main import app; print('App starts OK, routes:', len(list(app.openapi()['paths'].keys())))"
+      - name: Run GEX tests
+        run: python -m pytest tests/test_live_gex.py tests/test_gex_capture.py tests/test_gex_reliability.py tests/test_gex_security.py tests/test_historical_gex.py tests/test_historical_gex_analytics.py tests/test_gex_data_quality.py tests/test_upstox_market_feed.py -q
+      - name: Run candle tests
+        run: python -m pytest tests/test_candle_validation.py tests/test_candle_normalization.py tests/test_candle_coverage.py -q
+      - name: Run account security, auth, identity, session, OAuth and ownership tests
+        run: >-
+          python -m pytest
+          tests/test_account_security_hardening.py
+          tests/test_auth_security_p0.py
+          tests/test_auth_router.py
+          tests/test_google_auth.py
+          tests/test_hardening_v3.py
+          tests/test_identity_hardening.py
+          tests/test_identity_hardening_v2.py
+          tests/test_identity_foundation.py
+          tests/test_phase9_security.py
+          tests/test_db_migration.py
+          tests/test_alembic_migrations.py
+          tests/test_broker_connection_migration.py
+          tests/test_phase10_2a_identity.py
+          tests/test_session_token_separation.py
+          tests/test_chains_router.py
+          tests/test_gex_ownership.py
+          tests/test_gex_final.py
+          tests/test_hardening_final.py
+          tests/test_gex_api.py
+          tests/test_cors.py
+          -q
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: options-dashboard-project/frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Node 20
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: options-dashboard-project/frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Run tests
+        run: npx vitest run
+      - name: Build
+        run: npx next build

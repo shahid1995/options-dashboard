@@ -61,8 +61,24 @@ def db():
 
 @pytest.fixture
 def client(db):
-    """FastAPI test client with DB override and session."""
-    session_id = set_token("test-token-78E")
+    """FastAPI test client with DB override and DB-backed platform session."""
+    from uuid import uuid4
+
+    from app.identity import User, create_session_record
+
+    user_id = str(uuid4())
+    db.add(
+        User(
+            id=user_id,
+            status="active",
+            identity_source="email",
+            broker_provider=None,
+        )
+    )
+    db.flush()
+    session_id = set_token("test-token-78E", persist_to_db=False)
+    create_session_record(db, user_id, session_id)
+    db.commit()
     app.dependency_overrides[get_db] = lambda: db
 
     class _Headers:

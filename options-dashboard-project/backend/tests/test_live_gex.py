@@ -1,4 +1,4 @@
-"""Tests for Phase 8A — Server-Side Live GEX Calculation.
+﻿"""Tests for Phase 8A â€” Server-Side Live GEX Calculation.
 
 Tests cover:
   1. Formula correctness (backend vs frontend parity)
@@ -10,9 +10,9 @@ Tests cover:
   7. Multi-user safety (stateless verification)
 
 The GEX formula contract (Phase 7.1):
-    raw_gex = gamma × OI × spot² × 0.01
-    CE → +raw_gex
-    PE → −raw_gex
+    raw_gex = gamma Ã— OI Ã— spotÂ² Ã— 0.01
+    CE â†’ +raw_gex
+    PE â†’ âˆ’raw_gex
 """
 
 from __future__ import annotations
@@ -64,14 +64,14 @@ def _make_chain(spot=24230.5, strikes=None, expiry="2026-08-28", symbol="NIFTY")
 
 
 # ---------------------------------------------------------------------------
-# 1. Formula correctness — raw_gex and signed_gex
+# 1. Formula correctness â€” raw_gex and signed_gex
 # ---------------------------------------------------------------------------
 
 class TestFormulaCorrectness:
     """Verify the core GEX formula matches Phase 7.1 contract exactly."""
 
     def test_raw_gex_basic(self):
-        """gamma=0.003, OI=10000, spot=24230.5 → raw_gex = gamma * OI * spot^2 * 0.01"""
+        """gamma=0.003, OI=10000, spot=24230.5 â†’ raw_gex = gamma * OI * spot^2 * 0.01"""
         expected = 0.003 * 10000 * 24230.5 ** 2 * 0.01
         result = _raw_gex(0.003, 10000, 24230.5)
         assert result == pytest.approx(expected, rel=1e-12)
@@ -92,13 +92,13 @@ class TestFormulaCorrectness:
 
     def test_lot_size_not_in_formula(self):
         """Lot size must NOT appear in the GEX formula."""
-        # Same inputs, different lot sizes — result must be identical
+        # Same inputs, different lot sizes â€” result must be identical
         r1 = _raw_gex(0.003, 10000, 24230.5)
         r2 = _raw_gex(0.003, 10000, 24230.5)  # lot_size is not a parameter
         assert r1 == r2
 
     def test_spot_squared(self):
-        """GEX must scale with spot²."""
+        """GEX must scale with spotÂ²."""
         r1 = _raw_gex(0.003, 10000, 24000)
         r2 = _raw_gex(0.003, 10000, 24000 * 2)
         # Doubling spot should quadruple GEX
@@ -144,7 +144,7 @@ class TestInputValidation:
         assert _is_positive_finite("abc") is False
 
     def test_is_positive_finite_string_number(self):
-        # Python's float() accepts numeric strings — matches frontend Number()
+        # Python's float() accepts numeric strings â€” matches frontend Number()
         assert _is_positive_finite("1.5") is True
 
     def test_validate_option_valid(self):
@@ -272,7 +272,7 @@ class TestStrikeGex:
         }
         sr = self.service._calculate_strike_gex(row, 24230.5)
         assert sr.status == GexStatus.PARTIAL.value
-        assert sr.call_gex is None  # invalid gamma → no GEX
+        assert sr.call_gex is None  # invalid gamma â†’ no GEX
         assert sr.put_gex is not None  # valid put side
 
     def test_negative_gamma_both_invalid(self):
@@ -286,7 +286,7 @@ class TestStrikeGex:
         assert sr.status == GexStatus.INVALID.value
 
     def test_nan_gamma_partial(self):
-        # NaN gamma on one side, valid on other → PARTIAL
+        # NaN gamma on one side, valid on other â†’ PARTIAL
         row = {
             "strike": 24200,
             "call": {"gamma": float("nan"), "oi": 10000},
@@ -298,7 +298,7 @@ class TestStrikeGex:
         assert sr.put_gex is not None
 
     def test_nan_gamma_both_invalid(self):
-        # NaN gamma on both sides → INVALID
+        # NaN gamma on both sides â†’ INVALID
         row = {
             "strike": 24200,
             "call": {"gamma": float("nan"), "oi": 10000},
@@ -308,7 +308,7 @@ class TestStrikeGex:
         assert sr.status == GexStatus.INVALID.value
 
     def test_infinite_gamma_partial(self):
-        # Inf gamma on one side, valid on other → PARTIAL
+        # Inf gamma on one side, valid on other â†’ PARTIAL
         row = {
             "strike": 24200,
             "call": {"gamma": float("inf"), "oi": 10000},
@@ -318,7 +318,7 @@ class TestStrikeGex:
         assert sr.status == GexStatus.PARTIAL.value
 
     def test_infinite_gamma_both_invalid(self):
-        # Inf gamma on both sides → INVALID
+        # Inf gamma on both sides â†’ INVALID
         row = {
             "strike": 24200,
             "call": {"gamma": float("inf"), "oi": 10000},
@@ -574,12 +574,26 @@ class TestFrontendParity:
 # 6. API endpoint tests
 # ---------------------------------------------------------------------------
 
+
 class TestLiveGexApi:
-    """Test GET /gex/live endpoint."""
+    """Test GET /gex/live endpoint (F-03 DB-backed auth)."""
 
     def _make_client(self):
         from app.main import app
         return TestClient(app)
+
+    def _make_session(self, token: str = "fake-token") -> str:
+        from app.db import Base, SessionLocal
+        from tests.test_helpers import create_test_identity
+
+        Base.metadata.create_all(bind=SessionLocal().get_bind())
+        db = SessionLocal()
+        try:
+            session_id, _user_id = create_test_identity(db, token)
+            db.commit()
+            return session_id
+        finally:
+            db.close()
 
     def test_unauthenticated(self):
         """Without session, should return 401."""
@@ -587,11 +601,9 @@ class TestLiveGexApi:
         resp = client.get("/gex/live?expiry_date=2026-08-28")
         assert resp.status_code == 401
 
-    @patch("app.routers.live_gex.token_store")
     @patch("app.routers.live_gex.gateway")
-    def test_valid_chain(self, mock_gateway, mock_token_store):
+    def test_valid_chain(self, mock_gateway):
         """Authenticated request with valid chain should return GEX."""
-        mock_token_store.get_token.return_value = "fake-token"
         mock_adapter = MagicMock()
 
         chain_data = _make_chain()
@@ -601,7 +613,7 @@ class TestLiveGexApi:
         client = self._make_client()
         resp = client.get(
             "/gex/live?expiry_date=2026-08-28",
-            headers={"X-Session-Id": "test-session"},
+            headers={"X-Session-Id": self._make_session()},
         )
         assert resp.status_code == 200
         data = resp.json()
@@ -614,35 +626,29 @@ class TestLiveGexApi:
         assert data["methodology"] == "GEX_STANDARD_V1"
         assert data["sign_convention"] == "NAIVE_DEALER_CONVENTION"
 
-    @patch("app.routers.live_gex.token_store")
     @patch("app.routers.live_gex.gateway")
-    def test_invalid_symbol(self, mock_gateway, mock_token_store):
+    def test_invalid_symbol(self, mock_gateway):
         """Unknown symbol should return 404."""
-        mock_token_store.get_token.return_value = "fake-token"
         client = self._make_client()
         resp = client.get(
             "/gex/live?symbol=INVALID&expiry_date=2026-08-28",
-            headers={"X-Session-Id": "test-session"},
+            headers={"X-Session-Id": self._make_session()},
         )
         assert resp.status_code == 404
 
-    @patch("app.routers.live_gex.token_store")
     @patch("app.routers.live_gex.gateway")
-    def test_invalid_expiry(self, mock_gateway, mock_token_store):
+    def test_invalid_expiry(self, mock_gateway):
         """Invalid expiry format should return 422."""
-        mock_token_store.get_token.return_value = "fake-token"
         client = self._make_client()
         resp = client.get(
             "/gex/live?expiry_date=not-a-date",
-            headers={"X-Session-Id": "test-session"},
+            headers={"X-Session-Id": self._make_session()},
         )
         assert resp.status_code == 422
 
-    @patch("app.routers.live_gex.token_store")
-    def test_expired_token(self, mock_token_store):
+    def test_expired_token(self):
         """Expired broker token should return 401 with session clear."""
         from app.brokers.domain.errors import BrokerError, BrokerErrorCode
-        mock_token_store.get_token.return_value = "expired-token"
 
         mock_adapter = MagicMock()
         mock_adapter.get_option_chain = AsyncMock(
@@ -658,15 +664,13 @@ class TestLiveGexApi:
             client = self._make_client()
             resp = client.get(
                 "/gex/live?expiry_date=2026-08-28",
-                headers={"X-Session-Id": "test-session"},
+                headers={"X-Session-Id": self._make_session("expired-token")},
             )
             assert resp.status_code == 401
 
-    @patch("app.routers.live_gex.token_store")
     @patch("app.routers.live_gex.gateway")
-    def test_empty_chain(self, mock_gateway, mock_token_store):
+    def test_empty_chain(self, mock_gateway):
         """Empty chain should return valid response with unavailable status."""
-        mock_token_store.get_token.return_value = "fake-token"
         mock_adapter = MagicMock()
         mock_adapter.get_option_chain = AsyncMock(
             return_value={
@@ -681,17 +685,15 @@ class TestLiveGexApi:
         client = self._make_client()
         resp = client.get(
             "/gex/live?expiry_date=2026-08-28",
-            headers={"X-Session-Id": "test-session"},
+            headers={"X-Session-Id": self._make_session()},
         )
         assert resp.status_code == 200
         data = resp.json()
         assert data["availability_status"] == "unavailable"
 
-    @patch("app.routers.live_gex.token_store")
     @patch("app.routers.live_gex.gateway")
-    def test_partial_chain(self, mock_gateway, mock_token_store):
+    def test_partial_chain(self, mock_gateway):
         """Chain with mixed valid/invalid strikes should return partial status."""
-        mock_token_store.get_token.return_value = "fake-token"
         mock_adapter = MagicMock()
         mock_adapter.get_option_chain = AsyncMock(return_value=_make_chain(
             strikes=[
@@ -712,7 +714,7 @@ class TestLiveGexApi:
         client = self._make_client()
         resp = client.get(
             "/gex/live?expiry_date=2026-08-28",
-            headers={"X-Session-Id": "test-session"},
+            headers={"X-Session-Id": self._make_session()},
         )
         assert resp.status_code == 200
         data = resp.json()
@@ -720,11 +722,9 @@ class TestLiveGexApi:
         assert data["valid_strike_count"] == 1
         assert data["total_strike_count"] == 2
 
-    @patch("app.routers.live_gex.token_store")
     @patch("app.routers.live_gex.gateway")
-    def test_response_includes_methodology_metadata(self, mock_gateway, mock_token_store):
+    def test_response_includes_methodology_metadata(self, mock_gateway):
         """Response should include methodology metadata."""
-        mock_token_store.get_token.return_value = "fake-token"
         mock_adapter = MagicMock()
         mock_adapter.get_option_chain = AsyncMock(return_value=_make_chain())
         mock_gateway.create.return_value = mock_adapter
@@ -732,7 +732,7 @@ class TestLiveGexApi:
         client = self._make_client()
         resp = client.get(
             "/gex/live?expiry_date=2026-08-28",
-            headers={"X-Session-Id": "test-session"},
+            headers={"X-Session-Id": self._make_session()},
         )
         assert resp.status_code == 200
         meta = resp.json()["methodology_metadata"]

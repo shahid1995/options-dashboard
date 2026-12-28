@@ -24,46 +24,51 @@ router = APIRouter()
 
 WS_PUSH_INTERVAL_SECONDS = 3
 WS_LIVE_PUSH_INTERVAL_SECONDS = 1  # Push live ticks more frequently
-
-WS_SESSION_PROTOCOL = "options-dashboard-session"
-
+# F-03: an open WebSocket revalidates its DB session/user status/token at this
+# interval.  Revocation is therefore enforced within at most this window; a
+# WebSocket is not re-checked per pushed message.
+WS_AUTH_REVALIDATE_SECONDS = 5.0
 
 def ws_session(websocket: WebSocket) -> tuple[str | None, str | None]:
     """Extracts the session ID from the websocket handshake.
 
-    Browsers can't set custom headers on websockets, so the frontend sends the
-    session ID as the second entry of the Sec-WebSocket-Protocol list (falling
-    back to the session cookie). Returns (session_id, subprotocol_to_accept)."""
-    requested = websocket.headers.get("sec-websocket-protocol")
-    if requested:
-        parts = [p.strip() for p in requested.split(",")]
-        if len(parts) == 2 and parts[0] == WS_SESSION_PROTOCOL:
-            return parts[1], WS_SESSION_PROTOCOL
-    return websocket.cookies.get("session_id"), None
+    Authentication uses only the HttpOnly session cookie.  Session identifiers
+    are never accepted from ``Sec-WebSocket-Protocol`` (they would be exposed
+    in browser tooling/logs and violate the cookie-only transport contract).
+    Returns (session_id, subprotocol_to_accept); the second element is always
+    None because no session subprotocol is negotiated.
+    """
+    from app.config import settings
+
+    cookie_name = getattr(settings, "SESSION_COOKIE_NAME", "session_id")
+    return websocket.cookies.get(cookie_name), None
 
 
 def require_token(session_id: str | None) -> str:
-    """Return the broker access token for the session.
+    """Return the broker access token for the session (DB-backed, F-03).
+
+    The database is authoritative: the session must be non-expired, non-revoked,
+    the owning user must be active, and the broker token must be attached to a
+    BrokerConnection owned by that user.  Platform identity markers are never
+    returned as broker tokens.
 
     Raises 401 if session is invalid/expired (not logged in).
-    Raises 403 if session is valid but no broker token is available
-    (Google/email session without broker connection).
+    Raises 403 if the account is inactive, or the session is valid but no
+    owned broker token is available (platform-only session).
     """
-    token = token_store.get_token(session_id)
-    if token:
-        return token
+    from app.identity import resolve_session_by_id
 
-    # No broker token in memory or DB. Check if the session itself is valid.
-    from app.services.token_store import has_platform_session
-    if has_platform_session(session_id):
-        # Valid session exists but no broker token — platform-only user
-        raise HTTPException(
-            status_code=403,
-            detail="No broker token available. Connect your broker to view market data.",
-        )
-
-    # No valid session at all
-    raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
+    resolved = resolve_session_by_id(session_id)
+    if resolved is None:
+        raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
+    if not resolved.user_active:
+        raise HTTPException(status_code=403, detail="StrikeNova account is not active.")
+    if resolved.broker_token:
+        return resolved.broker_token
+    raise HTTPException(
+        status_code=403,
+        detail="No broker token available. Connect your broker to view market data.",
+    )
 
 
 def resolve_symbol(symbol: str) -> str:
@@ -131,8 +136,16 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
     the data source — it does not need to know whether the source is
     HTTP polling or WebSocket.
 
+    F-03: authentication and authorization are DB-backed at handshake and
+    revalidated periodically (WS_AUTH_REVALIDATE_SECONDS) thereafter.  Platform
+    markers are never accepted as broker tokens, and revoked sessions,
+    suspended users, or cross-user token rows close the socket with 4401.
+    Revalidation limit: a revocation can take up to WS_AUTH_REVALIDATE_SECONDS
+    to terminate an already-open stream; messages between checks are not
+    individually re-authorized.
+
     Close codes:
-      4401 — auth issues (token expired)
+      4401 — auth issues (invalid/revoked session or no owned broker token)
       4404 — unknown symbol
       4422 — malformed expiry date
       4502 — broker/API error
@@ -151,13 +164,20 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
         await websocket.close(code=4422)
         return
 
-    # Get the broker token
-    # get_token() returns None for platform-only sessions (Google/email)
-    # and real broker tokens for broker sessions.
-    token = token_store.get_token(session_id)
+    # F-03: DB-backed auth at handshake (session + active user + owned broker
+    # token).  Platform-only sessions and invalid/revoked sessions are rejected.
+    from app.identity import resolve_session_by_id
+
+    resolved = resolve_session_by_id(session_id)
+    token = (
+        resolved.broker_token
+        if resolved is not None and resolved.user_active
+        else None
+    )
     if not token:
         await websocket.close(code=4401)
         return
+    last_auth_check = time.monotonic()
 
     # Phase 8C: Try Upstox V3 WebSocket feed first
     feed = None
@@ -229,11 +249,23 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                 except Exception:  # pylint: disable=broad-exception-caught  # client-liveness probe: any failure means the socket is gone
                     break
 
-                # Check token validity periodically
-                current_token = token_store.get_token(session_id)
-                if not current_token:
-                    await websocket.close(code=4401)
-                    return
+                # F-03: periodically revalidate DB session/user/token validity
+                # (bounded by WS_AUTH_REVALIDATE_SECONDS).
+                now_mono = time.monotonic()
+                if now_mono - last_auth_check >= WS_AUTH_REVALIDATE_SECONDS:
+                    last_auth_check = now_mono
+                    revalidated = resolve_session_by_id(session_id)
+                    current_token = (
+                        revalidated.broker_token
+                        if revalidated is not None and revalidated.user_active
+                        else None
+                    )
+                    if not current_token:
+                        await websocket.close(code=4401)
+                        return
+                    token = current_token
+                else:
+                    current_token = token
 
                 # Push chain data at configured interval
                 now = time.time()
@@ -276,7 +308,13 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                 extra={"symbol": symbol, "expiry": expiry_date},
             )
             while True:
-                token = token_store.get_token(session_id)
+                # F-03: DB-backed revalidation before every polling fetch.
+                revalidated = resolve_session_by_id(session_id)
+                token = (
+                    revalidated.broker_token
+                    if revalidated is not None and revalidated.user_active
+                    else None
+                )
                 if not token:
                     await websocket.close(code=4401)
                     return
