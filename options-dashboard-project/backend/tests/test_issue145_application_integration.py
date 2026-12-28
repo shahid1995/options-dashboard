@@ -305,6 +305,7 @@ def _concurrent_startups(pg) -> None:
 
 
 def test_acquire_lock_timeout_is_capped_by_remaining_wait_budget(pg):
+    _bootstrap(pg)
     engine = _engine(pg)
     blocking_connection = engine.connect()
     transaction = blocking_connection.begin()
