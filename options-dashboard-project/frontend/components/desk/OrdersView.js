@@ -236,7 +236,7 @@ export function OrderFilters({ filters, onFilterChange, isMobile }) {
           Clear
         </button>
       )}
-    </div>
+    </FilterRow>
   );
 }
 
