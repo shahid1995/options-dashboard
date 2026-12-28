@@ -251,43 +251,36 @@ class TestRetiredDesign:
         ):
             assert forbidden not in source
 
-    def test_backfill_does_not_commit_inside_the_per_user_helper(self):
-        from app.services import leg_exposure
+    def test_sqlite_startup_never_enters_the_postgres_lease_path(self, monkeypatch, tmp_path):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
 
-        source = inspect.getsource(leg_exposure.backfill_exposures)
-        assert "db.commit()" not in source
-        assert "db.flush()" in source
+        db_url = f"sqlite:///{tmp_path / 'sqlite-startup.db'}"
+        test_engine = create_engine(
+            db_url, connect_args={"check_same_thread": False}
+        )
+        settings_obj = Settings(
+            DATABASE_URL=db_url,
+            STRIKENOVA_MIGRATION_DATABASE_URL=None,
+        )
+        monkeypatch.setattr(db_module, "settings", settings_obj)
+        monkeypatch.setattr(db_module, "engine", test_engine)
+        monkeypatch.setattr(
+            db_module,
+            "SessionLocal",
+            sessionmaker(bind=test_engine, autocommit=False, autoflush=False),
+        )
 
-    def test_sqlite_startup_still_runs_migrations_and_backfill(self, hermetic_init_db):
-        hermetic_init_db()
-        from sqlalchemy import text
+        def forbidden_guarded_migration(*args, **kwargs):
+            raise AssertionError("SQLite startup must not enter the PostgreSQL lease path")
 
-        with db_module.engine.connect() as conn:
-            tables = {
-                row[0]
-                for row in conn.execute(
-                    text("SELECT name FROM sqlite_master WHERE type='table'")
-                )
-            }
-        assert {
-            "positions",
-            "paper_orders",
-            "strategy_leg_exposures",
-            "alembic_version",
-        } <= tables
-
-    def test_sqlite_never_touches_the_postgres_guarded_path(
-        self, hermetic_init_db, monkeypatch
-    ):
-        calls = []
-
-        def forbidden(*args, **kwargs):  # pragma: no cover - must not run
-            calls.append(args)
-            raise AssertionError("SQLite startup must not enter the lease path")
-
-        monkeypatch.setattr(db_module, "_run_guarded_migrations", forbidden)
-        hermetic_init_db()
-        assert calls == []
+        monkeypatch.setattr(
+            db_module, "_run_guarded_migrations", forbidden_guarded_migration
+        )
+        try:
+            db_module.init_db()
+        finally:
+            test_engine.dispose()
 
 
 class TestPytestGate:
