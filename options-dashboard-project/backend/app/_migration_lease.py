@@ -82,10 +82,10 @@ class LeaseError(RuntimeError):
     Messages never contain the raw owner token or its full hash.
     """
 
-    def __init__(self, sqlstate: str | None, message: str, *, fingerprint: str | None = None):
+    def __init__(self, sqlstate: str | None, message: str, *, owner_fingerprint: str | None = None):
         super().__init__(message)
         self.sqlstate = sqlstate
-        self.fingerprint = fingerprint
+        self.fingerprint = owner_fingerprint
 
 
 def sqlstate_of(exc: BaseException) -> str | None:
@@ -1475,6 +1475,10 @@ def _row_problems(conn: Connection, expected_version: int) -> list[str]:
                  f"barrier_state, bootstrap_state FROM {PROTOCOL_TABLE} WHERE singleton")
         ).first()
         if row is not None:
+            if int(row.installed_version) != expected_version:
+                problems.append(
+                    f"installed version {row.installed_version} != expected {expected_version}"
+                )
             if not (row.min_supported_version <= int(row.installed_version) <= row.max_supported_version):
                 problems.append(
                     f"installed version {row.installed_version} is outside the stored range "
@@ -1644,19 +1648,19 @@ class MigrationLease:
                             },
                         ).one()
                 self.state = LeaseState(
-                    fingerprint=row.out_owner_fingerprint,
+                    owner_fingerprint=row.out_owner_fingerprint,
                     expires_at=row.out_expires_at,
                     generation=int(row.out_generation),
                 )
                 logger.info(
-                    "migration lease acquired (fingerprint=%s generation=%s)",
+                    "migration lease acquired (owner_fingerprint=%s generation=%s)",
                     self.state.fingerprint,
                     self.state.generation,
                 )
                 return self.state
             except DBAPIError as exc:
                 last = LeaseError(
-                    sqlstate_of(exc), _sanitize(exc), fingerprint=self.fingerprint
+                    sqlstate_of(exc), _sanitize(exc), owner_fingerprint=self.fingerprint
                 )
             except LeaseError as exc:  # pragma: no cover - defensive
                 last = exc
@@ -1668,7 +1672,7 @@ class MigrationLease:
                     last.sqlstate,
                     f"migration lease not acquired within {self.wait_seconds:.0f}s "
                     f"(last: {last})",
-                    fingerprint=self.fingerprint,
+                    owner_fingerprint=self.fingerprint,
                 )
             time.sleep(_retry_delay(attempt))
 
@@ -1693,10 +1697,10 @@ class MigrationLease:
             ).one()
         except DBAPIError as exc:
             raise LeaseError(
-                sqlstate_of(exc), _sanitize(exc), fingerprint=self.fingerprint
+                sqlstate_of(exc), _sanitize(exc), owner_fingerprint=self.fingerprint
             ) from None
         state = LeaseState(
-            fingerprint=row.out_owner_fingerprint,
+            owner_fingerprint=row.out_owner_fingerprint,
             expires_at=row.out_expires_at,
             generation=int(row.out_generation),
         )
@@ -1716,14 +1720,14 @@ class MigrationLease:
                         {"protocol": self.protocol, "token": self._token},
                     ).scalar()
             logger.info(
-                "migration lease released (fingerprint=%s released=%s)",
+                "migration lease released (owner_fingerprint=%s released=%s)",
                 self.fingerprint,
                 released,
             )
             return bool(released)
         except DBAPIError as exc:
             raise LeaseError(
-                sqlstate_of(exc), _sanitize(exc), fingerprint=self.fingerprint
+                sqlstate_of(exc), _sanitize(exc), owner_fingerprint=self.fingerprint
             ) from None
 
 
@@ -1967,7 +1971,7 @@ def _verify_or_upgrade(
             SQLSTATE_INVALID_STATE,
             f"lease is held by {row.owner_fingerprint or 'unknown'} until {row.expires_at}; "
             "bootstrap requires quiescence",
-            fingerprint=row.owner_fingerprint,
+            owner_fingerprint=row.owner_fingerprint,
         )
 
     conn.execute(
