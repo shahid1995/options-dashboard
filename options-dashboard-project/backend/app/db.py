@@ -49,6 +49,48 @@ def normalize_database_url(url: str) -> str:
     return url
 
 
+def _runtime_expected_role(url: str) -> str:
+    """Return the authenticated login required for the runtime engine."""
+    from sqlalchemy.engine import make_url
+
+    parsed = make_url(url)
+    configured = (getattr(settings, "STRIKENOVA_RUNTIME_ROLE", "") or "").strip()
+    expected = configured or (parsed.username or "").strip()
+    if not expected:
+        raise RuntimeError(
+            "DATABASE_URL must name the runtime login so the authenticated "
+            "database identity can be verified"
+        )
+    if configured and parsed.username != configured:
+        raise RuntimeError(
+            "DATABASE_URL authority login does not match STRIKENOVA_RUNTIME_ROLE"
+        )
+    return expected
+
+
+def _install_runtime_identity_guard(engine_, url: str) -> None:
+    """Reject every runtime DBAPI connection not authenticated as the app role."""
+    expected_role = _runtime_expected_role(url)
+
+    @event.listens_for(engine_, "connect")
+    def _verify_runtime_identity(dbapi_connection, _record):
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("SELECT session_user::text, current_user::text")
+            observed = cursor.fetchone()
+        finally:
+            cursor.close()
+            dbapi_connection.rollback()
+        if observed is None or observed[0] != expected_role or observed[1] != expected_role:
+            from app._migration_lease import LeaseError, SQLSTATE_CONFIG
+
+            raise LeaseError(
+                SQLSTATE_CONFIG,
+                "runtime connection authenticated as an unexpected database identity; "
+                "expected both session_user and current_user to match the configured runtime login",
+            )
+
+
 def _engine():
     if settings.DATABASE_URL:
         url = normalize_database_url(settings.DATABASE_URL)
@@ -73,6 +115,7 @@ def _engine():
             pool_recycle=1800,
             pool_pre_ping=True,
         )
+        _install_runtime_identity_guard(eng, url)
 
     if url.startswith("sqlite"):
         @event.listens_for(eng, "connect")
@@ -231,6 +274,11 @@ def _parse_migration_target(url: str, *, label: str) -> _MigrationTarget:
         )
 
     role = (parsed.username or "").strip()
+    if any(str(key).lower() in {"user", "username"} for key in parsed.query):
+        raise _config_error(
+            f"{label} contains a query-string login override; the authenticated role "
+            "must be named only in the URL authority"
+        )
     host = (parsed.host or "").strip().rstrip(".").lower()
     database = (parsed.database or "").strip()
     try:
@@ -530,8 +578,18 @@ def _verify_logical_target(migration_engine) -> None:
         conn.rollback()
 
     runtime_engine = create_engine(runtime_url, poolclass=NullPool, pool_pre_ping=True)
+    _install_runtime_identity_guard(runtime_engine, runtime_url)
     try:
         with runtime_engine.connect() as conn:
+            actual_login, actual_role = conn.exec_driver_sql(
+                "SELECT session_user::text, current_user::text"
+            ).one()
+            expected_runtime_role = _runtime_expected_role(runtime_url)
+            if actual_login != expected_runtime_role or actual_role != expected_runtime_role:
+                raise _config_error(
+                    "the runtime connection's authenticated login/current role does not "
+                    "match STRIKENOVA_RUNTIME_ROLE"
+                )
             runtime_observed = _logical_target_signature(conn)
             conn.rollback()
     finally:
