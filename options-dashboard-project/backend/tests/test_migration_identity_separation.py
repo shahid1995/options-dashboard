@@ -118,6 +118,28 @@ class TestGuardedTargetIdentity:
             "not the configured runtime identity 'strikenova_app'",
         )
 
+    def test_runtime_query_login_override_is_refused(self):
+        self._assert_refused(
+            self._settings(
+                DATABASE_URL=(
+                    "postgresql://strikenova_app:runtime-secret@db.example:5432/options"
+                    "?user=strikenova_migrator"
+                )
+            ),
+            "query-string login override",
+        )
+
+    def test_runtime_session_identity_must_match_the_configured_role(self):
+        from app.db import _runtime_identity_problems
+
+        assert _runtime_identity_problems(("strikenova_app", "strikenova_app"), "strikenova_app") == []
+        problems = _runtime_identity_problems(
+            ("strikenova_migrator", "strikenova_migrator"),
+            "strikenova_app",
+        )
+        assert len(problems) == 2
+        assert all("runtime login" in problem for problem in problems)
+
     def test_unnamed_migration_role_is_refused(self):
         self._assert_refused(
             self._settings(STRIKENOVA_MIGRATOR_ROLE="   "),
