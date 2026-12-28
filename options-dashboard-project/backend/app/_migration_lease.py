@@ -1532,7 +1532,7 @@ def _is_neon_provisioning_system_membership(
     """
     return (
         target == NEON_SYSTEM_ROLE
-        and row.member == NEON_BOOTSTRAP_GRANTEE
+        and row.member == _neon_bootstrap_grantee()
         and row.grantor == NEON_BOOTSTRAP_GRANTOR
         and row.inherit
         and row.set
