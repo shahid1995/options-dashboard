@@ -107,3 +107,16 @@ No backend, database, auth, broker, quantitative or deployment file is touched.
 
 Focused Vitest per phase, full Vitest suite, `next build`, browser checks at 1440×900, 1280×800,
 1024×768, 390×844, 360×800, keyboard/ARIA checks, `git diff --check`, changed-file review.
+
+
+## 8. Mainline account-security integration guardrail
+
+This redesign branch is correctly based on `develop`. Account-security PR #225 was merged into `main`, not `develop`; those branches have diverged. Do not retarget this redesign PR or merge the histories by assumption.
+
+Before any eventual `develop` → `main` release integration:
+
+- Reconcile the redesigned Settings composition with the MFA/TOTP, recovery-code and step-up confirmation UI introduced by PR #225. The current `develop`-based Settings page does not contain those controls; section labels or explanatory copy are not a replacement.
+- Preserve PR #225's authenticated app layout integration (including `AuthModalProvider`) and cookie-backed `Shell` authentication/logout behavior. Do not overwrite these with the older `develop` versions.
+- Treat `main`'s active `INV-035` and `INV-036`, relevant account-security decisions and `SECURITY.md` as mandatory release-integration constraints.
+- Do not copy isolated Settings UI or invent missing endpoints on this branch. MFA/step-up behavior depends on the matching API/auth/security implementation; reconcile these contracts together on the release-integration branch under security-aware review.
+- This PR remains frontend-only and based on `develop`. This note does not authorize backend/auth changes, retargeting, merging or deployment.
