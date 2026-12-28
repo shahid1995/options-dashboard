@@ -288,7 +288,7 @@ def _sqlite_target_identity(url: str) -> tuple[str, object] | None:
         or parsed.username
     ):
         return ("exact", normalized)
-    return ("file", os.path.realpath(os.path.abspath(os.path.expanduser(database))))
+    return ("file", os.path.realpath(os.path.abspath(database)))
 
 
 @dataclass(frozen=True)

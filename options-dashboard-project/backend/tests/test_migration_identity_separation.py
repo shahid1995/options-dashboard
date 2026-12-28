@@ -366,6 +366,18 @@ class TestGuardedTargetIdentity:
                 assert_guarded_migration_configuration() == "sqlite:///runtime.db"
             )
 
+    def test_sqlite_tilde_path_is_not_expanded(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        self._assert_refused(
+            self._settings(
+                DATABASE_URL="sqlite:///~/runtime.db",
+                STRIKENOVA_MIGRATION_DATABASE_URL=f"sqlite:///{tmp_path}/runtime.db",
+                STRIKENOVA_RUNTIME_ROLE="",
+                STRIKENOVA_MIGRATOR_ROLE="",
+            ),
+            "different SQLite target",
+        )
+
     def test_unset_runtime_url_with_a_different_sqlite_target_is_refused(self):
         self._assert_refused(
             self._settings(

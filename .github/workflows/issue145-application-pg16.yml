@@ -120,7 +120,7 @@ jobs:
           done
           python scripts/pytest_gate.py \
             --suite "integration|85|issue145-application.log|issue145-application.rc" \
-            --suite "regression|152|issue145-regression.log|issue145-regression.rc"
+            --suite "regression|153|issue145-regression.log|issue145-regression.rc"
 
       - name: Drop leftover test databases and roles
         if: always()
