@@ -470,8 +470,6 @@ describe("ExitFlow strategy selector", () => {
   it("does not hardcode position.strategy_execution_id in STRATEGY scope", () => {
     const source = readPositionViewSource();
 
-    const exitFlowBody = readExitFlowBody();
-
     const payloadBuilder = readExitIntentPayloadBuilder(source);
 
     // Strategy exit uses the user-selected execution and never the position's legacy identity.
