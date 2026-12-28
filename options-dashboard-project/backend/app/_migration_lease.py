@@ -872,7 +872,7 @@ def _acl_problems(conn: Connection, runtime_role: str | None) -> list[str]:
         for row in conn.execute(
             text(
                 "SELECT c.relname, p.priv, "
-                "has_table_privilege(:runtime_oid, c.oid, p.priv) AS effective "
+                "has_table_privilege(CAST(:runtime_oid AS oid), c.oid, p.priv) AS effective "
                 "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                 "CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE')) AS p(priv) "
                 "WHERE n.nspname = :schema AND c.relkind = 'r'"
@@ -885,7 +885,7 @@ def _acl_problems(conn: Connection, runtime_role: str | None) -> list[str]:
                 )
         for row in conn.execute(
             text(
-                "SELECT p.proname, has_function_privilege(:runtime_oid, p.oid, 'EXECUTE') AS effective "
+                "SELECT p.proname, has_function_privilege(CAST(:runtime_oid AS oid), p.oid, 'EXECUTE') AS effective "
                 "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
                 "WHERE n.nspname = :schema"
             ),
@@ -939,7 +939,7 @@ def _schema_acl_problems(conn: Connection, runtime_role: str | None) -> list[str
     if runtime_role and runtime_oid is not None:
         for privilege in ("USAGE", "CREATE"):
             effective = conn.execute(
-                text("SELECT has_schema_privilege(:runtime_oid, :schema, :priv)"),
+                text("SELECT has_schema_privilege(CAST(:runtime_oid AS oid), :schema, :priv)"),
                 {"runtime_oid": runtime_oid, "schema": SCHEMA, "priv": privilege},
             ).scalar()
             if effective:
@@ -959,7 +959,7 @@ def _schema_acl_problems(conn: Connection, runtime_role: str | None) -> list[str
                 "SELECT n.nspowner AS owner_oid, owner_role.rolname AS owner "
                 "FROM pg_namespace n JOIN pg_roles owner_role ON owner_role.oid = n.nspowner "
                 "WHERE n.nspname = :schema "
-                "  AND pg_has_role(:runtime_oid, n.nspowner, 'MEMBER')"
+                "  AND pg_has_role(CAST(:runtime_oid AS oid), n.nspowner, 'MEMBER')"
             ),
             {"runtime_oid": runtime_oid, "schema": SCHEMA},
         ).first()
@@ -1089,7 +1089,7 @@ def _privilege_matrix(
     return {
         privilege: bool(
             conn.execute(
-                text("SELECT has_table_privilege(:role_oid, :oid, :priv)"),
+                text("SELECT has_table_privilege(CAST(:role_oid AS oid), :oid, :priv)"),
                 {"role_oid": role_oid, "oid": relation, "priv": privilege},
             ).scalar()
         )
@@ -1118,7 +1118,7 @@ def _sequence_problems(conn: Connection, role: str, *, label: str) -> list[str]:
     effective = {
         privilege: bool(
             conn.execute(
-                text("SELECT has_sequence_privilege(:role_oid, :seq, :priv)"),
+                text("SELECT has_sequence_privilege(CAST(:role_oid AS oid), :seq, :priv)"),
                 {"role_oid": role_oid, "seq": sequence, "priv": privilege},
             ).scalar()
         )
@@ -1148,7 +1148,7 @@ def _runtime_migration_internal_problems(
         return [f"runtime role {runtime_role!r} does not exist"]
     for privilege in ("USAGE", "CREATE"):
         effective = conn.execute(
-            text("SELECT has_schema_privilege(:role_oid, :schema, :priv)"),
+            text("SELECT has_schema_privilege(CAST(:role_oid AS oid), :schema, :priv)"),
             {"role_oid": runtime_oid, "schema": SCHEMA, "priv": privilege},
         ).scalar()
         if effective:
@@ -1161,7 +1161,7 @@ def _runtime_migration_internal_problems(
             "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
             "CROSS JOIN (VALUES ('SELECT'),('INSERT'),('UPDATE'),('DELETE')) AS p(priv) "
             "WHERE n.nspname = :schema AND c.relkind = 'r' "
-            "  AND has_table_privilege(:role_oid, c.oid, p.priv)"
+            "  AND has_table_privilege(CAST(:role_oid AS oid), c.oid, p.priv)"
         ),
         {"schema": SCHEMA, "role_oid": runtime_oid},
     ):
@@ -1172,7 +1172,7 @@ def _runtime_migration_internal_problems(
         text(
             "SELECT p.proname FROM pg_proc p "
             "JOIN pg_namespace n ON n.oid = p.pronamespace "
-            "WHERE n.nspname = :schema AND has_function_privilege(:role_oid, p.oid, 'EXECUTE')"
+            "WHERE n.nspname = :schema AND has_function_privilege(CAST(:role_oid AS oid), p.oid, 'EXECUTE')"
         ),
         {"schema": SCHEMA, "role_oid": runtime_oid},
     ):
@@ -1359,15 +1359,18 @@ def verify_application_privileges(
     requested_role_oids = {
         role_name: _role_oid(conn, role_name) for role_name in role_names
     }
+    requested_role_oid_texts = [
+        str(oid) for oid in requested_role_oids.values() if oid is not None
+    ]
     roles = {
         row.rolname: row
         for row in conn.execute(
             text(
                 "SELECT rolname, rolsuper, rolcanlogin, rolcreaterole, rolcreatedb, "
                 "       rolbypassrls, rolreplication "
-                "FROM pg_roles WHERE oid = ANY(:role_oids)"
+                "FROM pg_roles WHERE oid::text = ANY(:role_oid_texts)"
             ),
-            {"role_oids": [oid for oid in requested_role_oids.values() if oid is not None]},
+            {"role_oid_texts": requested_role_oid_texts},
         )
     }
     migrator = roles.get(migrator_role)
@@ -1476,7 +1479,7 @@ def verify_application_privileges(
         for elevated in [migrator_role] + ([owner_role] if owner_role else []):
             elevated_oid = requested_role_oids.get(elevated)
             if runtime_oid is not None and elevated_oid is not None and conn.execute(
-                text("SELECT pg_has_role(:runtime_oid, :elevated_oid, 'MEMBER')"),
+                text("SELECT pg_has_role(CAST(:runtime_oid AS oid), CAST(:elevated_oid AS oid), 'MEMBER')"),
                 {"runtime_oid": runtime_oid, "elevated_oid": elevated_oid},
             ).scalar():
                 problems.append(
@@ -1490,7 +1493,7 @@ def verify_application_privileges(
                 f"runtime role {runtime_role} is a member of {granted}"
             )
         if runtime_oid is not None and conn.execute(
-            text("SELECT has_schema_privilege(:role_oid, 'public', 'CREATE')"),
+            text("SELECT has_schema_privilege(CAST(:role_oid AS oid), 'public', 'CREATE')"),
             {"role_oid": runtime_oid},
         ).scalar():
             problems.append(
@@ -1505,7 +1508,7 @@ def verify_application_privileges(
             )
         owner_oid = requested_role_oids.get(owner_role)
         if owner_oid is not None and migrator_oid is not None and conn.execute(
-            text("SELECT pg_has_role(:owner_oid, :migrator_oid, 'MEMBER')"),
+            text("SELECT pg_has_role(CAST(:owner_oid AS oid), CAST(:migrator_oid AS oid), 'MEMBER')"),
             {"owner_oid": owner_oid, "migrator_oid": migrator_oid},
         ).scalar():
             problems.append(
@@ -1514,7 +1517,7 @@ def verify_application_privileges(
             )
         for privilege in ("USAGE", "CREATE"):
             if owner_oid is not None and conn.execute(
-                text("SELECT has_schema_privilege(:owner_oid, :schema, :priv)"),
+                text("SELECT has_schema_privilege(CAST(:owner_oid AS oid), :schema, :priv)"),
                 {"owner_oid": owner_oid, "schema": SCHEMA, "priv": privilege},
             ).scalar():
                 problems.append(
@@ -1525,7 +1528,7 @@ def verify_application_privileges(
                 "SELECT p.proname FROM pg_proc p "
                 "JOIN pg_namespace n ON n.oid = p.pronamespace "
                 "WHERE n.nspname = :schema "
-                "  AND has_function_privilege(:owner_oid, p.oid, 'EXECUTE')"
+                "  AND has_function_privilege(CAST(:owner_oid AS oid), p.oid, 'EXECUTE')"
             ),
             {"owner_oid": owner_oid, "schema": SCHEMA},
         ):
