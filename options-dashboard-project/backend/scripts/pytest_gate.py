@@ -6,8 +6,8 @@ script makes that decision, for **every** suite, from the two artifacts CI
 actually produced:
 
     python scripts/pytest_gate.py \
-        --suite 'integration|63|issue145-application.log|issue145-application.rc' \
-        --suite 'regression|156|issue145-regression.log|issue145-regression.rc'
+        --suite 'integration|71|issue145-application.log|issue145-application.rc' \
+        --suite 'regression|120|issue145-regression.log|issue145-regression.rc'
 
 A suite passes only when all of the following hold:
 
@@ -93,10 +93,10 @@ def check(suite: Suite, errors: list[str]) -> int | None:
         return None
     text = suite.log.read_text(encoding="utf-8", errors="replace")
 
-    failed = _counts(text, ("failed", "error", "errors"))
+    failed = [count for count in _counts(text, ("failed", "error", "errors")) if int(count) > 0]
     if failed:
         fail(f"{', '.join(f + ' failed/errored test(s)' for f in failed)}")
-    skipped = _counts(text, ("skipped",))
+    skipped = [count for count in _counts(text, ("skipped",)) if int(count) > 0]
     if skipped:
         fail(f"{', '.join(s + ' skipped test(s)' for s in skipped)}")
     passed = _counts(text, ("passed",))
