@@ -803,13 +803,15 @@ def test_mixed_case_role_lookup_uses_catalog_oids(pg):
         conn.execute(f'CREATE ROLE "{mixed_role}" NOLOGIN')
         conn.execute(f'CREATE ROLE "{member_role}" NOLOGIN')
         conn.execute(f'GRANT "{mixed_role}" TO "{member_role}"')
+    engine = _engine(pg)
     try:
-        with psycopg.connect(pg.admin_database_url) as conn:
+        with engine.connect() as conn:
             role_oid = lease_mod._role_oid(conn, mixed_role)
             assert role_oid is not None
             assert lease_mod._membership_grants(conn, member_role) == [mixed_role]
             assert lease_mod._incoming_members(conn, mixed_role) == [member_role]
     finally:
+        engine.dispose()
         with psycopg.connect(pg.admin_url, autocommit=True) as conn:
             conn.execute(f'DROP ROLE IF EXISTS "{member_role}"')
             conn.execute(f'DROP ROLE IF EXISTS "{mixed_role}"')
