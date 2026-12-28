@@ -1,3 +1,5 @@
+import math
+
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings
 
@@ -124,6 +126,15 @@ class Settings(BaseSettings):
     MIGRATION_LEASE_TTL_SECONDS: float = 300.0
     #: Bounded wait for the admission lock/acquisition retries (ADR §6.7).
     MIGRATION_LEASE_WAIT_SECONDS: float = 180.0
+
+    @field_validator("MIGRATION_LEASE_WAIT_SECONDS")
+    @classmethod
+    def _validate_lease_wait_seconds(cls, value: float) -> float:
+        if not math.isfinite(value) or not (0 < value <= 86400):
+            raise ValueError(
+                "MIGRATION_LEASE_WAIT_SECONDS must be finite, > 0 and <= 86400"
+            )
+        return value
     #: Per-call lock_timeout handed to the lease functions (1..600000 ms).
     MIGRATION_LEASE_LOCK_TIMEOUT_MS: int = 10000
     #: statement_timeout for each per-user backfill transaction (< TTL).
