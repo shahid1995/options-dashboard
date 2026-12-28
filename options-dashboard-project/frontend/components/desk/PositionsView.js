@@ -2,9 +2,10 @@
 import React, { useEffect, useState, useMemo, useCallback } from "react";
 import { getPaperPositionsFiltered, previewExitIntent, confirmExitIntent, getPositionsValuation } from "@/lib/api";
 import { C, fmtIN, SessionExpired, useIsMobile } from "@/lib/ui";
-import { isAuthError } from "@/lib/api";
 import { captureSessionFromUrl } from "@/lib/session";
 import { getStatus } from "@/lib/api";
+import { FilterRow, filterSelectStyle } from "./FilterControls";
+import { loadPaperRecords } from "./requestState";
 
 // ---- Constants ----
 
@@ -126,19 +127,11 @@ function PositionTabs({ activeTab, onTabChange, counts }) {
 // ---- Filters ----
 
 function PositionFilters({ filters, onFilterChange, isMobile }) {
-  const selectStyle = {
-    fontSize: 11, padding: "4px 8px", borderRadius: 4,
-    border: `1px solid ${C.border}`, background: C.surface,
-    color: C.text, cursor: "pointer", minWidth: isMobile ? 80 : 100,
-  };
+  const selectStyle = filterSelectStyle(isMobile);
 
   return (
-    <div
-      style={{
-        display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap", alignItems: "center",
-      }}
-    >
-      <span style={{ fontSize: 10, color: C.faint, letterSpacing: 0.5 }}>FILTERS</span>
+    <FilterRow>
+
       <select
         value={filters.symbol}
         onChange={(e) => onFilterChange({ ...filters, symbol: e.target.value })}
@@ -176,10 +169,8 @@ function PositionFilters({ filters, onFilterChange, isMobile }) {
           Clear
         </button>
       )}
-    </div>
+    </FilterRow>
   );
-}
-
 // ---- Detail sections ----
 
 function DetailSection({ title, children }) {
@@ -210,6 +201,53 @@ function DetailItem({ label, value, color, mono }) {
       >
         {value}
       </div>
+    </div>
+  );
+}
+
+function OrderTraceTable({ orders, title, includePnl = false }) {
+  const headers = ["ORDER ID", "SIDE", "QTY", "FILL PRICE"];
+  if (includePnl) headers.push("P&L");
+  headers.push("TIME");
+
+  return (
+    <div style={includePnl ? undefined : { marginBottom: 8 }}>
+      <div style={{ fontSize: 9, color: C.faint, letterSpacing: 0.5, marginBottom: 4 }}>
+        {title} ({orders.length})
+      </div>
+      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11 }}>
+        <thead>
+          <tr style={{ color: C.faint, fontSize: 9, letterSpacing: 0.5 }}>
+            {headers.map((header) => (
+              <th key={header} style={{ padding: "3px 6px", textAlign: "left" }}>{header}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {orders.map((order) => (
+            <tr key={order.id} style={{ borderTop: `1px solid ${C.border}` }}>
+              <td style={{ padding: "3px 6px" }}>{order.id || "\u2014"}</td>
+              <td style={{ padding: "3px 6px" }}>
+                <span style={{ fontWeight: 700, color: order.action === "buy" ? C.green : C.red }}>
+                  {order.action?.toUpperCase() || "\u2014"}
+                </span>
+              </td>
+              <td style={{ padding: "3px 6px" }}>{order.filled_quantity}/{order.quantity}</td>
+              <td style={{ padding: "3px 6px" }}>
+                {order.fill_price ? fmtIN(order.fill_price, 2) : "\u2014"}
+              </td>
+              {includePnl && (
+                <td style={{ padding: "3px 6px", color: (order.realized_pnl || 0) >= 0 ? C.green : C.red }}>
+                  {order.realized_pnl != null
+                    ? `${order.realized_pnl >= 0 ? "+" : ""}${fmtIN(order.realized_pnl, 2)}`
+                    : "\u2014"}
+                </td>
+              )}
+              <td style={{ padding: "3px 6px" }}>{formatTime(order.created_at)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }
@@ -389,78 +427,10 @@ export function PositionDetails({ position, onExit, valuation }) {
       <DetailSection title="ORDER TRACE">
         <div style={{ width: "100%" }}>
           {entryOrders.length > 0 && (
-            <div style={{ marginBottom: 8 }}>
-              <div style={{ fontSize: 9, color: C.faint, letterSpacing: 0.5, marginBottom: 4 }}>
-                ENTRY ORDERS ({entryOrders.length})
-              </div>
-              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11 }}>
-                <thead>
-                  <tr style={{ color: C.faint, fontSize: 9, letterSpacing: 0.5 }}>
-                    <th style={{ padding: "3px 6px", textAlign: "left" }}>ORDER ID</th>
-                    <th style={{ padding: "3px 6px", textAlign: "left" }}>SIDE</th>
-                    <th style={{ padding: "3px 6px", textAlign: "left" }}>QTY</th>
-                    <th style={{ padding: "3px 6px", textAlign: "left" }}>FILL PRICE</th>
-                    <th style={{ padding: "3px 6px", textAlign: "left" }}>TIME</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {entryOrders.map((o) => (
-                    <tr key={o.id} style={{ borderTop: `1px solid ${C.border}` }}>
-                      <td style={{ padding: "3px 6px" }}>{o.id || "\u2014"}</td>
-                      <td style={{ padding: "3px 6px" }}>
-                        <span style={{ fontWeight: 700, color: o.action === "buy" ? C.green : C.red }}>
-                          {o.action?.toUpperCase() || "\u2014"}
-                        </span>
-                      </td>
-                      <td style={{ padding: "3px 6px" }}>{o.filled_quantity}/{o.quantity}</td>
-                      <td style={{ padding: "3px 6px" }}>
-                        {o.fill_price ? fmtIN(o.fill_price, 2) : "\u2014"}
-                      </td>
-                      <td style={{ padding: "3px 6px" }}>{formatTime(o.created_at)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <OrderTraceTable orders={entryOrders} title="ENTRY ORDERS" />
           )}
           {exitOrders.length > 0 && (
-            <div>
-              <div style={{ fontSize: 9, color: C.faint, letterSpacing: 0.5, marginBottom: 4 }}>
-                EXIT ORDERS ({exitOrders.length})
-              </div>
-              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11 }}>
-                <thead>
-                  <tr style={{ color: C.faint, fontSize: 9, letterSpacing: 0.5 }}>
-                    <th style={{ padding: "3px 6px", textAlign: "left" }}>ORDER ID</th>
-                    <th style={{ padding: "3px 6px", textAlign: "left" }}>SIDE</th>
-                    <th style={{ padding: "3px 6px", textAlign: "left" }}>QTY</th>
-                    <th style={{ padding: "3px 6px", textAlign: "left" }}>FILL PRICE</th>
-                    <th style={{ padding: "3px 6px", textAlign: "left" }}>P&L</th>
-                    <th style={{ padding: "3px 6px", textAlign: "left" }}>TIME</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {exitOrders.map((o) => (
-                    <tr key={o.id} style={{ borderTop: `1px solid ${C.border}` }}>
-                      <td style={{ padding: "3px 6px" }}>{o.id || "\u2014"}</td>
-                      <td style={{ padding: "3px 6px" }}>
-                        <span style={{ fontWeight: 700, color: o.action === "buy" ? C.green : C.red }}>
-                          {o.action?.toUpperCase() || "\u2014"}
-                        </span>
-                      </td>
-                      <td style={{ padding: "3px 6px" }}>{o.filled_quantity}/{o.quantity}</td>
-                      <td style={{ padding: "3px 6px" }}>
-                        {o.fill_price ? fmtIN(o.fill_price, 2) : "\u2014"}
-                      </td>
-                      <td style={{ padding: "3px 6px", color: (o.realized_pnl || 0) >= 0 ? C.green : C.red }}>
-                        {o.realized_pnl != null ? `${o.realized_pnl >= 0 ? "+" : ""}${fmtIN(o.realized_pnl, 2)}` : "\u2014"}
-                      </td>
-                      <td style={{ padding: "3px 6px" }}>{formatTime(o.created_at)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <OrderTraceTable orders={exitOrders} title="EXIT ORDERS" includePnl />
           )}
           {entryOrders.length === 0 && exitOrders.length === 0 && (
             <div style={{ fontSize: 11, color: C.faint }}>No order data available.</div>
@@ -487,6 +457,23 @@ export function PositionDetails({ position, onExit, valuation }) {
       )}
     </div>
   );
+}
+
+function buildExitIntentPayload({ clientOrderId, selector, position, strategyOptions }) {
+  const payload = {
+    client_order_id: clientOrderId,
+    scope: selector.scope,
+    quantity_mode: selector.quantity_mode,
+  };
+  if (selector.scope === "POSITION") payload.position_id = position.id;
+  if (selector.scope === "STRATEGY") {
+    payload.strategy_execution_id = selector.strategy_execution_id ||
+      (strategyOptions.length === 1 ? strategyOptions[0].execution_id : "");
+  }
+  if (selector.option_type) payload.option_type = selector.option_type;
+  if (selector.action) payload.action = selector.action;
+  if (selector.quantity_mode === "QUANTITY") payload.quantity = Number(selector.quantity);
+  return payload;
 }
 
 // ---- Exit Flow (Phase 6.6.5) ----
@@ -540,19 +527,12 @@ export function ExitFlow({ position, onClose, onExited }) {
     setLoading(true);
     setError(null);
     try {
-      const payload = {
-        client_order_id: clientOrderId,
-        scope: selector.scope,
-        quantity_mode: selector.quantity_mode,
-      };
-      if (selector.scope === "POSITION") payload.position_id = position.id;
-      if (selector.scope === "STRATEGY") {
-        payload.strategy_execution_id = selector.strategy_execution_id ||
-          (strategyOptions.length === 1 ? strategyOptions[0].execution_id : "");
-      }
-      if (selector.option_type) payload.option_type = selector.option_type;
-      if (selector.action) payload.action = selector.action;
-      if (selector.quantity_mode === "QUANTITY") payload.quantity = Number(selector.quantity);
+      const payload = buildExitIntentPayload({
+        clientOrderId,
+        selector,
+        position,
+        strategyOptions,
+      });
 
       const data = await previewExitIntent(payload);
       if (data.status === "PREVIEW" && data.targets.length > 0) {
@@ -573,19 +553,12 @@ export function ExitFlow({ position, onClose, onExited }) {
     setError(null);
     setStep("confirming");
     try {
-      const payload = {
-        client_order_id: clientOrderId,
-        scope: selector.scope,
-        quantity_mode: selector.quantity_mode,
-      };
-      if (selector.scope === "POSITION") payload.position_id = position.id;
-      if (selector.scope === "STRATEGY") {
-        payload.strategy_execution_id = selector.strategy_execution_id ||
-          (strategyOptions.length === 1 ? strategyOptions[0].execution_id : "");
-      }
-      if (selector.option_type) payload.option_type = selector.option_type;
-      if (selector.action) payload.action = selector.action;
-      if (selector.quantity_mode === "QUANTITY") payload.quantity = Number(selector.quantity);
+      const payload = buildExitIntentPayload({
+        clientOrderId,
+        selector,
+        position,
+        strategyOptions,
+      });
 
       const data = await confirmExitIntent(payload);
       setResult(data);
@@ -1043,16 +1016,12 @@ export default function PositionsPage() {
     if (filters.option_type) params.option_type = filters.option_type;
     if (filters.strategy_execution_id) params.strategy_execution_id = filters.strategy_execution_id;
 
-    getPaperPositionsFiltered(params)
-      .then((data) => {
-        setPositions(data);
-        setLoading(false);
-      })
-      .catch((e) => {
-        if (isAuthError(e)) setSessionExpired(true);
-        else setError(e.message);
-        setLoading(false);
-      });
+    void loadPaperRecords(getPaperPositionsFiltered(params), {
+      setData: setPositions,
+      setLoading,
+      setError,
+      setSessionExpired,
+    });
   }, [activeTab, filters]);
 
   useEffect(() => {
