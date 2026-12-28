@@ -898,8 +898,10 @@ def _schema_acl_problems(conn: Connection, runtime_role: str | None) -> list[str
     problems: list[str] = []
     schema = conn.execute(
         text(
-            "SELECT n.nspowner::regrole::text AS owner, n.nspacl IS NULL AS implicit_acl "
-            "FROM pg_namespace n WHERE n.nspname = :schema"
+            "SELECT n.nspowner AS owner_oid, owner_role.rolname AS owner, "
+            "n.nspacl IS NULL AS implicit_acl "
+            "FROM pg_namespace n JOIN pg_roles owner_role ON owner_role.oid = n.nspowner "
+            "WHERE n.nspname = :schema"
         ),
         {"schema": SCHEMA},
     ).first()
@@ -946,7 +948,8 @@ def _schema_acl_problems(conn: Connection, runtime_role: str | None) -> list[str
 
         owner_reach = conn.execute(
             text(
-                "SELECT n.nspowner::regrole::text FROM pg_namespace n "
+                "SELECT n.nspowner AS owner_oid, owner_role.rolname AS owner "
+                "FROM pg_namespace n JOIN pg_roles owner_role ON owner_role.oid = n.nspowner "
                 "WHERE n.nspname = :schema "
                 "  AND pg_has_role(:runtime, n.nspowner, 'MEMBER')"
             ),
@@ -955,7 +958,7 @@ def _schema_acl_problems(conn: Connection, runtime_role: str | None) -> list[str
         if owner_reach is not None:
             problems.append(
                 f"runtime role {runtime_role} is a member of {SCHEMA} owner "
-                f"{owner_reach[0]}"
+                f"{owner_reach.owner}"
             )
     return problems
 
