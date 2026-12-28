@@ -124,6 +124,17 @@ def generate_token(nonce_prefix: str = "") -> str:
     return f"{nonce_prefix}{secrets.token_hex(32)}"
 
 
+def _bounded_lock_timeout_ms(configured_ms: int, deadline: float) -> int:
+    """Bound one blocking database attempt by the remaining monotonic wait budget."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return 0
+    remaining_ms = int(remaining * 1000)
+    if remaining_ms <= 0:
+        return 0
+    return min(configured_ms, remaining_ms)
+
+
 def _retry_delay(attempt: int) -> float:
     """Backoff starting near 200 ms, capped at 2 s, with jitter (ADR §6.7)."""
     base = min(2.0, 0.2 * (2 ** max(0, attempt - 1)))
@@ -1720,12 +1731,28 @@ class MigrationLease:
 
     # -- admission -------------------------------------------------------
     def acquire(self) -> LeaseState:
-        """Acquire ownership, retrying within the monotonic budget."""
+        """Acquire ownership, retrying within a monotonic wall-clock budget."""
         deadline = time.monotonic() + self.wait_seconds
         attempt = 0
         last: LeaseError | None = None
         while True:
             attempt += 1
+            attempt_lock_timeout_ms = _bounded_lock_timeout_ms(
+                self.lock_timeout_ms, deadline
+            )
+            if attempt_lock_timeout_ms <= 0:
+                if last is None:
+                    raise LeaseError(
+                        SQLSTATE_LOCK_NOT_AVAILABLE,
+                        f"migration lease not acquired within {self.wait_seconds:.0f}s",
+                        owner_fingerprint=self.fingerprint,
+                    )
+                raise LeaseError(
+                    last.sqlstate,
+                    f"migration lease not acquired within {self.wait_seconds:.0f}s "
+                    f"(last: {last})",
+                    owner_fingerprint=self.fingerprint,
+                )
             try:
                 with self.engine.connect() as conn:
                     with conn.begin():
@@ -1738,7 +1765,7 @@ class MigrationLease:
                                 "protocol": self.protocol,
                                 "token": self._token,
                                 "ttl": self.ttl_seconds,
-                                "lock_timeout": self.lock_timeout_ms,
+                                "lock_timeout": attempt_lock_timeout_ms,
                             },
                         ).one()
                 self.state = LeaseState(
@@ -1761,14 +1788,16 @@ class MigrationLease:
 
             if last.sqlstate not in RETRYABLE_SQLSTATES:
                 raise last
-            if time.monotonic() + _retry_delay(attempt) >= deadline:
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise LeaseError(
                     last.sqlstate,
                     f"migration lease not acquired within {self.wait_seconds:.0f}s "
                     f"(last: {last})",
                     owner_fingerprint=self.fingerprint,
                 )
-            time.sleep(_retry_delay(attempt))
+            time.sleep(min(_retry_delay(attempt), remaining))
 
     # -- protected transaction entry ------------------------------------
     def enter(self, conn: Connection) -> LeaseState:
