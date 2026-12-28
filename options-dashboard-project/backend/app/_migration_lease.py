@@ -538,28 +538,68 @@ EXPECTED_COLUMNS: dict[str, dict[str, tuple[str, str]]] = {
     },
 }
 
-EXPECTED_CONSTRAINTS: dict[str, set[str]] = {
+EXPECTED_CONSTRAINTS: dict[str, dict[str, tuple[str, tuple[str, ...], str | None]]] = {
+    # constraint name -> (pg_constraint.contype, ordered key columns, normalized check expression)
     "migration_lease": {
-        "migration_lease_pkey",
-        "migration_lease_singleton_ck",
-        "migration_lease_generation_ck",
-        "migration_lease_owner_shape_ck",
-        "migration_lease_owned_expiry_ck",
+        "migration_lease_pkey": ("p", ("lease_name",), None),
+        "migration_lease_singleton_ck": ("c", ("lease_name",), "lease_name='migration-lease'::text"),
+        "migration_lease_generation_ck": ("c", ("generation",), "generation>=0"),
+        "migration_lease_owner_shape_ck": (
+            "c",
+            ("owner_token_hash", "owner_fingerprint"),
+            "owner_token_hashisnullandowner_fingerprintisnullorowner_token_hashisnotnullandowner_fingerprintisnotnull",
+        ),
+        "migration_lease_owned_expiry_ck": (
+            "c",
+            ("owner_token_hash", "expires_at"),
+            "owner_token_hashisnullorexpires_atisnotnull",
+        ),
     },
     "lease_protocol": {
-        "lease_protocol_pkey",
-        "lease_protocol_singleton_check",
-        "lease_protocol_barrier_state_check",
-        "lease_protocol_bootstrap_state_check",
+        "lease_protocol_pkey": ("p", ("singleton",), None),
+        "lease_protocol_singleton_check": ("c", ("singleton",), "singleton"),
+        "lease_protocol_barrier_state_check": (
+            "c",
+            ("barrier_state",),
+            "barrier_state=anyarray['open'::text,'closed'::text]",
+        ),
+        "lease_protocol_bootstrap_state_check": (
+            "c",
+            ("bootstrap_state",),
+            "bootstrap_state=anyarray['ready'::text,'installing'::text]",
+        ),
     },
 }
 
-EXPECTED_FUNCTIONS: dict[str, tuple[tuple[str, ...], str]] = {
-    # identity-argument types (format_type) -> result type
-    "lease_acquire_v1": (("integer", "text", "double precision", "integer"), "record"),
-    "lease_enter_v1": (("integer", "text", "double precision", "integer"), "record"),
-    "lease_release_v1": (("integer", "text"), "boolean"),
-    "lease_protocol_info_v1": ((), "record"),
+EXPECTED_FUNCTIONS: dict[str, dict[str, object]] = {
+    "lease_acquire_v1": {
+        "argtypes": ("integer", "text", "double precision", "integer", "text", "timestamp with time zone", "bigint"),
+        "argnames": ("p_protocol", "p_token", "p_ttl_seconds", "p_lock_timeout_ms", "out_owner_fingerprint", "out_expires_at", "out_generation"),
+        "argmodes": "i,i,i,i,t,t,t",
+        "return_type": "record",
+        "returns_set": True,
+    },
+    "lease_enter_v1": {
+        "argtypes": ("integer", "text", "double precision", "integer", "text", "timestamp with time zone", "bigint"),
+        "argnames": ("p_protocol", "p_token", "p_ttl_seconds", "p_lock_timeout_ms", "out_owner_fingerprint", "out_expires_at", "out_generation"),
+        "argmodes": "i,i,i,i,t,t,t",
+        "return_type": "record",
+        "returns_set": True,
+    },
+    "lease_release_v1": {
+        "argtypes": ("integer", "text"),
+        "argnames": ("p_protocol", "p_token"),
+        "argmodes": "",
+        "return_type": "boolean",
+        "returns_set": False,
+    },
+    "lease_protocol_info_v1": {
+        "argtypes": ("integer", "integer", "integer", "text", "text"),
+        "argnames": ("installed_version", "min_supported_version", "max_supported_version", "barrier_state", "bootstrap_state"),
+        "argmodes": "t,t,t,t,t",
+        "return_type": "record",
+        "returns_set": True,
+    },
 }
 
 
@@ -620,16 +660,17 @@ def verify_installation(
 
     schema = conn.execute(
         text(
-            "SELECT n.nspowner::regrole::text AS owner, "
+            "SELECT n.nspowner AS owner_oid, owner_role.rolname AS owner, "
             "(SELECT count(*) FROM pg_class c WHERE c.relnamespace = n.oid "
             "  AND c.relkind = 'r') AS tables "
-            "FROM pg_namespace n WHERE n.nspname = :schema"
+            "FROM pg_namespace n JOIN pg_roles owner_role ON owner_role.oid = n.nspowner "
+            "WHERE n.nspname = :schema"
         ),
         {"schema": SCHEMA},
     ).first()
     if schema is None:
         raise LeaseError(SQLSTATE_MISSING, f"schema {SCHEMA} is missing; bootstrap required")
-    if schema.owner != migrator_role:
+    if int(schema.owner_oid) != migrator_oid:
         problems.append(f"schema owner is {schema.owner}, expected {migrator_role}")
     if int(schema.tables) != 2:
         problems.append(f"schema has {schema.tables} tables, expected 2")
@@ -637,9 +678,10 @@ def verify_installation(
     for table in EXPECTED_COLUMNS:
         row = conn.execute(
             text(
-                "SELECT c.relkind::text AS relkind, c.relowner::regrole::text AS owner, "
-                "c.relrowsecurity AS rls, c.relacl::text AS acl "
+                "SELECT c.relkind::text AS relkind, c.relowner AS owner_oid, "
+                "owner_role.rolname AS owner, c.relrowsecurity AS rls, c.relacl::text AS acl "
                 "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "JOIN pg_roles owner_role ON owner_role.oid = c.relowner "
                 "WHERE n.nspname = :schema AND c.relname = :table"
             ),
             {"schema": SCHEMA, "table": table},
@@ -649,7 +691,7 @@ def verify_installation(
             continue
         if row.relkind != "r":
             problems.append(f"{SCHEMA}.{table} relkind is {row.relkind}, expected r")
-        if row.owner != migrator_role:
+        if int(row.owner_oid) != migrator_oid:
             problems.append(f"{SCHEMA}.{table} owner is {row.owner}, expected {migrator_role}")
         if row.rls:
             problems.append(f"{SCHEMA}.{table} has row security enabled")
@@ -676,56 +718,99 @@ def verify_installation(
                         f"{table}.{name} is {columns[name]}, expected {signature}"
                     )
 
-        constraints = {
-            r.conname
+        qualified_table = f"{SCHEMA}.{table}"
+        actual_constraints = {
+            r.conname: r
             for r in conn.execute(
                 text(
-                    "SELECT conname FROM pg_constraint "
-                    "WHERE connamespace = cast(:schema AS regnamespace)"
+                    "SELECT c.conname, c.contype, c.convalidated, c.condeferrable, "
+                    "c.condeferred, "
+                    "ARRAY(SELECT a.attname FROM unnest(c.conkey) WITH ORDINALITY k(attnum, ord) "
+                    "JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum "
+                    "ORDER BY k.ord) AS key_columns, "
+                    "CASE WHEN c.contype = 'c' THEN "
+                    "regexp_replace(lower(pg_get_expr(c.conbin, c.conrelid)), "
+                    "'[[:space:]()]', '', 'g') ELSE NULL END AS check_expression "
+                    "FROM pg_constraint c "
+                    "WHERE c.conrelid = to_regclass(:qualified_table)"
                 ),
-                {"schema": SCHEMA},
+                {"qualified_table": qualified_table},
             )
-            if r.conname in EXPECTED_CONSTRAINTS[table]
         }
-        missing = EXPECTED_CONSTRAINTS[table] - constraints
+        expected_constraints = EXPECTED_CONSTRAINTS[table]
+        missing = set(expected_constraints) - set(actual_constraints)
         if missing:
             problems.append(f"{table} missing constraints {sorted(missing)}")
+        unexpected = set(actual_constraints) - set(expected_constraints)
+        if unexpected:
+            problems.append(f"{table} has unexpected constraints {sorted(unexpected)}")
+        for constraint_name, (expected_type, expected_columns, expected_expression) in expected_constraints.items():
+            actual = actual_constraints.get(constraint_name)
+            if actual is None:
+                continue
+            if actual.contype != expected_type:
+                problems.append(
+                    f"{table}.{constraint_name} type is {actual.contype}, expected {expected_type}"
+                )
+            if tuple(sorted(actual.key_columns or ())) != tuple(sorted(expected_columns)):
+                problems.append(
+                    f"{table}.{constraint_name} columns are {actual.key_columns}, "
+                    f"expected {expected_columns}"
+                )
+            if expected_expression is not None and actual.check_expression != expected_expression:
+                problems.append(
+                    f"{table}.{constraint_name} expression is {actual.check_expression!r}, "
+                    f"expected {expected_expression!r}"
+                )
+            if not actual.convalidated or actual.condeferrable or actual.condeferred:
+                problems.append(
+                    f"{table}.{constraint_name} must be validated and not deferrable"
+                )
 
-    # Functions: identity arguments from the catalog types, never text.
+    # Verify complete input/output signatures: argument types, names, modes,
+    # scalar/record return type and set-returning shape.
     functions = {
         r.proname: r
         for r in conn.execute(
             text(
                 "SELECT p.proname, "
-                " (SELECT array_agg(format_type(t, NULL)) FROM "
-                "    unnest(p.proargtypes::oid[]) WITH ORDINALITY AS u(t, ord)) AS argtypes, "
-                " pg_get_function_result(p.oid) AS result, "
-                " p.proowner::regrole::text AS owner, p.prosecdef, p.proconfig, "
-                " p.proacl::text AS acl "
+                " (SELECT array_agg(format_type(t, NULL) ORDER BY ord) FROM "
+                "    unnest(coalesce(p.proallargtypes, p.proargtypes::oid[])) "
+                "    WITH ORDINALITY AS u(t, ord)) AS argtypes, "
+                " coalesce(p.proargnames, ARRAY[]::text[]) AS argnames, "
+                " coalesce(array_to_string(p.proargmodes, ','), '') AS argmodes, "
+                " p.prorettype::regtype::text AS return_type, p.proretset AS returns_set, "
+                " p.proowner AS owner_oid, owner_role.rolname AS owner, "
+                " p.prosecdef, p.proconfig, p.proacl::text AS acl "
                 "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+                "JOIN pg_roles owner_role ON owner_role.oid = p.proowner "
                 "WHERE n.nspname = :schema"
             ),
             {"schema": SCHEMA},
         )
     }
-    for name, (expected_args, expected_result) in EXPECTED_FUNCTIONS.items():
+    for name, expected in EXPECTED_FUNCTIONS.items():
         row = functions.get(name)
         if row is None:
             problems.append(f"function {name} is missing")
             continue
-        actual_args = tuple(row.argtypes or ())
-        if actual_args != expected_args:
-            problems.append(f"{name} args {actual_args} != {expected_args}")
-        if row.owner != migrator_role:
+        if tuple(row.argtypes or ()) != expected["argtypes"]:
+            problems.append(f"{name} argument types {tuple(row.argtypes or ())} != {expected['argtypes']}")
+        if tuple(row.argnames or ()) != expected["argnames"]:
+            problems.append(f"{name} argument names {tuple(row.argnames or ())} != {expected['argnames']}")
+        if row.argmodes != expected["argmodes"]:
+            problems.append(f"{name} argument modes {row.argmodes!r} != {expected['argmodes']!r}")
+        if row.return_type != expected["return_type"] or bool(row.returns_set) != expected["returns_set"]:
+            problems.append(
+                f"{name} return signature is {row.return_type} set={row.returns_set}, "
+                f"expected {expected['return_type']} set={expected['returns_set']}"
+            )
+        if int(row.owner_oid) != migrator_oid:
             problems.append(f"{name} owner is {row.owner}, expected {migrator_role}")
         if not row.prosecdef:
             problems.append(f"{name} is not SECURITY DEFINER")
         if list(row.proconfig or []) != ["search_path=pg_catalog"]:
             problems.append(f"{name} proconfig is {row.proconfig}, expected search_path=pg_catalog")
-        if expected_result == "boolean" and row.result != "boolean":
-            problems.append(f"{name} result is {row.result}, expected boolean")
-        if expected_result == "record" and "TABLE" not in (row.result or ""):
-            problems.append(f"{name} result is {row.result}, expected TABLE")
 
     unknown = set(functions) - set(EXPECTED_FUNCTIONS)
     if unknown:
