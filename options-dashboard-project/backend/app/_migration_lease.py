@@ -968,6 +968,9 @@ def _default_acl_problems(
 ) -> list[str]:
     """Inspect global AND schema-scoped default ACLs (ADR §9.4)."""
     problems: list[str] = []
+    migrator_oid = _role_oid(conn, migrator_role)
+    if migrator_oid is None:
+        return [f"migration role {migrator_role!r} does not exist"]
     runtime_oid = _role_oid(conn, runtime_role) if runtime_role else None
     rows = conn.execute(
         text(
@@ -976,12 +979,12 @@ def _default_acl_problems(
             "       d.defaclobjtype, a.grantee, a.privilege_type "
             "FROM pg_default_acl d "
             "CROSS JOIN LATERAL aclexplode(d.defaclacl) a "
-            "WHERE d.defaclrole = cast(:migrator AS regrole) "
+            "WHERE d.defaclrole = :migrator_oid "
             "  AND (d.defaclnamespace = 0 "
             "       OR d.defaclnamespace = cast(:schema AS regnamespace)) "
             "  AND (a.grantee = 0 OR a.grantee = :runtime_oid)"
         ),
-        {"migrator": migrator_role, "schema": SCHEMA, "runtime_oid": runtime_oid or -1},
+        {"migrator_oid": migrator_oid, "schema": SCHEMA, "runtime_oid": runtime_oid or -1},
     )
     for row in rows:
         problems.append(
@@ -1034,10 +1037,14 @@ def _application_ownership(
 ) -> tuple[dict[str, str], list[str]]:
     owners: dict[str, str] = {}
     problems: list[str] = []
+    expected_owner_oid = _role_oid(conn, expected_owner)
+    if expected_owner_oid is None:
+        return owners, [f"application owner role {expected_owner!r} does not exist"]
     rows = conn.execute(
         text(
-            "SELECT c.relname, c.relowner::regrole::text AS owner "
+            "SELECT c.relname, c.relowner AS owner_oid, owner_role.rolname AS owner "
             "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "JOIN pg_roles owner_role ON owner_role.oid = c.relowner "
             "WHERE n.nspname = :schema AND c.relkind = 'r' "
             "  AND c.relname = ANY(:tables)"
         ),
@@ -1045,14 +1052,13 @@ def _application_ownership(
     )
     for row in rows:
         owners[row.relname] = row.owner
-    for table in _APP_TABLES:
-        owner = owners.get(table)
-        if owner is None:
-            problems.append(f"{_APP_SCHEMA}.{table} is missing")
-        elif owner != expected_owner:
+        if int(row.owner_oid) != expected_owner_oid:
             problems.append(
-                f"{_APP_SCHEMA}.{table} is owned by {owner}, expected {expected_owner}"
+                f"{_APP_SCHEMA}.{row.relname} is owned by {row.owner}, expected {expected_owner}"
             )
+    for table in _APP_TABLES:
+        if owners.get(table) is None:
+            problems.append(f"{_APP_SCHEMA}.{table} is missing")
     return owners, problems
 
 
@@ -1172,15 +1178,18 @@ def _application_default_acl_problems(
     runtime_oid = _role_oid(conn, runtime_role) if runtime_role else None
     table_privileges: set[str] = set()
     sequence_privileges: set[str] = set()
+    creator_oid = _role_oid(conn, creator)
+    if creator_oid is None:
+        return [f"default ACL creator role {creator!r} does not exist"]
     rows = conn.execute(
         text(
             "SELECT CASE WHEN d.defaclnamespace = 0 THEN '<global>' "
             "            ELSE d.defaclnamespace::regnamespace::text END AS scope, "
             "       d.defaclobjtype, a.grantee, a.privilege_type "
             "FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a "
-            "WHERE d.defaclrole = cast(:creator AS regrole)"
+            "WHERE d.defaclrole = :creator_oid"
         ),
-        {"creator": creator},
+        {"creator_oid": creator_oid},
     )
     for row in rows:
         scope = row.scope
@@ -1269,37 +1278,37 @@ def _role_attribute_problems(row, label: str) -> list[str]:
 
 
 def _membership_grants(conn: Connection, role: str) -> list[str]:
-    """Roles ``role`` is a member of, directly (transitivity included by PG)."""
+    """Roles the supplied identity is a member of, including transitive reach."""
+    role_oid = _role_oid(conn, role)
+    if role_oid is None:
+        return []
     return [
         row.rolname
         for row in conn.execute(
             text(
                 "SELECT r.rolname FROM pg_auth_members m "
                 "JOIN pg_roles r ON r.oid = m.roleid "
-                "WHERE m.member = cast(:role AS regrole) ORDER BY r.rolname"
+                "WHERE m.member = :role_oid ORDER BY r.rolname"
             ),
-            {"role": role},
+            {"role_oid": role_oid},
         )
     ]
 
 
 def _incoming_members(conn: Connection, role: str) -> list[str]:
-    """Roles allowed to inherit from or ``SET ROLE`` to ``role``.
-
-    The outgoing matrix alone is not the whole membership model: another login
-    granted membership in the migration identity (Topology A) or in the owner
-    role (Topology B) can assume those privileges without any change to the
-    migrator, the runtime role or the grants this verifier inspects.
-    """
+    """Role identities permitted to inherit from or SET ROLE to this role."""
+    role_oid = _role_oid(conn, role)
+    if role_oid is None:
+        return []
     return [
         row.rolname
         for row in conn.execute(
             text(
                 "SELECT r.rolname FROM pg_auth_members m "
                 "JOIN pg_roles r ON r.oid = m.member "
-                "WHERE m.roleid = cast(:role AS regrole) ORDER BY r.rolname"
+                "WHERE m.roleid = :role_oid ORDER BY r.rolname"
             ),
-            {"role": role},
+            {"role_oid": role_oid},
         )
     ]
 
@@ -1387,13 +1396,14 @@ def verify_application_privileges(
     # Membership matrix: Topology B exactly one non-inherited, set-only row;
     # Topology A none at all. Any other membership is an unintended elevation
     # path and fails closed.
+    migrator_oid = _role_oid(conn, migrator_role)
     memberships = conn.execute(
         text(
             "SELECT r.rolname, m.inherit_option, m.set_option, m.admin_option "
             "FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid "
-            "WHERE m.member = cast(:migrator AS regrole)"
+            "WHERE m.member = :migrator_oid"
         ),
-        {"migrator": migrator_role},
+        {"migrator_oid": migrator_oid or -1},
     ).fetchall()
     if owner_role:
         if len(memberships) != 1 or memberships[0].rolname != owner_role:
