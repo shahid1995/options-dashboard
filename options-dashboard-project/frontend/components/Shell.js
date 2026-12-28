@@ -322,6 +322,10 @@ function Sidebar({ activeKey, isMobile, isOpen, onClose }) {
       )}
       <nav
         aria-label="Primary"
+        aria-hidden={!isOpen ? "true" : undefined}
+        // A closed drawer/rail leaves the tab order and is hidden from assistive
+        // tech, so its links are not focusable while the navigation is shut.
+        {...(!isOpen ? { inert: "" } : {})}
         className={`shell-sidebar${isOpen ? " shell-open" : ""}`}
         style={{
           position: "fixed",
@@ -334,8 +338,9 @@ function Sidebar({ activeKey, isMobile, isOpen, onClose }) {
           overflowX: "hidden",
           overflowY: "auto",
           transition: "width 0.18s ease",
-          zIndex: isMobile ? 90 : 90,
+          zIndex: 90,
           paddingBottom: isMobile ? 78 : 12,
+          visibility: isOpen ? "visible" : "hidden",
         }}
       >
         <div style={{ minWidth: isMobile ? 268 : 240, padding: "10px 0 4px" }}>
