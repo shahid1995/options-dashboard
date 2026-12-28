@@ -872,12 +872,12 @@ def _acl_problems(conn: Connection, runtime_role: str | None) -> list[str]:
         for row in conn.execute(
             text(
                 "SELECT c.relname, p.priv, "
-                "has_table_privilege(:runtime, c.oid, p.priv) AS effective "
+                "has_table_privilege(:runtime_oid, c.oid, p.priv) AS effective "
                 "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                 "CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE')) AS p(priv) "
                 "WHERE n.nspname = :schema AND c.relkind = 'r'"
             ),
-            {"runtime": runtime_role, "schema": SCHEMA},
+            {"runtime_oid": runtime_oid, "schema": SCHEMA},
         ):
             if row.effective:
                 problems.append(
@@ -885,11 +885,11 @@ def _acl_problems(conn: Connection, runtime_role: str | None) -> list[str]:
                 )
         for row in conn.execute(
             text(
-                "SELECT p.proname, has_function_privilege(:runtime, p.oid, 'EXECUTE') AS effective "
+                "SELECT p.proname, has_function_privilege(:runtime_oid, p.oid, 'EXECUTE') AS effective "
                 "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
                 "WHERE n.nspname = :schema"
             ),
-            {"runtime": runtime_role, "schema": SCHEMA},
+            {"runtime_oid": runtime_oid, "schema": SCHEMA},
         ):
             if row.effective:
                 problems.append(f"runtime role has EXECUTE on {row.proname}")
@@ -936,11 +936,11 @@ def _schema_acl_problems(conn: Connection, runtime_role: str | None) -> list[str
             f"schema {SCHEMA} grants {row.privilege_type} to {grantee}"
         )
 
-    if runtime_role:
+    if runtime_role and runtime_oid is not None:
         for privilege in ("USAGE", "CREATE"):
             effective = conn.execute(
-                text("SELECT has_schema_privilege(:runtime, :schema, :priv)"),
-                {"runtime": runtime_role, "schema": SCHEMA, "priv": privilege},
+                text("SELECT has_schema_privilege(:runtime_oid, :schema, :priv)"),
+                {"runtime_oid": runtime_oid, "schema": SCHEMA, "priv": privilege},
             ).scalar()
             if effective:
                 problems.append(
@@ -963,9 +963,9 @@ def _schema_acl_problems(conn: Connection, runtime_role: str | None) -> list[str
                 "SELECT n.nspowner AS owner_oid, owner_role.rolname AS owner "
                 "FROM pg_namespace n JOIN pg_roles owner_role ON owner_role.oid = n.nspowner "
                 "WHERE n.nspname = :schema "
-                "  AND pg_has_role(:runtime, n.nspowner, 'MEMBER')"
+                "  AND pg_has_role(:runtime_oid, n.nspowner, 'MEMBER')"
             ),
-            {"runtime": runtime_role, "schema": SCHEMA},
+            {"runtime_oid": runtime_oid, "schema": SCHEMA},
         ).first()
         if owner_reach is not None:
             problems.append(
@@ -1077,12 +1077,10 @@ def _application_ownership(
 def _privilege_matrix(
     conn: Connection, role: str, table: str
 ) -> dict[str, bool]:
-    """Effective table privileges of ``role``, one privilege at a time.
-
-    ``has_table_privilege(role, oid, 'SELECT,INSERT')`` answers "any of", which
-    is not the question the ADR §8.3 matrix asks, so each privilege is read
-    separately.
-    """
+    """Read each effective table privilege using the resolved role OID."""
+    role_oid = _role_oid(conn, role)
+    if role_oid is None:
+        return {}
     relation = conn.execute(
         text(
             "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
@@ -1095,8 +1093,8 @@ def _privilege_matrix(
     return {
         privilege: bool(
             conn.execute(
-                text("SELECT has_table_privilege(:role, :oid, :priv)"),
-                {"role": role, "oid": relation, "priv": privilege},
+                text("SELECT has_table_privilege(:role_oid, :oid, :priv)"),
+                {"role_oid": role_oid, "oid": relation, "priv": privilege},
             ).scalar()
         )
         for privilege in _APP_TABLE_PRIVILEGES
@@ -1112,6 +1110,9 @@ def _sequence_problems(conn: Connection, role: str, *, label: str) -> list[str]:
     sequence control that neither identity is granted.
     """
     problems: list[str] = []
+    role_oid = _role_oid(conn, role)
+    if role_oid is None:
+        return [f"{label} role {role!r} does not exist"]
     sequence = conn.execute(
         text("SELECT pg_get_serial_sequence(:qualified, 'id')"),
         {"qualified": f"{_APP_SCHEMA}.{_APP_SEQUENCE_TABLE}"},
@@ -1121,8 +1122,8 @@ def _sequence_problems(conn: Connection, role: str, *, label: str) -> list[str]:
     effective = {
         privilege: bool(
             conn.execute(
-                text("SELECT has_sequence_privilege(:role, :seq, :priv)"),
-                {"role": role, "seq": sequence, "priv": privilege},
+                text("SELECT has_sequence_privilege(:role_oid, :seq, :priv)"),
+                {"role_oid": role_oid, "seq": sequence, "priv": privilege},
             ).scalar()
         )
         for privilege in _APP_SEQUENCE_PRIVILEGES
@@ -1146,10 +1147,13 @@ def _runtime_migration_internal_problems(
     conn: Connection, runtime_role: str
 ) -> list[str]:
     problems: list[str] = []
+    runtime_oid = _role_oid(conn, runtime_role)
+    if runtime_oid is None:
+        return [f"runtime role {runtime_role!r} does not exist"]
     for privilege in ("USAGE", "CREATE"):
         effective = conn.execute(
-            text("SELECT has_schema_privilege(:role, :schema, :priv)"),
-            {"role": runtime_role, "schema": SCHEMA, "priv": privilege},
+            text("SELECT has_schema_privilege(:role_oid, :schema, :priv)"),
+            {"role_oid": runtime_oid, "schema": SCHEMA, "priv": privilege},
         ).scalar()
         if effective:
             problems.append(
@@ -1161,9 +1165,9 @@ def _runtime_migration_internal_problems(
             "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
             "CROSS JOIN (VALUES ('SELECT'),('INSERT'),('UPDATE'),('DELETE')) AS p(priv) "
             "WHERE n.nspname = :schema AND c.relkind = 'r' "
-            "  AND has_table_privilege(:role, c.oid, p.priv)"
+            "  AND has_table_privilege(:role_oid, c.oid, p.priv)"
         ),
-        {"schema": SCHEMA, "role": runtime_role},
+        {"schema": SCHEMA, "role_oid": runtime_oid},
     ):
         problems.append(
             f"runtime role {runtime_role} has {row.priv} on {SCHEMA}.{row.relname}"
@@ -1172,9 +1176,9 @@ def _runtime_migration_internal_problems(
         text(
             "SELECT p.proname FROM pg_proc p "
             "JOIN pg_namespace n ON n.oid = p.pronamespace "
-            "WHERE n.nspname = :schema AND has_function_privilege(:role, p.oid, 'EXECUTE')"
+            "WHERE n.nspname = :schema AND has_function_privilege(:role_oid, p.oid, 'EXECUTE')"
         ),
-        {"schema": SCHEMA, "role": runtime_role},
+        {"schema": SCHEMA, "role_oid": runtime_oid},
     ):
         problems.append(
             f"runtime role {runtime_role} has EXECUTE on {SCHEMA}.{row.proname}"
