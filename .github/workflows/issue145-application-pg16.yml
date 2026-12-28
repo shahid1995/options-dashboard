@@ -113,8 +113,8 @@ jobs:
             tail -n 80 "$stem.log" 2>/dev/null || echo "no log produced"
           done
           python scripts/pytest_gate.py \
-            --suite "integration|1|issue145-application.log|issue145-application.rc" \
-            --suite "regression|1|issue145-regression.log|issue145-regression.rc"
+            --suite "integration|71|issue145-application.log|issue145-application.rc" \
+            --suite "regression|120|issue145-regression.log|issue145-regression.rc"
 
       - name: Drop leftover test databases and roles
         if: always()
@@ -126,7 +126,7 @@ jobs:
           try:
               with psycopg.connect(os.environ["ISSUE145_PG_ADMIN_URL"], autocommit=True) as conn:
                   dbs = [r[0] for r in conn.execute(
-                      "SELECT datname FROM pg_database WHERE datname LIKE 'sn145\\_%' ESCAPE '\\\\'"
+                      "SELECT datname FROM pg_database WHERE left(datname, 6) = 'sn145_'"
                   )]
                   for db in dbs:
                       conn.execute(
@@ -135,7 +135,7 @@ jobs:
                       )
                       conn.execute(f'DROP DATABASE IF EXISTS "{db}"')
                   roles = [r[0] for r in conn.execute(
-                      "SELECT rolname FROM pg_roles WHERE rolname LIKE 'sn145\\_%' ESCAPE '\\\\'"
+                      "SELECT rolname FROM pg_roles WHERE left(rolname, 6) = 'sn145_'"
                   )]
                   for role in roles:
                       conn.execute(f'DROP ROLE IF EXISTS "{role}"')
