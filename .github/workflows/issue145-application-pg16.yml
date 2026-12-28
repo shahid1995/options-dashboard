@@ -3,9 +3,11 @@ name: ADR-017/018 application integration (PostgreSQL 16.16)
 on:
   push:
     branches:
-      - fix/adr-017-018-lease-staging
+      - main
+      - develop
   pull_request:
     branches:
+      - main
       - develop
   workflow_dispatch:
 
