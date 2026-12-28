@@ -1475,9 +1475,10 @@ def _row_problems(conn: Connection, expected_version: int) -> list[str]:
                  f"barrier_state, bootstrap_state FROM {PROTOCOL_TABLE} WHERE singleton")
         ).first()
         if row is not None:
-            if int(row.installed_version) != expected_version:
+            if int(row.installed_version) > expected_version:
                 problems.append(
-                    f"installed version {row.installed_version} != expected {expected_version}"
+                    f"installed version {row.installed_version} is newer than expected "
+                    f"{expected_version}"
                 )
             if not (row.min_supported_version <= int(row.installed_version) <= row.max_supported_version):
                 problems.append(
