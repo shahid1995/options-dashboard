@@ -2378,6 +2378,28 @@ def test_session_identity_accepts_the_migrator_connection(pg_ready_a):
         engine.dispose()
 
 
+def test_runtime_engine_rejects_query_overridden_migrator_login(pg, monkeypatch):
+    """A URL query login override must not turn the runtime pool into the migrator."""
+    from sqlalchemy.engine import make_url
+
+    runtime_url = (
+        make_url(pg.migrator_url)
+        .set(username=pg.app_role)
+        .update_query_dict({"user": pg.migrator_role})
+        .render_as_string(hide_password=False)
+    )
+    monkeypatch.setattr(settings, "DATABASE_URL", runtime_url)
+    monkeypatch.setattr(settings, "STRIKENOVA_RUNTIME_ROLE", pg.app_role)
+    engine = db_module._engine()
+    try:
+        with pytest.raises(LeaseError) as exc:
+            engine.connect()
+        _assert_sqlstate(exc, "45004")
+        assert "unexpected database identity" in str(exc.value)
+    finally:
+        engine.dispose()
+
+
 def test_verifier_refuses_a_non_login_migration_identity(pg_ready):
     role = f"{pg_ready.prefix}_nologin"
     _admin_exec(pg_ready, f"CREATE ROLE {role} NOLOGIN")
