@@ -36,6 +36,11 @@ Do not add entries for:
 
 ## Current baseline
 
+### 2026-12-28 — Restore PostgreSQL runtime driver
+
+- Restored the previously deployed \`psycopg[binary]==3.3.9\` runtime dependency required by SQLAlchemy's \`postgresql+psycopg\` dialect. The driver loads when the PostgreSQL engine is created; the new regression test does not open a database connection.
+- Added hash-locked CI distributions and a focused regression check for the runtime manifest and dialect import. No database URL, schema, migration, credential or live database state is changed.
+
 ### 2026-12-27 — Dashboard Analytics view on `/dashboard`
 
 - Added a `Dashboard Analytics` view alongside the existing `Option Chain`
