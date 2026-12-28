@@ -303,6 +303,35 @@ def _concurrent_startups(pg) -> None:
             raise AssertionError("startup workers reported SQLSTATE 23505 (duplicate key)")
 
 
+
+def test_acquire_lock_timeout_is_capped_by_remaining_wait_budget(pg):
+    engine = _engine(pg)
+    blocking_connection = engine.connect()
+    transaction = blocking_connection.begin()
+    try:
+        blocking_connection.exec_driver_sql(
+            f"SELECT pg_advisory_xact_lock({lease_mod.GUARD_SQL})"
+        )
+        contender = MigrationLease(
+            engine,
+            wait_seconds=0.25,
+            lock_timeout_ms=10000,
+        )
+        started = time.monotonic()
+        with pytest.raises(LeaseError) as exc:
+            contender.acquire()
+        elapsed = time.monotonic() - started
+        _assert_sqlstate(exc, "55P03")
+        assert elapsed < 1.0, (
+            "lease acquisition exceeded its 250 ms budget; "
+            f"observed {elapsed:.3f}s"
+        )
+    finally:
+        transaction.rollback()
+        blocking_connection.close()
+        engine.dispose()
+
+
 def test_two_concurrent_startups_serialize_and_backfill_exactly_once(pg_topology_a):
     pg = pg_topology_a
     _bootstrap(pg)
