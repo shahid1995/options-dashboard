@@ -183,8 +183,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except KeyboardInterrupt:
         print(
-            f"{args.command} interrupted; the open transaction was rolled back "
-            "and no committed state changed",
+            f"{args.command} interrupted; the operation may already have committed "
+            "state. Run 'python -m app.migrate status' before attempting recovery.",
             file=sys.stderr,
         )
         return 130
