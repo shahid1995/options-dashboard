@@ -1296,6 +1296,80 @@ def test_schema_acl_verification_positive_and_negative_controls(pg):
         raise AssertionError(f"runtime schema privileges are {runtime_schema_privs}")
 
 
+
+def test_verifier_refuses_same_named_constraint_with_wrong_definition(pg):
+    _bootstrap(pg)
+    engine = _engine(pg)
+    try:
+        with engine.connect() as conn:
+            transaction = conn.begin()
+            try:
+                conn.exec_driver_sql(
+                    "ALTER TABLE migration_internal.migration_lease "
+                    "DROP CONSTRAINT migration_lease_generation_ck"
+                )
+                conn.exec_driver_sql(
+                    "ALTER TABLE migration_internal.migration_lease "
+                    "ADD CONSTRAINT migration_lease_generation_ck CHECK (true)"
+                )
+                with pytest.raises(LeaseError) as exc:
+                    lease_mod.verify_installation(
+                        conn,
+                        migrator_role=pg.migrator_role,
+                        runtime_role=pg.app_role,
+                        expected_version=EXPECTED_PROTOCOL_VERSION,
+                    )
+                _assert_sqlstate(exc, "45004")
+                assert "expression" in str(exc.value)
+            finally:
+                transaction.rollback()
+        _assert_verified(pg)
+    finally:
+        engine.dispose()
+
+
+def test_verifier_refuses_wrong_lease_function_output_signature(pg):
+    _bootstrap(pg)
+    engine = _engine(pg)
+    signature = (
+        "migration_internal.lease_acquire_v1"
+        "(integer, text, double precision, integer)"
+    )
+    try:
+        with engine.connect() as conn:
+            transaction = conn.begin()
+            try:
+                conn.exec_driver_sql(f"DROP FUNCTION {signature}")
+                conn.exec_driver_sql(
+                    "CREATE FUNCTION migration_internal.lease_acquire_v1("
+                    "p_protocol integer, p_token text, p_ttl_seconds double precision, "
+                    "p_lock_timeout_ms integer) "
+                    "RETURNS TABLE (out_owner_fingerprint text, out_expires_at timestamptz) "
+                    "LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog "
+                    "AS 'SELECT NULL::text, clock_timestamp()'"
+                )
+                conn.exec_driver_sql(
+                    f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC"
+                )
+                conn.exec_driver_sql(
+                    f"REVOKE ALL ON FUNCTION {signature} FROM {pg.app_role}"
+                )
+                with pytest.raises(LeaseError) as exc:
+                    lease_mod.verify_installation(
+                        conn,
+                        migrator_role=pg.migrator_role,
+                        runtime_role=pg.app_role,
+                        expected_version=EXPECTED_PROTOCOL_VERSION,
+                    )
+                _assert_sqlstate(exc, "45004")
+                assert "argument types" in str(exc.value)
+            finally:
+                transaction.rollback()
+        _assert_verified(pg)
+    finally:
+        engine.dispose()
+
+
 # ---------------------------------------------------------------------------
 # Bootstrap concurrency
 # ---------------------------------------------------------------------------
