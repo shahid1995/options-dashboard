@@ -57,15 +57,28 @@ def _runtime_expected_role(url: str) -> str:
     configured = (getattr(settings, "STRIKENOVA_RUNTIME_ROLE", "") or "").strip()
     expected = configured or (parsed.username or "").strip()
     if not expected:
-        raise RuntimeError(
+        raise _config_error(
             "DATABASE_URL must name the runtime login so the authenticated "
             "database identity can be verified"
         )
     if configured and parsed.username != configured:
-        raise RuntimeError(
+        raise _config_error(
             "DATABASE_URL authority login does not match STRIKENOVA_RUNTIME_ROLE"
         )
     return expected
+
+
+def _runtime_identity_problems(observed, expected_role: str) -> list[str]:
+    """Describe any mismatch between the authenticated and required runtime role."""
+    if observed is None:
+        return ["the runtime connection returned no database identity"]
+    session_user, current_user = observed
+    problems: list[str] = []
+    if session_user != expected_role:
+        problems.append("session_user does not match the configured runtime login")
+    if current_user != expected_role:
+        problems.append("current_user does not match the configured runtime login")
+    return problems
 
 
 def _install_runtime_identity_guard(engine_, url: str) -> None:
@@ -81,13 +94,11 @@ def _install_runtime_identity_guard(engine_, url: str) -> None:
         finally:
             cursor.close()
             dbapi_connection.rollback()
-        if observed is None or observed[0] != expected_role or observed[1] != expected_role:
-            from app._migration_lease import LeaseError, SQLSTATE_CONFIG
-
-            raise LeaseError(
-                SQLSTATE_CONFIG,
-                "runtime connection authenticated as an unexpected database identity; "
-                "expected both session_user and current_user to match the configured runtime login",
+        problems = _runtime_identity_problems(observed, expected_role)
+        if problems:
+            raise _config_error(
+                "runtime connection authenticated as an unexpected database identity: "
+                + "; ".join(problems)
             )
 
 
