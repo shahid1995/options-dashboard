@@ -78,6 +78,10 @@ class Settings(BaseSettings):
         return url
 
     # Provider-neutral environment selector (e.g. "production", "staging",
+    # "development"). "production" (case-insensitive) is the provider-neutral
+    # production signal; staging and local environments remain distinct.
+    STRIKENOVA_ENV: str = ""
+
     # "development"). "production" (case-insensitive) is THE production
     # signal: it requires DATABASE_URL pointing at PostgreSQL/CockroachDB
     # and fails startup closed otherwise. Unlike the legacy Railway-era
