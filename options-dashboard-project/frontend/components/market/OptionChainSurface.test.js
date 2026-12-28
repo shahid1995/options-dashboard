@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { act } from "react-dom/test-utils";
+import { createMounter, click } from "@/test/appTestUtils";
 
 const h = vi.hoisted(() => {
   const state = {
@@ -148,42 +149,7 @@ function resetState(overrides = {}) {
   );
 }
 
-const mounted = [];
-
-function mount() {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root = createRoot(container);
-  act(() => {
-    root.render(React.createElement(OptionChainSurface));
-  });
-  mounted.push({ root, container });
-  return { container, root };
-}
-
-async function flush() {
-  await act(async () => {
-    await Promise.resolve();
-    await Promise.resolve();
-  });
-  await act(async () => {
-    await Promise.resolve();
-  });
-}
-
-function unmountAll() {
-  while (mounted.length) {
-    const { root, container } = mounted.pop();
-    act(() => root.unmount());
-    container.remove();
-  }
-}
-
-function click(element) {
-  act(() => {
-    element.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-  });
-}
+const { mount, flush, unmountAll } = createMounter(OptionChainSurface);
 
 function findViewButton(container, label) {
   const group = container.querySelector('[role="group"][aria-label="Dashboard view"]');

@@ -24,58 +24,13 @@ import Icon from "@/components/app/NavIcons";
 import { StatusPill, marketLabel, marketTone } from "@/components/app/StatusPill";
 import { LoadingState, EmptyState, ErrorState, NeedsConnection } from "@/components/app/DataState";
 import OptionChainSurface from "@/components/market/OptionChainSurface";
+import TabBar from "@/components/app/TabBar";
 
 const TABS = [
   { key: "overview", label: "Overview" },
   { key: "chain", label: "Option Chain" },
   { key: "watchlists", label: "Watchlists & Alerts" },
 ];
-
-function TabBar({ active, onChange }) {
-  return (
-    <div
-      role="tablist"
-      aria-label="Market Explorer views"
-      style={{
-        display: "flex",
-        gap: 6,
-        flexWrap: "wrap",
-        borderBottom: `1px solid ${C.border}`,
-        marginBottom: 16,
-        paddingBottom: 2,
-      }}
-    >
-      {TABS.map((tab) => {
-        const isActive = active === tab.key;
-        return (
-          <button
-            key={tab.key}
-            role="tab"
-            type="button"
-            id={`market-tab-${tab.key}`}
-            aria-selected={isActive}
-            aria-controls={`market-panel-${tab.key}`}
-            onClick={() => onChange(tab.key)}
-            style={{
-              fontSize: 13,
-              fontWeight: isActive ? 700 : 500,
-              padding: "8px 14px",
-              border: "none",
-              borderBottom: `2px solid ${isActive ? C.gold : "transparent"}`,
-              background: "transparent",
-              color: isActive ? C.gold : C.muted,
-              cursor: "pointer",
-              fontFamily: "inherit",
-              borderRadius: "6px 6px 0 0",
-            }}
-          >
-            {tab.label}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
 
 function OverviewPanel({ symbol, onChangeSymbol, expiries, expiry, onChangeExpiry, isMobile }) {
   const { status: marketStatus, marketStatus: statusPayload } = useMarketStatus();
@@ -312,7 +267,7 @@ function MarketExplorerPageInner() {
         }
       />
 
-      <TabBar active={tab} onChange={setTab} />
+      <TabBar label="Market Explorer views" idPrefix="market" tabs={TABS} active={tab} onChange={setTab} />
 
       {tab === "overview" && (
         <OverviewPanel

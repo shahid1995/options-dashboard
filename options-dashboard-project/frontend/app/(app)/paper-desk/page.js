@@ -33,6 +33,7 @@ import Icon from "@/components/app/NavIcons";
 import { LoadingState, EmptyState, ErrorState } from "@/components/app/DataState";
 import PositionsView from "@/components/desk/PositionsView";
 import OrdersView from "@/components/desk/OrdersView";
+import TabBar from "@/components/app/TabBar";
 
 const TABS = [
   { key: "overview", label: "Overview" },
@@ -50,51 +51,6 @@ function fmtWhen(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "—";
   return d.toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
-}
-
-function TabBar({ active, onChange }) {
-  return (
-    <div
-      role="tablist"
-      aria-label="Paper Desk views"
-      style={{
-        display: "flex",
-        gap: 6,
-        flexWrap: "wrap",
-        borderBottom: `1px solid ${C.border}`,
-        marginBottom: 16,
-      }}
-    >
-      {TABS.map((tab) => {
-        const isActive = active === tab.key;
-        return (
-          <button
-            key={tab.key}
-            role="tab"
-            type="button"
-            id={`desk-tab-${tab.key}`}
-            aria-selected={isActive}
-            aria-controls={`desk-panel-${tab.key}`}
-            onClick={() => onChange(tab.key)}
-            style={{
-              fontSize: 13,
-              fontWeight: isActive ? 700 : 500,
-              padding: "8px 14px",
-              border: "none",
-              borderBottom: `2px solid ${isActive ? C.gold : "transparent"}`,
-              background: "transparent",
-              color: isActive ? C.gold : C.muted,
-              cursor: "pointer",
-              fontFamily: "inherit",
-              borderRadius: "6px 6px 0 0",
-            }}
-          >
-            {tab.label}
-          </button>
-        );
-      })}
-    </div>
-  );
 }
 
 function Tile({ label, value, color, hint }) {
@@ -489,7 +445,7 @@ function PaperDeskPageInner() {
         }
       />
 
-      <TabBar active={tab} onChange={changeTab} />
+      <TabBar label="Paper Desk views" idPrefix="desk" tabs={TABS} active={tab} onChange={changeTab} />
 
       {tab === "overview" && (
         <div role="tabpanel" id="desk-panel-overview" aria-labelledby="desk-tab-overview">

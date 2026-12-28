@@ -17,67 +17,52 @@ export { normalizeMarketStatus } from "@/lib/marketStatus";
  * reads the single authoritative provider (`MarketStatusProvider`) — it never
  * infers open/closed from the browser clock.
  */
-export const NAV_SECTIONS = [
-  {
-    label: "Workspace",
-    items: [
-      { key: "dashboard", href: "/dashboard", label: "Home", icon: "home" },
-      { key: "market", href: "/market", label: "Market Explorer", icon: "market" },
-      { key: "gex", href: "/gex", label: "GEX Intelligence", icon: "gex" },
-    ],
-  },
-  {
-    label: "Strategy Workspace",
-    items: [
-      { key: "paper", href: "/paper", label: "Strategy Lab", icon: "lab" },
-      { key: "strategies", href: "/strategies", label: "My Strategies", icon: "strategies" },
-    ],
-  },
-  {
-    label: "Paper Trading",
-    items: [
-      { key: "paper-desk", href: "/paper-desk", label: "Paper Desk", icon: "desk" },
-      { key: "portfolio", href: "/portfolio", label: "Performance Centre", icon: "performance" },
-    ],
-  },
-  {
-    label: "Account",
-    items: [
-      { key: "brokers", href: "/brokers", label: "Connections", icon: "connections" },
-      { key: "settings", href: "/settings", label: "Settings", icon: "settings" },
-    ],
-  },
+// One source of truth for the authenticated destinations. The grouped sidebar,
+// the mobile bottom bar and the route-to-nav-key map are all derived from this
+// list, so a destination cannot drift between the three.
+const NAV_ITEMS = [
+  { key: "dashboard", href: "/dashboard", label: "Home", icon: "home", section: "Workspace", mobile: "Home" },
+  { key: "market", href: "/market", label: "Market Explorer", icon: "market", section: "Workspace", mobile: "Markets" },
+  { key: "gex", href: "/gex", label: "GEX Intelligence", icon: "gex", section: "Workspace" },
+  { key: "paper", href: "/paper", label: "Strategy Lab", icon: "lab", section: "Strategy Workspace", mobile: "Strategy" },
+  { key: "strategies", href: "/strategies", label: "My Strategies", icon: "strategies", section: "Strategy Workspace" },
+  { key: "paper-desk", href: "/paper-desk", label: "Paper Desk", icon: "desk", section: "Paper Trading", mobile: "Desk" },
+  { key: "portfolio", href: "/portfolio", label: "Performance Centre", icon: "performance", section: "Paper Trading" },
+  { key: "brokers", href: "/brokers", label: "Connections", icon: "connections", section: "Account" },
+  { key: "settings", href: "/settings", label: "Settings", icon: "settings", section: "Account", mobile: "Account" },
 ];
 
-/** Mobile bottom navigation: five primary destinations (spec §5.4). */
-const MOBILE_NAV = [
-  { key: "dashboard", href: "/dashboard", label: "Home", icon: "home" },
-  { key: "market", href: "/market", label: "Markets", icon: "market" },
-  { key: "paper", href: "/paper", label: "Strategy", icon: "lab" },
-  { key: "paper-desk", href: "/paper-desk", label: "Desk", icon: "desk" },
-  { key: "settings", href: "/settings", label: "Account", icon: "settings" },
-];
+const SECTION_ORDER = ["Workspace", "Strategy Workspace", "Paper Trading", "Account"];
+
+export const NAV_SECTIONS = SECTION_ORDER.map((label) => ({
+  label,
+  items: NAV_ITEMS.filter((item) => item.section === label).map((item) => ({
+    key: item.key,
+    href: item.href,
+    label: item.label,
+    icon: item.icon,
+  })),
+}));
+
+/** Mobile bottom navigation: five primary destinations (spec 5.4). */
+const MOBILE_NAV = NAV_ITEMS.filter((item) => item.mobile).map((item) => ({
+  key: item.key,
+  href: item.href,
+  icon: item.icon,
+  label: item.mobile,
+}));
 
 /**
- * Route → nav key. Active routes plus legacy paths and the compatibility
- * redirect `/dashboard?view=chain` (which resolves to the market explorer).
+ * Route -> nav key. Derived from the destinations above, plus the legacy paths
+ * that redirect into Paper Desk subviews. The compatibility link
+ * `/dashboard?view=chain` resolves to the market explorer.
  */
 const ROUTE_KEY_MAP = {
-  "/dashboard": "dashboard",
-  "/market": "market",
-  "/gex": "gex",
-  "/paper": "paper",
-  "/strategies": "strategies",
-  "/paper-desk": "paper-desk",
-  "/portfolio": "portfolio",
-  "/brokers": "brokers",
-  "/settings": "settings",
-  // Legacy routes redirect into Paper Desk subviews.
+  ...Object.fromEntries(NAV_ITEMS.map((item) => [item.href, item.key])),
   "/positions": "paper-desk",
   "/orders": "paper-desk",
   "/activity": "paper-desk",
 };
-
 export function getActiveKey(pathname) {
   if (!pathname) return "dashboard";
   if (ROUTE_KEY_MAP[pathname]) return ROUTE_KEY_MAP[pathname];
