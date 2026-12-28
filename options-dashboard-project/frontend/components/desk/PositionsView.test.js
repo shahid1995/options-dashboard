@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   PositionDetails,
   PositionRow,
-} from "./page";
+} from "@/components/desk/PositionsView";
 
 // ---- Mock data ----
 
@@ -424,7 +424,7 @@ describe("ExitFlow idempotency", () => {
     const fs = require("fs");
     const path = require("path");
     const source = fs.readFileSync(
-      path.join(__dirname, "page.js"),
+      path.join(__dirname, "PositionsView.js"),
       "utf-8"
     );
 
@@ -466,7 +466,7 @@ describe("ExitFlow idempotency", () => {
     const fs = require("fs");
     const path = require("path");
     const source = fs.readFileSync(
-      path.join(__dirname, "page.js"),
+      path.join(__dirname, "PositionsView.js"),
       "utf-8"
     );
     expect(source).toContain("export function ExitFlow(");
@@ -478,7 +478,7 @@ describe("ExitFlow strategy selector", () => {
     const fs = require("fs");
     const path = require("path");
     const source = fs.readFileSync(
-      path.join(__dirname, "page.js"),
+      path.join(__dirname, "PositionsView.js"),
       "utf-8"
     );
 
@@ -499,7 +499,7 @@ describe("ExitFlow strategy selector", () => {
     const fs = require("fs");
     const path = require("path");
     const source = fs.readFileSync(
-      path.join(__dirname, "page.js"),
+      path.join(__dirname, "PositionsView.js"),
       "utf-8"
     );
 
@@ -524,7 +524,7 @@ describe("ExitFlow quantity display", () => {
     const fs = require("fs");
     const path = require("path");
     const source = fs.readFileSync(
-      path.join(__dirname, "page.js"),
+      path.join(__dirname, "PositionsView.js"),
       "utf-8"
     );
 

@@ -1,643 +1,706 @@
 "use client";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { getStatus, getExpiries, isAuthError } from "@/lib/api";
+/**
+ * Home — Command Centre (/dashboard)
+ *
+ * Answers "what is happening, what needs my attention, and where do I go
+ * next?" It is NOT the option-chain screen (that lives at /market?tab=chain).
+ *
+ * Every value shown here comes from an existing backend-backed endpoint or the
+ * shared market-status provider. Missing values stay explicitly unavailable —
+ * never zero-filled, never fabricated. Identity, market-data access and broker
+ * connection are shown as three independent states.
+ */
+import { Suspense, useEffect, useState, useCallback } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import {
+  getStatus,
+  getMe,
+  getExpiries,
+  getPaperCapital,
+  getPaperOrdersFiltered,
+  getAnalyticsTokenStatus,
+  getBrokerProfile,
+  getGexRegime,
+  isAuthError,
+} from "@/lib/api";
 import { captureSessionFromUrl } from "@/lib/session";
+import { C, fmtIN, useIsMobile } from "@/lib/ui";
+import { useMarketStatus } from "@/components/MarketStatusProvider";
 import { useChainFeed } from "@/lib/useChainFeed";
-import { useScenarioMatrix } from "@/lib/useScenarioMatrix";
-import { putCallRatio, maxPainStrike, maxOI, oiTotals } from "@/lib/analytics";
-import { makeAlert, evaluateAlerts, describeAlert } from "@/lib/alerts";
-import { C, TopNav, SymbolTabs, Centered, SessionExpired, fmtIN, fmtChg, useIsMobile } from "@/lib/ui";
-import { useRouter } from "next/navigation";
-import { MetricCard } from "@/components/app/styles";
-import { loadJSON, saveJSON } from "@/lib/storage";
 import { useGexCapture } from "@/lib/useGexCapture";
-import GexProfileChart from "@/components/GexProfileChart";
-import DashboardAnalyticsPanel from "@/components/dashboard/DashboardAnalyticsPanel";
+import { capitalDisplay } from "@/lib/capital";
+import { fmtGex } from "@/lib/gexFormatting";
+import { priceModeLabel } from "@/lib/marketStatus";
+import PageHeader from "@/components/app/PageHeader";
+import Icon from "@/components/app/NavIcons";
+import { StatusPill, marketLabel, marketTone, brokerTone, brokerLabel } from "@/components/app/StatusPill";
+import { LoadingState, EmptyState, ErrorState, StaleBanner } from "@/components/app/DataState";
 
-const WATCHLIST_KEY = "options_dashboard_watchlist_v1";
-const ALERTS_KEY = "options_dashboard_alerts_v1";
+const PANEL = {
+  background: C.surface,
+  border: `1px solid ${C.border}`,
+  borderRadius: 12,
+  padding: 16,
+  minWidth: 0,
+};
 
-export default function Dashboard() {
+const money = (v) => (v == null || !Number.isFinite(v) ? "—" : `₹${fmtIN(v, 2)}`);
+const signed = (v) =>
+  v == null || !Number.isFinite(v) ? "—" : `${v >= 0 ? "+" : "−"}₹${fmtIN(Math.abs(v), 2)}`;
+
+function PanelTitle({ children, action }) {
+  return (
+    <div
+      style={{
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 8,
+        marginBottom: 12,
+      }}
+    >
+      <div
+        style={{
+          fontSize: 11,
+          fontWeight: 800,
+          letterSpacing: 1,
+          textTransform: "uppercase",
+          color: C.muted,
+        }}
+      >
+        {children}
+      </div>
+      {action || null}
+    </div>
+  );
+}
+
+function Tile({ label, value, color, hint }) {
+  return (
+    <div
+      style={{
+        background: C.surfaceDeep,
+        border: `1px solid ${C.border}`,
+        borderRadius: 10,
+        padding: "10px 12px",
+        minWidth: 0,
+      }}
+    >
+      <div
+        style={{
+          fontSize: 10.5,
+          fontWeight: 700,
+          letterSpacing: 0.7,
+          textTransform: "uppercase",
+          color: C.muted,
+        }}
+      >
+        {label}
+      </div>
+      <div
+        style={{
+          fontSize: 19,
+          fontWeight: 800,
+          color: color || C.text,
+          marginTop: 3,
+          whiteSpace: "nowrap",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+        }}
+      >
+        {value}
+      </div>
+      {hint ? <div style={{ fontSize: 11, color: C.faint, marginTop: 3 }}>{hint}</div> : null}
+    </div>
+  );
+}
+
+function QuickAction({ href, icon, label, primary }) {
+  return (
+    <a
+      href={href}
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 8,
+        fontSize: 12.5,
+        fontWeight: 700,
+        textDecoration: "none",
+        borderRadius: 8,
+        padding: "9px 14px",
+        color: primary ? "#0B0E14" : C.text,
+        background: primary ? C.gold : C.surface,
+        border: `1px solid ${primary ? C.gold : C.border}`,
+      }}
+    >
+      <Icon name={icon} size={15} color={primary ? "#0B0E14" : C.muted} />
+      {label}
+    </a>
+  );
+}
+
+/* ---------- Connection / attention block ---------- */
+
+function ConnectionRow({ icon, label, tone, value, detail, href, actionLabel }) {
+  return (
+    <div
+      style={{
+        display: "flex",
+        alignItems: "flex-start",
+        gap: 10,
+        padding: "10px 0",
+        borderBottom: `1px solid ${C.borderSubtle}`,
+      }}
+    >
+      <div style={{ marginTop: 2 }}>
+        <Icon name={icon} size={16} color={C.muted} />
+      </div>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <span style={{ fontSize: 13, fontWeight: 600, color: C.text }}>{label}</span>
+          <StatusPill tone={tone} label={value} />
+        </div>
+        {detail ? (
+          <div style={{ fontSize: 12, color: C.muted, marginTop: 4, lineHeight: 1.55 }}>{detail}</div>
+        ) : null}
+      </div>
+      {href ? (
+        <a
+          href={href}
+          style={{
+            fontSize: 12,
+            fontWeight: 700,
+            color: C.gold,
+            textDecoration: "none",
+            whiteSpace: "nowrap",
+            alignSelf: "center",
+          }}
+        >
+          {actionLabel || "Manage"}
+        </a>
+      ) : null}
+    </div>
+  );
+}
+
+function HomeCommandCentreInner() {
+  const isMobile = useIsMobile();
+  const { status: marketStatus, marketStatus: statusPayload } = useMarketStatus();
+
+  // Compatibility: the old option-chain landing was `/dashboard`. Old deep links
+  // such as `/dashboard?view=chain` are forwarded to the Market Explorer chain,
+  // so `/dashboard` never ambiguously renders two different page types.
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const viewParam = searchParams?.get("view");
+  useEffect(() => {
+    if (viewParam === "chain") router.replace("/market?tab=chain");
+  }, [viewParam, router]);
+
   const [loggedIn, setLoggedIn] = useState(null);
-  const [symbol, setSymbol] = useState("NIFTY");
+  const [sessionExpired, setSessionExpired] = useState(false);
+
+  const [user, setUser] = useState(null);
+  const [capital, setCapital] = useState(null);
+  const [capitalError, setCapitalError] = useState(null);
+  const [orders, setOrders] = useState(null);
+  const [ordersError, setOrdersError] = useState(null);
+  const [analyticsToken, setAnalyticsToken] = useState(null);
+  const [brokerProfile, setBrokerProfile] = useState(null);
+  const [brokerError, setBrokerError] = useState(null);
+  const [regime, setRegime] = useState(null);
+  const [regimeError, setRegimeError] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  // Instrument context for the live quote/GEX summary (existing chain hook).
+  const [symbol] = useState("NIFTY");
   const [expiries, setExpiries] = useState([]);
   const [expiry, setExpiry] = useState(null);
-  const [watchlist, setWatchlist] = useState([]);
-  const [alerts, setAlerts] = useState([]);
-  const [firedToasts, setFiredToasts] = useState([]);
-  const [compact, setCompact] = useState(false);
-  const [dashboardView, setDashboardView] = useState("chain");
-  const isMobile = useIsMobile();
-  const router = useRouter();
 
-  useEffect(() => {
-    setWatchlist(loadJSON(WATCHLIST_KEY, []));
-    setAlerts(loadJSON(ALERTS_KEY, []));
-  }, []);
-
-  useEffect(() => {
-    saveJSON(WATCHLIST_KEY, watchlist);
-  }, [watchlist]);
-
-  useEffect(() => {
-    saveJSON(ALERTS_KEY, alerts);
-  }, [alerts]);
-
-  const [statusError, setStatusError] = useState(null);
   useEffect(() => {
     captureSessionFromUrl();
     getStatus()
-      .then((s) => setLoggedIn(s.logged_in))
+      .then((s) => setLoggedIn(!!s.logged_in))
       .catch((e) => {
-        setStatusError(e.message);
+        if (isAuthError(e)) setSessionExpired(true);
         setLoggedIn(false);
       });
   }, []);
 
-  const [expiryError, setExpiryError] = useState(null);
-  const [expirySessionExpired, setExpirySessionExpired] = useState(false);
-  const [expiryNoBrokerToken, setExpiryNoBrokerToken] = useState(false);
   useEffect(() => {
     if (!loggedIn) return;
     let cancelled = false;
-    setExpiry(null);
-    setExpiries([]);
     getExpiries(symbol)
       .then((d) => {
         if (cancelled) return;
-        setExpiries(d.expiries);
-        if (d.expiries.length) setExpiry(d.expiries[0]);
+        setExpiries(d.expiries || []);
+        if (d.expiries?.length) setExpiry(d.expiries[0]);
       })
-      .catch((e) => {
-        if (cancelled) return;
-        if (isAuthError(e)) setExpirySessionExpired(true);
-        else if (e?.response?.status === 403) setExpiryNoBrokerToken(true);
-        else setExpiryError(e.message);
+      .catch(() => {
+        /* instrument list unavailable — quote summary stays unavailable */
       });
     return () => {
       cancelled = true;
     };
   }, [loggedIn, symbol]);
 
-  const changeSymbol = (nextSymbol) => {
-    if (nextSymbol === symbol) return;
-    // Clear the previous symbol's expiry in the same update so the chain feed
-    // and matrix never render with a stale expiry for the new symbol.
-    setSymbol(nextSymbol);
-    setExpiry(null);
-    setExpiries([]);
-  };
-
-  const { chain, lastUpdated, error, mode, sessionExpired, noBrokerToken } = useChainFeed(symbol, expiry, !!loggedIn);
-
-  // Increment B: on-demand scenario matrix (ADR-023). Fetched only while the
-  // Analytics view is active; never derived from the live chain feed and
-  // never polled — refresh is manual.
-  const {
-    payload: scenarioMatrix,
-    loading: matrixLoading,
-    error: matrixError,
-    reload: reloadScenarioMatrix,
-    sessionExpired: matrixSessionExpired,
-    noBrokerToken: matrixNoBrokerToken,
-  } = useScenarioMatrix(symbol, expiry, !!loggedIn && dashboardView === "analytics" && !!expiry);
-
-  // Phase 7.6: GEX snapshot capture with sweep enrichment for gamma flip / walls
-  const { analytics: gexAnalytics, captureCount: gexCaptureCount, latestSnapshot: gexSnapshot } = useGexCapture(chain, {
+  const { chain, lastUpdated, error: chainError, mode: feedMode } = useChainFeed(
     symbol,
-    persistToBackend: !!loggedIn,
+    expiry,
+    !!loggedIn && !!expiry
+  );
+
+  // Existing GEX snapshot hook: analytics only, no extra polling loop beyond it.
+  const { analytics: gexAnalytics } = useGexCapture(chain, {
+    symbol,
+    persistToBackend: false,
     loadHistory: !!loggedIn,
     enableSweep: true,
   });
 
-  const [centeredKey, setCenteredKey] = useState(null);
-  const scrollRef = useRef(null);
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    const results = await Promise.allSettled([
+      getMe(),
+      getPaperCapital(),
+      getPaperOrdersFiltered({ limit: 6 }),
+      getAnalyticsTokenStatus(),
+      getBrokerProfile(false),
+      getGexRegime({ limit: 1 }),
+    ]);
+    const [me, cap, ord, at, broker, reg] = results;
 
-  const spot = chain ? chain.underlying_spot_price : null;
-  let atmStrike = null;
-  if (chain && spot != null && chain.chain.length) {
-    atmStrike = chain.chain.reduce((closest, row) =>
-      Math.abs(row.strike - spot) < Math.abs(closest.strike - spot) ? row : closest
-    ).strike;
-  }
-
-  const pcr = chain ? putCallRatio(chain.chain) : null;
-  const maxPain = chain ? maxPainStrike(chain.chain) : null;
-  const oiMax = chain ? maxOI(chain.chain) : 0;
-  const totals = chain ? oiTotals(chain.chain) : null;
-
-  // Center the view on the ATM strike once per symbol+expiry (not on every refresh)
-  useEffect(() => {
-    if (dashboardView !== "chain") {
-      // Leaving the chain view unmounts the table; reset so returning to the
-      // chain re-centers the freshly mounted table on the ATM strike.
-      setCenteredKey(null);
+    if (me.status === "fulfilled") setUser(me.value);
+    else if (isAuthError(me.reason)) {
+      setSessionExpired(true);
+      setLoading(false);
       return;
     }
-    if (!chain || !scrollRef.current || atmStrike == null) return;
-    const key = `${symbol}-${expiry}`;
-    if (centeredKey === key) return;
-    const el = scrollRef.current.querySelector('[data-atm="true"]');
-    if (el) {
-      el.scrollIntoView({ block: "center" });
-      setCenteredKey(key);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chain, symbol, expiry, dashboardView]);
 
-  // Evaluate price alerts on every chain update
+    if (cap.status === "fulfilled") {
+      setCapital(cap.value);
+      setCapitalError(null);
+    } else setCapitalError(cap.reason?.message || "Capital unavailable");
+
+    if (ord.status === "fulfilled") {
+      setOrders(ord.value);
+      setOrdersError(null);
+    } else setOrdersError(ord.reason?.message || "Orders unavailable");
+
+    if (at.status === "fulfilled") setAnalyticsToken(at.value);
+    if (broker.status === "fulfilled") {
+      setBrokerProfile(broker.value);
+      setBrokerError(null);
+    } else setBrokerError(broker.reason?.message || "Broker status unavailable");
+
+    if (reg.status === "fulfilled") {
+      setRegime(reg.value);
+      setRegimeError(null);
+    } else setRegimeError(reg.reason?.message || "GEX regime unavailable");
+
+    setLoading(false);
+  }, []);
+
   useEffect(() => {
-    if (!chain) return;
-    setAlerts((prev) => {
-      const { alerts: next, fired } = evaluateAlerts(prev, chain.chain, symbol, expiry);
-      if (fired.length) {
-        setFiredToasts((t) => [...t, ...fired]);
-        if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-          fired.forEach((f) => new Notification("Price alert", { body: `${describeAlert(f)} — LTP ${f.ltp}` }));
-        }
-      }
-      return fired.length ? next : prev;
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chain]);
+    if (loggedIn) loadAll();
+  }, [loggedIn, loadAll]);
 
-  const isWatched = (strike, type) =>
-    watchlist.some((w) => w.strike === strike && w.type === type && w.expiry === expiry && (w.symbol ?? "NIFTY") === symbol);
+  if (loggedIn === null) {
+    return <LoadingState message="Checking your session…" />;
+  }
 
-  const toggleWatch = (strike, type) => {
-    setWatchlist((prev) => {
-      const match = (w) => w.strike === strike && w.type === type && w.expiry === expiry && (w.symbol ?? "NIFTY") === symbol;
-      if (prev.some(match)) return prev.filter((w) => !match(w));
-      return [...prev, { strike, type, expiry, symbol }];
-    });
-  };
-
-  const addAlert = (w, condition, level) => {
-    if (typeof Notification !== "undefined" && Notification.permission === "default") {
-      Notification.requestPermission();
-    }
-    setAlerts((prev) => [...prev, makeAlert({ symbol: w.symbol ?? "NIFTY", expiry: w.expiry, strike: w.strike, type: w.type, condition, level })]);
-  };
-
-  const removeAlert = (id) => setAlerts((prev) => prev.filter((a) => a.id !== id));
-
-  const enrichedWatchlist = watchlist.map((w) => {
-    if (!chain || w.expiry !== expiry || (w.symbol ?? "NIFTY") !== symbol) return { ...w, ltp: null };
-    const row = chain.chain.find((r) => r.strike === w.strike);
-    const ltp = row ? (w.type === "call" ? row.call.ltp : row.put.ltp) : null;
-    return { ...w, ltp };
-  });
-
-  if (loggedIn === null) return <Centered>Checking login…</Centered>;
-  if (statusError) return <Centered>Something went wrong: {statusError}</Centered>;
-  if (loggedIn === false)
+  if (sessionExpired) {
     return (
-      <Centered>
-        Not logged in.{" "}
-        <a href="/" style={{ color: C.gold }}>
-          Go back and log in
-        </a>
-        .
-      </Centered>
-    );
-  // Phase A fix: Distinguish StrikeNova session expiry from broker token absence.
-  // - noBrokerToken/expiryNoBrokerToken: valid session, no broker → show Connect Broker
-  // - sessionExpired/expirySessionExpired: StrikeNova session invalid → show SessionExpired
-  // Matrix-only auth failures stay scoped to the analytics panel (ADR-023) so
-  // the chain view and view switch remain available.
-  if (noBrokerToken || expiryNoBrokerToken) {
-    return (
-      <Centered>
-        <div style={{ textAlign: "center", maxWidth: 400 }}>
-          <div style={{ fontSize: 18, fontWeight: 700, color: C.text, marginBottom: 12 }}>
-            No Broker Connected
-          </div>
-          <div style={{ fontSize: 14, color: C.muted, marginBottom: 20, lineHeight: 1.6 }}>
-            You’re signed in to StrikeNova, but market data requires a broker connection.
-            Connect your Upstox account to view the option chain.
-          </div>
-          <button
-            onClick={() => router.push("/settings")}
-            style={{
-              padding: "10px 24px",
-              borderRadius: 8,
-              border: "none",
-              background: C.gold,
-              color: "#0B0E14",
-              fontSize: 14,
-              fontWeight: 700,
-              cursor: "pointer",
-              fontFamily: "inherit",
-            }}
-          >
-            Connect Broker
-          </button>
+      <div style={{ padding: "40px 0" }}>
+        <ErrorState
+          title="Your session has expired"
+          message="Sign in again to continue. Your account security settings are unchanged."
+        />
+        <div style={{ textAlign: "center" }}>
+          <a href="/" style={{ color: C.gold, fontWeight: 700, fontSize: 13 }}>
+            Return to sign in
+          </a>
         </div>
-      </Centered>
+      </div>
     );
   }
-  if (sessionExpired || expirySessionExpired) return <SessionExpired />;
-  if ((error || expiryError) && !chain) return <Centered>Something went wrong: {error || expiryError}</Centered>;
-  if (!chain) return <Centered>Loading chain…</Centered>;
 
-  const useCompact = compact || isMobile;
+  if (!loggedIn) {
+    return (
+      <div style={{ padding: "40px 0" }}>
+        <ErrorState
+          title="You are not signed in"
+          message="Sign in to StrikeNova to open your market workspace."
+        />
+        <div style={{ textAlign: "center" }}>
+          <a href="/" style={{ color: C.gold, fontWeight: 700, fontSize: 13 }}>
+            Go to sign in
+          </a>
+        </div>
+      </div>
+    );
+  }
 
-  // Build table rows (highest strike first) with a spot-marker row inserted
-  // at the right position
-  const displayChain = [...chain.chain].sort((a, b) => b.strike - a.strike);
-  const tableItems = [];
-  displayChain.forEach((row, i) => {
-    const prevRow = displayChain[i - 1];
-    if (spot != null && prevRow && prevRow.strike > spot && row.strike < spot) {
-      tableItems.push({ kind: "spot", value: spot });
-    }
-    tableItems.push({ kind: "row", data: row });
-  });
+  const cap = capitalDisplay(capital);
+  const spot = chain?.underlying_spot_price ?? null;
+  const priceMode = priceModeLabel(marketStatus);
+  const connected = brokerProfile?.profile != null;
+  const brokerState = connected
+    ? "connected"
+    : brokerProfile?.session_expired || brokerProfile?.expired
+      ? "expired"
+      : brokerError
+        ? "error"
+        : "not_connected";
+  const analyticsConnected = analyticsToken?.connected === true || analyticsToken?.valid === true;
 
-  const colCount = useCompact ? 9 : 21;
+  const latestRegime = regime?.regimes?.length ? regime.regimes[regime.regimes.length - 1] : null;
+  const netGex = gexAnalytics?.summary?.netGex ?? latestRegime?.netGex ?? null;
+
+  const recentOrders = Array.isArray(orders?.orders)
+    ? orders.orders
+    : Array.isArray(orders)
+      ? orders
+      : [];
+
+  const displayName = user?.display_name || user?.email || "Trader";
 
   return (
-    <div style={{ padding: isMobile ? 10 : 20 }}>
-      <TopNav active="chain" />
+    <div>
+      <PageHeader
+        eyebrow="Command Centre"
+        title={`Welcome back, ${displayName}`}
+        purpose="See the market, understand the structure, build the strategy, control the risk."
+        isMobile={isMobile}
+        actions={
+          <>
+            <QuickAction href="/market?tab=chain" icon="market" label="Open Market Explorer" primary />
+            <QuickAction href="/paper" icon="lab" label="New Strategy" />
+            <QuickAction href="/paper-desk" icon="desk" label="Paper Desk" />
+          </>
+        }
+      />
 
-      {error && (
-        <div style={{ marginBottom: 12, padding: "8px 12px", borderRadius: 6, border: `1px solid ${C.red}`, background: "rgba(225,82,82,0.08)", color: C.red, fontSize: 12 }}>
-          Live update failed: {error} — showing the last loaded data.
-        </div>
-      )}
-
-      {firedToasts.length > 0 && (
-        <div style={{ marginBottom: 12 }}>
-          {firedToasts.map((f) => (
-            <div key={f.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: "rgba(201,161,90,0.12)", border: `1px solid ${C.gold}`, borderRadius: 8, padding: "8px 12px", fontSize: 12.5, marginBottom: 6 }}>
-              <span>
-                <span style={{ color: C.gold, fontWeight: 700 }}>ALERT</span> {describeAlert(f)} — LTP {f.ltp}
-              </span>
-              <button onClick={() => setFiredToasts((t) => t.filter((x) => x.id !== f.id))} style={{ background: "none", border: "none", color: C.muted, cursor: "pointer", fontSize: 14 }}>
-                ×
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-
-      <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12, flexWrap: "wrap" }}>
-        <h1 style={{ fontSize: 20, margin: 0 }}>{dashboardView === "analytics" ? "Dashboard Analytics" : "Option Chain"}</h1>
-        <SymbolTabs symbol={symbol} onChange={changeSymbol} />
-        <select
-          value={expiry ?? ""}
-          onChange={(e) => setExpiry(e.target.value)}
-          style={{ background: C.surface, color: C.text, border: `1px solid ${C.border}`, borderRadius: 6, padding: "6px 10px" }}
+      {/* Market snapshot row */}
+      <section aria-label="Market snapshot" style={{ marginBottom: 16 }}>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: isMobile ? "repeat(2, 1fr)" : "repeat(4, 1fr)",
+            gap: 10,
+          }}
         >
-          {expiries.map((exp) => (
-            <option key={exp} value={exp}>
-              {exp}
-            </option>
-          ))}
-        </select>
-        {!isMobile && (
-          <label style={{ fontSize: 11.5, color: C.muted, display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-            <input type="checkbox" checked={compact} onChange={(e) => setCompact(e.target.checked)} />
-            Compact
-          </label>
-        )}
-        {lastUpdated && (
-          <span style={{ color: C.muted, fontSize: 11, marginLeft: "auto" }}>
-            <span style={{ display: "inline-block", width: 6, height: 6, borderRadius: 3, background: mode === "live" ? C.green : C.gold, marginRight: 6 }} />
-            {mode === "live" ? "Live" : "Polling"} · {lastUpdated.toLocaleTimeString("en-IN")}
-          </span>
-        )}
-      </div>
-
-      <div role="group" aria-label="Dashboard view" style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
-        {[
-          ["chain", "Option Chain"],
-          ["analytics", "Dashboard Analytics"],
-        ].map(([key, label]) => {
-          const active = dashboardView === key;
-          return (
-            <button
-              key={key}
-              type="button"
-              aria-pressed={active}
-              onClick={() => setDashboardView(key)}
-              style={{
-                fontSize: 12.5,
-                padding: "6px 14px",
-                borderRadius: 6,
-                border: `1px solid ${active ? C.gold : C.border}`,
-                background: active ? "rgba(201,161,90,0.1)" : "transparent",
-                color: active ? C.gold : C.muted,
-                fontWeight: active ? 600 : 400,
-                cursor: "pointer",
-                fontFamily: "inherit",
-              }}
-            >
-              {label}
-            </button>
-          );
-        })}
-      </div>
-
-      {dashboardView === "analytics" ? (
-        <DashboardAnalyticsPanel
-          data={chain}
-          lastUpdated={lastUpdated}
-          symbol={symbol}
-          matrix={scenarioMatrix}
-          matrixLoading={matrixLoading}
-          matrixError={matrixError}
-          matrixSessionExpired={matrixSessionExpired}
-          matrixNoBrokerToken={matrixNoBrokerToken}
-          onRefreshMatrix={reloadScenarioMatrix}
-        />
-      ) : (
-        <>
-      {/* Phase 2.1d: MetricCard grid */}
-      <div style={{ display: "grid", gridTemplateColumns: isMobile ? "repeat(2, 1fr)" : "repeat(auto-fill, minmax(150px, 1fr))", gap: 8, marginBottom: 14 }}>
-        {spot != null && (
-          <MetricCard label="SPOT" value={fmtIN(spot, 2)} color={C.gold} />
-        )}
-        <MetricCard
-          label="PCR (OI)"
-          value={pcr != null ? pcr.toFixed(2) : "-"}
-          color={pcr == null ? C.muted : pcr > 1 ? C.green : pcr < 0.8 ? C.red : C.text}
-          hint="Put OI ÷ Call OI"
-        />
-        <MetricCard label="MAX PAIN" value={maxPain != null ? fmtIN(maxPain) : "-"} color={C.gold} hint="Writer-wins strike" />
-        <MetricCard label="IV" value="—" color={C.faint} hint="Coming in Phase 2.2" />
-        {totals && <MetricCard label="CALL OI" value={fmtIN(totals.callOI)} color={C.red} />}
-        {totals && <MetricCard label="PUT OI" value={fmtIN(totals.putOI)} color={C.green} />}
-      </div>
-
-      <div style={{ display: "flex", gap: 16, alignItems: "flex-start", flexWrap: "wrap" }}>
-        <div ref={scrollRef} style={{ flex: 3, minWidth: isMobile ? "100%" : 480, background: C.surface, border: `1px solid ${C.border}`, borderRadius: 10, overflow: "auto", maxHeight: 560 }}>
-          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5, whiteSpace: "nowrap" }}>
-            <thead style={{ position: "sticky", top: 0, background: C.surface, zIndex: 1 }}>
-              <tr style={{ color: C.muted, fontSize: 10.5 }}>
-                <th colSpan={(colCount - 1) / 2} style={{ padding: "8px 6px", textAlign: "center", color: C.green, borderBottom: `1px solid ${C.border}` }}>CALLS</th>
-                <th style={{ borderBottom: `1px solid ${C.border}` }}></th>
-                <th colSpan={(colCount - 1) / 2} style={{ padding: "8px 6px", textAlign: "center", color: C.red, borderBottom: `1px solid ${C.border}` }}>PUTS</th>
-              </tr>
-              {useCompact ? (
-                <tr style={{ color: C.muted, fontSize: 10.5 }}>
-                  <th style={{ padding: 6 }}></th>
-                  <th style={{ padding: 6 }}>OI</th>
-                  <th style={{ padding: 6 }}>Chg OI</th>
-                  <th style={{ padding: 6, fontWeight: 700 }}>LTP</th>
-                  <th style={{ padding: 6, textAlign: "center", color: C.gold }}>Strike</th>
-                  <th style={{ padding: 6, fontWeight: 700 }}>LTP</th>
-                  <th style={{ padding: 6 }}>Chg OI</th>
-                  <th style={{ padding: 6 }}>OI</th>
-                  <th style={{ padding: 6 }}></th>
-                </tr>
-              ) : (
-                <tr style={{ color: C.muted, fontSize: 10.5 }}>
-                  <th style={{ padding: 6 }}></th>
-                  <th style={{ padding: 6 }}>OI</th>
-                  <th style={{ padding: 6 }}>Chg OI</th>
-                  <th style={{ padding: 6 }}>Volume</th>
-                  <th style={{ padding: 6 }}>IV</th>
-                  <th style={{ padding: 6 }}>Vega</th>
-                  <th style={{ padding: 6 }}>Theta</th>
-                  <th style={{ padding: 6 }}>Gamma</th>
-                  <th style={{ padding: 6 }}>Delta</th>
-                  <th style={{ padding: 6, fontWeight: 700 }}>LTP</th>
-                  <th style={{ padding: 6, textAlign: "center", color: C.gold }}>Strike</th>
-                  <th style={{ padding: 6, fontWeight: 700 }}>LTP</th>
-                  <th style={{ padding: 6 }}>Delta</th>
-                  <th style={{ padding: 6 }}>Gamma</th>
-                  <th style={{ padding: 6 }}>Theta</th>
-                  <th style={{ padding: 6 }}>Vega</th>
-                  <th style={{ padding: 6 }}>IV</th>
-                  <th style={{ padding: 6 }}>Volume</th>
-                  <th style={{ padding: 6 }}>Chg OI</th>
-                  <th style={{ padding: 6 }}>OI</th>
-                  <th style={{ padding: 6 }}></th>
-                </tr>
-              )}
-            </thead>
-            <tbody>
-              {tableItems.map((item, idx) =>
-                item.kind === "spot" ? (
-                  <tr key={`spot-${idx}`}>
-                    <td colSpan={colCount} style={{ padding: 0 }}>
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          gap: 10,
-                          padding: "6px 0",
-                          background: "rgba(201,161,90,0.08)",
-                          borderTop: `1px dashed ${C.gold}`,
-                          borderBottom: `1px dashed ${C.gold}`,
-                        }}
-                      >
-                        <span style={{ fontSize: 10.5, color: C.gold, letterSpacing: 1, fontWeight: 700 }}>SPOT</span>
-                        <span style={{ fontSize: 13, color: C.gold, fontWeight: 700 }}>{fmtIN(item.value, 2)}</span>
-                      </div>
-                    </td>
-                  </tr>
-                ) : (
-                  <Row
-                    key={item.data.strike}
-                    row={item.data}
-                    compact={useCompact}
-                    oiMax={oiMax}
-                    isATM={item.data.strike === atmStrike}
-                    isMaxPain={item.data.strike === maxPain}
-                    isWatchedCall={isWatched(item.data.strike, "call")}
-                    isWatchedPut={isWatched(item.data.strike, "put")}
-                    onToggleCall={() => toggleWatch(item.data.strike, "call")}
-                    onTogglePut={() => toggleWatch(item.data.strike, "put")}
-                  />
-                )
-              )}
-            </tbody>
-          </table>
-        </div>
-
-        <div style={{ flex: 1, minWidth: isMobile ? "100%" : 240, background: C.surface, border: `1px solid ${C.border}`, borderRadius: 10 }}>
-          <div style={{ padding: "10px 14px", borderBottom: `1px solid ${C.border}`, fontSize: 12, color: C.muted, letterSpacing: 0.5 }}>
-            WATCHLIST &amp; ALERTS
-          </div>
-          {enrichedWatchlist.length === 0 ? (
-            <div style={{ padding: 16, fontSize: 12, color: C.muted }}>
-              Tap the star next to any strike to pin it here, then set price alerts on it.
-            </div>
-          ) : (
-            <div style={{ padding: 8 }}>
-              {enrichedWatchlist.map((w) => (
-                <WatchlistItem
-                  key={`${w.symbol}-${w.strike}-${w.type}-${w.expiry}`}
-                  item={w}
-                  alerts={alerts.filter(
-                    (a) => a.strike === w.strike && a.type === w.type && a.expiry === w.expiry && a.symbol === (w.symbol ?? "NIFTY")
-                  )}
-                  onRemove={() => toggleWatch(w.strike, w.type)}
-                  onAddAlert={addAlert}
-                  onRemoveAlert={removeAlert}
-                />
-              ))}
-            </div>
-          )}
-        </div>
-
-        <GexProfileChart
-          analytics={gexAnalytics}
-          latestSnapshot={gexSnapshot}
-          atmStrike={atmStrike}
-          isMobile={isMobile}
-        />
-      </div>
-        </>
-      )}
-    </div>
-  );
-}
-
-/* Metric component kept for internal table cells and watchlist items */
-function InlineMetric({ label, value, color, hint }) {
-  return (
-    <span title={hint} style={{ color: C.muted }}>
-      {label}: <span style={{ color: color || C.text, fontWeight: 600 }}>{value}</span>
-    </span>
-  );
-}
-
-function OICell({ oi, oiMax, side }) {
-  const pct = oiMax > 0 && oi != null ? Math.min(100, (oi / oiMax) * 100) : 0;
-  const barColor = side === "call" ? "rgba(225,82,82,0.25)" : "rgba(76,175,125,0.25)";
-  return (
-    <td style={{ padding: 6, position: "relative" }}>
-      <div style={{ position: "absolute", top: 2, bottom: 2, [side === "call" ? "right" : "left"]: 0, width: `${pct}%`, background: barColor, borderRadius: 2 }} />
-      <span style={{ position: "relative" }}>{fmtIN(oi)}</span>
-    </td>
-  );
-}
-
-function Row({ row, compact, oiMax, isATM, isMaxPain, isWatchedCall, isWatchedPut, onToggleCall, onTogglePut }) {
-  const c = row.call;
-  const p = row.put;
-  return (
-    <tr
-      data-atm={isATM ? "true" : undefined}
-      style={{
-        borderTop: `1px solid ${C.border}`,
-        background: isATM ? "rgba(201,161,90,0.06)" : "transparent",
-      }}
-    >
-      <td style={{ padding: 6, textAlign: "center" }}>
-        <StarButton active={isWatchedCall} onClick={onToggleCall} />
-      </td>
-      <OICell oi={c.oi} oiMax={oiMax} side="call" />
-      <td style={{ padding: 6, color: c.chg_oi > 0 ? C.green : c.chg_oi < 0 ? C.red : C.muted }}>{fmtChg(c.chg_oi)}</td>
-      {!compact && (
-        <>
-          <td style={{ padding: 6 }}>{fmtIN(c.volume)}</td>
-          <td style={{ padding: 6 }}>{c.iv ?? "-"}</td>
-          <td style={{ padding: 6 }}>{c.vega ?? "-"}</td>
-          <td style={{ padding: 6 }}>{c.theta ?? "-"}</td>
-          <td style={{ padding: 6 }}>{c.gamma ?? "-"}</td>
-          <td style={{ padding: 6 }}>{c.delta ?? "-"}</td>
-        </>
-      )}
-      <td style={{ padding: 6, color: C.green, fontWeight: 600 }}>{c.ltp ?? "-"}</td>
-      <td style={{ padding: 6, textAlign: "center", fontWeight: 700 }}>
-        {fmtIN(row.strike)}
-        {isMaxPain && <span title="Max pain strike" style={{ color: C.gold, marginLeft: 4, fontSize: 10 }}>◆</span>}
-      </td>
-      <td style={{ padding: 6, color: C.red, fontWeight: 600 }}>{p.ltp ?? "-"}</td>
-      {!compact && (
-        <>
-          <td style={{ padding: 6 }}>{p.delta ?? "-"}</td>
-          <td style={{ padding: 6 }}>{p.gamma ?? "-"}</td>
-          <td style={{ padding: 6 }}>{p.theta ?? "-"}</td>
-          <td style={{ padding: 6 }}>{p.vega ?? "-"}</td>
-          <td style={{ padding: 6 }}>{p.iv ?? "-"}</td>
-          <td style={{ padding: 6 }}>{fmtIN(p.volume)}</td>
-        </>
-      )}
-      <td style={{ padding: 6, color: p.chg_oi > 0 ? C.green : p.chg_oi < 0 ? C.red : C.muted }}>{fmtChg(p.chg_oi)}</td>
-      <OICell oi={p.oi} oiMax={oiMax} side="put" />
-      <td style={{ padding: 6, textAlign: "center" }}>
-        <StarButton active={isWatchedPut} onClick={onTogglePut} />
-      </td>
-    </tr>
-  );
-}
-
-function WatchlistItem({ item, alerts, onRemove, onAddAlert, onRemoveAlert }) {
-  const [showForm, setShowForm] = useState(false);
-  const [condition, setCondition] = useState("above");
-  const [level, setLevel] = useState("");
-
-  const submit = () => {
-    const parsed = Number(level);
-    if (!parsed && parsed !== 0) return;
-    onAddAlert(item, condition, parsed);
-    setLevel("");
-    setShowForm(false);
-  };
-
-  return (
-    <div style={{ padding: "8px 8px", fontSize: 12.5, borderBottom: `1px solid ${C.border}` }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-        <div>
-          <div>
-            {item.symbol ?? "NIFTY"} {item.strike} {item.type === "call" ? "CE" : "PE"}
-          </div>
-          <div style={{ fontSize: 10.5, color: C.muted }}>{item.expiry}</div>
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <span style={{ color: item.type === "call" ? C.green : C.red }}>{item.ltp != null ? item.ltp : "—"}</span>
-          <button onClick={() => setShowForm((s) => !s)} title="Add price alert" style={{ background: "none", border: "none", color: showForm ? C.gold : C.muted, cursor: "pointer", fontSize: 13 }}>
-            ⏰
-          </button>
-          <button onClick={onRemove} style={{ background: "none", border: "none", color: C.muted, cursor: "pointer", fontSize: 14 }}>
-            ×
-          </button>
-        </div>
-      </div>
-
-      {alerts.map((a) => (
-        <div key={a.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, color: a.triggeredAt ? C.gold : C.muted, marginTop: 4 }}>
-          <span>
-            {a.condition === "above" ? "≥" : "≤"} {a.level} {a.triggeredAt ? "· fired" : ""}
-          </span>
-          <button onClick={() => onRemoveAlert(a.id)} style={{ background: "none", border: "none", color: C.faint, cursor: "pointer", fontSize: 12 }}>
-            ×
-          </button>
-        </div>
-      ))}
-
-      {showForm && (
-        <div style={{ display: "flex", gap: 6, marginTop: 6, alignItems: "center" }}>
-          <select value={condition} onChange={(e) => setCondition(e.target.value)} style={{ background: C.surface2, color: C.text, border: `1px solid ${C.border}`, borderRadius: 4, padding: "3px 4px", fontSize: 11 }}>
-            <option value="above">LTP ≥</option>
-            <option value="below">LTP ≤</option>
-          </select>
-          <input
-            type="number"
-            value={level}
-            onChange={(e) => setLevel(e.target.value)}
-            placeholder="price"
-            style={{ width: 70, background: C.surface2, color: C.text, border: `1px solid ${C.border}`, borderRadius: 4, padding: "3px 5px", fontSize: 11 }}
+          <Tile
+            label="Market session"
+            value={marketLabel(marketStatus)}
+            color={
+              marketStatus === "open" ? C.green : marketStatus === "closed" ? C.red : C.warning
+            }
+            hint={statusPayload?.message || "From the authoritative market-status provider"}
           />
-          <button onClick={submit} style={{ fontSize: 11, color: C.gold, background: "none", border: `1px solid ${C.gold}`, borderRadius: 4, padding: "3px 8px", cursor: "pointer" }}>
-            Set
-          </button>
+          <Tile
+            label="Data freshness"
+            value={lastUpdated ? priceMode : "UNAVAILABLE"}
+            color={lastUpdated ? C.info : C.faint}
+            hint={
+              lastUpdated
+                ? `Last update ${lastUpdated.toLocaleTimeString("en-IN")}`
+                : "No market data loaded yet"
+            }
+          />
+          <Tile
+            label={`${symbol} spot`}
+            value={spot != null ? fmtIN(spot, 2) : "—"}
+            color={C.gold}
+            hint={
+              spot != null
+                ? chain?.expiry_date
+                  ? `Expiry ${chain.expiry_date}`
+                  : "Underlying price"
+                : "Connect market data to load quotes"
+            }
+          />
+          <Tile
+            label="Net GEX"
+            value={netGex != null ? fmtGex(netGex) : "—"}
+            color={C.intelligence}
+            hint={netGex != null ? "Market-structure intelligence" : "No GEX data available"}
+          />
         </div>
-      )}
+        {chainError ? (
+          <div style={{ marginTop: 10 }}>
+            <StaleBanner>
+              Live market data is unavailable: {chainError}. Values above are the last known state.
+            </StaleBanner>
+          </div>
+        ) : null}
+      </section>
+
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: isMobile ? "1fr" : "minmax(0, 1.6fr) minmax(0, 1fr)",
+          gap: 16,
+          alignItems: "start",
+        }}
+      >
+        {/* Left column */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          {/* Market intelligence */}
+          <section style={PANEL} aria-label="Market intelligence">
+            <PanelTitle
+              action={
+                <a href="/gex" style={{ fontSize: 12, fontWeight: 700, color: C.gold, textDecoration: "none" }}>
+                  Open GEX Intelligence →
+                </a>
+              }
+            >
+              Market intelligence
+            </PanelTitle>
+            {netGex != null || latestRegime ? (
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: isMobile ? "1fr" : "repeat(2, 1fr)",
+                  gap: 10,
+                }}
+              >
+                <Tile
+                  label="Net GEX"
+                  value={netGex != null ? fmtGex(netGex) : "—"}
+                  color={C.intelligence}
+                  hint="Gamma × OI × spot² × 0.01 (CE +, PE −)"
+                />
+                <Tile
+                  label="Gamma regime"
+                  value={latestRegime ? String(latestRegime.regime).replace(/_/g, " ") : "—"}
+                  color={
+                    latestRegime?.regime === "POSITIVE_GAMMA"
+                      ? C.green
+                      : latestRegime?.regime === "NEGATIVE_GAMMA"
+                        ? C.red
+                        : C.muted
+                  }
+                  hint={
+                    latestRegime?.regimeTransition
+                      ? `Transition: ${latestRegime.regimeTransition}`
+                      : "Market-structure state"
+                  }
+                />
+              </div>
+            ) : regimeError ? (
+              <ErrorState message={regimeError} onRetry={loadAll} />
+            ) : loading ? (
+              <LoadingState compact message="Loading market structure…" />
+            ) : (
+              <EmptyState
+                icon="gex"
+                title="No market-structure data yet"
+                message="GEX intelligence appears once a captured snapshot exists for this instrument."
+              />
+            )}
+          </section>
+
+          {/* Paper account */}
+          <section style={PANEL} aria-label="Paper account">
+            <PanelTitle
+              action={
+                <a
+                  href="/paper-desk"
+                  style={{ fontSize: 12, fontWeight: 700, color: C.gold, textDecoration: "none" }}
+                >
+                  Open Paper Desk →
+                </a>
+              }
+            >
+              Paper account
+            </PanelTitle>
+            {loading ? (
+              <LoadingState compact message="Loading paper account…" />
+            ) : capitalError ? (
+              <ErrorState message={capitalError} onRetry={loadAll} />
+            ) : (
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: isMobile ? "repeat(2, 1fr)" : "repeat(3, 1fr)",
+                  gap: 10,
+                }}
+              >
+                <Tile
+                  label="Equity"
+                  value={money(cap.paperAvailableCash.value)}
+                  color={C.text}
+                  hint="Paper available cash"
+                />
+                <Tile
+                  label="Capital used"
+                  value={money(cap.capitalUsed.value)}
+                  color={C.gold}
+                  hint="Open premium outlay"
+                />
+                <Tile
+                  label="Starting capital"
+                  value={money(cap.paperStartingCapital.value)}
+                  color={C.muted}
+                  hint="Simulated account"
+                />
+              </div>
+            )}
+          </section>
+
+          {/* Recent paper activity */}
+          <section style={PANEL} aria-label="Recent paper activity">
+            <PanelTitle
+              action={
+                <a
+                  href="/paper-desk?tab=orders"
+                  style={{ fontSize: 12, fontWeight: 700, color: C.gold, textDecoration: "none" }}
+                >
+                  All orders →
+                </a>
+              }
+            >
+              Recent paper activity
+            </PanelTitle>
+            {loading ? (
+              <LoadingState compact message="Loading recent activity…" />
+            ) : ordersError ? (
+              <ErrorState message={ordersError} onRetry={loadAll} />
+            ) : recentOrders.length === 0 ? (
+              <EmptyState
+                icon="desk"
+                title="No paper activity yet"
+                message="Submitted paper strategies and their confirmed orders appear here."
+              />
+            ) : (
+              <div style={{ overflowX: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+                  <thead>
+                    <tr style={{ textAlign: "left", color: C.muted, fontSize: 10.5 }}>
+                      <th style={{ padding: "6px 8px" }}>Instrument</th>
+                      <th style={{ padding: "6px 8px" }}>Side</th>
+                      <th style={{ padding: "6px 8px" }}>Qty</th>
+                      <th style={{ padding: "6px 8px" }}>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {recentOrders.slice(0, 6).map((o, i) => (
+                      <tr key={o.id ?? o.order_id ?? i} style={{ borderTop: `1px solid ${C.borderSubtle}` }}>
+                        <td style={{ padding: "7px 8px", color: C.text, whiteSpace: "nowrap" }}>
+                          {o.symbol} {o.strike} {String(o.option_type || "").toUpperCase()}
+                        </td>
+                        <td style={{ padding: "7px 8px", color: C.muted }}>{o.action || o.side}</td>
+                        <td style={{ padding: "7px 8px", color: C.text, fontVariantNumeric: "tabular-nums" }}>
+                          {o.quantity ?? "—"}
+                        </td>
+                        <td style={{ padding: "7px 8px", color: C.muted }}>{o.status}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* Right column */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          {/* Attention / connections */}
+          <section style={PANEL} aria-label="Connections and attention">
+            <PanelTitle
+              action={
+                <a
+                  href="/brokers"
+                  style={{ fontSize: 12, fontWeight: 700, color: C.gold, textDecoration: "none" }}
+                >
+                  Connections →
+                </a>
+              }
+            >
+              Connections &amp; attention
+            </PanelTitle>
+            <ConnectionRow
+              icon="user"
+              label="StrikeNova identity"
+              tone="positive"
+              value="Signed in"
+              detail={user?.email ? `Signed in as ${user.email}` : "Platform session is active."}
+              href="/settings"
+              actionLabel="Security"
+            />
+            <ConnectionRow
+              icon="market"
+              label="Market data access"
+              tone={analyticsConnected ? "positive" : "warning"}
+              value={analyticsConnected ? "Connected" : "Not connected"}
+              detail={
+                analyticsConnected
+                  ? "Read-only analytics token is configured."
+                  : "Connect read-only market data to load quotes. This is separate from broker access."
+              }
+              href="/brokers"
+              actionLabel="Connect"
+            />
+            <ConnectionRow
+              icon="connections"
+              label="Broker connection"
+              tone={brokerTone(brokerState)}
+              value={brokerLabel(brokerState)}
+              detail={
+                connected
+                  ? "Broker OAuth session is active for broker-dependent capabilities."
+                  : "Connect a broker separately for broker-dependent capabilities. Strategy drafting stays available."
+              }
+              href="/brokers"
+              actionLabel="Manage"
+            />
+            <ConnectionRow
+              icon="strategies"
+              label="Saved strategies"
+              tone="neutral"
+              value="Library"
+              detail="Templates and drafts you save appear in My Strategies."
+              href="/strategies"
+              actionLabel="Open"
+            />
+          </section>
+
+          {/* Watchlist shortcut */}
+          <section style={PANEL} aria-label="Watchlist">
+            <PanelTitle
+              action={
+                <a
+                  href="/market?tab=watchlists"
+                  style={{ fontSize: 12, fontWeight: 700, color: C.gold, textDecoration: "none" }}
+                >
+                  Watchlists &amp; alerts →
+                </a>
+              }
+            >
+              Watchlist
+            </PanelTitle>
+            <div style={{ fontSize: 12.5, color: C.muted, lineHeight: 1.6 }}>
+              Pin strikes in Market Explorer and set price alerts. Your watched contracts and their
+              alert state live in Watchlists &amp; Alerts.
+            </div>
+            <div style={{ marginTop: 12 }}>
+              <QuickAction href="/market?tab=watchlists" icon="star" label="Manage watchlist" />
+            </div>
+          </section>
+        </div>
+      </div>
     </div>
   );
 }
 
-function StarButton({ active, onClick }) {
+// Next.js requires useSearchParams() to sit inside a Suspense boundary for the
+// static prerender pass. The inner component owns the page; this wrapper only
+// provides the boundary.
+export default function HomeCommandCentre() {
   return (
-    <button onClick={onClick} style={{ background: "none", border: "none", cursor: "pointer", fontSize: 14, color: active ? C.gold : C.muted }}>
-      {active ? "★" : "☆"}
-    </button>
+    <Suspense fallback={<div style={{ padding: 24, color: "#98A1B6", fontSize: 13 }}>Loading workspace...</div>}>
+      <HomeCommandCentreInner />
+    </Suspense>
   );
 }

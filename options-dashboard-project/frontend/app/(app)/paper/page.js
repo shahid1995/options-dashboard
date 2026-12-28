@@ -1,5 +1,6 @@
 "use client";
-import { useEffect, useState, useMemo, useCallback, useRef } from "react";
+import { Suspense, useEffect, useState, useMemo, useCallback, useRef } from "react";
+import { useSearchParams } from "next/navigation";
 import {
   getStatus,
   getExpiries,
@@ -90,7 +91,7 @@ import {
   legCountLabel,
   detectResolutionChanges,
 } from "@/lib/templates";
-import { C, TopNav, SymbolTabs, Centered, SessionExpired, Stat, StepButton, ShapeIcon, fmtIN, LOT_SIZES, useIsMobile } from "@/lib/ui";
+import { C, SymbolTabs, Centered, SessionExpired, Stat, StepButton, ShapeIcon, fmtIN, LOT_SIZES, useIsMobile } from "@/lib/ui";
 import {
   ComposedChart, Bar, Line, Area, LineChart, XAxis, YAxis, CartesianGrid, Tooltip, ReferenceLine, ResponsiveContainer,
 } from "recharts";
@@ -125,8 +126,9 @@ const fmtExpiry = (iso) => {
 // `max` (≥1920px viewports) so headings stay crisp on high-res displays.
 const fluid = (min, max) => `clamp(${min}px, ${min}px + ${((max - min) * 100) / 1920}vw, ${max}px)`;
 
-export default function PaperTradingPage() {
+function PaperTradingPageInner() {
   // ---- All hooks declared up top, unconditionally ----
+  const searchParams = useSearchParams();
   const [loggedIn, setLoggedIn] = useState(null);
   const [sessionExpired, setSessionExpired] = useState(false);
   const [error, setError] = useState(null);
@@ -369,6 +371,22 @@ export default function PaperTradingPage() {
   useEffect(() => {
     if (loggedIn) loadMyTemplates();
   }, [loggedIn, loadMyTemplates]);
+
+  // My Strategies "Load in Lab" links to /paper?template=<id>. Load that saved
+  // template into the builder once the template list has resolved. Guarded by a
+  // ref so a re-render or a template-list refresh never reloads it and discards
+  // the user's in-progress edits.
+  const templateParamConsumed = useRef(null);
+  useEffect(() => {
+    if (!loggedIn || !searchParams) return;
+    const wanted = searchParams.get("template");
+    if (!wanted || templateParamConsumed.current === wanted) return;
+    const match = myTemplates.find((t) => String(t.id) === wanted);
+    if (!match) return;
+    templateParamConsumed.current = wanted;
+    loadTemplateIntoBuilder(match);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loggedIn, myTemplates, searchParams]);
 
   // Load the DB-backed paper journal (account, stats, trade log).
   const loadJournal = useCallback(() => {
@@ -1461,7 +1479,6 @@ export default function PaperTradingPage() {
 
   return (
     <div style={{ padding: isMobile ? 10 : 16 }}>
-      <TopNav active="paper" />
       <style>{`
         .paper-row:hover { background: rgba(201,161,90,0.05); }
         .od-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
@@ -3584,5 +3601,16 @@ function AddLegForm({ onAdd, chainByStrike, strikesSorted, atmIndex }) {
         </div>
       )}
     </div>
+  );
+}
+
+// Next.js requires useSearchParams() to sit inside a Suspense boundary for the
+// static prerender pass. The inner component owns the page; this wrapper only
+// provides the boundary.
+export default function PaperTradingPage() {
+  return (
+    <Suspense fallback={<div style={{ padding: 24, color: "#98A1B6", fontSize: 13 }}>Loading strategy lab...</div>}>
+      <PaperTradingPageInner />
+    </Suspense>
   );
 }

@@ -1,46 +1,59 @@
 "use client";
+/**
+ * Performance Centre (/portfolio)
+ *
+ * Explains how the paper account and strategies have performed. It composes the
+ * existing `CapitalPanel` and `PortfolioAnalyticsPanel` — the same analytics and
+ * capital contracts the app already used — and adds a page header and
+ * section framing. No new calculation is introduced here, and a metric is only
+ * shown when its data exists (the panels already render "—"/Unavailable).
+ */
 import { useEffect, useState, useCallback } from "react";
-import { C, Centered, SessionExpired, useIsMobile } from "@/lib/ui";
 import {
+  getStatus,
   getPaperCapital,
   getPaperAnalytics,
-  getPaperPositions,
   getPaperPositionsFiltered,
   isAuthError,
 } from "@/lib/api";
 import { captureSessionFromUrl } from "@/lib/session";
-import { getStatus } from "@/lib/api";
+import { C, useIsMobile, SessionExpired } from "@/lib/ui";
+import PageHeader from "@/components/app/PageHeader";
+import Icon from "@/components/app/NavIcons";
+import { LoadingState, ErrorState } from "@/components/app/DataState";
 import CapitalPanel from "../paper/CapitalPanel";
 import PortfolioAnalyticsPanel from "../paper/PortfolioAnalyticsPanel";
 
-/**
- * Phase 2.1b — Portfolio page
- * Extracts capital + portfolio analytics from the /paper monolith.
- * Fetches its own data through the existing APIs.
- */
+function SectionHeading({ children, hint }) {
+  return (
+    <div style={{ marginBottom: 10 }}>
+      <div style={{ fontSize: 11.5, fontWeight: 800, letterSpacing: 1, textTransform: "uppercase", color: C.muted }}>
+        {children}
+      </div>
+      {hint ? <div style={{ fontSize: 12, color: C.faint, marginTop: 3 }}>{hint}</div> : null}
+    </div>
+  );
+}
 
-export default function PortfolioPage() {
+export default function PerformanceCentrePage() {
+  const isMobile = useIsMobile();
   const [loggedIn, setLoggedIn] = useState(null);
   const [sessionExpired, setSessionExpired] = useState(false);
   const [error, setError] = useState(null);
-  const isMobile = useIsMobile();
 
-  // Data state
   const [capital, setCapital] = useState(null);
   const [capitalError, setCapitalError] = useState(null);
   const [analytics, setAnalytics] = useState(null);
   const [analyticsError, setAnalyticsError] = useState(null);
-  const [positions, setPositions] = useState([]);
   const [positionsLtp, setPositionsLtp] = useState([]);
   const [loading, setLoading] = useState(true);
 
-  // Auth check
   useEffect(() => {
     captureSessionFromUrl();
     getStatus()
-      .then((s) => setLoggedIn(s.logged_in))
+      .then((s) => setLoggedIn(!!s.logged_in))
       .catch((e) => {
-        setError(e.message);
+        if (isAuthError(e)) setSessionExpired(true);
         setLoggedIn(false);
       });
   }, []);
@@ -71,67 +84,70 @@ export default function PortfolioPage() {
   }, []);
 
   useEffect(() => {
-    if (!loggedIn) return;
-    loadPortfolio();
+    if (loggedIn) loadPortfolio();
   }, [loggedIn, loadPortfolio]);
 
-  if (loggedIn === null) {
-    return <Centered>Checking login…</Centered>;
-  }
+  if (loggedIn === null) return <LoadingState message="Checking your session…" />;
   if (sessionExpired) return <SessionExpired />;
-  if (error && !capital && !analytics) {
-    return <Centered>Something went wrong: {error}</Centered>;
+  if (loggedIn === false) {
+    return <ErrorState title="You are not signed in" message="Sign in to StrikeNova to open the Performance Centre." />;
   }
+  if (error && !capital && !analytics) return <ErrorState message={error} onRetry={loadPortfolio} />;
 
   return (
-    <div style={{ maxWidth: 1400 }}>
-      {/* Page Header */}
-      <div style={{ marginBottom: 16 }}>
-        <h1 style={{ fontSize: 20, fontWeight: 700, margin: 0, marginBottom: 4 }}>
-          Portfolio
-        </h1>
-        <p style={{ fontSize: 13, color: C.muted, margin: 0 }}>
-          Capital allocation, risk controls, and performance analytics
-        </p>
-      </div>
-
-      {/* Capital Panel */}
-      <div style={{ marginBottom: 16 }}>
-        <CapitalPanel
-          capital={capital}
-          loading={loading}
-          error={capitalError}
-        />
-      </div>
-
-      {/* Portfolio Analytics Panel */}
-      <PortfolioAnalyticsPanel
-        analytics={analytics}
-        positionsWithLtp={positionsLtp}
-        capital={capital}
-        loading={loading}
-        error={analyticsError}
+    <div>
+      <PageHeader
+        eyebrow="Paper trading"
+        title="Performance Centre"
+        purpose="How the paper account and strategies have performed — capital, equity, drawdown and trade statistics."
+        isMobile={isMobile}
+        actions={
+          <button
+            type="button"
+            onClick={loadPortfolio}
+            disabled={loading}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 8,
+              fontSize: 12.5,
+              fontWeight: 700,
+              color: C.gold,
+              background: C.strategyDim,
+              border: `1px solid rgba(201,161,90,0.4)`,
+              borderRadius: 8,
+              padding: "8px 14px",
+              cursor: loading ? "default" : "pointer",
+              opacity: loading ? 0.55 : 1,
+              fontFamily: "inherit",
+            }}
+          >
+            <Icon name="refresh" size={14} color={C.gold} />
+            {loading ? "Refreshing…" : "Refresh"}
+          </button>
+        }
       />
 
-      {/* Refresh button */}
-      <div style={{ marginTop: 16 }}>
-        <button
-          onClick={loadPortfolio}
-          disabled={loading}
-          style={{
-            fontSize: 11,
-            fontWeight: 700,
-            color: C.gold,
-            background: "rgba(201,161,90,0.08)",
-            border: `1px solid ${C.gold}66`,
-            borderRadius: 6,
-            padding: "5px 12px",
-            cursor: loading ? "default" : "pointer",
-            opacity: loading ? 0.5 : 1,
-          }}
-        >
-          {loading ? "Refreshing…" : "↻ Refresh Portfolio"}
-        </button>
+      <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+        <section aria-label="Capital and account overview">
+          <SectionHeading hint="Server-reported capital, source and availability. Unavailable values show “—”, never zero.">
+            Capital &amp; account overview
+          </SectionHeading>
+          <CapitalPanel capital={capital} loading={loading} error={capitalError} />
+        </section>
+
+        <section aria-label="Performance analytics">
+          <SectionHeading hint="Realized vs unrealized P&L, equity curve, drawdown, strategy performance and trade statistics.">
+            Performance analytics
+          </SectionHeading>
+          <PortfolioAnalyticsPanel
+            analytics={analytics}
+            positionsWithLtp={positionsLtp}
+            capital={capital}
+            loading={loading}
+            error={analyticsError}
+          />
+        </section>
       </div>
     </div>
   );

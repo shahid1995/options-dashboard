@@ -9,7 +9,7 @@ import {
   OrderFilters,
   OrderDetails,
   OrderRow,
-} from "./page";
+} from "@/components/desk/OrdersView";
 
 // ---- Mock data ----
 

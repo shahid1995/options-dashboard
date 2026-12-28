@@ -1,49 +1,107 @@
 "use client";
-import { useEffect, useState, useCallback } from "react";
-import { C, Centered, SessionExpired } from "@/lib/ui";
+/**
+ * Connections Centre (/brokers)
+ *
+ * Makes three INDEPENDENT connection states understandable and diagnosable:
+ *   1. StrikeNova Identity     — platform sign-in (never implies broker access)
+ *   2. Market Data Access      — read-only Analytics Token
+ *   3. Broker Connection       — Upstox OAuth/API broker access
+ *
+ * Never displays credentials or token values. The broker and analytics-token
+ * forms are the existing `BrokerSection` / `AnalyticsTokenSection` from Settings,
+ * composed here rather than reimplemented.
+ */
+import { useEffect, useState, useCallback, useMemo } from "react";
 import {
+  getStatus,
+  getAnalyticsTokenStatus,
   getBrokerProfile,
   getPaperCapital,
   getMarketStatus,
   isAuthError,
 } from "@/lib/api";
 import { captureSessionFromUrl } from "@/lib/session";
-import { getStatus } from "@/lib/api";
+import { useAuth } from "@/lib/useAuth";
+import { C, useIsMobile } from "@/lib/ui";
+import PageHeader from "@/components/app/PageHeader";
+import Icon from "@/components/app/NavIcons";
+import { StatusPill } from "@/components/app/StatusPill";
+import { LoadingState, ErrorState, Notice } from "@/components/app/DataState";
 import BrokerConnectionPanel from "../paper/BrokerConnectionPanel";
+import { BrokerSection, AnalyticsTokenSection } from "../settings/page";
 
-/**
- * Phase 2.1c — Brokers page
- * Extracts broker connection from the /paper monolith.
- * Fetches its own data through the existing APIs.
- * No credentials or tokens are exposed to the frontend.
- */
+const card = {
+  background: C.surface,
+  border: `1px solid ${C.border}`,
+  borderRadius: 12,
+  padding: 16,
+  minWidth: 0,
+};
 
-export default function BrokersPage() {
-  const [loggedIn, setLoggedIn] = useState(null);
-  const [sessionExpired, setSessionExpired] = useState(false);
+/** Analytics-token status is read here; the existing section owns the form. */
+function MarketDataAccessCard() {
+  const [status, setStatus] = useState(null);
   const [error, setError] = useState(null);
 
-  // Data state
+  const check = useCallback(async () => {
+    try {
+      const result = await getAnalyticsTokenStatus();
+      setStatus(result);
+      setError(null);
+    } catch (e) {
+      setError(e.message || "Could not check market data access");
+    }
+  }, []);
+
+  useEffect(() => {
+    check();
+  }, [check]);
+
+  const has = status?.has_analytics_token === true;
+  return (
+    <section style={card}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6, flexWrap: "wrap" }}>
+        <Icon name="market" size={18} color={C.info} />
+        <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0, color: C.text }}>Market Data Access</h2>
+        <StatusPill
+          tone={status == null ? "neutral" : has ? "positive" : "warning"}
+          label={status == null ? "Unknown" : has ? "Connected" : "Not connected"}
+        />
+      </div>
+      <p style={{ fontSize: 12.5, color: C.muted, margin: "0 0 6px", lineHeight: 1.6 }}>
+        Read-only analytics access used to load quotes and option chains. This is separate from
+        broker trading access. The token value is never shown.
+      </p>
+      {error ? <div style={{ fontSize: 12, color: C.negative }}>{error}</div> : null}
+    </section>
+  );
+}
+
+export default function ConnectionsPage() {
+  const isMobile = useIsMobile();
+  const { user, isLoggedIn, loading: authLoading } = useAuth();
+
+  const [checkedIn, setCheckedIn] = useState(null);
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [brokerProfile, setBrokerProfile] = useState(null);
-  const [brokerProfileError, setBrokerProfileError] = useState(null);
-  const [brokerProfileLoading, setBrokerProfileLoading] = useState(false);
+  const [brokerError, setBrokerError] = useState(null);
+  const [brokerLoading, setBrokerLoading] = useState(false);
   const [capital, setCapital] = useState(null);
   const [marketStatus, setMarketStatus] = useState(null);
   const [checkedAt, setCheckedAt] = useState(null);
 
-  // Auth check
   useEffect(() => {
     captureSessionFromUrl();
     getStatus()
-      .then((s) => setLoggedIn(s.logged_in))
+      .then((s) => setCheckedIn(!!s.logged_in))
       .catch((e) => {
-        setError(e.message);
-        setLoggedIn(false);
+        if (isAuthError(e)) setSessionExpired(true);
+        setCheckedIn(false);
       });
   }, []);
 
-  const loadBrokerProfile = useCallback(async (refresh = false) => {
-    setBrokerProfileLoading(true);
+  const loadBroker = useCallback(async (refresh = false) => {
+    setBrokerLoading(true);
     try {
       const [profileResult, capitalResult, marketResult] = await Promise.all([
         getBrokerProfile(refresh),
@@ -53,56 +111,129 @@ export default function BrokersPage() {
       setBrokerProfile(profileResult);
       setCapital(capitalResult);
       setMarketStatus(marketResult);
-      setBrokerProfileError(null);
+      setBrokerError(null);
       setCheckedAt(new Date().toISOString());
     } catch (e) {
       if (isAuthError(e)) {
         setSessionExpired(true);
         return;
       }
-      setBrokerProfileError(e.message || "Failed to load broker profile");
+      setBrokerError(e.message || "Failed to load broker profile");
     } finally {
-      setBrokerProfileLoading(false);
+      setBrokerLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    if (!loggedIn) return;
-    loadBrokerProfile();
-  }, [loggedIn, loadBrokerProfile]);
+    if (checkedIn) loadBroker(false);
+  }, [checkedIn, loadBroker]);
 
-  if (loggedIn === null) {
-    return <Centered>Checking login…</Centered>;
+  const brokerConnected = useMemo(() => brokerProfile?.profile != null, [brokerProfile]);
+
+  if (authLoading || checkedIn === null) return <LoadingState message="Checking your session…" />;
+  if (sessionExpired) {
+    return (
+      <ErrorState
+        title="Your session has expired"
+        message="Sign in again to continue. Connection states are unchanged."
+      />
+    );
   }
-  if (sessionExpired) return <SessionExpired />;
-  if (error && !brokerProfile) {
-    return <Centered>Something went wrong: {error}</Centered>;
+  if (!isLoggedIn && checkedIn === false) {
+    return (
+      <ErrorState
+        title="You are not signed in"
+        message="Sign in to StrikeNova to manage your connections."
+      />
+    );
   }
 
   return (
-    <div style={{ maxWidth: 900 }}>
-      {/* Page Header */}
-      <div style={{ marginBottom: 16 }}>
-        <h1 style={{ fontSize: 20, fontWeight: 700, margin: 0, marginBottom: 4 }}>
-          Brokers
-        </h1>
-        <p style={{ fontSize: 13, color: C.muted, margin: 0 }}>
-          Broker accounts, connection, capabilities, and funds
-        </p>
+    <div>
+      <PageHeader
+        eyebrow="Account"
+        title="Connections"
+        purpose="Platform identity, read-only market data and broker access are three separate connections."
+        isMobile={isMobile}
+      />
+
+      <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "repeat(3, 1fr)", gap: 16, marginBottom: 16 }}>
+        {/* 1. StrikeNova Identity */}
+        <section style={card}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6, flexWrap: "wrap" }}>
+            <Icon name="user" size={18} color={C.gold} />
+            <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0, color: C.text }}>StrikeNova Identity</h2>
+            <StatusPill tone={isLoggedIn ? "positive" : "warning"} label={isLoggedIn ? "Signed in" : "Signed out"} />
+          </div>
+          <p style={{ fontSize: 12.5, color: C.muted, margin: "0 0 10px", lineHeight: 1.6 }}>
+            Your platform account. A platform login does not by itself connect market data or a broker.
+          </p>
+          <div style={{ fontSize: 12.5, color: C.text, fontWeight: 600, marginBottom: 10 }}>
+            {user?.email || user?.display_name || "Signed in"}
+          </div>
+          <a href="/settings" style={{ fontSize: 12, fontWeight: 700, color: C.gold, textDecoration: "none" }}>
+            Profile &amp; security settings →
+          </a>
+        </section>
+
+        {/* 2. Market Data Access */}
+        <MarketDataAccessCard />
+
+        {/* 3. Broker Connection summary */}
+        <section style={card}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6, flexWrap: "wrap" }}>
+            <Icon name="connections" size={18} color={C.intelligence} />
+            <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0, color: C.text }}>Broker Connection</h2>
+            <StatusPill
+              tone={brokerConnected ? "positive" : brokerError ? "negative" : "warning"}
+              label={brokerConnected ? "Connected" : brokerError ? "Error" : "Not connected"}
+            />
+          </div>
+          <p style={{ fontSize: 12.5, color: C.muted, margin: "0 0 6px", lineHeight: 1.6 }}>
+            Upstox broker access for broker-dependent capabilities. Credentials and tokens are never
+            exposed here.
+          </p>
+          {brokerError ? (
+            <div style={{ fontSize: 12, color: C.negative, marginTop: 6 }}>{brokerError}</div>
+          ) : (
+            <div style={{ fontSize: 11.5, color: C.faint }}>Managed by the account owner; server-side only.</div>
+          )}
+        </section>
       </div>
 
-      {/* Broker Connection Panel */}
-      <BrokerConnectionPanel
-        profile={brokerProfile}
-        capital={capital}
-        marketStatus={marketStatus}
-        optionChain={null}
-        loading={brokerProfileLoading}
-        error={brokerProfileError}
-        onRefresh={() => loadBrokerProfile(true)}
-        checkedAt={checkedAt}
-        defaultDetailsOpen={true}
-      />
+      {/* Detailed broker diagnostics (existing panel, read-only). */}
+      <div style={{ marginBottom: 16 }}>
+        {brokerLoading && !brokerProfile ? (
+          <LoadingState message="Loading broker diagnostics…" />
+        ) : (
+          <BrokerConnectionPanel
+            profile={brokerProfile}
+            capital={capital}
+            marketStatus={marketStatus}
+            optionChain={null}
+            loading={brokerLoading}
+            error={brokerError}
+            onRefresh={() => loadBroker(true)}
+            checkedAt={checkedAt}
+            defaultDetailsOpen={false}
+          />
+        )}
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 16 }}>
+        <div>
+          <div style={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, textTransform: "uppercase", color: C.muted, marginBottom: 10 }}>
+            Connect broker
+          </div>
+          <BrokerSection />
+        </div>
+        <div>
+          <div style={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, textTransform: "uppercase", color: C.muted, marginBottom: 10 }}>
+            Connect market data
+          </div>
+          <AnalyticsTokenSection />
+        </div>
+      </div>
     </div>
   );
 }

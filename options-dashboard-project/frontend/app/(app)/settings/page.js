@@ -1,7 +1,8 @@
 "use client";
 import { useState, useEffect, useCallback } from "react";
-import { C } from "@/lib/ui";
+import { C, useIsMobile } from "@/lib/ui";
 import { useAuth } from "@/lib/useAuth";
+import PageHeader from "@/components/app/PageHeader";
 import {
   loginUrl,
   connectBroker,
@@ -400,7 +401,7 @@ function AuthForm({ authLogin, authRegister }) {
 
 // ─── Account section ───────────────────────────────────────────────────────
 
-function AccountSection({ user, onLogout }) {
+export function AccountSection({ user, onLogout }) {
   return (
     <div style={card}>
       {/* Header row */}
@@ -460,7 +461,7 @@ function AccountSection({ user, onLogout }) {
 
 // ─── Broker connection section ─────────────────────────────────────────────
 
-function BrokerSection() {
+export function BrokerSection() {
   const [apiKey, setApiKey] = useState("");
   const [apiSecret, setApiSecret] = useState("");
   const [loading, setLoading] = useState(false);
@@ -578,7 +579,7 @@ function BrokerSection() {
 
 // ─── Analytics Token section ───────────────────────────────────────────────
 
-function AnalyticsTokenSection() {
+export function AnalyticsTokenSection() {
   const [hasToken, setHasToken] = useState(null);
   const [tokenInput, setTokenInput] = useState("");
   const [loading, setLoading] = useState(false);
@@ -706,12 +707,24 @@ function AnalyticsTokenSection() {
 
 // ─── Main Settings page ────────────────────────────────────────────────────
 
+function SettingsSectionLabel({ children, hint }) {
+  return (
+    <div style={{ margin: "18px 0 8px" }}>
+      <div style={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, textTransform: "uppercase", color: C.muted }}>
+        {children}
+      </div>
+      {hint ? <div style={{ fontSize: 12, color: C.faint, marginTop: 3, lineHeight: 1.55 }}>{hint}</div> : null}
+    </div>
+  );
+}
+
 export default function SettingsPage() {
   const { user, loading, isLoggedIn, login, register, logout } = useAuth();
+  const isMobile = useIsMobile();
 
   if (loading) {
     return (
-      <div style={{ maxWidth: 700 }}>
+      <div style={{ maxWidth: 760 }}>
         <div style={{ textAlign: "center", padding: "60px 20px", color: C.muted, fontSize: 13 }}>
           Checking authentication…
         </div>
@@ -720,13 +733,32 @@ export default function SettingsPage() {
   }
 
   return (
-    <div style={{ maxWidth: 700 }}>
+    <div style={{ maxWidth: 820 }}>
+      <PageHeader
+        eyebrow="Account"
+        title="Settings"
+        purpose="Your StrikeNova account, security and connection preferences."
+        isMobile={isMobile}
+        breadcrumb={[{ label: "Home", href: "/dashboard" }, { label: "Settings" }]}
+      />
+
       {!isLoggedIn ? (
         <AuthForm authLogin={login} authRegister={register} />
       ) : (
         <>
+          <SettingsSectionLabel hint="Profile and platform session. Password, MFA, recovery codes and active-session controls are enforced by the backend; this screen does not bypass or weaken them.">
+            Profile &amp; security
+          </SettingsSectionLabel>
           <AccountSection user={user} onLogout={logout} />
+
+          <SettingsSectionLabel hint="Broker trading access is separate from your platform login and from read-only market data.">
+            Broker trading connection
+          </SettingsSectionLabel>
           <BrokerSection />
+
+          <SettingsSectionLabel hint="Read-only market-data access. The token value is encrypted at rest and never shown here.">
+            Market data access
+          </SettingsSectionLabel>
           <AnalyticsTokenSection />
         </>
       )}

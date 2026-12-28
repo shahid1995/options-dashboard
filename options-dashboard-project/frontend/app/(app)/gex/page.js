@@ -30,6 +30,8 @@ import GexWallTracker from "@/components/GexWallTracker";
 import GexFlipPanel from "@/components/GexFlipPanel";
 import GexDataQualityPanel from "@/components/GexDataQualityPanel";
 import GexCapturedSnapshotsPanel from "@/components/GexCapturedSnapshotsPanel";
+import PageHeader from "@/components/app/PageHeader";
+import { StatusPill } from "@/components/app/StatusPill";
 
 export default function GexPage() {
   const isMobile = useIsMobile();
@@ -52,7 +54,10 @@ export default function GexPage() {
   const dataFreshness = useMemo(() => {
     if (!lastFetchTime) return { label: "NO DATA", color: C.faint };
     const ageSec = (Date.now() - lastFetchTime) / 1000;
-    if (ageSec < 30) return { label: "LIVE", color: C.green };
+    // These labels describe when the CLIENT last fetched the GEX endpoints.
+    // They are not a claim that the underlying GEX series is a live feed, so the
+    // freshest band reads "JUST FETCHED" rather than "LIVE".
+    if (ageSec < 30) return { label: "JUST FETCHED", color: C.green };
     if (ageSec < 120) return { label: `UPDATED ${Math.floor(ageSec)}s AGO`, color: C.gold };
     return { label: `STALE (${Math.floor(ageSec)}s)`, color: C.red };
   }, [lastFetchTime]);
@@ -66,9 +71,16 @@ export default function GexPage() {
     );
   }, []);
 
-  // Fetch all GEX data
+  // Fetch all GEX data.
+  //
+  // The 60s auto-refresh is owned by this effect, not by `fetchData`: previously
+  // the interval was created inside the fetch function and its cleanup was
+  // never registered, so every refresh stacked another live timer. Now there is
+  // exactly one interval per mounted, signed-in page, and it is cleared on
+  // unmount. No extra polling loop is added.
   useEffect(() => {
     if (!loggedIn) return;
+    let cancelled = false;
     setLoading(true);
     setErrors({});
 
@@ -87,13 +99,15 @@ export default function GexPage() {
           results[key] = await fn();
         } catch (e) {
           if (isAuthError(e)) {
-            setLoggedIn(false);
+            if (!cancelled) setLoggedIn(false);
             return;
           }
-          setErrors((prev) => ({ ...prev, [key]: e.message }));
+          results[key] = null;
+          if (!cancelled) setErrors((prev) => ({ ...prev, [key]: e.message }));
         }
       }
 
+      if (cancelled) return;
       setHistory(results.history || null);
       setRegime(results.regime || null);
       setFlip(results.flip || null);
@@ -101,17 +115,18 @@ export default function GexPage() {
       setQuality(results.quality || null);
       setLastFetchTime(Date.now());
       setLoading(false);
-
-      // Auto-refresh every 60 seconds if page is visible
-      const refreshTimer = setInterval(() => {
-        if (!document.hidden) {
-          fetchData();
-        }
-      }, 60000);
-      return () => clearInterval(refreshTimer);
     };
 
     fetchData();
+
+    const refreshTimer = setInterval(() => {
+      if (!document.hidden) fetchData();
+    }, 60000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(refreshTimer);
+    };
   }, [loggedIn]);
 
   if (loggedIn === null) {
@@ -130,6 +145,11 @@ export default function GexPage() {
     );
   }
 
+  // Freshness pill tone matches the freshness band. This label describes when the
+  // client last fetched; it is NOT a claim that the underlying GEX is live.
+  const freshnessTone =
+    dataFreshness.color === C.green ? "positive" : dataFreshness.color === C.gold ? "gold" : dataFreshness.color === C.red ? "negative" : "neutral";
+
   const tabs = [
     { key: "overview", label: "Overview" },
     { key: "history", label: "Historical GEX" },
@@ -141,72 +161,52 @@ export default function GexPage() {
   ];
 
   return (
-    <div style={{ padding: isMobile ? 12 : 20 }}>
-      {/* Header */}
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          marginBottom: 16,
-          flexWrap: "wrap",
-          gap: 8,
-        }}
-      >
-        <h1
-          style={{
-            fontSize: 18,
-            fontWeight: 800,
-            color: C.text,
-            margin: 0,
-            letterSpacing: 0.3,
-          }}
-        >
-          GEX INTELLIGENCE
-        </h1>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <div style={{
-            fontSize: 9,
-            fontWeight: 700,
-            padding: "2px 8px",
-            borderRadius: 4,
-            background: dataFreshness.color === C.green ? "rgba(34,197,94,0.15)" :
-                        dataFreshness.color === C.gold ? "rgba(201,161,90,0.15)" :
-                        dataFreshness.color === C.red ? "rgba(239,68,68,0.15)" : "transparent",
-            color: dataFreshness.color,
-            letterSpacing: 0.5,
-          }}>
-            {dataFreshness.label}
-          </div>
-          <div style={{ fontSize: 11, color: C.faint }}>
-            Market-structure analytics · Not trading signals
-          </div>
-        </div>
-      </div>
+    <div>
+      <PageHeader
+        eyebrow="Market intelligence"
+        title="GEX Intelligence"
+        purpose="Gamma-exposure structure and the provenance of each observation. Market-structure analytics, not trading signals."
+        isMobile={isMobile}
+        actions={
+          <>
+            <StatusPill tone={freshnessTone} label={dataFreshness.label} title="Freshness of the last GEX fetch (client clock)" />
+            <span style={{ fontSize: 11.5, color: C.faint, alignSelf: "center" }}>
+              raw_gex = γ × OI × spot² × 0.01 · CE +, PE −
+            </span>
+          </>
+        }
+      />
 
       {/* Tabs */}
       <div
+        role="tablist"
+        aria-label="GEX Intelligence views"
         style={{
           display: "flex",
           gap: 6,
           marginBottom: 16,
           flexWrap: "wrap",
+          borderBottom: `1px solid ${C.border}`,
         }}
       >
         {tabs.map((tab) => (
           <button
             key={tab.key}
+            role="tab"
+            type="button"
+            aria-selected={activeTab === tab.key}
             onClick={() => setActiveTab(tab.key)}
             style={{
-              fontSize: 11,
-              padding: "5px 12px",
-              borderRadius: 5,
-              border: `1px solid ${activeTab === tab.key ? C.gold : C.border}`,
-              background:
-                activeTab === tab.key ? "rgba(201,161,90,0.1)" : "transparent",
+              fontSize: 12.5,
+              padding: "8px 13px",
+              border: "none",
+              borderBottom: `2px solid ${activeTab === tab.key ? C.gold : "transparent"}`,
+              background: "transparent",
               color: activeTab === tab.key ? C.gold : C.muted,
               cursor: "pointer",
-              fontWeight: 600,
+              fontWeight: activeTab === tab.key ? 700 : 500,
+              fontFamily: "inherit",
+              borderRadius: "6px 6px 0 0",
             }}
           >
             {tab.label}
