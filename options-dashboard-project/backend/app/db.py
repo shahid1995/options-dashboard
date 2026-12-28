@@ -254,8 +254,6 @@ def _install_runtime_identity_guard(
     across the identity query: the query proves the *connection*, while the
     snapshot is already fixed.
     """
-    from sqlalchemy import event
-
     @event.listens_for(engine_, "connect")
     def _verify_runtime_identity(dbapi_connection, _record):
         cursor = dbapi_connection.cursor()
@@ -554,7 +552,7 @@ def validate_migration_state() -> dict:
         all_revisions: set = set()
         try:
             all_revisions = {r.revision for r in script.walk_revisions()}
-        except Exception:
+        except Exception:  # pylint: disable=broad-exception-caught
             # If graph walking fails, fall back to checking only against head
             all_revisions = set(heads)
 
@@ -580,7 +578,7 @@ def validate_migration_state() -> dict:
                 f"migration graph (expected one of: {sorted(all_revisions)})"
             )
 
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught
         result["status"] = "error"
         # Mask any potential credentials in the error message
         error_str = str(e)
@@ -1533,7 +1531,7 @@ def _sqlite_declares_inert_memory(url: str | None) -> bool:
         return False
     try:
         parsed = make_url(url)
-    except Exception:  # noqa: BLE001 - identity validation reports parse errors
+    except Exception:  # noqa: BLE001 - identity validation reports parse errors  # pylint: disable=broad-exception-caught
         return False
     if parsed.get_backend_name() != "sqlite":
         return False
@@ -1596,7 +1594,7 @@ def _assert_sqlite_migration_target(
         if stripped:
             try:
                 backend = f"the {make_url(stripped).get_backend_name()!r} dialect"
-            except Exception:  # noqa: BLE001 - the message must not echo the URL
+            except Exception:  # noqa: BLE001 - the message must not echo the URL  # pylint: disable=broad-exception-caught
                 backend = "an unparseable URL"
         else:
             backend = "an empty URL"
@@ -2089,7 +2087,6 @@ def _install_migration_identity_guard(
     suspend/wake is accepted for the same target. That is what turns the
     one-time preflight into a per-connection proof for reconnects and failover.
     """
-    from sqlalchemy import event
 
     migrator_role = _configured_migration_role()
 
@@ -2505,7 +2502,7 @@ def _run_guarded_migrations(
             if acquired:
                 try:
                     lease.release()
-                except Exception:  # noqa: BLE001 - cleanup must never mask the cause
+                except Exception:  # noqa: BLE001 - cleanup must never mask the cause  # pylint: disable=broad-exception-caught
                     logger.exception(
                         "migration lease cleanup failed (fingerprint=%s)",
                         lease.fingerprint,
@@ -2677,7 +2674,7 @@ def init_db():
     Called ONCE from the FastAPI lifespan handler. Never called during
     request processing.
     """
-    from app import models  # noqa: F401  (registers tables on Base.metadata)
+    from app import models  # noqa: F401  (registers tables on Base.metadata)  # pylint: disable=unused-import
 
     # Conservative one-time backfill for pre-existing, provably unambiguous
     # executions. Rows already present are never duplicated. On PostgreSQL it
@@ -2750,7 +2747,7 @@ def check_database_health() -> dict:
         report["tables_missing"] = sorted(
             t for t in _HISTORICAL_TABLES if t not in existing_tables
         )
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught
         report["schema_error"] = str(e)
         return report
 
@@ -2779,7 +2776,7 @@ def check_database_health() -> dict:
             report["newest_record"] = str(nifty_newest)
 
         report["accessible"] = True
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught
         report["access_error"] = str(e)
     finally:
         db.close()

@@ -38,6 +38,8 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import DBAPIError
 
+from app.config import settings
+
 logger = logging.getLogger(__name__)
 
 SCHEMA = "migration_internal"
@@ -872,7 +874,7 @@ def verify_installation(
     problems.extend(_acl_problems(conn, runtime_role))
     problems.extend(_schema_acl_problems(conn, runtime_role))
     problems.extend(_default_acl_problems(conn, migrator_role, runtime_role))
-    problems.extend(_row_problems(conn, expected_version))
+    problems.extend(_row_problems(conn))
 
     _problems_raise(problems, "migration lease installation verification failed")
 
@@ -1412,12 +1414,7 @@ def _neon_bootstrap_grantee() -> str:
     production projects may use different names; the accepted membership shape
     remains exact and fail-closed.
     """
-    try:
-        from app.config import settings
-
-        configured = getattr(settings, "STRIKENOVA_NEON_PROVISIONING_ROLE", "")
-    except Exception:  # pragma: no cover - defensive during import/bootstrap
-        configured = ""
+    configured = getattr(settings, "STRIKENOVA_NEON_PROVISIONING_ROLE", "")
     return str(configured or "").strip() or NEON_BOOTSTRAP_GRANTEE
 
 
@@ -1946,7 +1943,7 @@ def verify_application_privileges(
     _problems_raise(problems, "ADR §8.3 application privilege verification failed")
 
 
-def _row_problems(conn: Connection, expected_version: int) -> list[str]:
+def _row_problems(conn: Connection) -> list[str]:
     problems: list[str] = []
     protocol_rows = conn.execute(
         text(f"SELECT count(*) AS n FROM {PROTOCOL_TABLE}")
