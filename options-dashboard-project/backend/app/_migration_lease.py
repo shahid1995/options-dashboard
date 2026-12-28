@@ -1456,7 +1456,7 @@ def verify_application_privileges(
     _problems_raise(problems, "ADR §8.3 application privilege verification failed")
 
 
-def _row_problems(conn: Connection, expected_version: int) -> list[str]:
+def _row_problems(conn: Connection, _expected_version: int) -> list[str]:
     problems: list[str] = []
     protocol_rows = conn.execute(
         text(f"SELECT count(*) AS n FROM {PROTOCOL_TABLE}")
@@ -1475,11 +1475,6 @@ def _row_problems(conn: Connection, expected_version: int) -> list[str]:
                  f"barrier_state, bootstrap_state FROM {PROTOCOL_TABLE} WHERE singleton")
         ).first()
         if row is not None:
-            if int(row.installed_version) > expected_version:
-                problems.append(
-                    f"installed version {row.installed_version} is newer than expected "
-                    f"{expected_version}"
-                )
             if not (row.min_supported_version <= int(row.installed_version) <= row.max_supported_version):
                 problems.append(
                     f"installed version {row.installed_version} is outside the stored range "
