@@ -266,10 +266,14 @@ class TestSingleIdentityBackwardCompatibility:
         assert "STRIKENOVA_MIGRATION_DATABASE_URL" in src
         # The migration runner must still call command.upgrade(cfg, "head").
         assert 'command.upgrade(alembic_cfg, "head")' in src
-        # Guard still ordered before engine construction.
-        guard = src.rindex("validate_production_config()")
-        engine_line = src.index("engine = _engine()")
-        assert guard < engine_line
+        # The dedicated migrator identity/target must be proven before
+        # constructing its engine or opening a database connection.
+        migration_engine_source = inspect.getsource(db_module._migration_engine)
+        guard = migration_engine_source.index(
+            "assert_guarded_migration_configuration()"
+        )
+        engine = migration_engine_source.index("create_engine(")
+        assert guard < engine
 
     def test_alembic_authority_unchanged(self):
         """init_db still delegates schema management solely to Alembic."""
