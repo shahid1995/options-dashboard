@@ -8,6 +8,9 @@ reloads, no shared-state mutation, no destructive operations.
 import os
 from unittest.mock import patch
 
+import pytest
+
+from app._migration_lease import LeaseError
 from app.config import Settings
 from app.db import _migration_engine_url, assert_guarded_migration_configuration
 
@@ -146,15 +149,111 @@ class TestGuardedTargetIdentity:
             "STRIKENOVA_MIGRATOR_ROLE is not configured",
         )
 
-    def test_unconfigured_runtime_role_does_not_constrain_the_runtime_login(self):
+    def test_empty_runtime_role_is_refused(self):
+        self._assert_refused(
+            self._settings(STRIKENOVA_RUNTIME_ROLE=""),
+            "STRIKENOVA_RUNTIME_ROLE is not configured",
+        )
+
+    def test_whitespace_only_runtime_role_is_refused(self):
+        self._assert_refused(
+            self._settings(STRIKENOVA_RUNTIME_ROLE="   "),
+            "STRIKENOVA_RUNTIME_ROLE is not configured",
+        )
+
+    def test_missing_none_runtime_role_is_refused(self):
+        settings_obj = self._settings()
+        object.__setattr__(settings_obj, "STRIKENOVA_RUNTIME_ROLE", None)
+        self._assert_refused(
+            settings_obj,
+            "STRIKENOVA_RUNTIME_ROLE is not configured",
+        )
+
+    def test_runtime_expected_role_rejects_missing_and_blank_values(self):
+        from app.db import _runtime_expected_role
+
+        for value in (None, "", "   "):
+            settings_obj = self._settings()
+            object.__setattr__(settings_obj, "STRIKENOVA_RUNTIME_ROLE", value)
+            with patch("app.db.settings", settings_obj), pytest.raises(LeaseError) as exc:
+                _runtime_expected_role(self.RUNTIME)
+            assert exc.value.sqlstate == "45004"
+            assert "STRIKENOVA_RUNTIME_ROLE is not configured" in str(exc.value)
+
+    def test_runtime_expected_role_accepts_exact_authority_match(self):
+        from app.db import _runtime_expected_role
+
+        settings_obj = self._settings()
+        with patch("app.db.settings", settings_obj):
+            assert _runtime_expected_role(self.RUNTIME) == "strikenova_app"
+
+    def test_runtime_expected_role_rejects_authority_mismatch(self):
+        from app.db import _runtime_expected_role
+
+        settings_obj = self._settings()
+        with patch("app.db.settings", settings_obj), pytest.raises(LeaseError) as exc:
+            _runtime_expected_role(
+                "postgresql://someone_else:runtime-secret@db.example:5432/options"
+            )
+        assert exc.value.sqlstate == "45004"
+        assert "does not match STRIKENOVA_RUNTIME_ROLE" in str(exc.value)
+        assert "runtime-secret" not in str(exc.value)
+
+    def test_runtime_expected_role_rejects_query_login_override(self):
+        from app.db import _runtime_expected_role
+
+        settings_obj = self._settings()
+        with patch("app.db.settings", settings_obj), pytest.raises(LeaseError) as exc:
+            _runtime_expected_role(
+                "postgresql://strikenova_app:runtime-secret@db.example:5432/options"
+                "?user=strikenova_migrator"
+            )
+        assert exc.value.sqlstate == "45004"
+        assert "query-string login override" in str(exc.value)
+        assert "runtime-secret" not in str(exc.value)
+
+    def test_postgres_privilege_verifier_rejects_missing_or_blank_runtime_role(self):
+        from app._migration_lease import (
+            verify_application_privileges,
+            verify_installation,
+        )
+
+        for value in (None, "", "   "):
+            with pytest.raises(LeaseError) as exc:
+                verify_application_privileges(
+                    None,
+                    migrator_role="strikenova_migrator",
+                    runtime_role=value,
+                )
+            assert exc.value.sqlstate == "45004"
+            assert "runtime role is required" in str(exc.value)
+            with pytest.raises(LeaseError) as exc:
+                verify_installation(
+                    None,
+                    migrator_role="strikenova_migrator",
+                    runtime_role=value,
+                    expected_version=1,
+                )
+            assert exc.value.sqlstate == "45004"
+            assert "runtime role is required" in str(exc.value)
+        with pytest.raises(TypeError):
+            verify_application_privileges(
+                None, migrator_role="strikenova_migrator"
+            )
+        with pytest.raises(TypeError):
+            verify_installation(
+                None, migrator_role="strikenova_migrator", expected_version=1
+            )
+
+    def test_sqlite_runtime_identity_settings_are_ignored(self):
         settings_obj = self._settings(
-            DATABASE_URL=(
-                "postgresql://another_runtime:runtime-secret@db.example:5432/options"
-            ),
+            DATABASE_URL="sqlite:///./paper_journal.db",
+            STRIKENOVA_MIGRATION_DATABASE_URL=None,
             STRIKENOVA_RUNTIME_ROLE="",
+            STRIKENOVA_MIGRATOR_ROLE="",
         )
         with patch("app.db.settings", settings_obj):
-            assert assert_guarded_migration_configuration()
+            assert assert_guarded_migration_configuration().startswith("sqlite")
 
     def test_same_login_with_a_different_password_is_refused(self):
         self._assert_refused(

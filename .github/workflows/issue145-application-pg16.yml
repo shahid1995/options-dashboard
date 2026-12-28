@@ -43,6 +43,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -115,8 +117,8 @@ jobs:
             tail -n 80 "$stem.log" 2>/dev/null || echo "no log produced"
           done
           python scripts/pytest_gate.py \
-            --suite "integration|76|issue145-application.log|issue145-application.rc" \
-            --suite "regression|120|issue145-regression.log|issue145-regression.rc"
+            --suite "integration|82|issue145-application.log|issue145-application.rc" \
+            --suite "regression|146|issue145-regression.log|issue145-regression.rc"
 
       - name: Drop leftover test databases and roles
         if: always()

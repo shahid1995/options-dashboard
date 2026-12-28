@@ -2314,14 +2314,15 @@ def _startup_state(prov: support.Provisioned) -> dict:
 
 
 def _assert_startup_refused(
-    prov: support.Provisioned, migration_url: str, *fragments: str
+    prov: support.Provisioned, migration_url: str, *fragments: str, **env
 ) -> str:
-    """Run the real startup path with a wrong migration login and prove no work."""
+    """Run the real startup path with a wrong identity and prove no work."""
     before = _startup_state(prov)
     result = run_module(
         prov,
         ["app.migrate", "upgrade", "head"],
         STRIKENOVA_MIGRATION_DATABASE_URL=migration_url,
+        **env,
     )
     output = result.stdout + result.stderr
     if result.returncode == 0:
@@ -2337,6 +2338,95 @@ def _assert_startup_refused(
     if after != before:
         raise AssertionError(f"a refused startup changed state: {before} -> {after}")
     return output
+
+
+def test_runtime_engine_rejects_a_connection_authenticated_as_another_role(pg):
+    """The live runtime guard must verify the authenticated session identity."""
+    from sqlalchemy import create_engine
+
+    engine = create_engine(db_module.normalize_database_url(pg.admin_database_url))
+    db_module._install_runtime_identity_guard(
+        engine, db_module.normalize_database_url(pg.app_url)
+    )
+    try:
+        with pytest.raises(LeaseError) as exc:
+            engine.connect()
+        _assert_sqlstate(exc, "45004")
+        assert "unexpected database identity" in str(exc.value)
+    finally:
+        engine.dispose()
+
+
+def test_startup_refuses_blank_runtime_role_before_any_work(pg_ready):
+    _assert_startup_refused(
+        pg_ready,
+        pg_ready.migrator_url,
+        "STRIKENOVA_RUNTIME_ROLE is not configured",
+        STRIKENOVA_RUNTIME_ROLE="",
+    )
+
+
+def test_startup_refuses_whitespace_runtime_role_before_any_work(pg_ready):
+    _assert_startup_refused(
+        pg_ready,
+        pg_ready.migrator_url,
+        "STRIKENOVA_RUNTIME_ROLE is not configured",
+        STRIKENOVA_RUNTIME_ROLE="   ",
+    )
+
+
+def test_startup_refuses_mismatched_runtime_role_before_any_work(pg_ready):
+    _assert_startup_refused(
+        pg_ready,
+        pg_ready.migrator_url,
+        "not the configured runtime identity",
+        STRIKENOVA_RUNTIME_ROLE=f"{pg_ready.prefix}_other_runtime",
+    )
+
+
+def test_startup_refuses_runtime_query_login_override_before_any_work(pg_ready):
+    from sqlalchemy.engine import make_url
+
+    overridden = (
+        make_url(pg_ready.app_url)
+        .update_query_dict({"user": pg_ready.migrator_role})
+        .render_as_string(hide_password=False)
+    )
+    _assert_startup_refused(
+        pg_ready,
+        pg_ready.migrator_url,
+        "query-string login override",
+        DATABASE_URL=overridden,
+    )
+
+
+def test_refused_runtime_identity_creates_no_schema_lease_or_tables(pg):
+    """A refused PostgreSQL startup must not reach any protected migration work."""
+    result = run_module(
+        pg,
+        ["app.migrate", "upgrade", "head"],
+        STRIKENOVA_RUNTIME_ROLE="",
+    )
+    output = result.stdout + result.stderr
+    if result.returncode == 0:
+        raise AssertionError(f"startup must refuse the blank runtime role: {output[-2000:]}")
+    if "45004" not in output or "STRIKENOVA_RUNTIME_ROLE" not in output:
+        raise AssertionError(f"expected runtime identity refusal: {output[-2000:]}")
+    with _admin(pg) as conn:
+        schema = conn.execute(
+            "SELECT to_regnamespace('migration_internal')"
+        ).fetchone()[0]
+        revision = conn.execute(
+            "SELECT to_regclass('public.alembic_version')"
+        ).fetchone()[0]
+        tables = conn.execute(
+            "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'"
+        ).fetchone()[0]
+    if schema is not None or revision is not None or tables != 0:
+        raise AssertionError(
+            f"a refused startup created schema/lease/table state: schema={schema}, "
+            f"revision={revision}, public_tables={tables}"
+        )
 
 
 def test_startup_refuses_the_superuser_login_before_any_work(pg_ready):

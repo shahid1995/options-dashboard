@@ -624,6 +624,18 @@ def _problems_raise(problems: Iterable[str], context: str) -> None:
         )
 
 
+def _require_runtime_role(runtime_role) -> str:
+    """Require a named runtime identity; never verify PostgreSQL without one."""
+    role = runtime_role.strip() if isinstance(runtime_role, str) else ""
+    if not role:
+        raise LeaseError(
+            SQLSTATE_CONFIG,
+            "runtime role is required: PostgreSQL privilege verification "
+            "cannot run without a proven runtime identity",
+        )
+    return role
+
+
 def _exec_sql(conn: Connection, sql: str):
     """Execute literal SQL without DBAPI placeholder processing.
 
@@ -653,7 +665,7 @@ def verify_installation(
     conn: Connection,
     *,
     migrator_role: str,
-    runtime_role: str | None,
+    runtime_role: str,
     expected_version: int,
 ) -> None:
     """Verify the installed protocol objects fail-closed (ADR §9.3–§9.5).
@@ -663,11 +675,16 @@ def verify_installation(
     rolls back.
     """
     problems: list[str] = []
+    runtime_role = _require_runtime_role(runtime_role)
 
     migrator_oid = _role_oid(conn, migrator_role)
     if migrator_oid is None:
         raise LeaseError(
             SQLSTATE_CONFIG, f"migration identity {migrator_role!r} does not exist"
+        )
+    if _role_oid(conn, runtime_role) is None:
+        raise LeaseError(
+            SQLSTATE_CONFIG, f"runtime identity {runtime_role!r} does not exist"
         )
 
     schema = conn.execute(
@@ -836,10 +853,12 @@ def verify_installation(
     _problems_raise(problems, "migration lease installation verification failed")
 
 
-def _acl_problems(conn: Connection, runtime_role: str | None) -> list[str]:
+def _acl_problems(conn: Connection, runtime_role: str) -> list[str]:
     """No PUBLIC (grantee 0) and no runtime-role grants on lease objects."""
     problems: list[str] = []
-    runtime_oid = _role_oid(conn, runtime_role) if runtime_role else None
+    runtime_oid = _role_oid(conn, runtime_role)
+    if runtime_oid is None:
+        return [f"runtime role {runtime_role!r} does not exist"]
 
     for row in conn.execute(
         text(
@@ -896,7 +915,7 @@ def _acl_problems(conn: Connection, runtime_role: str | None) -> list[str]:
     return problems
 
 
-def _schema_acl_problems(conn: Connection, runtime_role: str | None) -> list[str]:
+def _schema_acl_problems(conn: Connection, runtime_role: str) -> list[str]:
     """Verify ``pg_namespace.nspacl`` on the migration schema (ADR §9.3).
 
     The schema is the outermost boundary: a PUBLIC ``USAGE`` grant would make
@@ -920,7 +939,9 @@ def _schema_acl_problems(conn: Connection, runtime_role: str | None) -> list[str
     if schema is None:
         return [f"schema {SCHEMA} is missing"]
 
-    runtime_oid = _role_oid(conn, runtime_role) if runtime_role else None
+    runtime_oid = _role_oid(conn, runtime_role)
+    if runtime_oid is None:
+        problems.append(f"runtime role {runtime_role!r} does not exist")
     for row in conn.execute(
         text(
             "SELECT a.grantee, a.privilege_type "
@@ -936,7 +957,7 @@ def _schema_acl_problems(conn: Connection, runtime_role: str | None) -> list[str
             f"schema {SCHEMA} grants {row.privilege_type} to {grantee}"
         )
 
-    if runtime_role and runtime_oid is not None:
+    if runtime_oid is not None:
         for privilege in ("USAGE", "CREATE"):
             effective = conn.execute(
                 text("SELECT has_schema_privilege(CAST(:runtime_oid AS oid), :schema, :priv)"),
@@ -972,14 +993,16 @@ def _schema_acl_problems(conn: Connection, runtime_role: str | None) -> list[str
 
 
 def _default_acl_problems(
-    conn: Connection, migrator_role: str, runtime_role: str | None
+    conn: Connection, migrator_role: str, runtime_role: str
 ) -> list[str]:
     """Inspect global AND schema-scoped default ACLs (ADR §9.4)."""
     problems: list[str] = []
     migrator_oid = _role_oid(conn, migrator_role)
     if migrator_oid is None:
         return [f"migration role {migrator_role!r} does not exist"]
-    runtime_oid = _role_oid(conn, runtime_role) if runtime_role else None
+    runtime_oid = _role_oid(conn, runtime_role)
+    if runtime_oid is None:
+        return [f"runtime role {runtime_role!r} does not exist"]
     rows = conn.execute(
         text(
             "SELECT CASE WHEN d.defaclnamespace = 0 THEN '<global>' "
@@ -1183,11 +1206,13 @@ def _runtime_migration_internal_problems(
 
 
 def _application_default_acl_problems(
-    conn: Connection, creator: str, runtime_role: str | None
+    conn: Connection, creator: str, runtime_role: str
 ) -> list[str]:
     """Require schema-scoped defaults on the actual creator for the runtime role."""
     problems: list[str] = []
-    runtime_oid = _role_oid(conn, runtime_role) if runtime_role else None
+    runtime_oid = _role_oid(conn, runtime_role)
+    if runtime_oid is None:
+        return [f"runtime role {runtime_role!r} does not exist"]
     table_privileges: set[str] = set()
     sequence_privileges: set[str] = set()
     creator_oid = _role_oid(conn, creator)
@@ -1216,7 +1241,7 @@ def _application_default_acl_problems(
                 f"default ACL for {creator} in {scope} grants {row.privilege_type} to PUBLIC"
             )
             continue
-        if runtime_oid is None or int(row.grantee) != runtime_oid:
+        if int(row.grantee) != runtime_oid:
             continue
         if scope != _APP_SCHEMA:
             problems.append(
@@ -1329,7 +1354,7 @@ def verify_application_privileges(
     conn: Connection,
     *,
     migrator_role: str,
-    runtime_role: str | None,
+    runtime_role: str,
     owner_role: str | None = None,
 ) -> None:
     """Enforce the ADR §8.3 application privilege topology (fail closed).
@@ -1353,9 +1378,10 @@ def verify_application_privileges(
     schema-scoped default privileges bound to the actual object creator.
     """
     problems: list[str] = []
+    runtime_role = _require_runtime_role(runtime_role)
     owner_role = (owner_role or "").strip() or None
 
-    role_names = [migrator_role] + ([runtime_role] if runtime_role else []) + ([owner_role] if owner_role else [])
+    role_names = [migrator_role, runtime_role] + ([owner_role] if owner_role else [])
     requested_role_oids = {
         role_name: _role_oid(conn, role_name) for role_name in role_names
     }
@@ -1385,10 +1411,10 @@ def verify_application_privileges(
                 f"migration identity {migrator_role} is not a LOGIN role; "
                 "ADR §8.1 requires a dedicated LOGIN migration identity"
             )
-    runtime = roles.get(runtime_role) if runtime_role else None
-    if runtime_role and runtime is None:
+    runtime = roles.get(runtime_role)
+    if runtime is None:
         problems.append(f"runtime identity {runtime_role!r} does not exist")
-    elif runtime is not None:
+    else:
         problems.extend(
             _role_attribute_problems(runtime, f"runtime identity {runtime_role}")
         )
@@ -1474,31 +1500,30 @@ def verify_application_privileges(
                 f"migration identity {migrator_role}"
             )
 
-    if runtime_role:
-        runtime_oid = requested_role_oids.get(runtime_role)
-        for elevated in [migrator_role] + ([owner_role] if owner_role else []):
-            elevated_oid = requested_role_oids.get(elevated)
-            if runtime_oid is not None and elevated_oid is not None and conn.execute(
-                text("SELECT pg_has_role(CAST(:runtime_oid AS oid), CAST(:elevated_oid AS oid), 'MEMBER')"),
-                {"runtime_oid": runtime_oid, "elevated_oid": elevated_oid},
-            ).scalar():
-                problems.append(
-                    f"runtime role {runtime_role} is a member of {elevated}"
-                )
-        # No membership at all, not only none in migrator/owner: any other
-        # membership (pg_read_all_data, a team role, a second owner) is an
-        # unreviewed privilege path, direct or transitive.
-        for granted in _membership_grants(conn, runtime_role):
-            problems.append(
-                f"runtime role {runtime_role} is a member of {granted}"
-            )
-        if runtime_oid is not None and conn.execute(
-            text("SELECT has_schema_privilege(CAST(:role_oid AS oid), 'public', 'CREATE')"),
-            {"role_oid": runtime_oid},
+    runtime_oid = requested_role_oids.get(runtime_role)
+    for elevated in [migrator_role] + ([owner_role] if owner_role else []):
+        elevated_oid = requested_role_oids.get(elevated)
+        if runtime_oid is not None and elevated_oid is not None and conn.execute(
+            text("SELECT pg_has_role(CAST(:runtime_oid AS oid), CAST(:elevated_oid AS oid), 'MEMBER')"),
+            {"runtime_oid": runtime_oid, "elevated_oid": elevated_oid},
         ).scalar():
             problems.append(
-                f"runtime role {runtime_role} effectively has CREATE on schema public"
+                f"runtime role {runtime_role} is a member of {elevated}"
             )
+    # No membership at all, not only none in migrator/owner: any other
+    # membership (pg_read_all_data, a team role, a second owner) is an
+    # unreviewed privilege path, direct or transitive.
+    for granted in _membership_grants(conn, runtime_role):
+        problems.append(
+            f"runtime role {runtime_role} is a member of {granted}"
+        )
+    if runtime_oid is not None and conn.execute(
+        text("SELECT has_schema_privilege(CAST(:role_oid AS oid), 'public', 'CREATE')"),
+        {"role_oid": runtime_oid},
+    ).scalar():
+        problems.append(
+            f"runtime role {runtime_role} effectively has CREATE on schema public"
+        )
 
     if owner_role:
         for granted in _membership_grants(conn, owner_role):
@@ -1551,23 +1576,21 @@ def verify_application_privileges(
                     f"migrator {privilege} on {_APP_SCHEMA}.{table} is {effective}, "
                     f"expected {wanted} (ADR §8.3)"
                 )
-        if runtime_role:
-            runtime_matrix = _privilege_matrix(conn, runtime_role, table)
-            for privilege in _APP_RUNTIME_MATRIX:
-                if not runtime_matrix.get(privilege):
-                    problems.append(
-                        f"runtime role has no {privilege} on {_APP_SCHEMA}.{table}"
-                    )
-            for forbidden in ("TRUNCATE", "REFERENCES", "TRIGGER"):
-                if runtime_matrix.get(forbidden):
-                    problems.append(
-                        f"runtime role has {forbidden} on {_APP_SCHEMA}.{table}"
-                    )
+        runtime_matrix = _privilege_matrix(conn, runtime_role, table)
+        for privilege in _APP_RUNTIME_MATRIX:
+            if not runtime_matrix.get(privilege):
+                problems.append(
+                    f"runtime role has no {privilege} on {_APP_SCHEMA}.{table}"
+                )
+        for forbidden in ("TRUNCATE", "REFERENCES", "TRIGGER"):
+            if runtime_matrix.get(forbidden):
+                problems.append(
+                    f"runtime role has {forbidden} on {_APP_SCHEMA}.{table}"
+                )
 
     problems.extend(_sequence_problems(conn, migrator_role, label="migrator"))
-    if runtime_role:
-        problems.extend(_sequence_problems(conn, runtime_role, label="runtime"))
-        problems.extend(_runtime_migration_internal_problems(conn, runtime_role))
+    problems.extend(_sequence_problems(conn, runtime_role, label="runtime"))
+    problems.extend(_runtime_migration_internal_problems(conn, runtime_role))
 
     problems.extend(
         _application_default_acl_problems(conn, expected_owner, runtime_role)
@@ -1912,7 +1935,9 @@ def bootstrap_lease(
     from app.config import settings
 
     migrator_role = migrator_role or settings.STRIKENOVA_MIGRATOR_ROLE
-    runtime_role = runtime_role if runtime_role is not None else settings.STRIKENOVA_RUNTIME_ROLE
+    runtime_role = _require_runtime_role(
+        runtime_role if runtime_role is not None else settings.STRIKENOVA_RUNTIME_ROLE
+    )
     expected_version = (
         expected_version if expected_version is not None else EXPECTED_PROTOCOL_VERSION
     )
@@ -2027,7 +2052,7 @@ def _first_install(
     supported_min: int,
     supported_max: int,
     migrator_role: str,
-    runtime_role: str | None,
+    runtime_role: str,
 ) -> dict:
     """ADR §9.2.1 — create, seed, install, revoke, verify, then open/ready."""
     schema_present = conn.execute(
@@ -2099,7 +2124,7 @@ def _verify_or_upgrade(
     supported_max: int,
     authorized_sources: tuple[int, ...],
     migrator_role: str,
-    runtime_role: str | None,
+    runtime_role: str,
 ) -> dict:
     """ADR §9.2.2 / §11.4.3 steps 3–8 for an existing installation."""
     row = conn.execute(

@@ -56,22 +56,20 @@ def _runtime_config_error(message: str):
 
 
 def _runtime_expected_role(url: str) -> str:
-    """Return the authenticated login required for the runtime engine."""
-    from sqlalchemy.engine import make_url
+    """Return the authenticated login required for the runtime engine.
 
-    parsed = make_url(url)
-    configured = (getattr(settings, "STRIKENOVA_RUNTIME_ROLE", "") or "").strip()
-    expected = configured or (parsed.username or "").strip()
-    if not expected:
-        raise _runtime_config_error(
-            "DATABASE_URL must name the runtime login so the authenticated "
-            "database identity can be verified"
-        )
-    if configured and parsed.username != configured:
+    ADR-018 requires the runtime identity to be named explicitly whenever
+    DATABASE_URL targets PostgreSQL. A missing, empty or whitespace-only
+    setting fails closed, the URL authority login must match it exactly, and
+    a query-string login override is refused.
+    """
+    configured = _configured_runtime_role()
+    target = _parse_migration_target(url, label="DATABASE_URL")
+    if target.role != configured:
         raise _runtime_config_error(
             "DATABASE_URL authority login does not match STRIKENOVA_RUNTIME_ROLE"
         )
-    return expected
+    return configured
 
 
 def _runtime_identity_problems(observed, expected_role: str) -> list[str]:
@@ -399,6 +397,18 @@ def _configured_migration_role() -> str:
     return role
 
 
+def _configured_runtime_role() -> str:
+    """The configured runtime identity (fail closed when missing or blank)."""
+    value = getattr(settings, "STRIKENOVA_RUNTIME_ROLE", None)
+    role = value.strip() if isinstance(value, str) else ""
+    if not role:
+        raise _config_error(
+            "STRIKENOVA_RUNTIME_ROLE is not configured: the runtime login "
+            "cannot be proven to be the intended identity without a role name"
+        )
+    return role
+
+
 def _assert_configured_identities(
     runtime: _MigrationTarget, migration: _MigrationTarget
 ) -> None:
@@ -408,9 +418,9 @@ def _assert_configured_identities(
     is a weaker contract: an unrelated login, a shared admin login or a
     superuser that merely differs from the runtime role satisfies separation
     while executing migrations as the wrong principal. The URLs are therefore
-    bound to ``STRIKENOVA_MIGRATOR_ROLE`` (always) and to
-    ``STRIKENOVA_RUNTIME_ROLE`` (when configured) here, before an engine, a
-    connection, a lease or any DDL exists.
+    bound to ``STRIKENOVA_MIGRATOR_ROLE`` and to ``STRIKENOVA_RUNTIME_ROLE``
+    (both required on PostgreSQL) here, before an engine, a connection, a
+    lease or any DDL exists.
     """
     migrator_role = _configured_migration_role()
     if migration.role != migrator_role:
@@ -419,8 +429,8 @@ def _assert_configured_identities(
             f"{migration.role!r}, not the configured migration identity "
             f"{migrator_role!r}"
         )
-    runtime_role = (getattr(settings, "STRIKENOVA_RUNTIME_ROLE", "") or "").strip()
-    if runtime_role and runtime.role != runtime_role:
+    runtime_role = _configured_runtime_role()
+    if runtime.role != runtime_role:
         raise _config_error(
             f"DATABASE_URL connects as {runtime.role!r}, not the configured "
             f"runtime identity {runtime_role!r}"
@@ -444,7 +454,7 @@ def assert_guarded_migration_configuration(
     4. the endpoint (``host:port``) is identical, or is declared equivalent in
        ``STRIKENOVA_MIGRATION_TARGET_ALIASES``;
     5. the migration login *is* ``STRIKENOVA_MIGRATOR_ROLE`` and the runtime
-       login *is* ``STRIKENOVA_RUNTIME_ROLE`` where that is configured — being
+       login *is* ``STRIKENOVA_RUNTIME_ROLE`` (both required on PostgreSQL) — being
        different from each other is not the same as being the named identities.
 
     A URL that cannot be parsed into all attributes fails here, before an
@@ -939,7 +949,7 @@ def _verify_application_privileges(conn) -> None:
     verify_application_privileges(
         conn,
         migrator_role=settings.STRIKENOVA_MIGRATOR_ROLE,
-        runtime_role=getattr(settings, "STRIKENOVA_RUNTIME_ROLE", None),
+        runtime_role=_configured_runtime_role(),
         owner_role=(getattr(settings, "STRIKENOVA_OWNER_ROLE", "") or "").strip() or None,
     )
 

@@ -116,13 +116,16 @@ class Settings(BaseSettings):
     # transaction boundary, so the TTL must exceed the slowest single protected
     # transaction (one DDL transaction or one per-user backfill transaction).
     #
-    # The defaults below are derived from the disposable PostgreSQL 16.16
-    # measurement recorded in
-    # docs/ADR-017-018-IMPLEMENTATION-RUNBOOK.md: the measured per-user
-    # backfill p99 was well under a second, and the whole Alembic chain
-    # completed in a few seconds. 300 s leaves a wide margin over both while
-    # keeping crash recovery bounded; the statement timeout is half the TTL so
-    # a runaway user transaction fails (57014) before ownership can expire.
+    # The defaults below are derived from the synthetic disposable PostgreSQL
+    # 16.16 CI measurement recorded in
+    # docs/ADR-017-018-DISPOSABLE-PG16-MEASUREMENT.md (50 users, two positions
+    # per user: p50 5.9 ms, p99 15.1 ms, max 15.1 ms; TTL 300 s; statement
+    # timeout 150 000 ms). That is disposable test evidence, not a production
+    # workload benchmark. The measured per-user p99 was well under a second,
+    # and the whole Alembic chain completed in a few seconds. 300 s leaves a
+    # wide margin over both while keeping crash recovery bounded; the
+    # statement timeout is below the TTL so a runaway user transaction fails
+    # (57014) before ownership can expire.
     MIGRATION_LEASE_TTL_SECONDS: float = 300.0
     #: Bounded wait for the admission lock/acquisition retries (ADR §6.7).
     MIGRATION_LEASE_WAIT_SECONDS: float = 180.0
