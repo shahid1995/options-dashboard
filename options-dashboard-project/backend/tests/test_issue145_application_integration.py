@@ -314,8 +314,11 @@ def test_two_concurrent_startups_serialize_and_backfill_exactly_once(pg_topology
         tables = conn.execute("SELECT count(*) FROM pg_tables WHERE schemaname='public'").fetchone()[0]
     if heads != 1:
         raise AssertionError(f"expected exactly one alembic_version row, got {heads}")
-    if tables < 50:
-        raise AssertionError(f"the chain did not create the schema ({tables} tables)")
+    if tables != 27:
+        raise AssertionError(
+            "current develop Alembic chain must create 27 public tables "
+            f"(26 application tables + alembic_version), got {tables}"
+        )
     unowned, generation, _, _ = _lease_row(pg)
     if not unowned or generation != 2:
         raise AssertionError(
