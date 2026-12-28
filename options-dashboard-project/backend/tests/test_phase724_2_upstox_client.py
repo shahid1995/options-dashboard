@@ -27,6 +27,7 @@ import pytest
 from app.services.upstox_client import (
     UpstoxClient,
     UpstoxAuthenticationError,
+    UpstoxBudgetExhaustedError,
     UpstoxRateLimitError,
     UpstoxValidationError,
     UpstoxNotFoundError,
@@ -39,6 +40,7 @@ from app.services.upstox_client import (
     ApiMetrics,
     _validate_upstox_envelope,
 )
+from app.services.upstream_budget import BudgetRule, UpstreamRequestBudget
 
 
 # ---------------------------------------------------------------------------
@@ -785,3 +787,322 @@ class TestEndToEnd:
             assert m["total_requests"] == 3
             assert m["successful_requests"] == 3
             assert m["failed_requests"] == 0
+
+
+class TestGetOptionContracts:
+    """Current option contracts use the live V2 endpoint (ADR-023)."""
+
+    @pytest.mark.asyncio
+    async def test_hits_live_option_contract_not_expired(self, client):
+        contracts = [
+            {
+                "instrument_key": "NSE_FO|12345",
+                "expiry": "2026-12-29",
+                "strike_price": 25350,
+                "instrument_type": "CE",
+            }
+        ]
+        mock_resp = _mock_response(200, _upstox_success(contracts))
+        with patch.object(
+            httpx.AsyncClient, "request", new_callable=AsyncMock, return_value=mock_resp
+        ) as mock_request:
+            result = await client.get_option_contracts("NSE_INDEX|Nifty 50")
+
+        assert result == contracts
+        args, kwargs = mock_request.call_args
+        assert args[0] == "GET"
+        assert args[1] == "https://api.upstox.com/v2/option/contract"
+        assert kwargs["params"] == {"instrument_key": "NSE_INDEX|Nifty 50"}
+        assert "expired-instruments" not in args[1]
+
+    @pytest.mark.asyncio
+    async def test_accepts_wrapped_data_list(self, client):
+        contracts = [{"instrument_key": "NSE_FO|1", "expiry": "2026-12-29"}]
+        mock_resp = _mock_response(200, _upstox_success({"data": contracts}))
+        with patch.object(
+            httpx.AsyncClient, "request", new_callable=AsyncMock, return_value=mock_resp
+        ):
+            result = await client.get_option_contracts("NSE_INDEX|Nifty 50")
+        assert result == contracts
+
+
+class TestRequestBudget:
+    """Local outbound budget attached only to matrix-category requests."""
+
+    @staticmethod
+    def _budget(rules):
+        return UpstreamRequestBudget(rules=rules, clock=lambda: 1000.0)
+
+    @pytest.mark.asyncio
+    async def test_budget_exhaustion_blocks_http_without_retry(self, token_provider):
+        policy = RetryPolicy(max_attempts=3, base_delay=0.01, max_delay=0.1, jitter=0.0)
+        budget = self._budget(
+            {"historical_candles": BudgetRule(per_second=1, per_minute=1, per_half_hour=1)}
+        )
+        c = UpstoxClient(
+            token_provider=token_provider,
+            retry_policy=policy,
+            sleep_fn=lambda _: None,
+            request_budget=budget,
+        )
+        mock_resp = _mock_response(200, _upstox_success({"candles": []}))
+        with patch.object(
+            httpx.AsyncClient, "request", new_callable=AsyncMock, return_value=mock_resp
+        ) as mock_request:
+            await c.get_historical_candles("NSE_INDEX|Nifty 50", "2026-12-23")
+            with pytest.raises(UpstoxBudgetExhaustedError) as exc_info:
+                await c.get_historical_candles("NSE_INDEX|Nifty 50", "2026-12-23")
+
+        assert exc_info.value.category == ErrorCategory.RATE_LIMIT
+        assert exc_info.value.status_code == 429
+        assert "test-access-token-123" not in str(exc_info.value)
+        assert mock_request.await_count == 1
+        assert c.get_metrics()["total_requests"] == 1
+        assert c.get_metrics()["retry_count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_retries_each_consume_budget_attempts(self, token_provider):
+        policy = RetryPolicy(max_attempts=3, base_delay=0.01, max_delay=0.1, jitter=0.0)
+        budget = self._budget(
+            {"historical_candles": BudgetRule(per_second=10, per_minute=2, per_half_hour=10)}
+        )
+        c = UpstoxClient(
+            token_provider=token_provider,
+            retry_policy=policy,
+            sleep_fn=lambda _: None,
+            request_budget=budget,
+        )
+        error_resp = _mock_response(500, _upstox_error([{"message": "boom"}]))
+        with patch.object(
+            httpx.AsyncClient, "request", new_callable=AsyncMock, return_value=error_resp
+        ) as mock_request:
+            with pytest.raises(UpstoxBudgetExhaustedError):
+                await c.get_historical_candles("NSE_INDEX|Nifty 50", "2026-12-23")
+
+        # Only two attempts fit the per-minute budget; the third retry is
+        # refused before any HTTP request is sent.
+        assert mock_request.await_count == 2
+        assert c.get_metrics()["total_requests"] == 2
+
+    @pytest.mark.asyncio
+    async def test_non_matrix_methods_do_not_consume_budget(self, token_provider):
+        policy = RetryPolicy(max_attempts=1, base_delay=0.01)
+        budget = self._budget(
+            {
+                "option_contracts": BudgetRule(1, 1, 1),
+                "historical_candles": BudgetRule(1, 1, 1),
+                "intraday_candles": BudgetRule(1, 1, 1),
+            }
+        )
+        c = UpstoxClient(
+            token_provider=token_provider,
+            retry_policy=policy,
+            sleep_fn=lambda _: None,
+            request_budget=budget,
+        )
+        expiries_resp = _mock_response(200, _upstox_success(["2026-12-29"]))
+        contracts_resp = _mock_response(200, _upstox_success([{"instrument_key": "NSE_FO|1"}]))
+        with patch.object(
+            httpx.AsyncClient,
+            "request",
+            new_callable=AsyncMock,
+            side_effect=[expiries_resp, expiries_resp, contracts_resp, expiries_resp],
+        ) as mock_request:
+            await c.get_expiries("NSE_INDEX|Nifty 50")
+            await c.get_expiries("NSE_INDEX|Nifty 50")
+            await c.get_contracts("NSE_INDEX|Nifty 50", "2026-12-29")
+            await c.get_expiries("NSE_INDEX|Nifty 50")
+
+        assert mock_request.await_count == 4
+        assert budget.tracked_key_count == 0
+
+    @pytest.mark.asyncio
+    async def test_matrix_methods_use_separate_category_buckets(self, token_provider):
+        policy = RetryPolicy(max_attempts=1, base_delay=0.01)
+        budget = self._budget(
+            {
+                "option_contracts": BudgetRule(1, 10, 10),
+                "historical_candles": BudgetRule(1, 10, 10),
+                "intraday_candles": BudgetRule(1, 10, 10),
+            }
+        )
+        c = UpstoxClient(
+            token_provider=token_provider,
+            retry_policy=policy,
+            sleep_fn=lambda _: None,
+            request_budget=budget,
+        )
+        contracts_resp = _mock_response(200, _upstox_success([]))
+        candles_resp = _mock_response(200, _upstox_success({"candles": []}))
+        with patch.object(
+            httpx.AsyncClient,
+            "request",
+            new_callable=AsyncMock,
+            side_effect=[contracts_resp, candles_resp, candles_resp],
+        ) as mock_request:
+            await c.get_option_contracts("NSE_INDEX|Nifty 50")
+            await c.get_historical_candles("NSE_INDEX|Nifty 50", "2026-12-23")
+            await c.get_intraday_candles("NSE_INDEX|Nifty 50")
+            with pytest.raises(UpstoxBudgetExhaustedError):
+                await c.get_option_contracts("NSE_INDEX|Nifty 50")
+
+        assert mock_request.await_count == 3
+        assert budget.tracked_key_count == 3
+
+    @pytest.mark.asyncio
+    async def test_client_without_budget_is_unaffected(self, client):
+        mock_resp = _mock_response(200, _upstox_success({"candles": []}))
+        with patch.object(
+            httpx.AsyncClient, "request", new_callable=AsyncMock, return_value=mock_resp
+        ) as mock_request:
+            for _ in range(5):
+                await client.get_intraday_candles("NSE_INDEX|Nifty 50")
+        assert mock_request.await_count == 5
+
+
+class TestAsyncRetryDelay:
+    """Matrix/async callers can await retries without blocking the loop."""
+
+    @pytest.mark.asyncio
+    async def test_async_sleep_fn_is_awaited_instead_of_blocking_sleep(self, token_provider):
+        policy = RetryPolicy(
+            max_attempts=2, base_delay=0.01, max_delay=0.1, jitter=0.0
+        )
+        delays = []
+
+        async def fake_async_sleep(delay):
+            delays.append(delay)
+
+        def sync_sleep(_delay):
+            raise AssertionError("synchronous sleep must not run")
+
+        c = UpstoxClient(
+            token_provider=token_provider,
+            retry_policy=policy,
+            sleep_fn=sync_sleep,
+            async_sleep_fn=fake_async_sleep,
+        )
+        error_resp = _mock_response(500, _upstox_error([{"message": "boom"}]))
+        ok_resp = _mock_response(200, _upstox_success({"candles": []}))
+        with patch.object(
+            httpx.AsyncClient,
+            "request",
+            new_callable=AsyncMock,
+            side_effect=[error_resp, ok_resp],
+        ):
+            await c.get_historical_candles("NSE_INDEX|Nifty 50", "2026-12-23")
+
+        assert len(delays) == 1
+        assert 0.0 < delays[0] <= 0.1
+
+    @pytest.mark.asyncio
+    async def test_retry_after_is_bounded_by_max_delay(self, token_provider):
+        policy = RetryPolicy(
+            max_attempts=2, base_delay=0.01, max_delay=0.25, jitter=0.0
+        )
+        delays = []
+        c = UpstoxClient(
+            token_provider=token_provider,
+            retry_policy=policy,
+            sleep_fn=delays.append,
+        )
+        rate_limited = _mock_response(
+            429,
+            _upstox_error([{"message": "Rate limit"}]),
+            headers={"Retry-After": "9999"},
+        )
+        ok_resp = _mock_response(200, _upstox_success(["2026-12-29"]))
+        with patch.object(
+            httpx.AsyncClient,
+            "request",
+            new_callable=AsyncMock,
+            side_effect=[rate_limited, ok_resp],
+        ):
+            await c.get_expiries("NSE_INDEX|Nifty 50")
+
+        assert delays == [0.25]
+
+    @pytest.mark.asyncio
+    async def test_rate_limit_error_preserves_provider_retry_after_for_callers(
+        self, token_provider
+    ):
+        policy = RetryPolicy(
+            max_attempts=2, base_delay=0.01, max_delay=0.25, jitter=0.0
+        )
+        delays = []
+        c = UpstoxClient(
+            token_provider=token_provider,
+            retry_policy=policy,
+            sleep_fn=delays.append,
+        )
+        rate_limited = _mock_response(
+            429,
+            _upstox_error([{"message": "Rate limit"}]),
+            headers={"Retry-After": "45"},
+        )
+        with patch.object(
+            httpx.AsyncClient,
+            "request",
+            new_callable=AsyncMock,
+            return_value=rate_limited,
+        ):
+            with pytest.raises(UpstoxRateLimitError) as exc_info:
+                await c.get_expiries("NSE_INDEX|Nifty 50")
+
+        assert delays == [0.25]
+        assert exc_info.value.retry_after == 45.0
+
+    @pytest.mark.asyncio
+    async def test_retry_after_zero_falls_back_to_backoff(self, token_provider):
+        policy = RetryPolicy(
+            max_attempts=2, base_delay=0.2, max_delay=0.25, jitter=0.0
+        )
+        delays = []
+        c = UpstoxClient(
+            token_provider=token_provider,
+            retry_policy=policy,
+            sleep_fn=delays.append,
+        )
+        rate_limited = _mock_response(
+            429,
+            _upstox_error([{"message": "Rate limit"}]),
+            headers={"Retry-After": "0"},
+        )
+        ok_resp = _mock_response(200, _upstox_success(["2026-12-29"]))
+        with patch.object(
+            httpx.AsyncClient,
+            "request",
+            new_callable=AsyncMock,
+            side_effect=[rate_limited, ok_resp],
+        ):
+            await c.get_expiries("NSE_INDEX|Nifty 50")
+
+        assert delays == [0.2]
+
+    @pytest.mark.asyncio
+    async def test_default_wait_uses_asyncio_sleep_not_blocking_time_sleep(
+        self, token_provider
+    ):
+        policy = RetryPolicy(
+            max_attempts=2, base_delay=0.2, max_delay=0.25, jitter=0.0
+        )
+        c = UpstoxClient(token_provider=token_provider, retry_policy=policy)
+        error_resp = _mock_response(500, _upstox_error([{"message": "boom"}]))
+        ok_resp = _mock_response(200, _upstox_success({"candles": []}))
+        async_sleep = AsyncMock()
+
+        with patch(
+            "app.services.upstox_client._async_sleep", new=async_sleep
+        ), patch(
+            "app.services.upstox_client.time.sleep",
+            side_effect=AssertionError("blocking time.sleep must not run"),
+        ), patch.object(
+            httpx.AsyncClient,
+            "request",
+            new_callable=AsyncMock,
+            side_effect=[error_resp, ok_resp],
+        ):
+            await c.get_historical_candles("NSE_INDEX|Nifty 50", "2026-12-23")
+
+        async_sleep.assert_awaited_once()
+        assert async_sleep.await_args.args == (0.2,)

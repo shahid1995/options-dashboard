@@ -10,10 +10,16 @@ from app.brokers.adapters.upstox.mapper import (
 from app.brokers.domain.enums import BROKER_ID_UPSTOX
 from app.brokers.domain.errors import BrokerError, BrokerErrorCode
 from app.brokers.gateway import gateway
-from app.routers.deps import get_session_id
+from app.routers.deps import AuthenticatedUser, CurrentUser, get_session_id
 from app.services import token_store
+from app.services.rate_limiter import rate_limiter
+from app.services.scenario_matrix_service import ScenarioMatrixService
+from app.services.upstox_client import UpstoxAuthenticationError
 
 logger = logging.getLogger(__name__)
+
+# Stateless service: on-demand read-only matrix (ADR-023).
+_scenario_matrix_service = ScenarioMatrixService()
 
 router = APIRouter()
 
@@ -26,6 +32,12 @@ WS_PUSH_INTERVAL_SECONDS = 3
 WS_LIVE_PUSH_INTERVAL_SECONDS = 1  # Push live ticks more frequently
 
 WS_SESSION_PROTOCOL = "options-dashboard-session"
+_PLATFORM_SESSION_MARKER_PREFIXES = ("email:", "google:")
+
+
+def _is_platform_session_marker(token: str | None) -> bool:
+    """Return whether a cached value is a platform session identity marker."""
+    return bool(token) and token.startswith(_PLATFORM_SESSION_MARKER_PREFIXES)
 
 
 def ws_session(websocket: WebSocket) -> tuple[str | None, str | None]:
@@ -50,13 +62,15 @@ def require_token(session_id: str | None) -> str:
     (Google/email session without broker connection).
     """
     token = token_store.get_token(session_id)
-    if token:
+    if token and not _is_platform_session_marker(token):
         return token
 
-    # No broker token in memory or DB. Check if the session itself is valid.
+    # A cached email:/google: identity marker is not a broker access token.
+    # Reject it without clearing the platform session; for a cache miss, check
+    # whether the session itself is a valid platform-only session.
     from app.services.token_store import has_platform_session
-    if has_platform_session(session_id):
-        # Valid session exists but no broker token — platform-only user
+    if token or has_platform_session(session_id):
+        # Valid platform session exists but no broker token
         raise HTTPException(
             status_code=403,
             detail="No broker token available. Connect your broker to view market data.",
@@ -104,6 +118,34 @@ async def list_expiries(symbol: str, session_id: str | None = Depends(get_sessio
     token = require_token(session_id)
     adapter = gateway.create(BROKER_ID_UPSTOX, access_token=token)
     return await call_upstox(adapter.get_option_contracts(symbol), session_id=session_id)
+
+
+@router.get("/{symbol}/scenario-matrix")
+async def get_scenario_matrix(
+    symbol: str,
+    expiry_date: str = Query(..., description="YYYY-MM-DD"),
+    _user: AuthenticatedUser = Depends(CurrentUser()),
+    session_id: str | None = Depends(get_session_id),
+):
+    """Top two-row x six-column scenario matrix (ADR-023).
+
+    Read-only, on-demand, uses only the caller's broker token. Auth/session
+    failures return 401/403; unavailable market data returns an explicit
+    ``status: unavailable`` payload (HTTP 200) rather than partial numbers.
+    """
+    symbol = resolve_symbol(symbol)
+    expiry_date = validate_expiry_date(expiry_date)
+    token = require_token(session_id)
+    rate_limiter.check(session_id, "/chains/scenario-matrix")
+    try:
+        return await _scenario_matrix_service.get_matrix(token, symbol, expiry_date)
+    except UpstoxAuthenticationError as exc:
+        if session_id:
+            token_store.clear_token(session_id)
+        raise HTTPException(
+            status_code=401,
+            detail="Upstox session expired. Please log in again.",
+        ) from exc
 
 
 @router.get("/{symbol}")

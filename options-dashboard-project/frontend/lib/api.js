@@ -95,6 +95,13 @@ export const getChain = (symbol, expiryDate) =>
     .get(`/chains/${symbol}`, { params: { expiry_date: expiryDate } })
     .then((r) => r.data);
 
+// On-demand top scenario matrix (ADR-023). Not polled; callers fetch only
+// while the Dashboard Analytics view is active and refresh manually.
+export const getScenarioMatrix = (symbol, expiryDate) =>
+  api
+    .get(`/chains/${symbol}/scenario-matrix`, { params: { expiry_date: expiryDate } })
+    .then((r) => r.data);
+
 // ---- Paper trading journal (DB-backed, trades + legs tables) ----
 
 export const submitPaperFill = (order) => api.post("/paper/fills", order).then((r) => r.data);

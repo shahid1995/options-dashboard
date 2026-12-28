@@ -36,6 +36,73 @@ Do not add entries for:
 
 ## Current baseline
 
+### 2026-12-27 — Dashboard Analytics view on `/dashboard`
+
+- Added a `Dashboard Analytics` view alongside the existing `Option Chain`
+  view, driven by the same single `useChainFeed` payload (no new endpoint,
+  schema, persistence, or polling loop).
+- Added a summary strip (spot, expiry/freshness, Call/Put OI, PCR, max pain,
+  canonical net GEX), per-strike views for OI & Change in OI, Volume, Greeks
+  and GEX, and Top 5 Call/Put blocks for OI, Volume and Change in OI with
+  totals.
+- Missing/invalid values render as `—`; per-strike GEX uses canonical
+  `strikeGex`/`expiryGex` (INV-015).
+- The workbook's top 2×6 scenario matrix was initially gated on an approved
+  label/formula/data-source contract; no India VIX history is present in the
+  live feed and no workbook snapshot counts were hardcoded. (Implemented
+  separately under ADR-023 — see the Increment B entry below.)
+- Recorded ADR-022; no deployment performed.
+
+### 2026-12-27 — Dashboard top scenario matrix (Increment B, ADR-023)
+
+- Added read-only, on-demand backend route `GET
+  /chains/{symbol}/scenario-matrix?expiry_date=YYYY-MM-DD` using only the
+  caller's broker token, rate-limited to 6 requests/minute per session. It
+  fetches Upstox V3 3-minute candles (India VIX, Nifty spot, and option
+  contracts resolved to the requested expiry via live `/option/contract`);
+  `NIFTY` only initially, other symbols return `unavailable` with
+  `unsupported_symbol`. The route requires an active platform session and
+  active user before broker access, so suspended accounts are denied. Platform-
+  only `email:`/`google:` session identity markers are rejected with 403 before
+  matrix rate limiting, service, Upstox, or budget work, without clearing the
+  platform session.
+- Implements the approved two-row (`previous`, `reference` — last two aligned
+  bars) × six-column scenario-count contract: VIX-vs-summed-CE/PE comparisons
+  use decimal arithmetic; CE/PE use strict `>`/`<` (equal CE/PE values do not
+  match), while VIX uses inclusive `>=`/`<=` (equal VIX values match both
+  comparisons). Window = last aligned bar of the prior session plus all prior
+  bars of the evaluated session, and a universe of ATM (nearest listed strike)
+  plus next four higher CE / four lower PE strikes fixed for both rows.
+- Adds no schema, migration, persistence, snapshot store, or shared
+  collection. Missing, zero, negative, or non-finite (NaN/Infinity) closes are
+  excluded; entitlement failures (`UDAPI1149`) fail closed as
+  `entitlement_required`, and unavailable
+  responses return an explicit `reason`/`message` with no half-computed rows.
+- Added `getScenarioMatrix` API client, a one-shot `useScenarioMatrix` hook
+  (fetches only while Dashboard Analytics is active, keyed by symbol+expiry,
+  manual refresh only, no polling, never derived from `useChainFeed`), and
+  `TopScenarioMatrix` rendered above the Increment A summary strip with
+  explicit loading/unavailable/refresh-error states and `—` for missing cells.
+- Outbound matrix attempts are guarded by a process-local, bounded
+  per-token (SHA-256 fingerprinted) per-category rolling-window budget that
+  counts retries and stays below Upstox's per-user request limits; exhaustion
+  fails closed as `upstream_budget_exhausted` with no partial rows. A full
+  tracker prunes expired buckets and denies new buckets rather than evicting
+  live windows, async retry waits default to a non-blocking sleep, a zero or
+  absent `Retry-After` uses normal backoff, and the client's own retry wait is
+  clamped to `RetryPolicy.max_delay` while the raised rate-limit error retains
+  the provider value for callers such as the backfill limiter. Matrix
+  auth failures stay scoped to the analytics panel, and failed sibling
+  fetches are cancelled and drained without swallowing cancellation.
+- Dashboard summary aggregates (Call/Put OI, PCR, max pain) require complete
+  per-side OI rather than zero-filling missing legs (ADR-022 clause 3);
+  changing symbol clears the previous expiry in the same update, the matrix
+  hook keys payloads and loading/error/auth flags to the requested
+  symbol/expiry during transition renders, and returning to the chain view
+  re-centers the ATM strike.
+- Recorded ADR-023, superseding ADR-022 clause 6 gating only. No deployment;
+  live Upstox and browser verification were not performed in this change.
+
 ### 2026-12 — Issue #211: historical option data and GEX Intelligence truthfulness
 
 - Fixed expired option-candle ingestion to request a bounded, contiguous
