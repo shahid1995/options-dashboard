@@ -115,7 +115,7 @@ jobs:
             tail -n 80 "$stem.log" 2>/dev/null || echo "no log produced"
           done
           python scripts/pytest_gate.py \
-            --suite "integration|74|issue145-application.log|issue145-application.rc" \
+            --suite "integration|75|issue145-application.log|issue145-application.rc" \
             --suite "regression|120|issue145-regression.log|issue145-regression.rc"
 
       - name: Drop leftover test databases and roles
