@@ -120,7 +120,9 @@ export default function GexPage() {
     fetchData();
 
     const refreshTimer = setInterval(() => {
-      if (!document.hidden) fetchData();
+      // fetchData handles its own per-endpoint errors; the returned promise is
+      // explicitly ignored here so a slow refresh can never reject unhandled.
+      if (!document.hidden) void fetchData();
     }, 60000);
 
     return () => {

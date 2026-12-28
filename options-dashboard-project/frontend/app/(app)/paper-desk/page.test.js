@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { act } from "react-dom/test-utils";
+import { createMounter, stubMatchMedia } from "@/test/appTestUtils";
 
 const h = vi.hoisted(() => {
   const state = {
@@ -45,43 +46,12 @@ vi.mock("@/components/desk/OrdersView", () => ({
 
 import PaperDeskPage from "./page";
 
-const mounted = [];
-function mount() {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root = createRoot(container);
-  act(() => root.render(React.createElement(PaperDeskPage)));
-  mounted.push({ root, container });
-  return { container, root };
-}
-async function flush() {
-  await act(async () => {
-    await Promise.resolve();
-    await Promise.resolve();
-  });
-  await act(async () => {
-    await Promise.resolve();
-  });
-}
-function unmountAll() {
-  while (mounted.length) {
-    const { root, container } = mounted.pop();
-    act(() => root.unmount());
-    container.remove();
-  }
-}
+const { mount, flush, unmountAll } = createMounter(PaperDeskPage);
 
 beforeEach(() => {
   vi.clearAllMocks();
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  window.matchMedia = vi.fn().mockImplementation((q) => ({
-    matches: false,
-    media: q,
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-    addListener: vi.fn(),
-    removeListener: vi.fn(),
-  }));
+  stubMatchMedia();
   h.state.loggedIn = true;
   h.state.tab = "overview";
   h.state.capital = {

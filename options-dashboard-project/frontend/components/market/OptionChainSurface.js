@@ -174,7 +174,9 @@ export default function OptionChainSurface({ panel = "chain", compactHeader = fa
 
   const addAlert = (w, condition, level) => {
     if (typeof Notification !== "undefined" && Notification.permission === "default") {
-      Notification.requestPermission();
+      // The user's answer is not needed here; the promise is explicitly ignored
+      // so a denied/dismissed prompt never rejects unhandled.
+      void Notification.requestPermission();
     }
     setAlerts((prev) => [...prev, makeAlert({ symbol: w.symbol ?? "NIFTY", expiry: w.expiry, strike: w.strike, type: w.type, condition, level })]);
   };
