@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from sqlalchemy import create_engine, text, event
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from app.config import settings
@@ -274,7 +274,7 @@ def _sqlite_target_identity(url: str) -> tuple[str, object] | None:
     normalized = normalize_database_url(url.strip())
     try:
         parsed = make_url(normalized)
-    except Exception:  # noqa: BLE001 - callers treat an unknown target as different
+    except (ArgumentError, ValueError):
         return None
     if parsed.get_backend_name() != "sqlite":
         return None
