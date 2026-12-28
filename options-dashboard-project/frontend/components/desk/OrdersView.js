@@ -183,7 +183,6 @@ export function OrderFilters({ filters, onFilterChange, isMobile }) {
 
   return (
     <FilterRow>
-
       <select
         value={filters.symbol}
         onChange={(e) => onFilterChange({ ...filters, symbol: e.target.value })}
@@ -512,8 +511,21 @@ function ErrorState({ message, onRetry }) {
           Retry
         </button>
       )}
-    </FilterRow>
+    </div>
   );
+}
+
+// ---- Cell style ----
+
+function cellStyle(isMobile) {
+  return {
+    padding: isMobile ? "6px 8px" : "8px 12px",
+    fontSize: 12,
+    verticalAlign: "middle",
+    whiteSpace: "nowrap",
+  };
+}
+
 // ---- Main page ----
 
 export default function OrdersPage() {
