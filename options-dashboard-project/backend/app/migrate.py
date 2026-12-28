@@ -82,7 +82,7 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_status(args: argparse.Namespace) -> int:
+def cmd_status(_args: argparse.Namespace) -> int:
     from app._migration_lease import read_protocol_info
 
     from sqlalchemy import text
@@ -108,16 +108,19 @@ def cmd_status(args: argparse.Namespace) -> int:
         "max_supported_version": info.max_supported_version,
         "barrier_state": info.barrier_state,
         "bootstrap_state": info.bootstrap_state,
-        "lease_row": dict(row._mapping) if row is not None else None,
+        "lease_row": dict(row._mapping) if row is not None else None,  # pylint: disable=protected-access
     }
     print(json.dumps(report, sort_keys=True, default=str))
     return 0
 
 
 def _safe_info(reader, engine) -> dict | str:
+    from app._migration_lease import LeaseError
+    from sqlalchemy.exc import SQLAlchemyError
+
     try:
         info = reader(engine)
-    except Exception as exc:  # noqa: BLE001 - reporting only
+    except (LeaseError, SQLAlchemyError) as exc:
         return f"unavailable ({type(exc).__name__})"
     return {
         "installed_version": info.installed_version,
