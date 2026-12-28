@@ -16,7 +16,6 @@ import pathlib
 import secrets
 import subprocess
 import sys
-import textwrap
 
 import psycopg
 
@@ -182,15 +181,6 @@ def provision(url: str | None = None, *, topology: str = TOPOLOGY_B) -> Provisio
     return prov
 
 
-def migrator_engine(prov: Provisioned):
-    """SQLAlchemy engine for the migration identity of a provisioned database."""
-    from sqlalchemy import create_engine
-
-    from app.db import normalize_database_url
-
-    return create_engine(normalize_database_url(prov.migrator_url), pool_pre_ping=True)
-
-
 def run_cli(prov: Provisioned, *args: str, timeout: int = 300) -> subprocess.CompletedProcess:
     """Run ``python -m app.migrate ...`` against this database.
 
@@ -207,85 +197,6 @@ def run_cli(prov: Provisioned, *args: str, timeout: int = 300) -> subprocess.Com
         text=True,
         timeout=timeout,
     )
-
-
-def install_lease(prov: Provisioned) -> subprocess.CompletedProcess:
-    """Install the ADR-017 lease objects as the migration identity."""
-    result = run_cli(prov, "bootstrap-lease")
-    if result.returncode != 0:
-        raise RuntimeError(
-            "bootstrap-lease failed: " + (result.stderr or result.stdout)[-3000:]
-        )
-    return result
-
-
-def run_guarded_upgrade(prov: Provisioned) -> subprocess.CompletedProcess:
-    """Build the application schema through the guarded migration CLI."""
-    result = run_cli(prov, "upgrade", "head")
-    if result.returncode != 0:
-        raise RuntimeError(
-            "guarded upgrade head failed: " + (result.stderr or result.stdout)[-3000:]
-        )
-    return result
-
-
-def provision_schema_ready(
-    url: str | None = None, *, topology: str = TOPOLOGY_A
-) -> Provisioned:
-    """Provision a disposable database and build its schema the supported way.
-
-    Used by the PostgreSQL compatibility and SQLite -> PostgreSQL import
-    rehearsals, which need a real migrated schema but are not testing the
-    lease itself. The schema is always created by ``python -m app.migrate
-    upgrade head`` under the migration identity: a bare ``alembic upgrade
-    head`` is refused by ``alembic/env.py`` and must never be re-enabled for
-    tests.
-
-    Topology A is the default because those rehearsals then run their data
-    work as the migration identity, which owns the objects it created.
-    """
-    prov = provision(url, topology=topology)
-    try:
-        install_lease(prov)
-        run_guarded_upgrade(prov)
-        grant_importer_write_privileges(prov)
-    except BaseException:
-        drop(prov)
-        raise
-    return prov
-
-
-def grant_importer_write_privileges(prov: Provisioned) -> None:
-    """Re-grant the legacy importer's write privileges on a disposable database.
-
-    ``python -m app.migrate upgrade head`` deliberately leaves Topology A in
-    the ADR §8.3 shape: the migrator *owns* ``positions`` and ``paper_orders``
-    but has had INSERT/UPDATE/DELETE/TRUNCATE revoked, because a production
-    startup only reads them. The rehearsals that use this helper are
-    **importer** tests — they copy legacy SQLite rows into those tables as the
-    migration identity — so they explicitly re-grant exactly the privileges
-    the importer needs.
-
-    This is a documented, test-only concession on a throwaway database: the
-    application never re-grants, the startup backfill runs restricted, and the
-    §8.3 matrix itself is asserted by
-    ``test_issue145_application_integration.py``.
-    """
-    if prov.owner_role:
-        raise RuntimeError(
-            "the importer grants assume Topology A (the migrator owns the "
-            "application tables); Topology B uses grant_backfill_privileges"
-        )
-    with psycopg.connect(prov.migrator_url, autocommit=True) as conn:
-        conn.execute(
-            f'GRANT INSERT, UPDATE, DELETE, TRUNCATE ON TABLE '
-            f'public."positions", public."paper_orders", '
-            f'public."strategy_leg_exposures" TO "{prov.migrator_role}"'
-        )
-        conn.execute(
-            f'GRANT ALL ON SEQUENCE public."strategy_leg_exposures_id_seq" '
-            f'TO "{prov.migrator_role}"'
-        )
 
 
 def grant_backfill_privileges(prov: Provisioned) -> None:
