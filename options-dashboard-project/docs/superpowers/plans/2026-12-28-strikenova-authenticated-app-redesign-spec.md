@@ -374,7 +374,6 @@ Filters may include date range, underlying and strategy only where server/client
 
 Show three independent cards:
 
-
 1. **StrikeNova Identity:** signed-in account, platform session state and link to profile/security settings.
 2. **Market Data Access:** read-only Analytics Token state, data-feed capability/health and safe connect/refresh/revoke actions where already implemented.
 3. **Broker Connection:** Upstox OAuth/API connection state, permitted capabilities, safe diagnostics and disconnect/reconnect controls where implemented.
