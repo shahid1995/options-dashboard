@@ -501,6 +501,15 @@ def assert_guarded_migration_configuration(
                 "DATABASE_URL is not: a migration identity without a PostgreSQL "
                 "runtime database has no proven target"
             )
+        if (
+            runtime_url
+            and migration_url
+            and normalize_database_url(runtime_url) != normalize_database_url(migration_url)
+        ):
+            raise _config_error(
+                "STRIKENOVA_MIGRATION_DATABASE_URL addresses a different SQLite "
+                "target than DATABASE_URL; SQLite keeps the single runtime target"
+            )
         return migration_url
 
     explicit = (

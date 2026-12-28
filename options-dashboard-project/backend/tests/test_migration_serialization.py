@@ -136,6 +136,10 @@ class TestSqlstateHandling:
         monkeypatch.setattr(lease.time, "monotonic", lambda: 12.600)
         assert lease._bounded_lock_timeout_ms(10000, 12.595) == 0
 
+    def test_retry_delay_caps_without_overflow_at_large_attempts(self):
+        delay = lease._retry_delay(5000)
+        assert 1.0 <= delay <= 3.0
+
     def test_keyboard_interrupt_message_requires_status_check(self, monkeypatch, capsys):
         from argparse import Namespace
         from unittest.mock import patch

@@ -138,7 +138,7 @@ def _bounded_lock_timeout_ms(configured_ms: int, deadline: float) -> int:
 
 def _retry_delay(attempt: int) -> float:
     """Backoff starting near 200 ms, capped at 2 s, with jitter (ADR §6.7)."""
-    base = min(2.0, 0.2 * (2 ** max(0, attempt - 1)))
+    base = min(2.0, 0.2 * (2 ** min(4, max(0, attempt - 1))))
     return base * (0.5 + random.random())
 
 
@@ -551,20 +551,21 @@ EXPECTED_COLUMNS: dict[str, dict[str, tuple[str, str]]] = {
 }
 
 EXPECTED_CONSTRAINTS: dict[str, dict[str, tuple[str, tuple[str, ...], str | None]]] = {
-    # constraint name -> (pg_constraint.contype, ordered key columns, normalized check expression)
+    # constraint name -> (pg_constraint.contype, ordered key columns, exact check expression)
     "migration_lease": {
         "migration_lease_pkey": ("p", ("lease_name",), None),
-        "migration_lease_singleton_ck": ("c", ("lease_name",), "lease_name='migration-lease'::text"),
-        "migration_lease_generation_ck": ("c", ("generation",), "generation>=0"),
+        "migration_lease_singleton_ck": ("c", ("lease_name",), "(lease_name = 'migration-lease'::text)"),
+        "migration_lease_generation_ck": ("c", ("generation",), "(generation >= 0)"),
         "migration_lease_owner_shape_ck": (
             "c",
             ("owner_token_hash", "owner_fingerprint"),
-            "owner_token_hashisnullandowner_fingerprintisnullorowner_token_hashisnotnullandowner_fingerprintisnotnull",
+            "(((owner_token_hash IS NULL) AND (owner_fingerprint IS NULL)) OR "
+            "((owner_token_hash IS NOT NULL) AND (owner_fingerprint IS NOT NULL)))",
         ),
         "migration_lease_owned_expiry_ck": (
             "c",
             ("owner_token_hash", "expires_at"),
-            "owner_token_hashisnullorexpires_atisnotnull",
+            "((owner_token_hash IS NULL) OR (expires_at IS NOT NULL))",
         ),
     },
     "lease_protocol": {
@@ -573,12 +574,12 @@ EXPECTED_CONSTRAINTS: dict[str, dict[str, tuple[str, tuple[str, ...], str | None
         "lease_protocol_barrier_state_check": (
             "c",
             ("barrier_state",),
-            "barrier_state=anyarray['open'::text,'closed'::text]",
+            "(barrier_state = ANY (ARRAY['open'::text, 'closed'::text]))",
         ),
         "lease_protocol_bootstrap_state_check": (
             "c",
             ("bootstrap_state",),
-            "bootstrap_state=anyarray['ready'::text,'installing'::text]",
+            "(bootstrap_state = ANY (ARRAY['ready'::text, 'installing'::text]))",
         ),
     },
 }
@@ -758,8 +759,7 @@ def verify_installation(
                     "JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum "
                     "ORDER BY k.ord) AS key_columns, "
                     "CASE WHEN c.contype = 'c' THEN "
-                    "regexp_replace(lower(pg_get_expr(c.conbin, c.conrelid)), "
-                    "'[[:space:]()]', '', 'g') ELSE NULL END AS check_expression "
+                    "pg_get_expr(c.conbin, c.conrelid) ELSE NULL END AS check_expression "
                     "FROM pg_constraint c "
                     "WHERE c.conrelid = to_regclass(:qualified_table)"
                 ),
@@ -797,27 +797,30 @@ def verify_installation(
                 )
 
     # Verify complete input/output signatures: argument types, names, modes,
-    # scalar/record return type and set-returning shape.
-    functions = {
-        r.proname: r
-        for r in conn.execute(
-            text(
-                "SELECT p.proname, "
-                " (SELECT array_agg(format_type(t, NULL) ORDER BY ord) FROM "
-                "    unnest(coalesce(p.proallargtypes, p.proargtypes::oid[])) "
-                "    WITH ORDINALITY AS u(t, ord)) AS argtypes, "
-                " coalesce(p.proargnames, ARRAY[]::text[]) AS argnames, "
-                " coalesce(array_to_string(p.proargmodes, ','), '') AS argmodes, "
-                " p.prorettype::regtype::text AS return_type, p.proretset AS returns_set, "
-                " p.proowner AS owner_oid, owner_role.rolname AS owner, "
-                " p.prosecdef, p.proconfig, p.proacl::text AS acl "
-                "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
-                "JOIN pg_roles owner_role ON owner_role.oid = p.proowner "
-                "WHERE n.nspname = :schema"
-            ),
-            {"schema": SCHEMA},
-        )
-    }
+    # scalar/record return type and set-returning shape. Reject duplicate
+    # overloads of an expected function name instead of keeping one row.
+    functions = {}
+    for row in conn.execute(
+        text(
+            "SELECT p.proname, "
+            " (SELECT array_agg(format_type(t, NULL) ORDER BY ord) FROM "
+            "    unnest(coalesce(p.proallargtypes, p.proargtypes::oid[])) "
+            "    WITH ORDINALITY AS u(t, ord)) AS argtypes, "
+            " coalesce(p.proargnames, ARRAY[]::text[]) AS argnames, "
+            " coalesce(array_to_string(p.proargmodes, ','), '') AS argmodes, "
+            " p.prorettype::regtype::text AS return_type, p.proretset AS returns_set, "
+            " p.proowner AS owner_oid, owner_role.rolname AS owner, "
+            " p.prosecdef, p.proconfig, p.proacl::text AS acl "
+            "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+            "JOIN pg_roles owner_role ON owner_role.oid = p.proowner "
+            "WHERE n.nspname = :schema"
+        ),
+        {"schema": SCHEMA},
+    ):
+        if row.proname in functions:
+            problems.append(f"function {row.proname} has multiple overloads")
+            continue
+        functions[row.proname] = row
     for name, expected in EXPECTED_FUNCTIONS.items():
         row = functions.get(name)
         if row is None:
@@ -2208,7 +2211,10 @@ def _verify_or_upgrade(
             SQLSTATE_PROTOCOL,
             f"refusing downgrade from {control.installed_version} to {target}",
         )
-    if int(control.installed_version) not in authorized_sources:
+    if (
+        int(control.installed_version) not in authorized_sources
+        and int(control.installed_version) != target
+    ):
         raise LeaseError(
             SQLSTATE_PROTOCOL,
             f"installed protocol {control.installed_version} is not an authorized "

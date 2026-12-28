@@ -155,6 +155,19 @@ class TestGuardedTargetIdentity:
             "STRIKENOVA_RUNTIME_ROLE is not configured",
         )
 
+    def test_omitted_runtime_role_is_refused(self, monkeypatch):
+        monkeypatch.delenv("STRIKENOVA_RUNTIME_ROLE", raising=False)
+        settings_obj = Settings(
+            DATABASE_URL=self.RUNTIME,
+            STRIKENOVA_MIGRATION_DATABASE_URL=self.MIGRATOR,
+            STRIKENOVA_MIGRATOR_ROLE="strikenova_migrator",
+        )
+        assert settings_obj.STRIKENOVA_RUNTIME_ROLE == ""
+        self._assert_refused(
+            settings_obj,
+            "STRIKENOVA_RUNTIME_ROLE is not configured",
+        )
+
     def test_whitespace_only_runtime_role_is_refused(self):
         self._assert_refused(
             self._settings(STRIKENOVA_RUNTIME_ROLE="   "),
@@ -329,6 +342,15 @@ class TestGuardedTargetIdentity:
                 STRIKENOVA_MIGRATION_DATABASE_URL="sqlite:///./paper_journal.db"
             ),
             "sqlite",
+        )
+
+    def test_sqlite_runtime_with_a_different_sqlite_migration_target_is_refused(self):
+        self._assert_refused(
+            self._settings(
+                DATABASE_URL="sqlite:///./runtime.db",
+                STRIKENOVA_MIGRATION_DATABASE_URL="sqlite:///./other.db",
+            ),
+            "different SQLite target",
         )
 
     def test_postgres_runtime_with_cockroachdb_migration_target_is_refused(self):

@@ -563,6 +563,35 @@ def test_killed_backfill_worker_recovers_after_expiry(pg, monkeypatch, tmp_path)
 # ---------------------------------------------------------------------------
 
 
+def test_protocol_upgrade_to_the_installed_version_reopens_the_barrier(pg):
+    _bootstrap(pg)
+    engine = _engine(pg)
+    try:
+        closed = bootstrap_lease(engine, mode="close_barrier")
+        if closed.get("mode") != "close_barrier":
+            raise AssertionError(f"close did not report close_barrier mode: {closed}")
+        report = bootstrap_lease(
+            engine,
+            mode="upgrade",
+            upgrade_to=1,
+            expected_version=1,
+            supported_min=1,
+            supported_max=1,
+            authorized_sources=(),
+        )
+        if report.get("installed") != "upgraded 1->1":
+            raise AssertionError(f"no-op protocol upgrade failed to reopen: {report}")
+    finally:
+        engine.dispose()
+    info = _info(pg)
+    if (info.installed_version, info.barrier_state, info.bootstrap_state) != (
+        1,
+        "open",
+        "ready",
+    ):
+        raise AssertionError(f"no-op protocol upgrade left wrong state: {info}")
+
+
 def test_barrier_close_reports_live_owner_and_blocks_admission(pg):
     _bootstrap(pg)
     db_module._run_alembic_migrations()
@@ -1333,29 +1362,37 @@ def test_verifier_refuses_same_named_constraint_with_wrong_definition(pg):
     _bootstrap(pg)
     engine = _engine(pg)
     try:
-        with engine.connect() as conn:
-            transaction = conn.begin()
-            try:
-                conn.exec_driver_sql(
-                    "ALTER TABLE migration_internal.migration_lease "
-                    "DROP CONSTRAINT migration_lease_generation_ck"
-                )
-                conn.exec_driver_sql(
-                    "ALTER TABLE migration_internal.migration_lease "
-                    "ADD CONSTRAINT migration_lease_generation_ck CHECK (true)"
-                )
-                with pytest.raises(LeaseError) as exc:
-                    lease_mod.verify_installation(
-                        conn,
-                        migrator_role=pg.migrator_role,
-                        runtime_role=pg.app_role,
-                        expected_version=EXPECTED_PROTOCOL_VERSION,
+        mutations = (
+            ("migration_lease_generation_ck", "CHECK (true)"),
+            (
+                "migration_lease_singleton_ck",
+                "CHECK (lease_name = 'MIGRATION-LEASE') NOT VALID",
+            ),
+        )
+        for constraint_name, definition in mutations:
+            with engine.connect() as conn:
+                transaction = conn.begin()
+                try:
+                    conn.exec_driver_sql(
+                        "ALTER TABLE migration_internal.migration_lease "
+                        f"DROP CONSTRAINT {constraint_name}"
                     )
-                _assert_sqlstate(exc, "45004")
-                assert "expression" in str(exc.value)
-            finally:
-                transaction.rollback()
-        _assert_verified(pg)
+                    conn.exec_driver_sql(
+                        "ALTER TABLE migration_internal.migration_lease "
+                        f"ADD CONSTRAINT {constraint_name} {definition}"
+                    )
+                    with pytest.raises(LeaseError) as exc:
+                        lease_mod.verify_installation(
+                            conn,
+                            migrator_role=pg.migrator_role,
+                            runtime_role=pg.app_role,
+                            expected_version=EXPECTED_PROTOCOL_VERSION,
+                        )
+                    _assert_sqlstate(exc, "45004")
+                    assert "expression" in str(exc.value)
+                finally:
+                    transaction.rollback()
+            _assert_verified(pg)
     finally:
         engine.dispose()
 
@@ -1405,6 +1442,41 @@ def test_verifier_refuses_wrong_lease_function_output_signature(pg):
 # ---------------------------------------------------------------------------
 # Bootstrap concurrency
 # ---------------------------------------------------------------------------
+
+
+def test_verifier_refuses_duplicate_overload_of_lease_function(pg):
+    _bootstrap(pg)
+    engine = _engine(pg)
+    try:
+        with engine.connect() as conn:
+            transaction = conn.begin()
+            try:
+                conn.exec_driver_sql(
+                    "CREATE FUNCTION migration_internal.lease_enter_v1(p_extra integer) "
+                    "RETURNS integer LANGUAGE sql AS 'SELECT 1'"
+                )
+                conn.exec_driver_sql(
+                    "REVOKE ALL ON FUNCTION migration_internal.lease_enter_v1(integer) "
+                    "FROM PUBLIC"
+                )
+                conn.exec_driver_sql(
+                    "REVOKE ALL ON FUNCTION migration_internal.lease_enter_v1(integer) "
+                    f"FROM {pg.app_role}"
+                )
+                with pytest.raises(LeaseError) as exc:
+                    lease_mod.verify_installation(
+                        conn,
+                        migrator_role=pg.migrator_role,
+                        runtime_role=pg.app_role,
+                        expected_version=EXPECTED_PROTOCOL_VERSION,
+                    )
+                _assert_sqlstate(exc, "45004")
+                assert "multiple overloads" in str(exc.value)
+            finally:
+                transaction.rollback()
+        _assert_verified(pg)
+    finally:
+        engine.dispose()
 
 
 def test_concurrent_first_installation_is_idempotent(pg):

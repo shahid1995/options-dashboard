@@ -147,7 +147,7 @@ class Settings(BaseSettings):
     # migration_internal; the owner role is only used inside an explicit
     # SET ROLE window around Alembic DDL (Topology B).
     STRIKENOVA_MIGRATOR_ROLE: str = "strikenova_prod_migrator"
-    STRIKENOVA_RUNTIME_ROLE: str = "strikenova_production_app"
+    STRIKENOVA_RUNTIME_ROLE: str = ""
     STRIKENOVA_OWNER_ROLE: str = ""
 
     # Optional per-run nonce used only to correlate a rehearsal's lease
