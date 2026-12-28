@@ -120,8 +120,24 @@ class TestSqlstateHandling:
         assert lease.sqlstate_of(_FakeDBAPIError("45002")) == "45002"
         assert lease.sqlstate_of(RuntimeError("no state")) is None
 
+    def test_lock_timeout_is_capped_by_remaining_wait_budget(self, monkeypatch):
+        monkeypatch.setattr(lease.time, "monotonic", lambda: 12.345)
+        assert lease._bounded_lock_timeout_ms(10000, 12.595) == 250
+
+    def test_lock_timeout_reports_exhausted_wait_budget(self, monkeypatch):
+        monkeypatch.setattr(lease.time, "monotonic", lambda: 12.600)
+        assert lease._bounded_lock_timeout_ms(10000, 12.595) == 0
+
 
 class TestConfigurationValidation:
+    @pytest.mark.parametrize("wait", [0, -1, float("nan"), float("inf"), float("-inf"), 86400.5])
+    def test_invalid_lease_wait_is_rejected(self, wait):
+        with pytest.raises(ValidationError, match="MIGRATION_LEASE_WAIT_SECONDS"):
+            Settings(
+                DATABASE_URL="postgresql://r@h/db",
+                MIGRATION_LEASE_WAIT_SECONDS=wait,
+            )
+
     @pytest.mark.parametrize("ttl", [0, -1, 86400.5])
     def test_invalid_lease_ttl_is_rejected(self, ttl):
         with pytest.raises(ValidationError, match="MIGRATION_LEASE_TTL_SECONDS"):
