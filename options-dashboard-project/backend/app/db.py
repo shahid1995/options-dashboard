@@ -49,6 +49,12 @@ def normalize_database_url(url: str) -> str:
     return url
 
 
+def _runtime_config_error(message: str):
+    from app._migration_lease import LeaseError, SQLSTATE_CONFIG
+
+    return LeaseError(SQLSTATE_CONFIG, message)
+
+
 def _runtime_expected_role(url: str) -> str:
     """Return the authenticated login required for the runtime engine."""
     from sqlalchemy.engine import make_url
@@ -57,12 +63,12 @@ def _runtime_expected_role(url: str) -> str:
     configured = (getattr(settings, "STRIKENOVA_RUNTIME_ROLE", "") or "").strip()
     expected = configured or (parsed.username or "").strip()
     if not expected:
-        raise _config_error(
+        raise _runtime_config_error(
             "DATABASE_URL must name the runtime login so the authenticated "
             "database identity can be verified"
         )
     if configured and parsed.username != configured:
-        raise _config_error(
+        raise _runtime_config_error(
             "DATABASE_URL authority login does not match STRIKENOVA_RUNTIME_ROLE"
         )
     return expected
@@ -96,7 +102,7 @@ def _install_runtime_identity_guard(engine_, url: str) -> None:
             dbapi_connection.rollback()
         problems = _runtime_identity_problems(observed, expected_role)
         if problems:
-            raise _config_error(
+            raise _runtime_config_error(
                 "runtime connection authenticated as an unexpected database identity: "
                 + "; ".join(problems)
             )
