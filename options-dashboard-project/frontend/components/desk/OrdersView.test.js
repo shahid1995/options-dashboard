@@ -70,6 +70,16 @@ function html(renderFn) {
   return renderToStaticMarkup(renderFn());
 }
 
+function renderOrderRow(isExpanded = false) {
+  return html(() => (
+    <table>
+      <tbody>
+        <OrderRow order={MOCK_ORDER} isExpanded={isExpanded} onToggle={() => {}} />
+      </tbody>
+    </table>
+  ));
+}
+
 // ---- OrderStatusBadge tests ----
 
 describe("OrderStatusBadge", () => {
@@ -263,83 +273,41 @@ describe("OrderDetails", () => {
 
 describe("OrderRow", () => {
   it("renders order data in table row", () => {
-    const h = html(() => (
-      <table>
-        <tbody>
-          <OrderRow order={MOCK_ORDER} isExpanded={false} onToggle={() => {}} />
-        </tbody>
-      </table>
-    ));
+    const h = renderOrderRow(false);
     expect(h).toContain("NIFTY");
     expect(h).toContain("BUY");
     expect(h).toContain("CE");
   });
 
   it("renders expanded details", () => {
-    const h = html(() => (
-      <table>
-        <tbody>
-          <OrderRow order={MOCK_ORDER} isExpanded={true} onToggle={() => {}} />
-        </tbody>
-      </table>
-    ));
+    const h = renderOrderRow(true);
     expect(h).toContain("ORDER");
     expect(h).toContain("INSTRUMENT");
   });
 
   it("does not render details when collapsed", () => {
-    const h = html(() => (
-      <table>
-        <tbody>
-          <OrderRow order={MOCK_ORDER} isExpanded={false} onToggle={() => {}} />
-        </tbody>
-      </table>
-    ));
+    const h = renderOrderRow(false);
     expect(h).not.toContain("ORDER");
     expect(h).not.toContain("INSTRUMENT");
   });
 
   it("renders expiry date", () => {
-    const h = html(() => (
-      <table>
-        <tbody>
-          <OrderRow order={MOCK_ORDER} isExpanded={false} onToggle={() => {}} />
-        </tbody>
-      </table>
-    ));
+    const h = renderOrderRow(false);
     expect(h).toContain("Aug");
   });
 
   it("renders strike price", () => {
-    const h = html(() => (
-      <table>
-        <tbody>
-          <OrderRow order={MOCK_ORDER} isExpanded={false} onToggle={() => {}} />
-        </tbody>
-      </table>
-    ));
+    const h = renderOrderRow(false);
     expect(h).toContain("25,000");
   });
 
   it("renders filled/total quantity", () => {
-    const h = html(() => (
-      <table>
-        <tbody>
-          <OrderRow order={MOCK_ORDER} isExpanded={false} onToggle={() => {}} />
-        </tbody>
-      </table>
-    ));
+    const h = renderOrderRow(false);
     expect(h).toContain("2/2");
   });
 
   it("renders fill price", () => {
-    const h = html(() => (
-      <table>
-        <tbody>
-          <OrderRow order={MOCK_ORDER} isExpanded={false} onToggle={() => {}} />
-        </tbody>
-      </table>
-    ));
+    const h = renderOrderRow(false);
     expect(h).toContain("150");
   });
 });
