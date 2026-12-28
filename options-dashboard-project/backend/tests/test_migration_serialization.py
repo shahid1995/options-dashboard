@@ -128,6 +128,25 @@ class TestSqlstateHandling:
         monkeypatch.setattr(lease.time, "monotonic", lambda: 12.600)
         assert lease._bounded_lock_timeout_ms(10000, 12.595) == 0
 
+    def test_keyboard_interrupt_message_requires_status_check(self, monkeypatch, capsys):
+        from argparse import Namespace
+        from unittest.mock import patch
+
+        from app import migrate as migrate_module
+
+        args = Namespace(
+            command="bootstrap-lease",
+            func=lambda _args: (_ for _ in ()).throw(KeyboardInterrupt()),
+        )
+        parser = type("Parser", (), {"parse_args": lambda self, _argv: args})()
+        with patch.object(migrate_module, "_setup_logging"), patch.object(
+            migrate_module, "build_parser", return_value=parser
+        ):
+            assert migrate_module.main([]) == 130
+        message = capsys.readouterr().err
+        assert "may already have committed state" in message
+        assert "python -m app.migrate status" in message
+
 
 class TestConfigurationValidation:
     @pytest.mark.parametrize("wait", [0, -1, float("nan"), float("inf"), float("-inf"), 86400.5])
