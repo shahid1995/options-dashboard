@@ -513,7 +513,6 @@ def _verify_logical_target(migration_engine) -> None:
     Errors raised here never include a URL: only the failing attribute and the
     observation are reported.
     """
-    from sqlalchemy import create_engine
     from sqlalchemy.pool import NullPool
 
     runtime_url = _runtime_url_from_settings()
@@ -663,8 +662,6 @@ def _install_migration_identity_guard(engine_) -> None:
     SQLSTATE ``45004`` while the connection is still being created, so a
     wrong identity can never execute a statement on the migration path.
     """
-    from sqlalchemy import event
-
     migrator_role = _configured_migration_role()
 
     @event.listens_for(engine_, "connect")
@@ -884,7 +881,7 @@ def _run_guarded_migrations(
     connection and one transaction. ``enter`` is the first statement of that
     transaction and again the last statement before ``COMMIT``.
     """
-    from app._migration_lease import MigrationLease, preflight
+    from app._migration_lease import LeaseError, MigrationLease, preflight
 
     migration_engine = _migration_engine()
     lease = MigrationLease(migration_engine)
@@ -942,7 +939,7 @@ def _run_guarded_migrations(
     finally:
         try:
             lease.release()
-        except Exception:  # noqa: BLE001 - cleanup must never mask the cause
+        except (LeaseError, SQLAlchemyError):  # cleanup must never mask the migration cause
             logger.exception(
                 "migration lease cleanup failed (fingerprint=%s)", lease.fingerprint
             )
@@ -1102,10 +1099,8 @@ def init_db():
     Called ONCE from the FastAPI lifespan handler. Never called during
     request processing.
     """
-    import logging
-    from app import models  # noqa: F401  (registers tables on Base.metadata)
+    from app import models  # noqa: F401  # pylint: disable=unused-import
 
-    logger = logging.getLogger(__name__)
 
     # Conservative one-time backfill for pre-existing, provably unambiguous
     # executions. Rows already present are never duplicated. On PostgreSQL it
