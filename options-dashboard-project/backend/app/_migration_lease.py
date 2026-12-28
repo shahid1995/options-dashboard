@@ -1648,7 +1648,7 @@ class MigrationLease:
                             },
                         ).one()
                 self.state = LeaseState(
-                    owner_fingerprint=row.out_owner_fingerprint,
+                    fingerprint=row.out_owner_fingerprint,
                     expires_at=row.out_expires_at,
                     generation=int(row.out_generation),
                 )
@@ -1700,7 +1700,7 @@ class MigrationLease:
                 sqlstate_of(exc), _sanitize(exc), owner_fingerprint=self.fingerprint
             ) from None
         state = LeaseState(
-            owner_fingerprint=row.out_owner_fingerprint,
+            fingerprint=row.out_owner_fingerprint,
             expires_at=row.out_expires_at,
             generation=int(row.out_generation),
         )
