@@ -2,9 +2,10 @@
 import { useEffect, useState, useMemo, useCallback } from "react";
 import { getPaperOrdersFiltered } from "@/lib/api";
 import { C, fmtIN, SessionExpired, useIsMobile } from "@/lib/ui";
-import { isAuthError } from "@/lib/api";
 import { captureSessionFromUrl } from "@/lib/session";
 import { getStatus } from "@/lib/api";
+import { FilterRow, filterSelectStyle } from "./FilterControls";
+import { loadPaperRecords } from "./requestState";
 
 // ---- Constants ----
 
@@ -178,28 +179,11 @@ export function OrderTabs({ activeTab, onTabChange, counts }) {
 // ---- Filters ----
 
 export function OrderFilters({ filters, onFilterChange, isMobile }) {
-  const selectStyle = {
-    fontSize: 11,
-    padding: "4px 8px",
-    borderRadius: 4,
-    border: `1px solid ${C.border}`,
-    background: C.surface,
-    color: C.text,
-    cursor: "pointer",
-    minWidth: isMobile ? 80 : 100,
-  };
+  const selectStyle = filterSelectStyle(isMobile);
 
   return (
-    <div
-      style={{
-        display: "flex",
-        gap: 8,
-        marginBottom: 12,
-        flexWrap: "wrap",
-        alignItems: "center",
-      }}
-    >
-      <span style={{ fontSize: 10, color: C.faint, letterSpacing: 0.5 }}>FILTERS</span>
+    <FilterRow>
+
       <select
         value={filters.symbol}
         onChange={(e) => onFilterChange({ ...filters, symbol: e.target.value })}
@@ -528,21 +512,8 @@ function ErrorState({ message, onRetry }) {
           Retry
         </button>
       )}
-    </div>
+    </FilterRow>
   );
-}
-
-// ---- Cell style ----
-
-function cellStyle(isMobile) {
-  return {
-    padding: isMobile ? "6px 8px" : "8px 12px",
-    fontSize: 12,
-    verticalAlign: "middle",
-    whiteSpace: "nowrap",
-  };
-}
-
 // ---- Main page ----
 
 export default function OrdersPage() {
@@ -574,16 +545,12 @@ export default function OrdersPage() {
     if (filters.option_type) params.option_type = filters.option_type;
     if (filters.kind) params.kind = filters.kind;
 
-    getPaperOrdersFiltered(params)
-      .then((data) => {
-        setOrders(data);
-        setLoading(false);
-      })
-      .catch((e) => {
-        if (isAuthError(e)) setSessionExpired(true);
-        else setError(e.message);
-        setLoading(false);
-      });
+    void loadPaperRecords(getPaperOrdersFiltered(params), {
+      setData: setOrders,
+      setLoading,
+      setError,
+      setSessionExpired,
+    });
   }, [activeTab, filters]);
 
   useEffect(() => {
