@@ -969,7 +969,9 @@ def _run_alembic_migrations(
     logger = logging.getLogger(__name__)
     alembic_cfg = Config("alembic.ini")
     migration_url = assert_guarded_migration_configuration()
-    alembic_cfg.set_main_option("sqlalchemy.url", migration_url)
+    # ConfigParser treats raw percent signs as interpolation tokens; escape them
+    # so URL-encoded credentials survive unchanged in Alembic configuration.
+    alembic_cfg.set_main_option("sqlalchemy.url", migration_url.replace("%", "%%"))
 
     if migration_url.startswith("sqlite"):
         # Single-process by construction: no distributed lease is needed.
