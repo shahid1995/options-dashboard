@@ -119,6 +119,10 @@ Use a grouped, collapsible sidebar with a small set of primary destinations:
 - Strategy Lab — `/paper` (retain the existing route initially to avoid disrupting the current builder)
 - My Strategies — `/strategies`
 
+**PAPER TRADING**
+- Paper Desk — `/paper-desk` (new route)
+- Performance Centre — `/portfolio`
+
 **ACCOUNT**
 - Connections — `/brokers` (retain route)
 - Settings — `/settings`
