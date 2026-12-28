@@ -120,6 +120,14 @@ class TestSqlstateHandling:
         assert lease.sqlstate_of(_FakeDBAPIError("45002")) == "45002"
         assert lease.sqlstate_of(RuntimeError("no state")) is None
 
+    @pytest.mark.parametrize(
+        "wait",
+        [0, -1, float("nan"), float("inf"), float("-inf"), 86400.5],
+    )
+    def test_lease_client_rejects_invalid_wait_overrides(self, wait):
+        with pytest.raises(lease.LeaseError, match="wait_seconds"):
+            lease.MigrationLease(object(), wait_seconds=wait)
+
     def test_lock_timeout_is_capped_by_remaining_wait_budget(self, monkeypatch):
         monkeypatch.setattr(lease.time, "monotonic", lambda: 12.345)
         assert lease._bounded_lock_timeout_ms(10000, 12.595) == 250
