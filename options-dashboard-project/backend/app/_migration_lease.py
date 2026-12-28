@@ -27,6 +27,7 @@ only the 12-hex ``owner_fingerprint`` may appear in logs and exceptions.
 from __future__ import annotations
 
 import logging
+import math
 import random
 import secrets
 import time
@@ -1717,6 +1718,21 @@ class MigrationLease:
         self.wait_seconds = float(
             wait_seconds if wait_seconds is not None else settings.MIGRATION_LEASE_WAIT_SECONDS
         )
+        if not math.isfinite(self.wait_seconds) or not (0 < self.wait_seconds <= 86400):
+            raise LeaseError(
+                SQLSTATE_CONFIG,
+                "migration lease wait_seconds must be finite, > 0 and <= 86400",
+            )
+        if not math.isfinite(self.ttl_seconds) or not (0 < self.ttl_seconds <= 86400):
+            raise LeaseError(
+                SQLSTATE_CONFIG,
+                "migration lease ttl_seconds must be finite, > 0 and <= 86400",
+            )
+        if not (1 <= self.lock_timeout_ms <= 600000):
+            raise LeaseError(
+                SQLSTATE_CONFIG,
+                "migration lease lock_timeout_ms must be between 1 and 600000",
+            )
         self.protocol = protocol
         self._token = token or generate_token()
         self.state: LeaseState | None = None
