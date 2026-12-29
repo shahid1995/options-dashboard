@@ -115,11 +115,10 @@ describe("Design System — Tokens", () => {
       // Regression: `body` and `data` were declared twice each (a font-family
       // string and then a size object), so the object overwrote the family and
       // `fontFamily: TYPE.data` emitted an object. The families are now namespaced.
-      ["body", "data", "dataSmall", "display", "displayH1"].forEach((k) => {
+      ["body", "data", "dataSmall", "displayHero", "displayH1"].forEach((k) => {
         expect(typeof TYPE[k]).toBe("object");
         expect(typeof TYPE[k].size).toBe("string");
       });
-      expect(TYPE.displayHero).toBeDefined();
     });
 
     it("has all heading scales with real size/weight values", () => {
