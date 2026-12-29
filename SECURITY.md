@@ -195,9 +195,26 @@ An unrelated user's credential must never be selected as a fallback.
 
 Broker credentials/tokens stored in the database are encrypted through app/crypto.py.
 
-The current implementation derives a Fernet key from TOKEN_ENCRYPTION_KEY using PBKDF2-HMAC-SHA256 and uses the resulting Fernet instance for encryption/decryption.
+**Current format (`snenc:v2`).** Every encryption generates a fresh, cryptographically random 16-byte salt (`secrets.token_bytes`) and derives a Fernet key from TOKEN_ENCRYPTION_KEY + that salt with PBKDF2-HMAC-SHA256 (480,000 iterations). The salt is stored with the ciphertext in a versioned envelope:
+
+```text
+snenc:v2:<urlsafe-base64 salt>:<fernet token>
+```
+
+A unique salt per message removes the fixed-salt derivation weakness: two encryptions of the same secret never share a derived key.
+
+**Legacy compatibility (`v1`).** Existing rows hold bare Fernet tokens encrypted with a key derived from TOKEN_ENCRYPTION_KEY and the historical fixed salt. `decrypt()` still accepts that format, so stored credentials remain readable with no database migration. A legacy token is re-encrypted into the `snenc:v2` envelope the next time that credential is written.
 
 The encryption key itself must not be stored in the database or source repository.
+
+### 6.2.1 Previous-key configuration
+
+Decryption tries the current TOKEN_ENCRYPTION_KEY first, then each retired key listed in TOKEN_ENCRYPTION_PREVIOUS_KEYS. Two forms of that variable are supported:
+
+- **JSON array (preferred, exact):** `TOKEN_ENCRYPTION_PREVIOUS_KEYS='["old,key"," old-key "]'`. Each array element is used verbatim — no trimming, no splitting — so a retired key containing a comma or meaningful leading/trailing whitespace still decrypts ciphertext it encrypted.
+- **Legacy comma-separated string:** `TOKEN_ENCRYPTION_PREVIOUS_KEYS='old-key,older-key'`. Kept for backward compatibility. Limitation: this form splits on every comma and trims surrounding whitespace, so it cannot represent a key that contains a comma or significant surrounding spaces. Use the JSON array form for such keys.
+
+Configuration is validated and fails closed: an empty entry (a stray comma), a non-string element, an empty string in the array, or malformed JSON raises `ValueError` at decryption time rather than silently skipping keys or falling back to an unintended one. Validation and error messages never include key values.
 
 ### 6.3 Secret handling rules
 
@@ -215,16 +232,16 @@ Logs may contain safe operational identifiers such as short session prefixes whe
 
 ### 6.4 Key rotation
 
-The current encryption implementation does not perform automatic key rotation.
+The current encryption implementation does not perform automatic key rotation and does not automatically migrate stored ciphertext.
 
-Changing TOKEN_ENCRYPTION_KEY invalidates existing encrypted ciphertext until all affected records are re-encrypted with the new key.
+Rotation is a controlled procedure:
 
-Therefore a key rotation is an operational security change requiring:
+1. Move the retired key into TOKEN_ENCRYPTION_PREVIOUS_KEYS (JSON array form for exactness) and set the new value in TOKEN_ENCRYPTION_KEY. Because decryption tries the current key and then each previous key, existing ciphertext stays readable on both the `snenc:v2` envelope and the legacy `v1` format.
+2. Re-encrypt the affected broker credential/token records so they are written with the new key (a write under the new key produces a fresh `snenc:v2` envelope).
+3. Verify every affected record decrypts with the new key.
+4. Only then remove the retired key from TOKEN_ENCRYPTION_PREVIOUS_KEYS.
 
-1. controlled maintenance;
-2. re-encryption planning;
-3. complete coverage of broker credential/token records;
-4. verification before the old key is retired.
+A retired key must remain configured for as long as any ciphertext it encrypted still exists. Removing it early makes that ciphertext undecryptable (`InvalidToken`).
 
 Do not rotate the production encryption key casually.
 
