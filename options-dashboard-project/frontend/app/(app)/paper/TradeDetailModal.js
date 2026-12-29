@@ -45,13 +45,23 @@ export default function TradeDetailModal({ executionId, onClose }) {
   const resultColor = data?.result === "WIN" ? C.green : data?.result === "LOSS" ? C.red : C.gold;
 
   return (
-    <div
-      style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 10000 }}
-      onClick={onClose}
-    >
+    <>
+      {/* Backdrop: native button so click and keyboard both dismiss the dialog
+          (javascript:S6848 — was a plain div with onClick only). */}
+      <button
+        type="button"
+        aria-label="Close trade detail"
+        style={{ position: "fixed", inset: 0, width: "100%", height: "100%", border: "none", padding: 0, cursor: "default", background: "rgba(0,0,0,0.6)", zIndex: 10000 }}
+        onClick={onClose}
+      />
       <div
-        style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 12, padding: 20, width: 520, maxWidth: "92vw", maxHeight: "85vh", overflowY: "auto" }}
-        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Trade detail"
+        style={{ position: "fixed", left: "50%", top: "50%", transform: "translate(-50%, -50%)", background: C.surface, border: `1px solid ${C.border}`, borderRadius: 12, padding: 20, width: 520, maxWidth: "92vw", maxHeight: "85vh", overflowY: "auto", zIndex: 10001 }}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") onClose();
+        }}
       >
         {/* Header */}
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
@@ -151,6 +161,6 @@ export default function TradeDetailModal({ executionId, onClose }) {
           </>
         )}
       </div>
-    </div>
+    </>
   );
 }

@@ -691,18 +691,36 @@ export default function PortfolioAnalyticsPanel({ analytics, positionsWithLtp, c
 
       {/* Phase 7.0: Annotation edit modal */}
       {editingAnnotations && (
-        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 9999 }} onClick={() => setEditingAnnotations(null)}>
-          <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 10, padding: 20, width: 380, maxWidth: "90vw" }} onClick={(e) => e.stopPropagation()}>
+        <>
+        {/* Backdrop: a native button so click and keyboard both dismiss the dialog
+            (javascript:S6848 — was a plain div with onClick only). */}
+        <button
+          type="button"
+          aria-label="Close trade annotations"
+          style={{ position: "fixed", inset: 0, width: "100%", height: "100%", border: "none", padding: 0, cursor: "default", background: "rgba(0,0,0,0.5)", zIndex: 9999 }}
+          onClick={() => setEditingAnnotations(null)}
+        />
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Trade annotations"
+          style={{ position: "fixed", left: "50%", top: "50%", transform: "translate(-50%, -50%)", background: C.surface, border: `1px solid ${C.border}`, borderRadius: 10, padding: 20, width: 380, maxWidth: "90vw", zIndex: 10000 }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setEditingAnnotations(null);
+          }}
+        >
             <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 12 }}>Trade Annotations</div>
-            <label style={{ fontSize: 11, color: C.muted, display: "block", marginBottom: 4 }}>Tags (comma-separated)</label>
+            <label htmlFor="annotation-tags" style={{ fontSize: 11, color: C.muted, display: "block", marginBottom: 4 }}>Tags (comma-separated)</label>
             <input
+              id="annotation-tags"
               value={annotationDraft.tags}
               onChange={(e) => setAnnotationDraft((d) => ({ ...d, tags: e.target.value }))}
               placeholder="e.g. earnings, high-conviction"
               style={{ width: "100%", fontSize: 12, padding: "6px 8px", background: C.surface2, border: `1px solid ${C.border}`, borderRadius: 6, color: C.text, boxSizing: "border-box" }}
             />
-            <label style={{ fontSize: 11, color: C.muted, display: "block", marginTop: 10, marginBottom: 4 }}>Notes</label>
+            <label htmlFor="annotation-notes" style={{ fontSize: 11, color: C.muted, display: "block", marginTop: 10, marginBottom: 4 }}>Notes</label>
             <textarea
+              id="annotation-notes"
               value={annotationDraft.notes}
               onChange={(e) => setAnnotationDraft((d) => ({ ...d, notes: e.target.value }))}
               placeholder="Trade notes..."
@@ -722,7 +740,7 @@ export default function PortfolioAnalyticsPanel({ analytics, positionsWithLtp, c
               </div>
             </div>
           </div>
-        </div>
+        </>
       )}
 
       {/* Phase 7.1: Trade Detail Modal */}
@@ -732,8 +750,22 @@ export default function PortfolioAnalyticsPanel({ analytics, positionsWithLtp, c
 
       {/* Phase 7.1: Strategy Drill-Down Modal */}
       {strategyDrilldown && (
-        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 10000 }} onClick={closeStrategyDrilldown}>
-          <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 12, padding: 20, width: 560, maxWidth: "92vw", maxHeight: "85vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
+        <>
+        <button
+          type="button"
+          aria-label="Close strategy drill-down"
+          style={{ position: "fixed", inset: 0, width: "100%", height: "100%", border: "none", padding: 0, cursor: "default", background: "rgba(0,0,0,0.6)", zIndex: 10000 }}
+          onClick={closeStrategyDrilldown}
+        />
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Strategy drill-down"
+          style={{ position: "fixed", left: "50%", top: "50%", transform: "translate(-50%, -50%)", background: C.surface, border: `1px solid ${C.border}`, borderRadius: 12, padding: 20, width: 560, maxWidth: "92vw", maxHeight: "85vh", overflowY: "auto", zIndex: 10001 }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") closeStrategyDrilldown();
+          }}
+        >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
               <div style={{ fontSize: 14, fontWeight: 800 }}>Strategy: {strategyDrilldown}</div>
               <button onClick={closeStrategyDrilldown} style={{ fontSize: 18, color: C.muted, background: "none", border: "none", cursor: "pointer" }}>×</button>
@@ -809,7 +841,7 @@ export default function PortfolioAnalyticsPanel({ analytics, positionsWithLtp, c
               </>
             )}
           </div>
-        </div>
+        </>
       )}
     </div>
   );
