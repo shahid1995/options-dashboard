@@ -110,7 +110,7 @@ describe("Paper Desk (/paper-desk)", () => {
     };
     const { container } = mount();
     await flush();
-    expect(container.textContent).toContain("live P&L");
+    expect(container.textContent).toContain("Live P&L");
     expect(container.textContent).toContain("+₹325.00");
     expect(container.textContent).not.toContain("+₹900.00");
   });
