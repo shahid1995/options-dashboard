@@ -253,7 +253,9 @@ export function pairwiseComparison(a, b) {
     ratio: null,
     relativeDifference: null,
     normalizedDifference: null,
-    dominantSide: x === null && y === null ? "unavailable" : "unavailable",
+    // Not yet computable: at least one side is missing, so there is no dominant
+    // side. (Was a ternary whose branches were both "unavailable" — javascript:S3923.)
+    dominantSide: "unavailable",
   };
   if (x === null || y === null) return base;
   const absMax = Math.max(Math.abs(x), Math.abs(y));

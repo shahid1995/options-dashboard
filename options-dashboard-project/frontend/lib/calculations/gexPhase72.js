@@ -678,7 +678,10 @@ export function selectPrimaryFlip(currentSpot, crossings, dataQuality = null, sw
     if (mag > maxMagnitude) maxMagnitude = mag;
   }
 
-  // Score each crossing
+  // Score each crossing. Scores are composite floats, so a tie is an equality
+  // within SCORE_TIE_EPSILON rather than an exact `===` (javascript:S1244). The
+  // documented tie-break is unchanged: lowest crossingSpot wins, deterministically.
+  const SCORE_TIE_EPSILON = 1e-9;
   let best = null;
   let bestScore = -Infinity;
 
@@ -690,10 +693,9 @@ export function selectPrimaryFlip(currentSpot, crossings, dataQuality = null, sw
 
     const score = 0.5 * proximityScore + 0.3 * strengthScore + 0.2 * qualityScore;
 
-    if (
-      score > bestScore ||
-      (score === bestScore && (best == null || c.crossingSpot < best.crossingSpot))
-    ) {
+    const isTie = Math.abs(score - bestScore) <= SCORE_TIE_EPSILON;
+    const beatsOnTie = isTie && (best == null || c.crossingSpot < best.crossingSpot);
+    if (score > bestScore + SCORE_TIE_EPSILON || beatsOnTie) {
       best = c;
       bestScore = score;
     }

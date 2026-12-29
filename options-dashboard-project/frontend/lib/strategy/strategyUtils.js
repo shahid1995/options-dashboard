@@ -13,7 +13,12 @@
 // chain for each of these expiries before a multi-expiry (calendar/diagonal)
 // strategy can be fully priced or validated for execution.
 export function requiredExpiries(legs) {
-  return [...new Set((legs ?? []).map((l) => l.expiry).filter(Boolean))].sort();
+  // Explicit comparator: expiries are ISO YYYY-MM-DD, which compares
+  // chronologically as strings. A comparator removes the default
+  // alphabetical-sort ambiguity and makes the intent explicit (javascript:S2871).
+  return [...new Set((legs ?? []).map((l) => l.expiry).filter(Boolean))].sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
 }
 
 // Required expiries whose chain data has not been loaded yet. `chains` is a
