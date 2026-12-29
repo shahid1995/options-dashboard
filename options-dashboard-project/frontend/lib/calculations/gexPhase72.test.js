@@ -579,6 +579,24 @@ describe("Level F2 — order-independent tie resolution", () => {
     expect(selectPrimaryFlip(25000, [a, b], null, 1000).crossingSpot).toBe(24000);
     expect(selectPrimaryFlip(25000, [b, a], null, 1000).crossingSpot).toBe(24000);
   });
+
+  it("epsilon tie-breaking selects lowest crossingSpot when scores are nearly equal", () => {
+    // Proposed test values from CodeRabbit review that force epsilon rule:
+    // Scores approximately: 0.9499999985, 0.94999999925, 0.95
+    // The epsilon rule (lowest crossingSpot among tied candidates within tolerance)
+    // should select 24900 as the winner.
+    const crossings = [
+      { crossingSpot: 24900, gexA: 99.99999925, gexB: -50 },
+      { crossingSpot: 25000, gexA: 74.999999625, gexB: -50 },
+      { crossingSpot: 25100, gexA: 100, gexB: -50 },
+    ];
+    const result = selectPrimaryFlip(25000, crossings, null, 1000);
+    // All three scores are within 1e-9 of each other (max 0.95),
+    // so the epsilon rule selects the lowest crossingSpot: 24900
+    expect(result.crossingSpot).toBe(24900);
+    // The winner's compositeScore should be its own score, not the max candidate score
+    expect(result.compositeScore).toBeCloseTo(0.9499999985, 10);
+  });
 });
 
 // =============================================================================

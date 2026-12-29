@@ -25,14 +25,24 @@ Backward compatibility (legacy v1)
   the v2 envelope the next time the credential is written.
 
 Key rotation
-  TOKEN_ENCRYPTION_PREVIOUS_KEYS holds retired keys. Preferred form is a JSON
-  array of exact key strings (``'["old,key", " old "]'``); a legacy
-  comma-separated string is still accepted (it cannot express a key containing
-  a comma or significant surrounding whitespace). Both decrypt paths try the
-  current key first, then each previous key, so a key can be rotated by moving
-  the old value into TOKEN_ENCRYPTION_PREVIOUS_KEYS and setting the new
-  TOKEN_ENCRYPTION_KEY. Malformed configuration raises ValueError (fail closed).
-  Re-encrypt rows to complete the rotation and then drop the retired key.
+  TOKEN_ENCRYPTION_PREVIOUS_KEYS holds retired keys. Three forms are accepted,
+  in this order of explicit intent:
+
+  - ``json:[...]`` — explicit JSON array of exact key strings. Each element is
+    used verbatim (no trimming/splitting); malformed JSON fails closed.
+  - ``str:...`` — force the legacy comma-separated parse of the remainder, so a
+    literal legacy key that happens to look like a JSON array can be expressed.
+  - Bare value. A value that is a syntactically valid JSON array of strings is
+    read as that exact list (back-compatible with the previously documented
+    JSON form). Anything else — including a legacy key beginning with ``{`` or
+    ``[`` that is not valid JSON — is read as the legacy comma-separated list.
+
+  Both decrypt paths try the current key first, then each previous key, so a
+  key can be rotated by moving the old value into TOKEN_ENCRYPTION_PREVIOUS_KEYS
+  and setting the new TOKEN_ENCRYPTION_KEY. Malformed configuration raises
+  CryptoConfigurationError (a ValueError subclass) so callers can distinguish a
+  configuration fault from ordinary bad ciphertext. Re-encrypt rows to complete
+  the rotation and then drop the retired key.
 
 Security properties:
   - Tokens are never logged, repr'd, or returned in error messages.
@@ -68,14 +78,28 @@ _SALT_BYTES = 16
 _PBKDF2_ITERATIONS = 480_000
 _DERIVED_KEY_BYTES = 32
 
+# Explicit-format prefixes for TOKEN_ENCRYPTION_PREVIOUS_KEYS.
+_PREV_JSON_PREFIX = "json:"
+_PREV_STR_PREFIX = "str:"
+
+
+class CryptoConfigurationError(ValueError):
+    """Malformed/incomplete encryption configuration (fail closed).
+
+    Subclasses ValueError so existing ``except ValueError`` handlers keep
+    working, while decrypt call sites that must distinguish a configuration
+    fault from ordinary bad ciphertext can catch this specific type. Messages
+    never include key material.
+    """
+
 
 def _require_key() -> str:
-    """Return TOKEN_ENCRYPTION_KEY or raise ValueError when unset."""
+    """Return TOKEN_ENCRYPTION_KEY or raise CryptoConfigurationError when unset."""
     from app.config import settings
 
     key = getattr(settings, "TOKEN_ENCRYPTION_KEY", "")
     if not key:
-        raise ValueError(
+        raise CryptoConfigurationError(
             "TOKEN_ENCRYPTION_KEY must be set for broker credential encryption. "
             "Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(32))\""
         )
@@ -103,19 +127,25 @@ def _cached_fernet(key: str, salt: bytes) -> Fernet:
 def _previous_keys() -> list[str]:
     """Return retired encryption keys from TOKEN_ENCRYPTION_PREVIOUS_KEYS.
 
-    Two accepted forms, in this order:
+    Parsing contract (unambiguous, back-compatible):
 
-    - JSON array (preferred, exact): ``'["old,key", " old-key ", "k3"]'``.
-      Each element is used verbatim — no trimming, no splitting — so a retired
-      key containing a comma or meaningful leading/trailing whitespace stays
-      exactly as it was when it encrypted the ciphertext.
-    - Legacy comma-separated string (``"old-key,older-key"``). Kept for
-      backward compatibility; this form cannot represent a key containing a
-      comma or leading/trailing whitespace (documented limitation in
-      SECURITY.md).
+    1. ``json:[...]`` — an explicitly selected JSON array of exact key strings.
+       Elements are used verbatim (no trimming, no splitting). Malformed JSON,
+       a non-array, a non-string element or an empty string fails closed with
+       CryptoConfigurationError.
+    2. ``str:...`` — force the legacy comma-separated parse of the remainder.
+       Lets a legacy key that literally starts with ``[``/``{`` be expressed
+       even when the rest would not parse as a JSON array.
+    3. Bare value:
+       - If it is a syntactically valid JSON array whose elements are all
+         strings, it is that exact list (the previously documented JSON form).
+       - Otherwise it is the legacy comma-separated list: split on ``,``, trim
+         each entry, reject empty entries. This keeps a legacy single key such
+         as ``{old-key`` (previously one key) working instead of failing it as
+         malformed JSON.
 
-    Malformed configuration fails closed with ``ValueError`` rather than
-    silently skipping entries or falling back to an unintended key.
+    No key is ever reinterpreted silently: a legacy key is only treated as JSON
+    when the text is a genuinely valid JSON array of strings.
     """
     from app.config import settings
 
@@ -126,33 +156,52 @@ def _previous_keys() -> list[str]:
         # Already a sequence (e.g. set programmatically or from a JSON provider).
         return _validate_previous_keys(raw)
     if not isinstance(raw, str):
-        raise ValueError("TOKEN_ENCRYPTION_PREVIOUS_KEYS must be a string")
+        raise CryptoConfigurationError("TOKEN_ENCRYPTION_PREVIOUS_KEYS must be a string")
 
     stripped = raw.strip()
     if not stripped:
         return []
 
-    if stripped.startswith(("[", "{")):
-        # JSON form. Only a JSON array of key strings is valid.
+    if raw.startswith(_PREV_JSON_PREFIX):
+        body = raw[len(_PREV_JSON_PREFIX):].strip()
         try:
-            parsed = json.loads(stripped)
+            parsed = json.loads(body)
         except json.JSONDecodeError as exc:
-            raise ValueError(
-                "TOKEN_ENCRYPTION_PREVIOUS_KEYS looks like JSON but is not valid JSON"
+            raise CryptoConfigurationError(
+                "TOKEN_ENCRYPTION_PREVIOUS_KEYS json: value is not valid JSON"
             ) from exc
         if not isinstance(parsed, list):
-            raise ValueError("TOKEN_ENCRYPTION_PREVIOUS_KEYS JSON form must be an array of keys")
+            raise CryptoConfigurationError(
+                "TOKEN_ENCRYPTION_PREVIOUS_KEYS json: value must be a JSON array of keys"
+            )
         return _validate_previous_keys(parsed)
 
-    # Legacy comma-separated form. Trim whitespace around each entry (historical
-    # behaviour) and reject empty entries rather than silently dropping them.
+    if raw.startswith(_PREV_STR_PREFIX):
+        return _parse_legacy_comma_list(raw[len(_PREV_STR_PREFIX):])
+
+    # Bare value: only treat as JSON when it IS a valid JSON array of strings.
+    if stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list) and all(isinstance(v, str) for v in parsed):
+            return _validate_previous_keys(parsed)
+        # Not a valid JSON array of strings -> fall through to the legacy parse
+        # so a literal legacy key such as ``[old-key`` is preserved as one key.
+
+    return _parse_legacy_comma_list(raw)
+
+
+def _parse_legacy_comma_list(text: str) -> list[str]:
+    """Legacy comma-separated keys: split on ``,``, trim each, reject empties."""
     keys: list[str] = []
-    for part in raw.split(","):
+    for part in text.split(","):
         entry = part.strip()
         if not entry:
-            raise ValueError(
+            raise CryptoConfigurationError(
                 "TOKEN_ENCRYPTION_PREVIOUS_KEYS has an empty entry; remove the stray comma "
-                "or use the JSON array form for exact values"
+                "or use the json: form for exact values"
             )
         keys.append(entry)
     return keys
@@ -163,11 +212,11 @@ def _validate_previous_keys(values) -> list[str]:
     keys: list[str] = []
     for index, entry in enumerate(values):
         if not isinstance(entry, str):
-            raise ValueError(
+            raise CryptoConfigurationError(
                 f"TOKEN_ENCRYPTION_PREVIOUS_KEYS entry {index} must be a string"
             )
         if not entry:
-            raise ValueError(f"TOKEN_ENCRYPTION_PREVIOUS_KEYS entry {index} is empty")
+            raise CryptoConfigurationError(f"TOKEN_ENCRYPTION_PREVIOUS_KEYS entry {index} is empty")
         keys.append(entry)
     return keys
 

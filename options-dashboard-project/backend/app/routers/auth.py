@@ -108,6 +108,119 @@ def login(
 # GET /auth/callback — Phase 10.2B-2: BYOB-aware callback
 # ---------------------------------------------------------------------------
 
+def _persist_oauth_identity_sync(
+    profile: dict,
+    broker_id: str,
+    broker_account_id: str | None,
+    access_token: str,
+    expires_at,
+) -> tuple[str, str | None]:
+    """Run the whole OAuth persistence unit of work synchronously.
+
+    Executed on a worker thread via asyncio.to_thread. It opens and closes its
+    own SessionLocal, so no SQLAlchemy session crosses threads and no database
+    transaction is held across an await on the event loop. Everything (user,
+    broker connection, encrypted broker token and the session record) is
+    committed atomically in one transaction; on any failure the transaction is
+    rolled back and any in-memory token created for this attempt is removed.
+
+    Returns ``(session_id, connection_id)``.
+    """
+    from typing import Callable
+
+    db = SessionLocal()
+    session_id: str | None = None
+    try:
+        user = get_or_create_user_from_upstox(db, profile)
+        if user.status != "active":
+            db.rollback()
+            raise HTTPException(status_code=403, detail="StrikeNova account is not active")
+
+        connection = None
+        if broker_account_id:
+            connection = get_or_create_connection(
+                db, user.id, broker_id, broker_account_id
+            )
+        else:
+            logger.warning(
+                "Could not extract broker account ID from %s profile", broker_id
+            )
+
+        connection_id = connection.id if connection else None
+        # db_session=db: the token row joins THIS transaction (flush only, no
+        # own commit). set_token still encrypts the token here on the worker
+        # thread, so the 480k-iteration PBKDF2 never runs on the event loop.
+        session_id = token_store.set_token(
+            access_token,
+            connection_id=connection_id,
+            expires_at=expires_at,
+            db_session=db,
+        )
+        create_session_record(
+            db, user.id, session_id,
+            broker_connection_id=connection_id,
+        )
+        db.commit()
+        return session_id, connection_id
+    except Exception:
+        db.rollback()
+        if session_id:
+            try:
+                # Remove the in-memory token created above; its DB row was
+                # rolled back, so _clear_token_in_db is a no-op.
+                token_store.clear_token(session_id)
+            except Exception:  # pragma: no cover - defensive cleanup
+                logger.exception("Failed to clear token after callback persistence error")
+        raise
+    finally:
+        db.close()
+
+
+def _discard_cancelled_login_sync(session_id: str) -> None:
+    """Best-effort cleanup for a login whose callback was cancelled after the
+    worker committed a session: revoke the session record and clear the token
+    (memory + DB). Runs on a worker thread with its own session."""
+    from app.identity import UserSession, hash_session_id  # noqa: F401  (import check)
+
+    db = SessionLocal()
+    try:
+        revoke_session(db, session_id)
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        logger.warning(
+            "Could not revoke session after cancelled OAuth callback",
+            extra={"event": "auth.callback.cancel_revoke_failed", "session_prefix": session_id[:8]},
+        )
+    finally:
+        db.close()
+    try:
+        token_store.clear_token(session_id)
+    except Exception:  # pylint: disable=broad-exception-caught  # best-effort cleanup boundary
+        logger.warning(
+            "Could not clear token after cancelled OAuth callback",
+            extra={"event": "auth.callback.cancel_clear_failed", "session_prefix": session_id[:8]},
+        )
+
+
+async def _await_worker_settled(work: "asyncio.Future"):
+    """Wait for a shielded worker future to finish, absorbing repeated
+    cancellation. Returns its result, or None if it raised/was cancelled."""
+    while not work.done():
+        try:
+            await asyncio.shield(work)
+        except asyncio.CancelledError:
+            continue  # still pending: keep waiting so cleanup can be accurate
+        except Exception:
+            return None
+    if work.cancelled():
+        return None
+    exc = work.exception()
+    if exc is not None:
+        return None
+    return work.result()
+
+
 @router.get("/callback")
 async def callback(
     code: str | None = None,
@@ -166,64 +279,63 @@ async def callback(
         return RedirectResponse(f"{settings.FRONTEND_ORIGIN}?login_error={quote(e.message)}")
 
     # Phase 10.1: persist StrikeNova identity and durable session ownership.
-    db = SessionLocal()
-    session_id = None
+    #
+    # The ENTIRE persistence unit of work (user, connection, encrypted token,
+    # session record + commit) runs synchronously in ONE worker thread with its
+    # own SessionLocal. The event loop therefore never awaits while a database
+    # transaction or row lock is open, and no SQLAlchemy session crosses
+    # threads. The token write's PBKDF2 also runs off the event loop.
+    broker_account_id = adapter.extract_account_id(profile)
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=24)
     try:
-        user = get_or_create_user_from_upstox(db, profile)
-        if user.status != "active":
-            db.rollback()
-            raise HTTPException(status_code=403, detail="StrikeNova account is not active")
-
-        # Extract broker_account_id using adapter-specific logic (AD-6)
-        broker_account_id = adapter.extract_account_id(profile)
-        connection = None
-        if broker_account_id:
-            connection = get_or_create_connection(
-                db, user.id, broker_id, broker_account_id
+        work = asyncio.ensure_future(
+            asyncio.to_thread(
+                _persist_oauth_identity_sync,
+                profile,
+                broker_id,
+                broker_account_id,
+                access_token,
+                expires_at,
             )
-        else:
-            logger.warning(
-                "Could not extract broker account ID from %s profile", broker_id
-            )
+        )
+    except Exception:  # pragma: no cover - scheduling failure
+        logger.exception("Failed to schedule OAuth identity persistence")
+        return RedirectResponse(
+            f"{settings.FRONTEND_ORIGIN}?login_error=account_setup_failed"
+        )
 
-        # Offload the credential write off the event loop: token_store.set_token
-        # encrypts the token (fresh salt → 480k-iteration PBKDF2 on every write),
-        # which is CPU-bound and would otherwise stall unrelated async requests.
-        # to_thread runs the whole synchronous call in one worker thread; it
-        # opens and closes its own DB session internally (no session object is
-        # passed across threads).
-        session_id = await asyncio.to_thread(
-            token_store.set_token,
-            access_token,
-            connection_id=connection.id if connection else None,
-            expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
-        )
-        create_session_record(
-            db, user.id, session_id,
-            broker_connection_id=connection.id if connection else None,
-        )
-        db.commit()  # Commit all DB changes from this callback
-    except HTTPException:
-        if session_id:
-            token_store.clear_token(session_id)
+    try:
+        session_id, _connection_id = await asyncio.shield(work)
+    except asyncio.CancelledError:
+        # The callback was cancelled while the worker was running. The worker
+        # keeps running (a thread cannot be cancelled); wait for it to settle
+        # so we know whether it committed a session, then clean that up before
+        # re-raising. Nothing is left as a live session or cached token.
+        result = await _await_worker_settled(work)
+        if result is not None:
+            committed_session_id = result[0]
+            try:
+                await asyncio.to_thread(_discard_cancelled_login_sync, committed_session_id)
+            except asyncio.CancelledError:
+                _discard_cancelled_login_sync(committed_session_id)
+                raise
+            except Exception:  # pragma: no cover - defensive cleanup
+                logger.exception("Cleanup after cancelled OAuth callback failed")
         raise
-    except Exception:  # pylint: disable=broad-exception-caught  # OAuth callback boundary: roll back and redirect with a login error instead of a 500
-        db.rollback()
-        if session_id:
-            token_store.clear_token(session_id)
+    except HTTPException:
+        raise
+    except Exception:  # pylint: disable=broad-exception-caught  # OAuth callback boundary: redirect with a login error instead of a 500
         logger.exception("Failed to persist StrikeNova identity/session")
         return RedirectResponse(
             f"{settings.FRONTEND_ORIGIN}?login_error=account_setup_failed"
         )
-    finally:
-        db.close()
 
     # Phase 7.24.8: Also persist the token for CLI tools.
     try:
         from app.services.upstox_token_manager import UpstoxTokenManager
 
         _mgr = UpstoxTokenManager()
-        _mgr.save(access_token, expires_at=datetime.now(timezone.utc) + timedelta(hours=24))
+        _mgr.save(access_token, expires_at=expires_at)
     except Exception:  # pylint: disable=broad-exception-caught  # optional CLI token cache; failure must not fail the login
         logger.debug("Could not persist token to cache (non-critical)")
 

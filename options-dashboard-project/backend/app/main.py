@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import settings
+from app.crypto import CryptoConfigurationError
 from app.db import init_db, SessionLocal
 from app.routers import annotations, auth, candles, chains, gex, historical_gex, live_gex, paper, resolve, templates
 
@@ -252,7 +253,9 @@ def _get_analytics_token_for_gex(user_id: str, *, connection_id: str) -> str | N
             return get_analytics_token(db, user_id, "UPSTOX", connection_id=connection_id)
         finally:
             db.close()
-    except (ImportError, SQLAlchemyError):
+    except (ImportError, SQLAlchemyError, CryptoConfigurationError):
+        # A malformed encryption configuration must not escape as an uncaught
+        # exception on the GEX capture path; treat it as "no token" and log it.
         logger.warning("Failed to get Analytics Token for GEX capture")
         return None
 
