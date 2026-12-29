@@ -7,22 +7,8 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 // A valid session cookie may exist while browser storage has no session ID.
 // getSessionId always returns null here to model that cookie-only session.
-vi.mock("./session", () => ({
-  getSessionId: vi.fn(() => null),
-  setSessionId: vi.fn(),
-  clearSessionId: vi.fn(),
-  captureSessionFromUrl: vi.fn(),
-  captureGoogleIdTokenFromUrl: vi.fn(() => null),
-}));
-
-vi.mock("./api", () => ({
-  getStatus: vi.fn(),
-  getMe: vi.fn(),
-  logoutUser: vi.fn(),
-  loginEmail: vi.fn(),
-  registerEmail: vi.fn(),
-  loginGoogle: vi.fn(),
-}));
+vi.mock("./session", async () => (await import("@/test/authMocks")).cookieSessionMock());
+vi.mock("./api", async () => (await import("@/test/authMocks")).authApiMock());
 
 import { useAuth } from "./useAuth";
 import * as session from "./session";
@@ -105,6 +91,81 @@ function mountRaceProbe() {
   const harness = createMounter(RaceProbe);
   mounted.push(harness);
   return harness;
+}
+
+const USER_1 = { user_id: "user-1", email: "cookie@test.com" };
+const USER_2 = { user_id: "user-2", email: "fresh@test.com" };
+const RESURRECTED_USER = { user_id: "resurrected-user", email: "bad@test.com" };
+
+function mockPendingChecks(first, second) {
+  api.getStatus
+    .mockImplementationOnce(() => first.promise)
+    .mockImplementationOnce(() => second.promise);
+}
+
+function startRace(user) {
+  if (user) api.getMe.mockResolvedValue({ ...user, email: "cookie@test.com" });
+  const harness = mountRaceProbe();
+  const { container } = harness.mount();
+  click(findButton(container, "Refresh"));
+  return { harness, container };
+}
+
+async function clickAndFlush(harness, container, label, times = 1) {
+  for (let i = 0; i < times; i += 1) click(findButton(container, label));
+  await harness.flush();
+}
+
+async function mountSignedInRace() {
+  const harness = mountRaceProbe();
+  const { container } = harness.mount();
+  await harness.flush();
+  expect(stateOf(container)).toBe("signed in:user-1");
+  return { harness, container };
+}
+
+async function runPendingLogoutScenario(refreshCount) {
+  const logoutPending = deferred();
+  api.getStatus
+    .mockResolvedValueOnce({ logged_in: true })
+    .mockResolvedValue({ logged_in: true });
+  api.getMe
+    .mockResolvedValueOnce(USER_1)
+    .mockResolvedValue(RESURRECTED_USER);
+  api.logoutUser.mockImplementationOnce(() => logoutPending.promise);
+
+  const { harness, container } = await mountSignedInRace();
+  await clickAndFlush(harness, container, "Sign out");
+  await clickAndFlush(harness, container, "Refresh", refreshCount);
+
+  expect(api.getStatus).toHaveBeenCalledTimes(1);
+  expect(api.getMe).toHaveBeenCalledTimes(1);
+  expect(stateOf(container)).toBe("signed in:user-1");
+
+  logoutPending.resolve({ ok: true });
+  await harness.flush();
+
+  expect(stateOf(container)).toBe("signed out");
+  expect(session.clearSessionId).toHaveBeenCalled();
+  expect(api.getStatus).toHaveBeenCalledTimes(1);
+  expect(api.getMe).toHaveBeenCalledTimes(1);
+}
+
+function mockPostLogoutCheck(postLogoutStatus) {
+  api.getStatus
+    .mockResolvedValueOnce({ logged_in: true })
+    .mockImplementationOnce(() => postLogoutStatus.promise);
+  api.getMe.mockResolvedValueOnce(USER_1).mockResolvedValueOnce(USER_2);
+}
+
+async function finishPostLogoutCheck(harness, container, postLogoutStatus) {
+  await clickAndFlush(harness, container, "Refresh");
+  expect(api.getStatus).toHaveBeenCalledTimes(2);
+  expect(stateOf(container)).toBe("loading");
+  postLogoutStatus.resolve({ logged_in: true });
+  await harness.flush();
+  expect(api.getMe).toHaveBeenCalledTimes(2);
+  expect(stateOf(container)).toBe("signed in:user-2");
 }
 
 describe("useAuth — cookie-only session", () => {
@@ -295,24 +356,16 @@ describe("useAuth — cookie-only session", () => {
   it("ignores a stale check that finishes after a newer check", async () => {
     const first = deferred();
     const second = deferred();
-    api.getStatus
-      .mockImplementationOnce(() => first.promise)
-      .mockImplementationOnce(() => second.promise);
-    api.getMe.mockResolvedValue({ user_id: "new-user", email: "cookie@test.com" });
+    mockPendingChecks(first, second);
+    const { harness, container } = startRace({ user_id: "new-user" });
 
-    const harness = mountRaceProbe();
-    const { container } = harness.mount();
-
-    click(findButton(container, "Refresh"));
     second.resolve({ logged_in: true });
     await harness.flush();
-
     expect(stateOf(container)).toBe("signed in:new-user");
     expect(session.clearSessionId).not.toHaveBeenCalled();
 
     first.resolve({ logged_in: false });
     await harness.flush();
-
     expect(stateOf(container)).toBe("signed in:new-user");
     expect(session.clearSessionId).not.toHaveBeenCalled();
     expect(api.getStatus).toHaveBeenCalledTimes(2);
@@ -321,23 +374,15 @@ describe("useAuth — cookie-only session", () => {
   it("ignores an older successful check that finishes after a newer failed check", async () => {
     const first = deferred();
     const second = deferred();
-    api.getStatus
-      .mockImplementationOnce(() => first.promise)
-      .mockImplementationOnce(() => second.promise);
-    api.getMe.mockResolvedValue({ user_id: "old-user", email: "cookie@test.com" });
+    mockPendingChecks(first, second);
+    const { harness, container } = startRace({ user_id: "old-user" });
 
-    const harness = mountRaceProbe();
-    const { container } = harness.mount();
-
-    click(findButton(container, "Refresh"));
     second.reject({ message: "Could not reach the server." });
     await harness.flush();
-
     expect(stateOf(container)).toBe("error:Could not reach the server.");
 
     first.resolve({ logged_in: true });
     await harness.flush();
-
     expect(stateOf(container)).toBe("error:Could not reach the server.");
     expect(api.getMe).not.toHaveBeenCalled();
     expect(api.getStatus).toHaveBeenCalledTimes(2);
@@ -346,22 +391,15 @@ describe("useAuth — cookie-only session", () => {
   it("ignores an older failed check that finishes after a newer successful check", async () => {
     const first = deferred();
     const second = deferred();
-    api.getStatus
-      .mockImplementationOnce(() => first.promise)
-      .mockImplementationOnce(() => second.promise);
-    api.getMe.mockResolvedValue({ user_id: "new-user", email: "cookie@test.com" });
+    mockPendingChecks(first, second);
+    const { harness, container } = startRace({ user_id: "new-user" });
 
-    const harness = mountRaceProbe();
-    const { container } = harness.mount();
-
-    click(findButton(container, "Refresh"));
     second.resolve({ logged_in: true });
     await harness.flush();
     expect(stateOf(container)).toBe("signed in:new-user");
 
     first.reject({ message: "Old check failed." });
     await harness.flush();
-
     expect(stateOf(container)).toBe("signed in:new-user");
     expect(session.clearSessionId).not.toHaveBeenCalled();
   });
@@ -369,24 +407,16 @@ describe("useAuth — cookie-only session", () => {
   it("does not let an older completion clear the latest loading state or set the user", async () => {
     const first = deferred();
     const second = deferred();
-    api.getStatus
-      .mockImplementationOnce(() => first.promise)
-      .mockImplementationOnce(() => second.promise);
-    api.getMe.mockResolvedValue({ user_id: "latest-user", email: "cookie@test.com" });
+    mockPendingChecks(first, second);
+    const { harness, container } = startRace({ user_id: "latest-user" });
 
-    const harness = mountRaceProbe();
-    const { container } = harness.mount();
-
-    click(findButton(container, "Refresh"));
     first.resolve({ logged_in: true });
     await harness.flush();
-
     expect(stateOf(container)).toBe("loading");
     expect(api.getMe).not.toHaveBeenCalled();
 
     second.resolve({ logged_in: true });
     await harness.flush();
-
     expect(stateOf(container)).toBe("signed in:latest-user");
     expect(api.getStatus).toHaveBeenCalledTimes(2);
   });
@@ -493,152 +523,41 @@ describe("useAuth — cookie-only session", () => {
   });
 
   it("blocks a refresh during pending logout and ends signed out (Scenario A)", async () => {
-    const logoutPending = deferred();
-    api.getStatus
-      .mockResolvedValueOnce({ logged_in: true })
-      .mockResolvedValue({ logged_in: true });
-    api.getMe
-      .mockResolvedValueOnce({ user_id: "user-1", email: "cookie@test.com" })
-      .mockResolvedValue({ user_id: "resurrected-user", email: "bad@test.com" });
-    api.logoutUser.mockImplementationOnce(() => logoutPending.promise);
-
-    const harness = mountRaceProbe();
-    const { container } = harness.mount();
-
-    await harness.flush();
-    expect(stateOf(container)).toBe("signed in:user-1");
-
-    click(findButton(container, "Sign out"));
-    await harness.flush();
-
-    click(findButton(container, "Refresh"));
-    await harness.flush();
-
-    expect(api.getStatus).toHaveBeenCalledTimes(1);
-    expect(api.getMe).toHaveBeenCalledTimes(1);
-    expect(stateOf(container)).toBe("signed in:user-1");
-
-    logoutPending.resolve({ ok: true });
-    await harness.flush();
-
-    expect(stateOf(container)).toBe("signed out");
-    expect(session.clearSessionId).toHaveBeenCalled();
-    expect(api.getStatus).toHaveBeenCalledTimes(1);
-    expect(api.getMe).toHaveBeenCalledTimes(1);
+    await runPendingLogoutScenario(1);
   });
 
   it("blocks multiple refresh attempts during pending logout (Scenario C)", async () => {
-    const logoutPending = deferred();
-    api.getStatus
-      .mockResolvedValueOnce({ logged_in: true })
-      .mockResolvedValueOnce({ logged_in: true })
-      .mockRejectedValueOnce({ message: "Should not run during logout." });
-    api.getMe
-      .mockResolvedValueOnce({ user_id: "user-1", email: "cookie@test.com" })
-      .mockResolvedValue({ user_id: "resurrected-user", email: "bad@test.com" });
-    api.logoutUser.mockImplementationOnce(() => logoutPending.promise);
-
-    const harness = mountRaceProbe();
-    const { container } = harness.mount();
-
-    await harness.flush();
-    expect(stateOf(container)).toBe("signed in:user-1");
-
-    click(findButton(container, "Sign out"));
-    await harness.flush();
-
-    click(findButton(container, "Refresh"));
-    click(findButton(container, "Refresh"));
-    click(findButton(container, "Refresh"));
-    await harness.flush();
-
-    expect(api.getStatus).toHaveBeenCalledTimes(1);
-    expect(api.getMe).toHaveBeenCalledTimes(1);
-    expect(stateOf(container)).toBe("signed in:user-1");
-
-    logoutPending.resolve({ ok: true });
-    await harness.flush();
-
-    expect(stateOf(container)).toBe("signed out");
-    expect(session.clearSessionId).toHaveBeenCalled();
-    expect(api.getStatus).toHaveBeenCalledTimes(1);
-    expect(api.getMe).toHaveBeenCalledTimes(1);
+    await runPendingLogoutScenario(3);
   });
 
   it("allows a fresh auth check to run normally after logout completes", async () => {
     const postLogoutStatus = deferred();
-    api.getStatus
-      .mockResolvedValueOnce({ logged_in: true })
-      .mockImplementationOnce(() => postLogoutStatus.promise);
-    api.getMe
-      .mockResolvedValueOnce({ user_id: "user-1", email: "cookie@test.com" })
-      .mockResolvedValueOnce({ user_id: "user-2", email: "fresh@test.com" });
+    mockPostLogoutCheck(postLogoutStatus);
     api.logoutUser.mockResolvedValue({ ok: true });
+    const { harness, container } = await mountSignedInRace();
 
-    const harness = mountRaceProbe();
-    const { container } = harness.mount();
-
-    await harness.flush();
-    expect(stateOf(container)).toBe("signed in:user-1");
-
-    click(findButton(container, "Sign out"));
-    await harness.flush();
+    await clickAndFlush(harness, container, "Sign out");
     expect(stateOf(container)).toBe("signed out");
-
-    click(findButton(container, "Refresh"));
-    await harness.flush();
-
-    expect(api.getStatus).toHaveBeenCalledTimes(2);
-    expect(stateOf(container)).toBe("loading");
-
-    postLogoutStatus.resolve({ logged_in: true });
-    await harness.flush();
-
-    expect(api.getMe).toHaveBeenCalledTimes(2);
-    expect(stateOf(container)).toBe("signed in:user-2");
+    await finishPostLogoutCheck(harness, container, postLogoutStatus);
   });
 
   it("clears local state and releases the guard when backend logout fails", async () => {
     const logoutPending = deferred();
     const postLogoutStatus = deferred();
-    api.getStatus
-      .mockResolvedValueOnce({ logged_in: true })
-      .mockImplementationOnce(() => postLogoutStatus.promise);
-    api.getMe
-      .mockResolvedValueOnce({ user_id: "user-1", email: "cookie@test.com" })
-      .mockResolvedValueOnce({ user_id: "user-2", email: "fresh@test.com" });
+    mockPostLogoutCheck(postLogoutStatus);
     api.logoutUser.mockImplementationOnce(() => logoutPending.promise);
+    const { harness, container } = await mountSignedInRace();
 
-    const harness = mountRaceProbe();
-    const { container } = harness.mount();
-
-    await harness.flush();
-    expect(stateOf(container)).toBe("signed in:user-1");
-
-    click(findButton(container, "Sign out"));
-    await harness.flush();
-
-    click(findButton(container, "Refresh"));
-    await harness.flush();
+    await clickAndFlush(harness, container, "Sign out");
+    await clickAndFlush(harness, container, "Refresh");
     expect(api.getStatus).toHaveBeenCalledTimes(1);
     expect(api.getMe).toHaveBeenCalledTimes(1);
 
     logoutPending.reject(new Error("network down"));
     await harness.flush();
-
     expect(stateOf(container)).toBe("signed out");
     expect(session.clearSessionId).toHaveBeenCalled();
 
-    click(findButton(container, "Refresh"));
-    await harness.flush();
-
-    expect(api.getStatus).toHaveBeenCalledTimes(2);
-    expect(stateOf(container)).toBe("loading");
-
-    postLogoutStatus.resolve({ logged_in: true });
-    await harness.flush();
-
-    expect(api.getMe).toHaveBeenCalledTimes(2);
-    expect(stateOf(container)).toBe("signed in:user-2");
+    await finishPostLogoutCheck(harness, container, postLogoutStatus);
   });
 });

@@ -103,6 +103,20 @@ async function flushAuth() {
   for (let i = 0; i < 8; i += 1) await harness.flush();
 }
 
+async function expectSignedOutShell() {
+  harness = createMounter(TestApp);
+  const { container } = harness.mount();
+  await flushAuth();
+
+  const header = container.querySelector("header");
+  expect(api.getStatus).toHaveBeenCalledTimes(1);
+  expect(api.getMe).not.toHaveBeenCalled();
+  expect(session.clearSessionId).toHaveBeenCalled();
+  expect(header.textContent).toContain("Sign In");
+  expect(header.textContent).not.toContain("Cookie User");
+  expect(probe(container).textContent).toBe("signed-out");
+}
+
 describe("Shell top bar — shared backend auth state", () => {
   it("shows the cookie-only user in the shell and page with one backend auth check", async () => {
     harness = createMounter(TestApp);
@@ -139,34 +153,12 @@ describe("Shell top bar — shared backend auth state", () => {
 
   it("shows Sign In when the backend reports logged_in false", async () => {
     api.getStatus.mockResolvedValue({ logged_in: false });
-    harness = createMounter(TestApp);
-    const { container } = harness.mount();
-
-    await flushAuth();
-
-    const header = container.querySelector("header");
-    expect(api.getStatus).toHaveBeenCalledTimes(1);
-    expect(api.getMe).not.toHaveBeenCalled();
-    expect(session.clearSessionId).toHaveBeenCalled();
-    expect(header.textContent).toContain("Sign In");
-    expect(header.textContent).not.toContain("Cookie User");
-    expect(probe(container).textContent).toBe("signed-out");
+    await expectSignedOutShell();
   });
 
   it("shows Sign In when the backend returns 401", async () => {
     api.getStatus.mockRejectedValue({ response: { status: 401 }, message: "Not authenticated" });
-    harness = createMounter(TestApp);
-    const { container } = harness.mount();
-
-    await flushAuth();
-
-    const header = container.querySelector("header");
-    expect(api.getStatus).toHaveBeenCalledTimes(1);
-    expect(api.getMe).not.toHaveBeenCalled();
-    expect(session.clearSessionId).toHaveBeenCalled();
-    expect(header.textContent).toContain("Sign In");
-    expect(header.textContent).not.toContain("Cookie User");
-    expect(probe(container).textContent).toBe("signed-out");
+    await expectSignedOutShell();
   });
 
   it("shows Sign In and the inactive state for 403, not a normally authenticated user", async () => {

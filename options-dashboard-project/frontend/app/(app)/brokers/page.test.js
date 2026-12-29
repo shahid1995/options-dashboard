@@ -6,33 +6,14 @@ import { createMounter, stubMatchMedia, click } from "@/test/appTestUtils";
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 // Cookie-only session: no session ID in browser storage.
-vi.mock("@/lib/session", () => ({
-  getSessionId: vi.fn(() => null),
-  setSessionId: vi.fn(),
-  clearSessionId: vi.fn(),
-  captureSessionFromUrl: vi.fn(),
-  captureGoogleIdTokenFromUrl: vi.fn(() => null),
-}));
-
-vi.mock("@/lib/api", () => ({
-  getStatus: vi.fn(),
-  getMe: vi.fn(),
-  logoutUser: vi.fn(),
-  loginEmail: vi.fn(),
-  registerEmail: vi.fn(),
-  loginGoogle: vi.fn(),
-  getAnalyticsTokenStatus: vi.fn(),
-  getBrokerProfile: vi.fn(),
-  getPaperCapital: vi.fn(),
-  getMarketStatus: vi.fn(),
-  isAuthError: vi.fn((e) => e?.response?.status === 401),
-}));
-
-vi.mock("../paper/BrokerConnectionPanel", () => ({ default: () => null }));
-vi.mock("../settings/page", () => ({
-  BrokerSection: () => null,
-  AnalyticsTokenSection: () => null,
-}));
+vi.mock("@/lib/session", async () => (await import("@/test/authMocks")).cookieSessionMock());
+vi.mock("@/lib/api", async () => (await import("./brokersTestMocks")).brokersApiMock());
+vi.mock("../paper/BrokerConnectionPanel", async () =>
+  (await import("./brokersTestMocks")).brokerConnectionPanelMock()
+);
+vi.mock("../settings/page", async () =>
+  (await import("./brokersTestMocks")).settingsSectionsMock()
+);
 
 import ConnectionsPage from "./page";
 import * as session from "@/lib/session";

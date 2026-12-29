@@ -9,23 +9,14 @@ vi.mock("@/lib/useAuth", () => ({
   useAuth: vi.fn(),
 }));
 
-vi.mock("@/lib/session", () => ({
-  captureSessionFromUrl: vi.fn(),
-}));
-
-vi.mock("@/lib/api", () => ({
-  getAnalyticsTokenStatus: vi.fn(),
-  getBrokerProfile: vi.fn(),
-  getPaperCapital: vi.fn(),
-  getMarketStatus: vi.fn(),
-  isAuthError: vi.fn((e) => e?.response?.status === 401),
-}));
-
-vi.mock("../paper/BrokerConnectionPanel", () => ({ default: () => null }));
-vi.mock("../settings/page", () => ({
-  BrokerSection: () => null,
-  AnalyticsTokenSection: () => null,
-}));
+vi.mock("@/lib/session", async () => (await import("@/test/authMocks")).cookieSessionMock());
+vi.mock("@/lib/api", async () => (await import("./brokersTestMocks")).brokersApiMock());
+vi.mock("../paper/BrokerConnectionPanel", async () =>
+  (await import("./brokersTestMocks")).brokerConnectionPanelMock()
+);
+vi.mock("../settings/page", async () =>
+  (await import("./brokersTestMocks")).settingsSectionsMock()
+);
 
 import ConnectionsPage from "./page";
 import { useAuth } from "@/lib/useAuth";
