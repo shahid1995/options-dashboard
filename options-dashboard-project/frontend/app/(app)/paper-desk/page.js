@@ -238,7 +238,7 @@ function OverviewPanel({ isMobile }) {
                     const hasValue = livePnl != null && Number.isFinite(livePnl);
                     const isAvailable = priceStatus === "available";
                     const isStale = priceStatus === "stale";
-                    const label = isAvailable ? "Live P&amp;L" : isStale ? "Stale snapshot P&amp;L" : "P&amp;L unavailable";
+                    const label = isAvailable ? "Live P&L" : isStale ? "Stale snapshot P&L" : "P&L unavailable";
                     return (
                       <>
                         <div style={{ fontSize: 12.5, fontWeight: 700, color: !hasValue || priceStatus === "unavailable" ? C.faint : livePnl >= 0 ? C.green : C.red }}>
