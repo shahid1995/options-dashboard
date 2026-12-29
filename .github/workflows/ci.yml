@@ -44,9 +44,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - name: Install dependencies
-        run: npm ci
+      - name: Install dependencies (lockfile, no lifecycle scripts)
+        # --ignore-scripts blocks install-time lifecycle scripts (githubactions:S6505).
+        # The only locked package with an install script is esbuild, whose
+        # postinstall merely validates the platform binary already provided by
+        # its optionalDependency (@esbuild/linux-x64 on this runner), so tests
+        # and build work without it. fsevents is macOS-only.
+        run: npm ci --ignore-scripts
       - name: Run tests
-        run: npx vitest run
+        # Use the locally installed, lockfile-pinned vitest (no on-demand npx fetch).
+        run: npm test
       - name: Build
-        run: npx next build
+        # Use the locally installed, lockfile-pinned next CLI (no on-demand npx fetch).
+        run: npm run build
