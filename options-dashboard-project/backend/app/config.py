@@ -51,6 +51,12 @@ class Settings(BaseSettings):
     # and broker_tokens before deployment.
     TOKEN_ENCRYPTION_KEY: str = ""
 
+    # Phase SonarCloud remediation: retired encryption keys for rotation.
+    # Comma-separated list of previous TOKEN_ENCRYPTION_KEY values. Decryption
+    # tries TOKEN_ENCRYPTION_KEY first, then each of these, so a key can be
+    # rotated without making existing ciphertext unreadable. Empty by default.
+    TOKEN_ENCRYPTION_PREVIOUS_KEYS: str = ""
+
     # Phase A: Google OAuth
 
     # GEX capture configuration:

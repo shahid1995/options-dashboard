@@ -143,3 +143,126 @@ class TestCredentialEncryption:
         """FYERS refresh token must encrypt/decrypt correctly."""
         token = "eyJhbGciOiJIUzI1NiJ9.refresh_token_data_here"
         assert decrypt(encrypt(token)) == token
+
+
+class TestVersionedEnvelope:
+    """Phase SonarCloud remediation: per-message random salt + backward compat."""
+
+    def test_encrypt_returns_versioned_envelope_with_random_salt(self):
+        import base64
+        import app.crypto as crypto_mod
+
+        a = encrypt("same-secret")
+        b = encrypt("same-secret")
+        assert a.startswith(crypto_mod.ENVELOPE_PREFIX)
+        assert b.startswith(crypto_mod.ENVELOPE_PREFIX)
+        # Different salts per encryption operation (S6505 / python:S2053).
+        salt_a = a[len(crypto_mod.ENVELOPE_PREFIX):].split(":", 1)[0]
+        salt_b = b[len(crypto_mod.ENVELOPE_PREFIX):].split(":", 1)[0]
+        assert salt_a != salt_b
+        assert len(base64.urlsafe_b64decode(salt_a)) == crypto_mod._SALT_BYTES
+        # Both decrypt to the original plaintext.
+        assert decrypt(a) == decrypt(b) == "same-secret"
+
+    def test_round_trip_over_many_salts(self):
+        for i in range(10):
+            value = f"credential-{i}"
+            assert decrypt(encrypt(value)) == value
+
+    def test_legacy_fixed_salt_ciphertext_still_decrypts(self):
+        """A historical bare Fernet token (fixed-salt v1) must remain readable."""
+        import app.crypto as crypto_mod
+
+        legacy = crypto_mod.get_fernet().encrypt(b"legacy-broker-secret").decode("utf-8")
+        assert not legacy.startswith(crypto_mod.ENVELOPE_PREFIX)
+        assert decrypt(legacy) == "legacy-broker-secret"
+
+    def test_previous_key_decrypts_envelope_after_rotation(self):
+        """Rotation: ciphertext under an old key stays readable via previous keys."""
+        import app.crypto as crypto_mod
+        import app.config as config_mod
+
+        orig_key = config_mod.settings.TOKEN_ENCRYPTION_KEY
+        orig_prev = getattr(config_mod.settings, "TOKEN_ENCRYPTION_PREVIOUS_KEYS", "")
+        try:
+            config_mod.settings.TOKEN_ENCRYPTION_KEY = "old-key-value"
+            config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = ""
+            under_old = encrypt("rotate-me")
+
+            # Rotate: new current key, old key retired into previous keys.
+            config_mod.settings.TOKEN_ENCRYPTION_KEY = "new-key-value"
+            config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = "old-key-value"
+            assert decrypt(under_old) == "rotate-me"
+
+            # A fresh write uses the new key and still round-trips.
+            under_new = encrypt("rotate-me")
+            assert decrypt(under_new) == "rotate-me"
+        finally:
+            config_mod.settings.TOKEN_ENCRYPTION_KEY = orig_key
+            config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = orig_prev
+
+    def test_previous_key_decrypts_legacy_token_after_rotation(self):
+        """Rotation compatibility also covers historical fixed-salt tokens."""
+        import app.crypto as crypto_mod
+        import app.config as config_mod
+
+        orig_key = config_mod.settings.TOKEN_ENCRYPTION_KEY
+        orig_prev = getattr(config_mod.settings, "TOKEN_ENCRYPTION_PREVIOUS_KEYS", "")
+        try:
+            config_mod.settings.TOKEN_ENCRYPTION_KEY = "old-key-value"
+            legacy = (
+                crypto_mod._cached_fernet("old-key-value", crypto_mod._FIXED_SALT)
+                .encrypt(b"legacy-rotated")
+                .decode("utf-8")
+            )
+
+            config_mod.settings.TOKEN_ENCRYPTION_KEY = "new-key-value"
+            config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = "old-key-value"
+            assert decrypt(legacy) == "legacy-rotated"
+        finally:
+            config_mod.settings.TOKEN_ENCRYPTION_KEY = orig_key
+            config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = orig_prev
+
+    def test_unknown_key_fails_envelope_with_invalid_token(self):
+        import app.crypto as crypto_mod
+        import app.config as config_mod
+
+        orig_key = config_mod.settings.TOKEN_ENCRYPTION_KEY
+        orig_prev = getattr(config_mod.settings, "TOKEN_ENCRYPTION_PREVIOUS_KEYS", "")
+        try:
+            envelope = encrypt("bound-to-key")
+            config_mod.settings.TOKEN_ENCRYPTION_KEY = "different-key"
+            config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = ""
+            with pytest.raises(InvalidToken):
+                decrypt(envelope)
+        finally:
+            config_mod.settings.TOKEN_ENCRYPTION_KEY = orig_key
+            config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = orig_prev
+
+    def test_malformed_envelopes_raise_invalid_token(self):
+        import app.crypto as crypto_mod
+
+        prefix = crypto_mod.ENVELOPE_PREFIX
+        bad_envelopes = [
+            prefix,                                    # no body
+            f"{prefix}nosaltseparator",                # missing separator
+            f"{prefix}:onlysalt",                      # missing token
+            f"{prefix}not-base64!@@:{prefix}x",        # unnamed salt
+            f"{prefix}AAAA:not-a-fernet-token",        # wrong salt length + bad token
+            f"{prefix}c2FsdHNhbHRzYWx0c2FsdA:junk",     # 16-byte salt, bad token
+        ]
+        for bad in bad_envelopes:
+            with pytest.raises(InvalidToken):
+                decrypt(bad)
+
+    def test_decrypt_requires_configured_key(self):
+        import app.crypto as crypto_mod
+        import app.config as config_mod
+
+        orig_key = config_mod.settings.TOKEN_ENCRYPTION_KEY
+        try:
+            config_mod.settings.TOKEN_ENCRYPTION_KEY = ""
+            with pytest.raises(ValueError, match="TOKEN_ENCRYPTION_KEY must be set"):
+                decrypt("snenc:v2:AAAA:token")
+        finally:
+            config_mod.settings.TOKEN_ENCRYPTION_KEY = orig_key
