@@ -266,3 +266,115 @@ class TestVersionedEnvelope:
                 decrypt("snenc:v2:AAAA:token")
         finally:
             config_mod.settings.TOKEN_ENCRYPTION_KEY = orig_key
+
+class TestPreviousKeyRepresentation:
+    """Preserve exact previous-key values across rotation (PR #233 review A).
+
+    Contact: the legacy comma-separated form trimmed and split on commas, so a
+    retired key containing a comma or meaningful surrounding whitespace could
+    not decrypt its own ciphertext after rotation. The JSON array form keeps
+    each element verbatim.
+    """
+
+    def _set_keys(self, config_mod, current, previous):
+        config_mod.settings.TOKEN_ENCRYPTION_KEY = current
+        config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = previous
+
+    def _mint_v2(self, key):
+        import app.crypto as crypto_mod
+        salt = b"\x01" * 16
+        token = crypto_mod._cached_fernet(key, salt).encrypt(b"secret-v2").decode("utf-8")
+        import base64
+        return f"{crypto_mod.ENVELOPE_PREFIX}{base64.urlsafe_b64encode(salt).decode()}:{token}"
+
+    def _mint_legacy(self, key):
+        import app.crypto as crypto_mod
+        return crypto_mod._cached_fernet(key, crypto_mod._FIXED_SALT).encrypt(b"secret-v1").decode("utf-8")
+
+    def test_json_array_round_trip_and_rotation_comma_key(self):
+        import app.config as config_mod
+        import app.crypto as crypto_mod
+
+        orig_key = config_mod.settings.TOKEN_ENCRYPTION_KEY
+        orig_prev = config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS
+        try:
+            old_key = "old,key"
+            envelope = self._mint_v2(old_key)
+            legacy = self._mint_legacy(old_key)
+
+            # Rotate: new current key, retired old key listed in a JSON array.
+            self._set_keys(config_mod, "new-key", '["old,key"]')
+            assert crypto_mod.decrypt(envelope) == "secret-v2"
+            assert crypto_mod.decrypt(legacy) == "secret-v1"
+        finally:
+            self._set_keys(config_mod, orig_key, orig_prev)
+
+    def test_json_array_preserves_surrounding_whitespace_keys(self):
+        import app.config as config_mod
+        import app.crypto as crypto_mod
+
+        orig_key = config_mod.settings.TOKEN_ENCRYPTION_KEY
+        orig_prev = config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS
+        try:
+            old_key = " old-key "
+            envelope = self._mint_v2(old_key)
+
+            self._set_keys(config_mod, "new-key", '[" old-key "]')
+            assert crypto_mod.decrypt(envelope) == "secret-v2"
+        finally:
+            self._set_keys(config_mod, orig_key, orig_prev)
+
+    def test_legacy_comma_separated_form_still_works(self):
+        import app.crypto as crypto_mod
+        import app.config as config_mod
+
+        orig_key = config_mod.settings.TOKEN_ENCRYPTION_KEY
+        orig_prev = config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS
+        try:
+            envelope = self._mint_v2("plain-old")
+            self._set_keys(config_mod, "new-key", "plain-old, older-key")
+            assert crypto_mod.decrypt(envelope) == "secret-v2"
+        finally:
+            self._set_keys(config_mod, orig_key, orig_prev)
+
+    def test_comma_separated_form_cannot_preserve_comma_or_padding(self):
+        """Documented limitation: legacy form trims; JSON form keeps exact."""
+        import app.crypto as crypto_mod
+        import app.config as config_mod
+
+        orig_key = config_mod.settings.TOKEN_ENCRYPTION_KEY
+        orig_prev = config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS
+        try:
+            envelope = self._mint_v2("old,key")
+            self._set_keys(config_mod, "new-key", "old,key")  # legacy form splits on the comma
+            with pytest.raises(InvalidToken):
+                crypto_mod.decrypt(envelope)
+        finally:
+            self._set_keys(config_mod, orig_key, orig_prev)
+
+    def test_malformed_configuration_fails_closed(self):
+        import app.crypto as crypto_mod
+        import app.config as config_mod
+
+        orig_key = config_mod.settings.TOKEN_ENCRYPTION_KEY
+        orig_prev = config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS
+        try:
+            self._set_keys(config_mod, "new-key", "")
+            for bad in ['["unterminated', '["ok", 123]', '[""]', '{"k":"v"}', "a,,b", "a,"]:
+                config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = bad
+                with pytest.raises(ValueError):
+                    crypto_mod._previous_keys()
+        finally:
+            self._set_keys(config_mod, orig_key, orig_prev)
+
+    def test_empty_configuration_means_no_previous_keys(self):
+        import app.crypto as crypto_mod
+        import app.config as config_mod
+
+        orig_prev = config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS
+        try:
+            for empty in ("", "   ", None):
+                config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = empty
+                assert crypto_mod._previous_keys() == []
+        finally:
+            config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = orig_prev
