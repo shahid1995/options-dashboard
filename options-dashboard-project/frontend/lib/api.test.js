@@ -53,7 +53,7 @@ describe("session transport", () => {
     expect(header).toBe("stored-session-id");
   });
 
-  it("sends no session header for a cookie-only request but keeps credentials enabled", async () => {
+it("sends no session header for a cookie-only request but keeps credentials enabled", async () => {
     vi.stubGlobal("window", { localStorage: { getItem: () => null } });
     let captured;
     await api.get("/auth/status", {
@@ -64,7 +64,45 @@ describe("session transport", () => {
     });
 
     expect(captured.withCredentials).toBe(true);
-    const header = captured.headers?.get?.("X-Session-Id") ?? captured.headers?.["X-Session-Id"];
+    const header = captured.headers?.get?.("X-Session-Id") ?? captured.headers?.[
+      "X-Session-Id"
+    ];
+    expect(header == null).toBe(true);
+  });
+
+  it("sends a stored session ID as X-Session-Id and keeps credentials enabled for header-based request", async () => {
+    vi.stubGlobal("window", { localStorage: { getItem: () => "stored-session-id" } });
+    let captured;
+    const result = await api.get("/auth/status", {
+      adapter: async (config) => {
+        captured = config;
+        return { data: { logged_in: true }, status: 200, statusText: "OK", headers: {}, config };
+      },
+    });
+
+    expect(result.data).toEqual({ logged_in: true });
+    expect(captured.withCredentials).toBe(true);
+    const header = captured.headers?.get?.("X-Session-Id") ?? captured.headers?.[
+      "X-Session-Id"
+    ];
+    expect(header).toBe("stored-session-id");
+  });
+
+  it("can omit X-Session-Id header by passing skipSessionHeader config", async () => {
+    vi.stubGlobal("window", { localStorage: { getItem: () => "stored-session-id" } });
+    let captured;
+    await api.get("/auth/status", {
+      adapter: async (config) => {
+        captured = config;
+        return { data: { logged_in: true }, status: 200, statusText: "OK", headers: {}, config };
+      },
+      skipSessionHeader: true,
+    });
+
+    expect(captured.withCredentials).toBe(true);
+    const header = captured.headers?.get?.("X-Session-Id") ?? captured.headers?.[
+      "X-Session-Id"
+    ];
     expect(header == null).toBe(true);
   });
 });

@@ -196,7 +196,7 @@ function FlashMessage({ text, isError }) {
 
 // ─── Auth form (logged out) ────────────────────────────────────────────────
 
-function AuthForm({ authLogin, authRegister }) {
+function AuthForm({ authLogin, authRegister, authError, clearAuthError }) {
   const [mode, setMode] = useState("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -231,6 +231,7 @@ function AuthForm({ authLogin, authRegister }) {
     setMode((m) => (m === "login" ? "register" : "login"));
     setMessage(null);
     setIsError(false);
+    clearAuthError?.();
   };
 
   return (
@@ -287,6 +288,7 @@ function AuthForm({ authLogin, authRegister }) {
                 setMode(m);
                 setMessage(null);
                 setIsError(false);
+                clearAuthError?.();
               }}
               style={{
                 flex: 1,
@@ -343,7 +345,7 @@ function AuthForm({ authLogin, authRegister }) {
             onBlur={(e) => { e.target.style.borderColor = C.border; }}
           />
 
-          <FlashMessage text={message} isError={isError} />
+          <FlashMessage text={message || authError || null} isError={isError || !!authError} />
 
           <button
             type="submit"
@@ -733,7 +735,7 @@ function SettingsSectionLabel({ children, hint }) {
 }
 
 export default function SettingsPage() {
-  const { user, loading, isLoggedIn, login, register, logout, error, accountInactive, refresh } = useAuth();
+  const { user, loading, isLoggedIn, login, register, logout, clearAuthError, sessionError, authError, logoutError, error, accountInactive, refresh } = useAuth();
   const isMobile = useIsMobile();
 
   if (loading) {
@@ -762,21 +764,21 @@ export default function SettingsPage() {
           message="Your StrikeNova account is not active. Protected pages are unavailable. Retry after the account is reactivated."
           onRetry={refresh}
         />
-      ) : !isLoggedIn && error ? (
+      ) : !isLoggedIn && sessionError ? (
         <ErrorState
           title="Could not check your session"
-          message={error}
+          message={sessionError}
           onRetry={refresh}
         />
       ) : !isLoggedIn ? (
-        <AuthForm authLogin={login} authRegister={register} />
+        <AuthForm authLogin={login} authRegister={register} authError={authError} clearAuthError={clearAuthError} />
       ) : (
         <>
-          {error ? (
+          {sessionError ? (
             <div style={{ marginBottom: 16 }}>
               <Notice tone="negative" icon="alert">
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  {error}
+                  {sessionError}
                   <button
                     type="button"
                     onClick={refresh}
@@ -795,6 +797,13 @@ export default function SettingsPage() {
                     Retry
                   </button>
                 </span>
+              </Notice>
+            </div>
+          ) : null}
+          {logoutError ? (
+            <div style={{ marginBottom: 16 }}>
+              <Notice tone="negative" icon="alert">
+                {logoutError}
               </Notice>
             </div>
           ) : null}

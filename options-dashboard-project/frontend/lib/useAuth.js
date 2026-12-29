@@ -1,6 +1,7 @@
 "use client";
 import { createContext, createElement, useContext, useState, useEffect, useCallback, useRef } from "react";
 import {
+  getSessionId,
   setSessionId,
   clearSessionId,
   captureSessionFromUrl,
@@ -17,14 +18,26 @@ const AuthContext = createContext(null);
  * - Provides login (email), register, logout
  * - Exposes the authenticated user's identity
  * - Never exposes tokens or credentials
+ *
+ * Error categories are kept distinct:
+ *   - sessionError: failures from checkAuth() (session validation)
+ *   - authError:    failures from login()/register()/loginWithGoogle() (submission)
+ *   - logoutError:  failures from logout()
  */
 function useAuthState(enabled = true) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const [sessionError, setSessionError] = useState(null);
+  const [authError, setAuthError] = useState(null);
+  const [logoutError, setLogoutError] = useState(null);
   const [accountInactive, setAccountInactive] = useState(false);
   const authRequestId = useRef(0);
   const logoutInProgress = useRef(false);
+
+  const clearAuthError = useCallback(() => setAuthError(null), []);
+
+  // Backward-compatible alias for the session-check error.
+  const error = sessionError;
 
   // Capture session from OAuth callback URL fragment on mount
   useEffect(() => {
@@ -58,14 +71,15 @@ function useAuthState(enabled = true) {
       if (!status.logged_in) {
         clearSessionId();
         setUser(null);
-        setError(null);
+        setSessionError(null);
         setAccountInactive(false);
         return;
       }
       const me = await getMe();
       if (requestId !== authRequestId.current) return;
       setUser(me);
-      setError(null);
+      setSessionError(null);
+      setLogoutError(null);
       setAccountInactive(false);
     } catch (e) {
       if (requestId !== authRequestId.current) return;
@@ -74,18 +88,19 @@ function useAuthState(enabled = true) {
         // The backend rejected the session: clear the stale session ID.
         clearSessionId();
         setUser(null);
-        setError(null);
+        setSessionError(null);
+        setLogoutError(null);
         setAccountInactive(false);
       } else if (status === 403) {
         // Inactive account: keep the stored session ID, but remove the
         // in-memory user so protected content is denied immediately.
         setUser(null);
-        setError(e?.message || "StrikeNova account is not active");
+        setSessionError(e?.message || "StrikeNova account is not active");
         setAccountInactive(true);
       } else {
         // Network and server errors are not proof that the session is
         // invalid: keep the stored session ID and show an error/retry state.
-        setError(e?.message || "Failed to check auth status");
+        setSessionError(e?.message || "Failed to check auth status");
       }
     } finally {
       if (requestId === authRequestId.current) setLoading(false);
@@ -97,7 +112,7 @@ function useAuthState(enabled = true) {
   }, [enabled, checkAuth]);
 
   const login = useCallback(async (email, password) => {
-    setError(null);
+    setAuthError(null);
     try {
       const result = await loginEmail(email, password);
       if (result.session_id) {
@@ -105,28 +120,29 @@ function useAuthState(enabled = true) {
       }
       setUser(result.user || null);
       setAccountInactive(false);
+      setSessionError(null);
       return result;
     } catch (e) {
       const msg = e?.response?.data?.detail || e.message || "Login failed";
-      setError(msg);
+      setAuthError(msg);
       throw new Error(msg);
     }
   }, []);
 
   const register = useCallback(async (email, password, displayName) => {
-    setError(null);
+    setAuthError(null);
     try {
       const result = await registerEmail(email, password, displayName);
       return result;
     } catch (e) {
       const msg = e?.response?.data?.detail || e.message || "Registration failed";
-      setError(msg);
+      setAuthError(msg);
       throw new Error(msg);
     }
   }, []);
 
   const loginWithGoogle = useCallback(async (credential, state) => {
-    setError(null);
+    setAuthError(null);
     try {
       const result = await loginGoogle(credential, state);
       if (result.session_id) {
@@ -134,10 +150,11 @@ function useAuthState(enabled = true) {
       }
       setUser(result.user || null);
       setAccountInactive(false);
+      setSessionError(null);
       return result;
     } catch (e) {
       const msg = e?.response?.data?.detail || e.message || "Google login failed";
-      setError(msg);
+      setAuthError(msg);
       throw new Error(msg);
     }
   }, []);
@@ -147,31 +164,72 @@ function useAuthState(enabled = true) {
     logoutInProgress.current = true;
     // Invalidate any in-flight auth check so it cannot restore the user.
     authRequestId.current += 1;
+    setLogoutError(null);
+
+    let result = "success"; // "success" | "already-invalid" | "failed"
+    let errorMsg = null;
+    const hadLocalSession = !!getSessionId();
     try {
       await logoutUser();
-    } catch {
-      // Ignore logout errors — clear local state regardless
+    } catch (e) {
+      const status = e?.response?.status;
+      if (status === 401 && hadLocalSession) {
+        // A stale X-Session-Id header can take precedence over a valid
+        // cookie. Retry without the header so the backend evaluates the
+        // cookie before we conclude the browser is signed out.
+        try {
+          await logoutUser({ skipSessionHeader: true });
+        } catch (e2) {
+          const status2 = e2?.response?.status;
+          if (status2 === 401) {
+            result = "already-invalid";
+          } else {
+            result = "failed";
+            errorMsg = e2?.response?.data?.detail || e2?.message || "Sign-out failed.";
+          }
+        }
+      } else if (status === 401) {
+        // Server session is already invalid: treat as signed out.
+        result = "already-invalid";
+      } else {
+        result = "failed";
+        errorMsg = e?.response?.data?.detail || e?.message || "Sign-out failed.";
+      }
     }
+
     // Invalidate any checks that started before or during logout.
     authRequestId.current += 1;
-    clearSessionId();
-    setUser(null);
-    setError(null);
-    setAccountInactive(false);
-    setLoading(false);
+
+    if (result === "success" || result === "already-invalid") {
+      clearSessionId();
+      setUser(null);
+      setSessionError(null);
+      setAuthError(null);
+      setLogoutError(null);
+      setAccountInactive(false);
+      setLoading(false);
+    } else {
+      // Preserve the authenticated user and session transport; surface error.
+      setLogoutError(errorMsg);
+    }
     logoutInProgress.current = false;
   }, []);
 
   return {
     user,
     loading,
-    error,
+    sessionError,
+    authError,
+    logoutError,
+    // Backward-compatible alias.
+    error: sessionError,
     accountInactive,
     isLoggedIn: !!user,
     login,
     loginWithGoogle,
     register,
     logout,
+    clearAuthError,
     refresh: checkAuth,
   };
 }

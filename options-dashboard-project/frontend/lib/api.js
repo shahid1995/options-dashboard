@@ -11,7 +11,9 @@ export const api = axios.create({
 // the backend is on a different site.
 api.interceptors.request.use((config) => {
   const sessionId = getSessionId();
-  if (sessionId) config.headers["X-Session-Id"] = sessionId;
+  if (sessionId && config.skipSessionHeader !== true) {
+    config.headers["X-Session-Id"] = sessionId;
+  }
   return config;
 });
 
@@ -48,7 +50,14 @@ export const loginEmail = (email, password) =>
 
 export const getMe = () => api.get("/auth/me").then((r) => r.data);
 
-export const logoutUser = () => api.post("/auth/logout").then((r) => r.data);
+export const logoutUser = (config) => {
+  if (config && config.skipSessionHeader) {
+    return api
+      .post("/auth/logout", undefined, { skipSessionHeader: true })
+      .then((r) => r.data);
+  }
+  return api.post("/auth/logout").then((r) => r.data);
+};
 
 // ---- Phase A: Google OAuth ----
 

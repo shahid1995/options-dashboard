@@ -1,7 +1,11 @@
+// @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { JSDOM } from "jsdom";
+import { createMounter, click, typeInto, stubMatchMedia } from "@/test/appTestUtils";
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 // Mock the useAuth hook and API modules
 vi.mock("@/lib/useAuth", () => ({
@@ -96,6 +100,7 @@ describe("SettingsPage — auth check unavailable", () => {
       user: null,
       loading: false,
       isLoggedIn: false,
+      sessionError: "Could not reach the server. Check your connection and try again.",
       error: "Could not reach the server. Check your connection and try again.",
       refresh: vi.fn(),
       login: vi.fn(),
@@ -107,6 +112,49 @@ describe("SettingsPage — auth check unavailable", () => {
     expect(html).toContain("Could not reach the server");
     expect(html).toContain("Retry");
     expect(html).not.toContain("Create Account");
+  });
+
+  it("keeps the sign-in form visible and shows the login error inside it when authError is set", () => {
+    useAuth.mockReturnValue({
+      user: null,
+      loading: false,
+      isLoggedIn: false,
+      sessionError: null,
+      authError: "Invalid credentials",
+      error: null,
+      accountInactive: false,
+      refresh: vi.fn(),
+      login: vi.fn(),
+      register: vi.fn(),
+      logout: vi.fn(),
+    });
+    const html = renderToStaticMarkup(React.createElement(SettingsPage));
+    expect(html).toContain("Email address");
+    expect(html).toContain("Password");
+    expect(html).toContain("Sign In");
+    expect(html).toContain("Invalid credentials");
+    expect(html).not.toContain("Could not check your session");
+  });
+
+  it("keeps the registration form visible and shows the registration error inside it when authError is set", () => {
+    useAuth.mockReturnValue({
+      user: null,
+      loading: false,
+      isLoggedIn: false,
+      sessionError: null,
+      authError: "Email already registered",
+      error: null,
+      accountInactive: false,
+      refresh: vi.fn(),
+      login: vi.fn(),
+      register: vi.fn(),
+      logout: vi.fn(),
+    });
+    const html = renderToStaticMarkup(React.createElement(SettingsPage));
+    expect(html).toContain("Email address");
+    expect(html).toContain("Password");
+    expect(html).toContain("Email already registered");
+    expect(html).not.toContain("Could not check your session");
   });
 
   it("shows a distinct inactive-account state instead of the sign-in form or generic error", () => {
@@ -210,10 +258,26 @@ describe("SettingsPage — logged in state (polished sections)", () => {
     expect(html).toContain("BYOB ARCHITECTURE");
   });
 
+  it("shows a logout error notice without turning it into a session-check or login error", () => {
+    useAuth.mockReturnValue({
+      ...loggedIn,
+      sessionError: null,
+      authError: null,
+      logoutError: "Sign-out failed.",
+      accountInactive: false,
+      refresh: vi.fn(),
+    });
+    const html = renderToStaticMarkup(React.createElement(SettingsPage));
+    expect(html).toContain("Sign-out failed.");
+    expect(html).not.toContain("Could not check your session");
+    expect(html).not.toContain("Invalid credentials");
+  });
+
   it("shows a visible retry warning while keeping account content when a signed-in refresh fails", () => {
     const refresh = vi.fn();
     useAuth.mockReturnValue({
       ...loggedIn,
+      sessionError: "Could not reach the server. Check your connection and try again.",
       error: "Could not reach the server. Check your connection and try again.",
       accountInactive: false,
       refresh,
@@ -257,5 +321,114 @@ describe("SettingsPage — logged in state (polished sections)", () => {
     expect(hint).not.toMatch(/recovery code/i);
     expect(hint).not.toMatch(/authenticator|two-factor|2FA/i);
     expect(hint).not.toMatch(/active[- ]sessions?/i);
+  });
+});
+
+describe("SettingsPage — failed login interaction", () => {
+  let harness;
+  beforeEach(() => {
+    vi.clearAllMocks();
+    stubMatchMedia(false);
+    const login = vi.fn().mockRejectedValue(new Error("Invalid credentials"));
+    const register = vi.fn();
+    useAuth.mockReturnValue({
+      user: null,
+      loading: false,
+      isLoggedIn: false,
+      sessionError: null,
+      authError: null,
+      error: null,
+      accountInactive: false,
+      refresh: vi.fn(),
+      login,
+      register,
+      logout: vi.fn(),
+    });
+    harness = createMounter(SettingsPage);
+  });
+  afterEach(() => {
+    harness?.unmountAll();
+    harness = null;
+    document.body.innerHTML = "";
+  });
+
+  it("keeps the sign-in form visible, preserves the entered email, and shows the error after a failed login", async () => {
+    const { container } = harness.mount();
+    await harness.flush();
+
+    const emailInput = container.querySelector('input[type="email"]');
+    const passwordInput = container.querySelector('input[type="password"]');
+    typeInto(emailInput, "user@example.com");
+    typeInto(passwordInput, "wrongpass");
+
+    const submit = container.querySelector('button[type="submit"]');
+    click(submit);
+    await harness.flush();
+
+    expect(container.querySelector("form")).toBeTruthy();
+    expect(container.querySelector('input[type="email"]')).toBeTruthy();
+    expect(container.querySelector('input[type="password"]')).toBeTruthy();
+    expect(container.textContent).toContain("Sign In");
+    expect(emailInput.value).toBe("user@example.com");
+    expect(container.textContent).toContain("Invalid credentials");
+  });
+});
+
+describe("SettingsPage — failed registration interaction", () => {
+  let harness;
+  beforeEach(() => {
+    vi.clearAllMocks();
+    stubMatchMedia(false);
+    const login = vi.fn();
+    const register = vi.fn().mockRejectedValue(new Error("Email already registered"));
+    useAuth.mockReturnValue({
+      user: null,
+      loading: false,
+      isLoggedIn: false,
+      sessionError: null,
+      authError: null,
+      error: null,
+      accountInactive: false,
+      refresh: vi.fn(),
+      login,
+      register,
+      logout: vi.fn(),
+    });
+    harness = createMounter(SettingsPage);
+  });
+  afterEach(() => {
+    harness?.unmountAll();
+    harness = null;
+    document.body.innerHTML = "";
+  });
+
+  it("keeps the registration form visible, preserves entered values, and shows the error after a failed registration", async () => {
+    const { container } = harness.mount();
+    await harness.flush();
+
+    const createTab = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === "Create Account"
+    );
+    click(createTab);
+    await harness.flush();
+
+    const displayNameInput = container.querySelector('input[type="text"]');
+    const emailInput = container.querySelector('input[type="email"]');
+    const passwordInput = container.querySelector('input[type="password"]');
+    typeInto(displayNameInput, "Test User");
+    typeInto(emailInput, "new@example.com");
+    typeInto(passwordInput, "password123");
+
+    const submit = container.querySelector('button[type="submit"]');
+    click(submit);
+    await harness.flush();
+
+    expect(container.querySelector("form")).toBeTruthy();
+    expect(container.querySelector('input[type="email"]')).toBeTruthy();
+    expect(container.querySelector('input[type="password"]')).toBeTruthy();
+    expect(container.textContent).toContain("Create Account");
+    expect(displayNameInput.value).toBe("Test User");
+    expect(emailInput.value).toBe("new@example.com");
+    expect(container.textContent).toContain("Email already registered");
   });
 });

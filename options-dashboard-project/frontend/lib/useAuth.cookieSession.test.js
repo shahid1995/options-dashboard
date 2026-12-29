@@ -27,9 +27,11 @@ function deferred() {
 function stateText(auth) {
   if (auth.loading) return "loading";
   if (auth.accountInactive) {
-    return `inactive:${auth.user?.user_id || "no-user"}:${auth.error || ""}`;
+    return `inactive:${auth.user?.user_id || "no-user"}:${auth.error || auth.sessionError || ""}`;
   }
-  if (auth.error) return `error:${auth.error}`;
+  const sessionErr = auth.sessionError || auth.error;
+  if (sessionErr) return `error:${sessionErr}`;
+  if (auth.logoutError) return `signed in:${auth.user?.user_id || ""}:logout-error:${auth.logoutError}`;
   if (!auth.isLoggedIn) return "signed out";
   return `signed in:${auth.user?.user_id || ""}`;
 }
@@ -541,7 +543,7 @@ describe("useAuth — cookie-only session", () => {
     await finishPostLogoutCheck(harness, container, postLogoutStatus);
   });
 
-  it("clears local state and releases the guard when backend logout fails", async () => {
+  it("preserves authentication state and session transport when backend logout fails (network error)", async () => {
     const logoutPending = deferred();
     const postLogoutStatus = deferred();
     mockPostLogoutCheck(postLogoutStatus);
@@ -555,9 +557,117 @@ describe("useAuth — cookie-only session", () => {
 
     logoutPending.reject(new Error("network down"));
     await harness.flush();
-    expect(stateOf(container)).toBe("signed out");
-    expect(session.clearSessionId).toHaveBeenCalled();
+    expect(stateOf(container)).toBe("signed in:user-1:logout-error:network down");
+    expect(session.clearSessionId).not.toHaveBeenCalled();
 
     await finishPostLogoutCheck(harness, container, postLogoutStatus);
+  });
+
+  it("treats HTTP 401 during logout as already signed out and clears local state", async () => {
+    api.getStatus.mockResolvedValue({ logged_in: true });
+    api.getMe.mockResolvedValue(USER_1);
+    api.logoutUser.mockRejectedValueOnce({
+      response: { status: 401, data: { detail: "Not logged in" } },
+      message: "Request failed with status code 401",
+    });
+    const { harness, container } = await mountSignedInRace();
+
+    await clickAndFlush(harness, container, "Sign out");
+    expect(stateOf(container)).toBe("signed out");
+    expect(session.clearSessionId).toHaveBeenCalled();
+  });
+
+  it("retries logout without X-Session-Id after 401 and clears state when the cookie session is valid", async () => {
+    session.getSessionId.mockReturnValue("stored-session-id");
+    api.getStatus.mockResolvedValue({ logged_in: true });
+    api.getMe.mockResolvedValue(USER_1);
+    api.logoutUser.mockImplementation((config) => {
+      if (config && config.skipSessionHeader) return Promise.resolve({ ok: true });
+      return Promise.reject({
+        response: { status: 401, data: { detail: "Not logged in" } },
+        message: "Request failed with status code 401",
+      });
+    });
+    const { harness, container } = await mountSignedInRace();
+
+    await clickAndFlush(harness, container, "Sign out");
+    expect(stateOf(container)).toBe("signed out");
+    expect(session.clearSessionId).toHaveBeenCalled();
+    expect(api.logoutUser).toHaveBeenCalledWith({ skipSessionHeader: true });
+  });
+
+  it("clears stale local state when cookie-only logout also returns 401", async () => {
+    session.getSessionId.mockReturnValue("stored-session-id");
+    api.getStatus.mockResolvedValue({ logged_in: true });
+    api.getMe.mockResolvedValue(USER_1);
+    api.logoutUser.mockRejectedValue({
+      response: { status: 401, data: { detail: "Not logged in" } },
+      message: "Request failed with status code 401",
+    });
+    const { harness, container } = await mountSignedInRace();
+
+    await clickAndFlush(harness, container, "Sign out");
+    expect(stateOf(container)).toBe("signed out");
+    expect(session.clearSessionId).toHaveBeenCalled();
+  });
+
+  it("preserves authentication state on HTTP 403 during logout and surfaces a distinct logout error", async () => {
+    api.getStatus.mockResolvedValue({ logged_in: true });
+    api.getMe.mockResolvedValue(USER_1);
+    api.logoutUser.mockRejectedValueOnce({
+      response: { status: 403, data: { detail: "Forbidden" } },
+      message: "Request failed with status code 403",
+    });
+    const { harness, container } = await mountSignedInRace();
+
+    await clickAndFlush(harness, container, "Sign out");
+    expect(stateOf(container)).toBe("signed in:user-1:logout-error:Forbidden");
+    expect(session.clearSessionId).not.toHaveBeenCalled();
+  });
+
+  it("preserves authentication state on HTTP 5xx during logout and surfaces a distinct logout error", async () => {
+    api.getStatus.mockResolvedValue({ logged_in: true });
+    api.getMe.mockResolvedValue(USER_1);
+    api.logoutUser.mockRejectedValueOnce({
+      response: { status: 500, data: { detail: "Internal Server Error" } },
+      message: "Request failed with status code 500",
+    });
+    const { harness, container } = await mountSignedInRace();
+
+    await clickAndFlush(harness, container, "Sign out");
+    expect(stateOf(container)).toBe("signed in:user-1:logout-error:Internal Server Error");
+    expect(session.clearSessionId).not.toHaveBeenCalled();
+  });
+
+  it("clears the authenticated user and stored session transport on successful logout", async () => {
+    api.getStatus.mockResolvedValue({ logged_in: true });
+    api.getMe.mockResolvedValue(USER_1);
+    api.logoutUser.mockResolvedValue({ ok: true });
+    const { harness, container } = await mountSignedInRace();
+
+    await clickAndFlush(harness, container, "Sign out");
+    expect(stateOf(container)).toBe("signed out");
+    expect(session.clearSessionId).toHaveBeenCalled();
+    expect(api.getStatus).toHaveBeenCalledTimes(1);
+    expect(api.getMe).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases the logout guard after a failed logout so a retry can succeed", async () => {
+    api.getStatus.mockResolvedValue({ logged_in: true });
+    api.getMe.mockResolvedValue(USER_1);
+    api.logoutUser
+      .mockRejectedValueOnce({
+        response: { status: 500, data: { detail: "boom" } },
+        message: "Request failed with status code 500",
+      })
+      .mockResolvedValueOnce({ ok: true });
+    const { harness, container } = await mountSignedInRace();
+
+    await clickAndFlush(harness, container, "Sign out");
+    expect(stateOf(container)).toBe("signed in:user-1:logout-error:boom");
+
+    await clickAndFlush(harness, container, "Sign out");
+    expect(stateOf(container)).toBe("signed out");
+    expect(session.clearSessionId).toHaveBeenCalled();
   });
 });
