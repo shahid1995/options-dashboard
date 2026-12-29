@@ -670,21 +670,32 @@ class TestNoTokenLeakage:
         assert not hasattr(orch, "token")
 
     def test_token_not_in_exception_messages(self):
-        """Error messages must not contain tokens."""
+        """Error messages must not contain tokens.
+
+        An auth failure is a controlled, expected failure: run_contracts records
+        it and returns a FAILED result. This test no longer wraps the assertions
+        in a blanket try/except, so a token leak (or any unexpected error) fails
+        the test instead of silently passing (python:S5779).
+        """
+        import asyncio
+
+        client = _mock_client()
+        client._token_provider.get_token = MagicMock(return_value="test-token-123")
+        client.get_expiries = AsyncMock(
+            side_effect=UpstoxAuthenticationError("Token expired"),
+        )
+        orch = BackfillOrchestrator(MagicMock(), client)
+        loop = asyncio.new_event_loop()
         try:
-            client = _mock_client()
-            client.get_expiries = AsyncMock(
-                side_effect=UpstoxAuthenticationError("Token expired"),
-            )
-            import asyncio
-            loop = asyncio.new_event_loop()
-            orch = BackfillOrchestrator(MagicMock(), client)
             result = loop.run_until_complete(orch.run_contracts())
+        finally:
             loop.close()
-            for err in result.errors:
-                assert "test-token-123" not in err
-        except Exception:
-            pass
+
+        assert result.status == "FAILED"
+        assert result.errors, "a failed auth run must record an error message"
+        for err in result.errors:
+            assert "test-token-123" not in err
+            assert isinstance(err, str)
 
 
 # ===========================================================================

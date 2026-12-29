@@ -15,6 +15,7 @@ creates the persistence layer).
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, select, func
@@ -256,7 +257,12 @@ def _safe_float(v) -> float | None:
 
 
 def _is_finite(v) -> bool:
-    return v == v and v != float("inf") and v != float("-inf")
+    """True only for real, finite numbers (rejects NaN, +/-inf and non-numbers)."""
+    return (
+        isinstance(v, (int, float))
+        and not isinstance(v, bool)
+        and math.isfinite(v)
+    )
 
 
 def _row_to_dict(row: GexSnapshot) -> dict:
