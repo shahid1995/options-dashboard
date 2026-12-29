@@ -47,7 +47,7 @@ export default function TabBar({ label, tabs, active, onChange, idPrefix, compac
           <button
             ref={(node) => { tabRefs.current[index] = node; }}
             tabIndex={isActive ? 0 : -1}
-            onKeyDown={(event) => handleKeyDown(event, index)
+            onKeyDown={(event) => handleKeyDown(event, index)}
             key={tab.key}
             role="tab"
             type="button"
