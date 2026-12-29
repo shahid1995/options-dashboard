@@ -44,17 +44,31 @@ class Settings(BaseSettings):
     # expired-option backfill walks.  Keeps requests bounded (see candle_range).
     CANDLE_CONTRACT_LOOKBACK_DAYS: int = 90
 
-    # Phase 10.2B-1: Broker credential encryption key.
+    # Phase 10.2B-1: Broker credential encryption key (the CURRENT key).
     # Generate with: python -c "import secrets; print(secrets.token_urlsafe(32))"
-    # Changing this key invalidates all existing encrypted ciphertext —
-    # rotation requires re-encrypting every row in broker_connections
-    # and broker_tokens before deployment.
+    # Decryption tries this key first, then any retired keys configured in
+    # TOKEN_ENCRYPTION_PREVIOUS_KEYS. During a controlled rotation, existing
+    # ciphertext stays decryptable for as long as the key that encrypted it
+    # remains configured there. Rotation and re-encryption are operational
+    # procedures, NOT automatic: changing this value does not re-encrypt or
+    # migrate stored credentials. Keep the retired key configured until every
+    # ciphertext it encrypted has been re-encrypted and verified — removing it
+    # early makes that ciphertext undecryptable. See SECURITY.md §6.2/§6.4.
     TOKEN_ENCRYPTION_KEY: str = ""
 
-    # Phase SonarCloud remediation: retired encryption keys for rotation.
-    # Comma-separated list of previous TOKEN_ENCRYPTION_KEY values. Decryption
-    # tries TOKEN_ENCRYPTION_KEY first, then each of these, so a key can be
-    # rotated without making existing ciphertext unreadable. Empty by default.
+    # Retired encryption keys used only for decryption during a rotation.
+    # Preferred form is a JSON array of exact key strings, e.g.
+    #   '["old,key", " old-key "]'
+    # JSON array elements are used verbatim (no trimming or splitting), so a
+    # retired key containing commas or meaningful surrounding whitespace stays
+    # exactly as it encrypted the ciphertext.
+    # The legacy comma-separated form ('old-key,older-key') is still accepted
+    # for backward compatibility, but it splits on every comma and trims
+    # whitespace, so it cannot represent a key containing a comma or meaningful
+    # surrounding whitespace — use the JSON array form for such keys.
+    # Decryption tries TOKEN_ENCRYPTION_KEY first, then each previous key in
+    # order. Malformed configuration fails closed (ValueError) rather than
+    # silently skipping entries. Empty by default.
     TOKEN_ENCRYPTION_PREVIOUS_KEYS: str = ""
 
     # Phase A: Google OAuth
