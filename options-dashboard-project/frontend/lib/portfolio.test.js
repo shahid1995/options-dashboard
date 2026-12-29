@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   buildExecutionRequest,
   buildExitRequest,
@@ -26,6 +26,73 @@ describe("makeClientOrderId", () => {
     const id = makeClientOrderId("exit");
     expect(id.startsWith("exit-")).toBe(true);
     expect(id.length).toBeLessThanOrEqual(64);
+  });
+
+  it("uses the Web Crypto CSPRNG, not Math.random", () => {
+    const getRandomValues = vi.fn((arr) => {
+      for (let i = 0; i < arr.length; i += 1) arr[i] = (i + 1) & 0xff;
+      return arr;
+    });
+    const original = globalThis.crypto;
+    vi.stubGlobal("crypto", { getRandomValues });
+    try {
+      const id = makeClientOrderId("exec");
+      expect(getRandomValues).toHaveBeenCalled();
+      // 16 bytes -> 32 hex chars after the "exec-" prefix
+      expect(id).toBe("exec-0102030405060708090a0b0c0d0e0f10");
+      expect(id).not.toMatch(/undefined|NaN/);
+    } finally {
+      if (original === undefined) vi.unstubAllGlobals();
+      else vi.stubGlobal("crypto", original);
+    }
+  });
+
+  it("fails safely (throws) when secure randomness is unavailable", () => {
+    const original = globalThis.crypto;
+    vi.stubGlobal("crypto", undefined);
+    try {
+      expect(() => makeClientOrderId("exit")).toThrow(/Secure random/);
+    } finally {
+      if (original === undefined) vi.unstubAllGlobals();
+      else vi.stubGlobal("crypto", original);
+    }
+  });
+
+  it("does not fall back to a predictable timestamp-only id", () => {
+    const getRandomValues = vi.fn((arr) => arr.fill(0));
+    const original = globalThis.crypto;
+    vi.stubGlobal("crypto", { getRandomValues });
+    try {
+      const a = makeClientOrderId("exec");
+      const b = makeClientOrderId("exec");
+      // With real entropy collapsed to zero both ids are the same prefix+zeros,
+      // proving the value derives from the CSPRNG output rather than Date.now().
+      expect(a).toBe("exec-00000000000000000000000000000000");
+      expect(a).toBe(b);
+    } finally {
+      if (original === undefined) vi.unstubAllGlobals();
+      else vi.stubGlobal("crypto", original);
+    }
+  });
+});
+
+describe("paperErrorMessage", () => {
+  it("surfaces the human message of a structured CODE: detail", () => {
+    expect(paperErrorMessage({ response: { data: { detail: "MARKET_CLOSED: Market is shut" } } }))
+      .toBe("Market is shut");
+  });
+
+  it("falls back to the default message when the detail has no human text", () => {
+    expect(paperErrorMessage({ response: { data: { detail: "MARKET_CLOSED:" } } }))
+      .toBe("Market is closed. Paper order was not executed.");
+  });
+
+  it("returns the raw detail when the code is unknown", () => {
+    expect(paperErrorMessage({ message: "Some other failure" })).toBe("Some other failure");
+  });
+
+  it("returns the generic message when no detail is present", () => {
+    expect(paperErrorMessage({})).toBe("The paper order could not be executed.");
   });
 });
 

@@ -7,12 +7,25 @@
 // Unique idempotency key for executions/exits. Two calls never collide, so a
 // double click / browser retry submits the SAME key and the backend replays
 // the original result instead of executing twice.
+// 16 bytes of cryptographically secure randomness as lowercase hex (32 chars).
+// Uses the browser Web Crypto CSPRNG. Throws when no secure source is available:
+// an unpredictable idempotency key is a safety property, so this fails loud
+// rather than falling back to Math.random(). Never uses timestamps alone.
+export function secureRandomHex(byteLength = 16) {
+  const webCrypto = typeof globalThis !== "undefined" ? globalThis.crypto : undefined;
+  if (webCrypto && typeof webCrypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(byteLength);
+    webCrypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  throw new Error("Secure random source unavailable: cannot generate a safe order id.");
+}
+
+// Unique idempotency key for executions/exits. Two calls never collide, so a
+// double click / browser retry submits the SAME key and the backend replays
+// the original result instead of executing twice.
 export function makeClientOrderId(prefix = "exec") {
-  const rand =
-    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-      ? crypto.randomUUID().replace(/-/g, "")
-      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
-  return `${prefix}-${rand}`.slice(0, 64);
+  return `${prefix}-${secureRandomHex(16)}`.slice(0, 64);
 }
 
 // Backend PositionOut -> the position shape the paper UI renders.
@@ -78,8 +91,15 @@ const ERROR_DEFAULTS = {
 export function paperErrorMessage(error) {
   const detail = error?.response?.data?.detail ?? error?.message;
   if (typeof detail === "string" && detail) {
-    const match = detail.match(/^([A-Z_]+):\s*([\s\S]*)$/);
-    if (match && ERROR_DEFAULTS[match[1]]) return match[2] || ERROR_DEFAULTS[match[1]];
+    // "CODE: message" structured detail, parsed without a backtracking regex.
+    const colon = detail.indexOf(":");
+    if (colon > 0) {
+      const code = detail.slice(0, colon);
+      if (/^[A-Z_]+$/.test(code) && ERROR_DEFAULTS[code]) {
+        const message = detail.slice(colon + 1).trimStart();
+        return message || ERROR_DEFAULTS[code];
+      }
+    }
     return detail;
   }
   return ERROR_DEFAULTS.EXECUTION_FAILED;

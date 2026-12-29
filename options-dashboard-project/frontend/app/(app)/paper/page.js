@@ -18,6 +18,7 @@ import {
   resetPaperPortfolio as apiResetPaperPortfolio,
 } from "@/lib/api";
 import { captureSessionFromUrl } from "@/lib/session";
+import { makeClientOrderId } from "@/lib/portfolio";
 import { STRATEGIES, STRATEGY_CATEGORIES, strategiesFor } from "@/lib/strategies";
 import { pnlAt, payoffGrid } from "@/lib/calculations/payoff";
 import { calculateStrategy } from "@/lib/calculations/strategyCalculator";
@@ -878,7 +879,7 @@ export default function PaperTradingPage() {
     if (dynamicTemplateId) {
       // Phase 6.10: generate clientOrderId ONCE per logical execution attempt.
       // Retries within the same attempt reuse this ID for idempotency.
-      currentClientOrderIdRef.current = `exec-${dynamicTemplateId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      currentClientOrderIdRef.current = makeClientOrderId(`exec-${dynamicTemplateId}`);
       setLastFailedExecution(null);
       orderInFlightRef.current = true;
       setOrderInFlight(true);
