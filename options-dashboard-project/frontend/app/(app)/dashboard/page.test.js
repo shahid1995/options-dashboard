@@ -180,7 +180,7 @@ describe("Home Command Centre (/dashboard)", () => {
     reset({ loggedIn: false });
     const { container } = mount();
     await flush();
-    expect(container.textContent).toContain("not signed in");
+    expect(container.textContent).toContain("Your session has expired");
   });
 
   it("surfaces capital errors with a retry instead of zero-filling", async () => {
