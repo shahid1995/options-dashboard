@@ -1,5 +1,5 @@
 "use client";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   LineChart,
   Line,
@@ -32,6 +32,7 @@ import {
   calculateStrategyAllocation,
 } from "@/lib/calculations/capitalAllocation";
 import { updateTradeAnnotations, getStrategyDetail } from "@/lib/api";
+import { useModalFocus } from "@/lib/useModalFocus";
 import TradeDetailModal from "./TradeDetailModal";
 
 const panel = { background: C.surface, border: `1px solid ${C.border}`, borderRadius: 10, padding: 14, minWidth: 0 };
@@ -99,6 +100,16 @@ export default function PortfolioAnalyticsPanel({ analytics, positionsWithLtp, c
   const [strategyDetail, setStrategyDetail] = useState(null);
   const [strategyDetailLoading, setStrategyDetailLoading] = useState(false);
   const [strategyDetailError, setStrategyDetailError] = useState(null);
+
+  // Modal focus management (move focus in on open, trap Tab, Escape closes,
+  // restore focus to the opener on close). Shared hook — same behavior as
+  // AuthModal. One ref per dialog; only the open one is active.
+  // closeStrategyDrilldown is a const defined below, so it is passed via a
+  // wrapper that resolves it at call time (no temporal-dead-zone access).
+  const annotationsDialogRef = useRef(null);
+  const drilldownDialogRef = useRef(null);
+  useModalFocus(!!editingAnnotations, annotationsDialogRef, () => setEditingAnnotations(null));
+  useModalFocus(!!strategyDrilldown, drilldownDialogRef, () => closeStrategyDrilldown());
 
   const openStrategyDrilldown = async (strategyName) => {
     setStrategyDrilldown(strategyName);
@@ -701,13 +712,12 @@ export default function PortfolioAnalyticsPanel({ analytics, positionsWithLtp, c
           onClick={() => setEditingAnnotations(null)}
         />
         <div
+          ref={annotationsDialogRef}
+          tabIndex={-1}
           role="dialog"
           aria-modal="true"
           aria-label="Trade annotations"
           style={{ position: "fixed", left: "50%", top: "50%", transform: "translate(-50%, -50%)", background: C.surface, border: `1px solid ${C.border}`, borderRadius: 10, padding: 20, width: 380, maxWidth: "90vw", zIndex: 10000 }}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") setEditingAnnotations(null);
-          }}
         >
             <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 12 }}>Trade Annotations</div>
             <label htmlFor="annotation-tags" style={{ fontSize: 11, color: C.muted, display: "block", marginBottom: 4 }}>Tags (comma-separated)</label>
@@ -758,13 +768,12 @@ export default function PortfolioAnalyticsPanel({ analytics, positionsWithLtp, c
           onClick={closeStrategyDrilldown}
         />
         <div
+          ref={drilldownDialogRef}
+          tabIndex={-1}
           role="dialog"
           aria-modal="true"
           aria-label="Strategy drill-down"
           style={{ position: "fixed", left: "50%", top: "50%", transform: "translate(-50%, -50%)", background: C.surface, border: `1px solid ${C.border}`, borderRadius: 12, padding: 20, width: 560, maxWidth: "92vw", maxHeight: "85vh", overflowY: "auto", zIndex: 10001 }}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") closeStrategyDrilldown();
-          }}
         >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
               <div style={{ fontSize: 14, fontWeight: 800 }}>Strategy: {strategyDrilldown}</div>

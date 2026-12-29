@@ -66,43 +66,53 @@ export default function GexPage() {
   }, []);
 
   // Fetch all GEX data, then auto-refresh every 60s while the page is visible.
+  // Only one refresh is ever in flight: if a load outlives the 60s interval,
+  // the tick is skipped instead of starting a second overlapping load, so an
+  // older response can never overwrite newer data or its freshness timestamp.
   useEffect(() => {
     if (!loggedIn) return undefined;
     let cancelled = false;
+    let inFlight = false;
     setLoading(true);
     setErrors({});
 
     const fetchData = async () => {
-      const results = {};
-      const fetches = [
-        ["history", () => getGexHistory({ limit: 500 })],
-        ["regime", () => getGexRegime({ limit: 500 })],
-        ["flip", () => getGexFlip({ limit: 200 })],
-        ["walls", () => getGexWalls({ limit: 200, top_n: 5 })],
-        ["quality", () => getGexDataQuality()],
-      ];
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const results = {};
+        const fetches = [
+          ["history", () => getGexHistory({ limit: 500 })],
+          ["regime", () => getGexRegime({ limit: 500 })],
+          ["flip", () => getGexFlip({ limit: 200 })],
+          ["walls", () => getGexWalls({ limit: 200, top_n: 5 })],
+          ["quality", () => getGexDataQuality()],
+        ];
 
-      for (const [key, fn] of fetches) {
-        try {
-          results[key] = await fn();
-        } catch (e) {
-          if (cancelled) return;
-          if (isAuthError(e)) {
-            setLoggedIn(false);
-            return;
+        for (const [key, fn] of fetches) {
+          try {
+            results[key] = await fn();
+          } catch (e) {
+            if (cancelled) return;
+            if (isAuthError(e)) {
+              setLoggedIn(false);
+              return;
+            }
+            setErrors((prev) => ({ ...prev, [key]: e.message }));
           }
-          setErrors((prev) => ({ ...prev, [key]: e.message }));
         }
-      }
 
-      if (cancelled) return;
-      setHistory(results.history || null);
-      setRegime(results.regime || null);
-      setFlip(results.flip || null);
-      setWalls(results.walls || null);
-      setQuality(results.quality || null);
-      setLastFetchTime(Date.now());
-      setLoading(false);
+        if (cancelled) return;
+        setHistory(results.history || null);
+        setRegime(results.regime || null);
+        setFlip(results.flip || null);
+        setWalls(results.walls || null);
+        setQuality(results.quality || null);
+        setLastFetchTime(Date.now());
+        setLoading(false);
+      } finally {
+        inFlight = false;
+      }
     };
 
     // Initial load; any rejection is handled inside fetchData's per-fetch catch.

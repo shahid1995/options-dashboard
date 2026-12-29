@@ -1,6 +1,7 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { C, fmtIN } from "@/lib/ui";
+import { useModalFocus } from "@/lib/useModalFocus";
 import { getTradeDetail } from "@/lib/api";
 
 const pnlColor = (v) => (v == null ? C.muted : v >= 0 ? C.green : C.red);
@@ -30,6 +31,11 @@ export default function TradeDetailModal({ executionId, onClose }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
+  // Modal focus management: move focus in on open, trap Tab, Escape closes,
+  // restore focus to the opener on close/unmount (shared with AuthModal).
+  const dialogRef = useRef(null);
+  useModalFocus(!!executionId, dialogRef, onClose);
+
   useEffect(() => {
     if (!executionId) return;
     setLoading(true);
@@ -55,13 +61,12 @@ export default function TradeDetailModal({ executionId, onClose }) {
         onClick={onClose}
       />
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label="Trade detail"
         style={{ position: "fixed", left: "50%", top: "50%", transform: "translate(-50%, -50%)", background: C.surface, border: `1px solid ${C.border}`, borderRadius: 12, padding: 20, width: 520, maxWidth: "92vw", maxHeight: "85vh", overflowY: "auto", zIndex: 10001 }}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") onClose();
-        }}
       >
         {/* Header */}
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
