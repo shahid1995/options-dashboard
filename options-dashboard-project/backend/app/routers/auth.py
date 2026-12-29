@@ -126,8 +126,6 @@ def _persist_oauth_identity_sync(
 
     Returns ``(session_id, connection_id)``.
     """
-    from typing import Callable
-
     db = SessionLocal()
     session_id: str | None = None
     try:
@@ -169,7 +167,7 @@ def _persist_oauth_identity_sync(
                 # Remove the in-memory token created above; its DB row was
                 # rolled back, so _clear_token_in_db is a no-op.
                 token_store.clear_token(session_id)
-            except Exception:  # pragma: no cover - defensive cleanup
+            except Exception:  # pylint: disable=broad-exception-caught  # pragma: no cover - defensive cleanup
                 logger.exception("Failed to clear token after callback persistence error")
         raise
     finally:
@@ -180,7 +178,7 @@ def _discard_cancelled_login_sync(session_id: str) -> None:
     """Best-effort cleanup for a login whose callback was cancelled after the
     worker committed a session: revoke the session record and clear the token
     (memory + DB). Runs on a worker thread with its own session."""
-    from app.identity import UserSession, hash_session_id  # noqa: F401  (import check)
+    from sqlalchemy.exc import SQLAlchemyError
 
     db = SessionLocal()
     try:
@@ -319,7 +317,7 @@ async def callback(
             except asyncio.CancelledError:
                 _discard_cancelled_login_sync(committed_session_id)
                 raise
-            except Exception:  # pragma: no cover - defensive cleanup
+            except Exception:  # pylint: disable=broad-exception-caught  # pragma: no cover - defensive cleanup
                 logger.exception("Cleanup after cancelled OAuth callback failed")
         raise
     except HTTPException:

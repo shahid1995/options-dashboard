@@ -120,7 +120,13 @@ def set_token(
     if persist_to_db:
         if db_session is not None:
             # Caller owns the transaction: flush only, no commit/close here.
-            _persist_token_to_db(session_id, token, connection_id, expires_at, db_session)
+            # If persistence fails (encryption error, flush error, etc.),
+            # remove the in-memory cache entry so no orphaned credential remains.
+            try:
+                _persist_token_to_db(session_id, token, connection_id, expires_at, db_session)
+            except Exception:
+                _sessions.pop(session_id, None)
+                raise
         else:
             try:
                 _persist_token_to_db(session_id, token, connection_id, expires_at)

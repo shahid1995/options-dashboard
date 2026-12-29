@@ -487,6 +487,9 @@ class BackfillOrchestrator:
                     result.errors.append(f"Expiry {exp_date}: {e.message}")
                     logger.warning("Contract fetch failed for %s: %s", exp_date, e.message)
                 except Exception as e:  # pylint: disable=broad-exception-caught  # per-expiry isolation: one bad expiry must not abort the refresh
+                    # Roll back any rows flushed but not committed by this failed
+                    # batch so they cannot be accidentally committed later.
+                    self.db.rollback()
                     result.errors.append(f"Expiry {exp_date}: {e}")
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
@@ -497,6 +500,9 @@ class BackfillOrchestrator:
             # the resume runbook sees the interrupted stage, then re-raise
             # (never report it as SUCCESS/PARTIAL).
             result.status = "CANCELLED"
+            # Roll back any unfinished batch work before writing the cancellation
+            # log so a later commit does not accidentally persist partial rows.
+            self.db.rollback()
             _log_ingestion(
                 self.db, self.run_id, "contract_metadata", result.status,
                 api_calls=result.api_calls,
@@ -638,6 +644,9 @@ class BackfillOrchestrator:
             # were already committed. Record a cancelled-stage row so the resume
             # runbook sees the interrupted stage, then re-raise.
             result.status = "CANCELLED"
+            # Roll back any unfinished batch work before writing the cancellation
+            # log so a later commit does not accidentally persist partial rows.
+            self.db.rollback()
             _log_ingestion(
                 self.db, self.run_id, "nifty_candles", result.status,
                 api_calls=result.api_calls,

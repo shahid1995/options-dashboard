@@ -591,11 +591,13 @@ describe("Level F2 — order-independent tie resolution", () => {
       { crossingSpot: 25100, gexA: 100, gexB: -50 },
     ];
     const result = selectPrimaryFlip(25000, crossings, null, 1000);
-    // All three scores are within 1e-9 of each other (max 0.95),
-    // so the epsilon rule selects the lowest crossingSpot: 24900
-    expect(result.crossingSpot).toBe(24900);
+    // The candidate at 24900 is ~1.5e-9 below the max, outside the 1e-9 tolerance.
+    // The candidate at 25000 is ~0.75e-9 below the max, within tolerance.
+    // The epsilon rule selects the lowest crossingSpot among candidates within
+    // 1e-9 of the max: 25000.
+    expect(result.crossingSpot).toBe(25000);
     // The winner's compositeScore should be its own score, not the max candidate score
-    expect(result.compositeScore).toBeCloseTo(0.9499999985, 10);
+    expect(result.compositeScore).toBeCloseTo(0.94999999925, 10);
   });
 });
 

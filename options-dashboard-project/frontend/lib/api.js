@@ -1,10 +1,10 @@
 import axios from "axios";
 import { getSessionId } from "./session";
 
-// GEX request timeout (seconds) — prevents permanently stalled in-flight
+// GEX request timeout (milliseconds) — prevents permanently stalled in-flight
 // requests from blocking later auto-refreshes.  30s is above normal expected
 // response times but short enough to trigger fallback/retry quickly.
-GEX_TIMEOUT_MS = 30000;
+const GEX_TIMEOUT_MS = 30_000;
 
 export const api = axios.create({
   baseURL: process.env.NEXT_PUBLIC_API_URL,
@@ -41,7 +41,7 @@ export const isAuthError = (e) => e?.response?.status === 401;
 
 // GEX requests use a configured timeout to prevent permanently stalled
 // in-flight requests from blocking later auto-refreshes.
-export const getStatus = () => api.get("/auth/status", { timeout: GEX_TIMEOUT_MS }).then((r) => r.data);
+export const getStatus = () => api.get("/auth/status").then((r) => r.data);
 
 // ---- Phase 10.2B-5: email/password auth (manual verification) ----
 
