@@ -491,6 +491,22 @@ class BackfillOrchestrator:
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
+        except asyncio.CancelledError:
+            # Cancellation during the awaited delay lands here after some rows
+            # were already committed per expiry. Record a cancelled-stage row so
+            # the resume runbook sees the interrupted stage, then re-raise
+            # (never report it as SUCCESS/PARTIAL).
+            result.status = "CANCELLED"
+            _log_ingestion(
+                self.db, self.run_id, "contract_metadata", result.status,
+                api_calls=result.api_calls,
+                rows_fetched=result.rows_fetched,
+                rows_inserted=result.rows_inserted,
+                rows_skipped=result.rows_skipped,
+                error_message="Cancelled during stage",
+            )
+            self.db.commit()
+            raise
         except UpstoxAuthenticationError as e:
             result.status = "FAILED"
             result.errors.append(f"Authentication failed: {e.message}")
@@ -617,6 +633,21 @@ class BackfillOrchestrator:
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
+        except asyncio.CancelledError:
+            # Cancellation during the awaited delay lands here after some chunks
+            # were already committed. Record a cancelled-stage row so the resume
+            # runbook sees the interrupted stage, then re-raise.
+            result.status = "CANCELLED"
+            _log_ingestion(
+                self.db, self.run_id, "nifty_candles", result.status,
+                api_calls=result.api_calls,
+                rows_fetched=result.rows_fetched,
+                rows_inserted=result.rows_inserted,
+                rows_skipped=result.rows_skipped,
+                error_message="Cancelled during stage",
+            )
+            self.db.commit()
+            raise
         except UpstoxAuthenticationError as e:
             result.status = "FAILED"
             result.errors.append(f"Authentication failed: {e.message}")

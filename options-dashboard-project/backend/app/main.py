@@ -337,20 +337,22 @@ async def lifespan(_app: FastAPI):
     finally:
         # Shutdown: stop the capture loop. In a finally block so cleanup still
         # runs if the generator is closed early (python:S9152).
-        if _capture_task is not None and not _capture_task.done():
-            _stop_event.set()
-            try:
-                await asyncio.wait_for(_capture_task, timeout=10)
-            except asyncio.TimeoutError:
-                _capture_task.cancel()
-            except asyncio.CancelledError:
-                _capture_task.cancel()
-                raise
-            logger.info("Background GEX capture task stopped")
-
-        # Cleanup rate limiter stale entries
-        from app.services.rate_limiter import rate_limiter
-        rate_limiter.cleanup()
+        try:
+            if _capture_task is not None and not _capture_task.done():
+                _stop_event.set()
+                try:
+                    await asyncio.wait_for(_capture_task, timeout=10)
+                except asyncio.TimeoutError:
+                    _capture_task.cancel()
+                except asyncio.CancelledError:
+                    _capture_task.cancel()
+                    raise
+                logger.info("Background GEX capture task stopped")
+        finally:
+            # Nested finally so rate-limiter cleanup still runs when the capture
+            # task is cancelled (the CancelledError above propagates afterwards).
+            from app.services.rate_limiter import rate_limiter
+            rate_limiter.cleanup()
 
 
 app = FastAPI(title="Options Dashboard API", lifespan=lifespan, docs_url="/docs" if getattr(settings, "DEBUG", False) else None)

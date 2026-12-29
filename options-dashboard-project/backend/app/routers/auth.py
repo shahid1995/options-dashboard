@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -185,7 +186,14 @@ async def callback(
                 "Could not extract broker account ID from %s profile", broker_id
             )
 
-        session_id = token_store.set_token(
+        # Offload the credential write off the event loop: token_store.set_token
+        # encrypts the token (fresh salt → 480k-iteration PBKDF2 on every write),
+        # which is CPU-bound and would otherwise stall unrelated async requests.
+        # to_thread runs the whole synchronous call in one worker thread; it
+        # opens and closes its own DB session internally (no session object is
+        # passed across threads).
+        session_id = await asyncio.to_thread(
+            token_store.set_token,
             access_token,
             connection_id=connection.id if connection else None,
             expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
