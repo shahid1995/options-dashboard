@@ -3,6 +3,7 @@ import { useState, useEffect, useCallback } from "react";
 import { C, useIsMobile } from "@/lib/ui";
 import { useAuth } from "@/lib/useAuth";
 import PageHeader from "@/components/app/PageHeader";
+import { ErrorState, Notice } from "@/components/app/DataState";
 import {
   loginUrl,
   connectBroker,
@@ -732,7 +733,7 @@ function SettingsSectionLabel({ children, hint }) {
 }
 
 export default function SettingsPage() {
-  const { user, loading, isLoggedIn, login, register, logout } = useAuth();
+  const { user, loading, isLoggedIn, login, register, logout, error, accountInactive, refresh } = useAuth();
   const isMobile = useIsMobile();
 
   if (loading) {
@@ -755,11 +756,49 @@ export default function SettingsPage() {
         breadcrumb={[{ label: "Home", href: "/dashboard" }, { label: "Settings" }]}
       />
 
-      {!isLoggedIn ? (
+      {accountInactive ? (
+        <ErrorState
+          title="Your account is not active"
+          message="Your StrikeNova account is not active. Protected pages are unavailable. Retry after the account is reactivated."
+          onRetry={refresh}
+        />
+      ) : !isLoggedIn && error ? (
+        <ErrorState
+          title="Could not check your session"
+          message={error}
+          onRetry={refresh}
+        />
+      ) : !isLoggedIn ? (
         <AuthForm authLogin={login} authRegister={register} />
       ) : (
         <>
-          <SettingsSectionLabel hint="Profile and platform session. Password, MFA, recovery codes and active-session controls are enforced by the backend; this screen does not bypass or weaken them.">
+          {error ? (
+            <div style={{ marginBottom: 16 }}>
+              <Notice tone="negative" icon="alert">
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  {error}
+                  <button
+                    type="button"
+                    onClick={refresh}
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      color: C.gold,
+                      background: C.strategyDim,
+                      border: "1px solid rgba(201,161,90,0.4)",
+                      borderRadius: 6,
+                      padding: "4px 10px",
+                      cursor: "pointer",
+                      fontFamily: "inherit",
+                    }}
+                  >
+                    Retry
+                  </button>
+                </span>
+              </Notice>
+            </div>
+          ) : null}
+          <SettingsSectionLabel hint="Profile and platform session. Password sign-in and sign-out controls are enforced by the backend; this screen does not bypass or weaken them.">
             Profile &amp; security
           </SettingsSectionLabel>
           <AccountSection user={user} onLogout={logout} />

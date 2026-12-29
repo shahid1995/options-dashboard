@@ -15,6 +15,10 @@ vi.mock("@/lib/api", () => ({
   getStatus: vi.fn().mockResolvedValue({ logged_in: false }),
   getMe: vi.fn(),
   getMarketStatus: (...args) => mockGetMarketStatus(...args),
+  logoutUser: vi.fn(),
+  loginEmail: vi.fn(),
+  registerEmail: vi.fn(),
+  loginGoogle: vi.fn(),
 }));
 
 let Shell;

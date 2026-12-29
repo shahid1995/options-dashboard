@@ -79,7 +79,14 @@ function MarketDataAccessCard({ refreshKey = 0 }) {
 
 export default function ConnectionsPage() {
   const isMobile = useIsMobile();
-  const { user, isLoggedIn, loading: authLoading } = useAuth();
+  const {
+    user,
+    isLoggedIn,
+    loading: authLoading,
+    error: authError,
+    accountInactive,
+    refresh: refreshAuth,
+  } = useAuth();
 
   const [sessionExpired, setSessionExpired] = useState(false);
   const [marketDataRefreshKey, setMarketDataRefreshKey] = useState(0);
@@ -134,6 +141,24 @@ export default function ConnectionsPage() {
   );
 
   if (authLoading) return <LoadingState message="Checking your session…" />;
+  if (accountInactive) {
+    return (
+      <ErrorState
+        title="Your account is not active"
+        message="Your StrikeNova account is not active. Protected pages are unavailable. Retry after the account is reactivated."
+        onRetry={refreshAuth}
+      />
+    );
+  }
+  if (!isLoggedIn && authError) {
+    return (
+      <ErrorState
+        title="Could not check your session"
+        message={authError}
+        onRetry={refreshAuth}
+      />
+    );
+  }
   if (sessionExpired) {
     return (
       <ErrorState
@@ -159,6 +184,33 @@ export default function ConnectionsPage() {
         purpose="Platform identity, read-only market data and broker access are three separate connections."
         isMobile={isMobile}
       />
+
+      {isLoggedIn && authError ? (
+        <div style={{ marginBottom: 16 }}>
+          <Notice tone="negative" icon="alert">
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              {authError}
+              <button
+                type="button"
+                onClick={refreshAuth}
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  color: C.gold,
+                  background: C.strategyDim,
+                  border: "1px solid rgba(201,161,90,0.4)",
+                  borderRadius: 6,
+                  padding: "4px 10px",
+                  cursor: "pointer",
+                  fontFamily: "inherit",
+                }}
+              >
+                Retry
+              </button>
+            </span>
+          </Notice>
+        </div>
+      ) : null}
 
       <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "repeat(3, 1fr)", gap: 16, marginBottom: 16 }}>
         {/* 1. StrikeNova Identity */}

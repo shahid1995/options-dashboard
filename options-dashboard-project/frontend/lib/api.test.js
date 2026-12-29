@@ -7,6 +7,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
 });
 
 describe("getScenarioMatrix", () => {
@@ -32,6 +33,39 @@ describe("isAuthError", () => {
     expect(isAuthError({ response: { status: 502 } })).toBe(false);
     expect(isAuthError(new Error("network"))).toBe(false);
     expect(isAuthError(null)).toBe(false);
+  });
+});
+
+describe("session transport", () => {
+  it("sends a stored session ID as X-Session-Id and keeps credentials enabled", async () => {
+    vi.stubGlobal("window", { localStorage: { getItem: () => "stored-session-id" } });
+    let captured;
+    const result = await api.get("/auth/status", {
+      adapter: async (config) => {
+        captured = config;
+        return { data: { logged_in: true }, status: 200, statusText: "OK", headers: {}, config };
+      },
+    });
+
+    expect(result.data).toEqual({ logged_in: true });
+    expect(captured.withCredentials).toBe(true);
+    const header = captured.headers?.get?.("X-Session-Id") ?? captured.headers?.["X-Session-Id"];
+    expect(header).toBe("stored-session-id");
+  });
+
+  it("sends no session header for a cookie-only request but keeps credentials enabled", async () => {
+    vi.stubGlobal("window", { localStorage: { getItem: () => null } });
+    let captured;
+    await api.get("/auth/status", {
+      adapter: async (config) => {
+        captured = config;
+        return { data: { logged_in: true }, status: 200, statusText: "OK", headers: {}, config };
+      },
+    });
+
+    expect(captured.withCredentials).toBe(true);
+    const header = captured.headers?.get?.("X-Session-Id") ?? captured.headers?.["X-Session-Id"];
+    expect(header == null).toBe(true);
   });
 });
 

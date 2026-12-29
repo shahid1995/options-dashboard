@@ -1,7 +1,8 @@
 "use client";
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { usePathname } from "next/navigation";
 import { C, useIsMobile } from "@/lib/ui";
+import { useAuth } from "@/lib/useAuth";
 import { MarketStatusProvider, useMarketStatus } from "./MarketStatusProvider";
 import Icon from "./app/NavIcons";
 import { StatusPill, marketLabel, marketTone } from "./app/StatusPill";
@@ -435,42 +436,8 @@ export default function Shell({ children, executionMode = "PAPER" }) {
   const pathname = usePathname();
   const isMobile = useIsMobile(900);
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [authUser, setAuthUser] = useState(null);
-
-  // Lightweight auth check — reads session from localStorage and checks status
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const { getSessionId } = await import("@/lib/session");
-        const { getStatus, getMe } = await import("@/lib/api");
-        const session = getSessionId();
-        if (!session) return;
-        const status = await getStatus();
-        if (status.logged_in) {
-          const me = await getMe();
-          if (!cancelled) setAuthUser(me);
-        }
-      } catch {
-        // Not logged in or session expired — silently ignore
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const handleLogout = useCallback(async () => {
-    try {
-      const { logoutUser } = await import("@/lib/api");
-      const { clearSessionId } = await import("@/lib/session");
-      await logoutUser();
-      clearSessionId();
-    } catch {
-      // Ignore
-    }
-    setAuthUser(null);
-  }, []);
+  // One backend-authoritative auth state shared with the page through AuthProvider.
+  const { user: authUser, logout: handleLogout } = useAuth();
 
   const activeKey = useMemo(() => getActiveKey(pathname), [pathname]);
 

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { JSDOM } from "jsdom";
 
 // Mock the useAuth hook and API modules
 vi.mock("@/lib/useAuth", () => ({
@@ -89,6 +90,47 @@ describe("SettingsPage — logged out state (polished auth card)", () => {
   });
 });
 
+describe("SettingsPage — auth check unavailable", () => {
+  it("shows a retry state instead of the sign-in form when the session check fails", () => {
+    useAuth.mockReturnValue({
+      user: null,
+      loading: false,
+      isLoggedIn: false,
+      error: "Could not reach the server. Check your connection and try again.",
+      refresh: vi.fn(),
+      login: vi.fn(),
+      register: vi.fn(),
+      logout: vi.fn(),
+    });
+    const html = renderToStaticMarkup(React.createElement(SettingsPage));
+    expect(html).toContain("Could not check your session");
+    expect(html).toContain("Could not reach the server");
+    expect(html).toContain("Retry");
+    expect(html).not.toContain("Create Account");
+  });
+
+  it("shows a distinct inactive-account state instead of the sign-in form or generic error", () => {
+    useAuth.mockReturnValue({
+      user: null,
+      loading: false,
+      isLoggedIn: false,
+      error: "StrikeNova account is not active",
+      accountInactive: true,
+      refresh: vi.fn(),
+      login: vi.fn(),
+      register: vi.fn(),
+      logout: vi.fn(),
+    });
+    const html = renderToStaticMarkup(React.createElement(SettingsPage));
+    expect(html).toContain("Your account is not active");
+    expect(html).toContain("Protected pages are unavailable");
+    expect(html).toContain("Retry");
+    expect(html).not.toContain("Could not check your session");
+    expect(html).not.toContain("Create Account");
+    expect(html).not.toContain("Broker Connection");
+  });
+});
+
 describe("SettingsPage — logged in state (polished sections)", () => {
   const mockUser = {
     user_id: "user-123",
@@ -166,5 +208,54 @@ describe("SettingsPage — logged in state (polished sections)", () => {
     expect(html).toContain("SESSION-SCOPED");
     expect(html).toContain("ENCRYPTED AT REST");
     expect(html).toContain("BYOB ARCHITECTURE");
+  });
+
+  it("shows a visible retry warning while keeping account content when a signed-in refresh fails", () => {
+    const refresh = vi.fn();
+    useAuth.mockReturnValue({
+      ...loggedIn,
+      error: "Could not reach the server. Check your connection and try again.",
+      accountInactive: false,
+      refresh,
+    });
+    const html = renderToStaticMarkup(React.createElement(SettingsPage));
+    expect(html).toContain("Could not reach the server");
+    expect(html).toContain("Retry");
+    expect(html).toContain("test@example.com");
+    expect(html).toContain("Broker Connection");
+    expect(html).not.toContain("Could not check your session");
+  });
+
+  it("hides account and connection sections when the account becomes inactive", () => {
+    useAuth.mockReturnValue({
+      ...loggedIn,
+      error: "StrikeNova account is not active",
+      accountInactive: true,
+      refresh: vi.fn(),
+    });
+    const html = renderToStaticMarkup(React.createElement(SettingsPage));
+    expect(html).toContain("Your account is not active");
+    expect(html).toContain("Retry");
+    expect(html).not.toContain("test@example.com");
+    expect(html).not.toContain("Broker Connection");
+    expect(html).not.toContain("Analytics Token");
+    expect(html).not.toContain("Sign Out");
+  });
+
+  it("claims only backend protections that exist on this branch", () => {
+    const html = renderToStaticMarkup(React.createElement(SettingsPage));
+    const { document } = new JSDOM(html).window;
+    const profileLabel = [...document.querySelectorAll("div")].find(
+      (el) => el.children.length === 0 && el.textContent === "Profile & security"
+    );
+    const hint = profileLabel?.nextElementSibling?.textContent ?? null;
+
+    expect(hint).toBe(
+      "Profile and platform session. Password sign-in and sign-out controls are enforced by the backend; this screen does not bypass or weaken them."
+    );
+    expect(hint).not.toMatch(/MFA/i);
+    expect(hint).not.toMatch(/recovery code/i);
+    expect(hint).not.toMatch(/authenticator|two-factor|2FA/i);
+    expect(hint).not.toMatch(/active[- ]sessions?/i);
   });
 });
