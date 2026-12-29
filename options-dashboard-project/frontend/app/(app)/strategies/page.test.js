@@ -106,26 +106,53 @@ describe("My Strategies (/strategies)", () => {
     expect(container.textContent).not.toContain("Collar");
   });
 
-  it("duplicates a strategy through the existing template API", async () => {
-    h.state.templates = [{ id: 7, name: "Collar", symbol: "NIFTY", legs: [] }];
+  it("creates a unique name when duplicating a strategy more than once", async () => {
+    h.state.templates = [
+      { id: 7, name: "Collar", symbol: "NIFTY", legs: [] },
+      { id: 8, name: "Collar (copy)", symbol: "NIFTY", legs: [] },
+    ];
     const { container } = mount();
     await flush();
     const dupBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Duplicate");
     click(dupBtn);
     await flush();
-    expect(h.state.duplicateCalls).toEqual([[7, "Collar (copy)"]]);
+    expect(h.state.duplicateCalls).toEqual([[7, "Collar (copy 2)"]]);
   });
 
-  it("deletes a strategy only after confirmation", async () => {
+  it("requires an explicit in-page confirmation before deleting", async () => {
     h.state.templates = [{ id: 9, name: "Temp", symbol: "NIFTY", legs: [] }];
-    window.confirm = vi.fn(() => true);
+    window.confirm = vi.fn();
     const { container } = mount();
     await flush();
     const delBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Delete");
     click(delBtn);
     await flush();
-    expect(window.confirm).toHaveBeenCalled();
+    expect(h.state.deleteCalls).toEqual([]);
+    expect(container.textContent).toContain("Confirm delete");
+    expect(window.confirm).not.toHaveBeenCalled();
+    click([...container.querySelectorAll("button")].find((b) => b.textContent === "Confirm delete"));
+    await flush();
     expect(h.state.deleteCalls).toEqual([9]);
+  });
+
+  it("renames a strategy through the inline editor without a browser prompt", async () => {
+    h.state.templates = [{ id: 12, name: "Old name", symbol: "NIFTY", legs: [] }];
+    window.prompt = vi.fn();
+    const { container } = mount();
+    await flush();
+    click([...container.querySelectorAll("button")].find((b) => b.textContent === "Rename"));
+    await flush();
+    const input = container.querySelector('input[aria-label="Strategy name"]');
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+      setter.call(input, "New name");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    click([...container.querySelectorAll("button")].find((b) => b.textContent === "Save"));
+    await flush();
+    expect(window.prompt).not.toHaveBeenCalled();
+    expect(h.state.renameCalls).toEqual([[12, { name: "New name", symbol: "NIFTY" }]]);
   });
 
   it("surfaces a load error with a retry rather than an empty list", async () => {

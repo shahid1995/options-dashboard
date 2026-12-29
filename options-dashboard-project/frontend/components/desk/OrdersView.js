@@ -1,9 +1,8 @@
 "use client";
 import { useEffect, useState, useMemo, useCallback } from "react";
-import { getPaperOrdersFiltered } from "@/lib/api";
+import { getPaperOrdersFiltered, getStatus, isAuthError } from "@/lib/api";
 import { C, fmtIN, SessionExpired, useIsMobile } from "@/lib/ui";
 import { captureSessionFromUrl } from "@/lib/session";
-import { getStatus } from "@/lib/api";
 import { FilterRow, filterSelectStyle } from "./FilterControls";
 import { loadPaperRecords } from "./requestState";
 
@@ -38,6 +37,15 @@ const STATUS_DISPLAY = {
 };
 
 const SYMBOL_OPTIONS = ["", "NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX", "BANKEX", "SENSEX50"];
+
+export function matchesOrderStatusTab(status, tab) {
+  if (tab === "all") return true;
+  if (tab === "open") return status === "PENDING" || status === "PARTIALLY_FILLED";
+  if (tab === "filled") return status === "FILLED" || status === "PARTIALLY_FILLED";
+  if (tab === "rejected") return status === "REJECTED" || status === "FAILED";
+  if (tab === "cancelled") return status === "CANCELLED" || status === "EXPIRED";
+  return false;
+}
 
 // ---- Helpers ----
 
@@ -543,15 +551,9 @@ export default function OrdersPage() {
     setLoading(true);
     setError(null);
 
-    // Map tab to status filter
-    let statusFilter = null;
-    if (activeTab === "open") statusFilter = "PENDING";
-    else if (activeTab === "filled") statusFilter = "FILLED";
-    else if (activeTab === "rejected") statusFilter = "REJECTED";
-    else if (activeTab === "cancelled") statusFilter = "CANCELLED";
-
+    // Fetch all matching statuses for the selected non-status filters. The
+    // active tab is applied locally using the same buckets as the tab counts.
     const params = {};
-    if (statusFilter) params.status = statusFilter;
     if (filters.symbol) params.symbol = filters.symbol;
     if (filters.action) params.action = filters.action;
     if (filters.option_type) params.option_type = filters.option_type;
@@ -565,15 +567,28 @@ export default function OrdersPage() {
     });
   }, [activeTab, filters]);
 
-  useEffect(() => {
-    captureSessionFromUrl();
+  const checkSession = useCallback(() => {
+    setError(null);
+    setLoggedIn(null);
     getStatus()
-      .then((s) => setLoggedIn(s.logged_in))
+      .then((s) => {
+        setLoggedIn(!!s.logged_in);
+        if (!s.logged_in) setSessionExpired(true);
+      })
       .catch((e) => {
-        setError(e.message);
-        setLoggedIn(false);
+        if (isAuthError(e)) {
+          setSessionExpired(true);
+          setLoggedIn(false);
+        } else {
+          setError(e.message || "Could not verify your session");
+        }
       });
   }, []);
+
+  useEffect(() => {
+    captureSessionFromUrl();
+    checkSession();
+  }, [checkSession]);
 
   useEffect(() => {
     if (!loggedIn) return;
@@ -589,27 +604,34 @@ export default function OrdersPage() {
       .catch(() => {});
   }, [loggedIn]);
 
+  const visibleOrders = useMemo(
+    () => (Array.isArray(orders) ? orders : []).filter((order) => matchesOrderStatusTab(order.status, activeTab)),
+    [orders, activeTab]
+  );
+
   const counts = useMemo(() => {
     const src = allOrders || orders || [];
     if (!src.length && !allOrders) return { total: 0, open: 0, filled: 0, rejected: 0, cancelled: 0 };
     const pool = allOrders || src;
     return {
       total: pool.length,
-      open: pool.filter((o) => o.status === "PENDING" || o.status === "PARTIALLY_FILLED").length,
-      filled: pool.filter((o) => o.status === "FILLED" || o.status === "PARTIALLY_FILLED").length,
-      rejected: pool.filter((o) => o.status === "REJECTED" || o.status === "FAILED").length,
-      cancelled: pool.filter((o) => o.status === "CANCELLED" || o.status === "EXPIRED").length,
+      open: pool.filter((o) => matchesOrderStatusTab(o.status, "open")).length,
+      filled: pool.filter((o) => matchesOrderStatusTab(o.status, "filled")).length,
+      rejected: pool.filter((o) => matchesOrderStatusTab(o.status, "rejected")).length,
+      cancelled: pool.filter((o) => matchesOrderStatusTab(o.status, "cancelled")).length,
     };
   }, [orders, allOrders]);
 
+  if (sessionExpired) return <SessionExpired />;
+  if (loggedIn === null && error) return <ErrorState message={error} onRetry={checkSession} />;
   if (loggedIn === null) {
     return (
       <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "60vh" }}>
-        Checking login\u2026
+        Checking login…
       </div>
     );
   }
-  if (sessionExpired) return <SessionExpired />;
+  if (loggedIn === false) return <SessionExpired />;
 
   return (
     <div style={{ maxWidth: 1200 }}>
@@ -619,7 +641,7 @@ export default function OrdersPage() {
           Orders
         </h1>
         <p style={{ fontSize: 12, color: C.muted, margin: 0 }}>
-          Paper execution \u2014 no real broker orders
+          Paper execution — no real broker orders
         </p>
       </div>
 
@@ -635,11 +657,11 @@ export default function OrdersPage() {
           style={{ textAlign: "center", padding: 48, color: C.muted, fontSize: 13 }}
           data-testid="loading-state"
         >
-          Loading orders\u2026
+          Loading orders…
         </div>
       ) : error ? (
         <ErrorState message={error} onRetry={fetchOrders} />
-      ) : !orders || orders.length === 0 ? (
+      ) : visibleOrders.length === 0 ? (
         <EmptyState
           message={
             activeTab === "all" && !filters.symbol && !filters.action
@@ -671,7 +693,7 @@ export default function OrdersPage() {
               </tr>
             </thead>
             <tbody>
-              {orders.map((order, i) => (
+              {visibleOrders.map((order, i) => (
                 <OrderRow
                   key={order.client_order_id || order.id || i}
                   order={order}

@@ -461,7 +461,7 @@ export function AccountSection({ user, onLogout }) {
 
 // ─── Broker connection section ─────────────────────────────────────────────
 
-export function BrokerSection() {
+export function BrokerSection({ connected = null, onStatusChange } = {}) {
   const [apiKey, setApiKey] = useState("");
   const [apiSecret, setApiSecret] = useState("");
   const [loading, setLoading] = useState(false);
@@ -478,6 +478,7 @@ export function BrokerSection() {
       setMessage(`Credentials stored. Status: ${result.status}`);
       setApiKey("");
       setApiSecret("");
+      onStatusChange?.();
     } catch (err) {
       setMessage(err?.response?.data?.detail || err.message || "Failed to store credentials");
       setIsError(true);
@@ -498,7 +499,13 @@ export function BrokerSection() {
         }}
       >
         <div style={sectionTitle}>Broker Connection</div>
-        <StatusChip active={false} label="NOT CONNECTED" />
+        {connected === null ? (
+          <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: 0.5, color: C.faint }}>STATUS UNAVAILABLE</span>
+        ) : connected ? (
+          <StatusChip active label="CONNECTED" />
+        ) : (
+          <StatusChip active={false} label="NOT CONNECTED" />
+        )}
       </div>
 
       {/* Broker card */}
@@ -579,7 +586,7 @@ export function BrokerSection() {
 
 // ─── Analytics Token section ───────────────────────────────────────────────
 
-export function AnalyticsTokenSection() {
+export function AnalyticsTokenSection({ onStatusChange } = {}) {
   const [hasToken, setHasToken] = useState(null);
   const [tokenInput, setTokenInput] = useState("");
   const [loading, setLoading] = useState(false);
@@ -608,7 +615,8 @@ export function AnalyticsTokenSection() {
       await connectAnalyticsToken(tokenInput);
       setMessage("Analytics Token stored successfully.");
       setTokenInput("");
-      checkStatus();
+      await checkStatus();
+      onStatusChange?.();
     } catch (err) {
       setMessage(err?.response?.data?.detail || err.message || "Failed to store token");
       setIsError(true);
@@ -624,7 +632,8 @@ export function AnalyticsTokenSection() {
     try {
       await removeAnalyticsToken();
       setMessage("Analytics Token removed.");
-      checkStatus();
+      await checkStatus();
+      onStatusChange?.();
     } catch (err) {
       setMessage(err?.response?.data?.detail || err.message || "Failed to remove token");
       setIsError(true);

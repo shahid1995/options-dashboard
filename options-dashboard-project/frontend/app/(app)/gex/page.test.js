@@ -6,7 +6,13 @@ import { act } from "react-dom/test-utils";
 import { createMounter, stubMatchMedia } from "@/test/appTestUtils";
 
 const h = vi.hoisted(() => {
-  const state = { loggedIn: true, history: { timestamps: [] }, regime: { regimes: [] } };
+  const state = {
+    loggedIn: true,
+    statusError: null,
+    history: { timestamps: [] },
+    historyError: null,
+    regime: { regimes: [] },
+  };
   return { state };
 });
 
@@ -17,8 +23,8 @@ vi.mock("next/navigation", () => ({
 }));
 
 vi.mock("@/lib/api", () => ({
-  getStatus: vi.fn(() => Promise.resolve({ logged_in: h.state.loggedIn })),
-  getGexHistory: vi.fn(() => Promise.resolve(h.state.history)),
+  getStatus: vi.fn(() => h.state.statusError ? Promise.reject(h.state.statusError) : Promise.resolve({ logged_in: h.state.loggedIn })),
+  getGexHistory: vi.fn(() => h.state.historyError ? Promise.reject({ message: h.state.historyError }) : Promise.resolve(h.state.history)),
   getGexRegime: vi.fn(() => Promise.resolve(h.state.regime)),
   getGexFlip: vi.fn(() => Promise.resolve({ flips: [] })),
   getGexWalls: vi.fn(() => Promise.resolve({ walls: [] })),
@@ -43,6 +49,8 @@ beforeEach(() => {
   stubMatchMedia();
   h.state.loggedIn = true;
   h.state.history = { timestamps: [] };
+  h.state.historyError = null;
+  h.state.statusError = null;
   h.state.regime = { regimes: [] };
 });
 afterEach(() => {
@@ -59,9 +67,12 @@ describe("GEX Intelligence polling lifecycle", () => {
     const { root } = mount();
     await flush();
 
-    // Exactly one interval created for the mounted, signed-in page.
-    expect(setIntervalSpy).toHaveBeenCalledTimes(1);
-    expect(setIntervalSpy.mock.calls[0][1]).toBe(60000);
+    // One server refresh interval and one lightweight freshness-age ticker.
+    const delays = setIntervalSpy.mock.calls.map((call) => call[1]);
+    expect(delays).toContain(60000);
+    expect(delays).toContain(15000);
+    expect(delays.filter((delay) => delay === 60000)).toHaveLength(1);
+    expect(delays.filter((delay) => delay === 15000)).toHaveLength(1);
 
     act(() => root.unmount());
     // The interval must be cleared on unmount — previously the cleanup returned
@@ -70,6 +81,25 @@ describe("GEX Intelligence polling lifecycle", () => {
 
     setIntervalSpy.mockRestore();
     clearIntervalSpy.mockRestore();
+  });
+
+  it("surfaces failed GEX feeds on the overview without claiming a fresh successful refresh", async () => {
+    h.state.historyError = "history endpoint unavailable";
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("Some GEX data sources did not refresh");
+    expect(container.textContent).toContain("history: history endpoint unavailable");
+    expect(container.textContent).toContain("last successful fetch");
+    expect(container.textContent).not.toMatch(/\\bLIVE\\b/);
+  });
+
+  it("shows a retriable error when session status cannot be verified", async () => {
+    h.state.statusError = { message: "session check unavailable" };
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("session check unavailable");
+    expect(container.textContent).toContain("Retry");
+    expect(container.textContent).not.toContain("Please log in");
   });
 
   it("does not label a client fetch timestamp as LIVE", async () => {

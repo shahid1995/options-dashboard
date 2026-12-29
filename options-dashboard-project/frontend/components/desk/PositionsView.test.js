@@ -108,11 +108,13 @@ function readExitFlowBody() {
 }
 
 function readExitIntentPayloadBuilder(source = readPositionViewSource()) {
-  const start = source.indexOf("function buildExitIntentPayload(");
+  // Normalize platform line endings so source-boundary assertions are portable.
+  const normalizedSource = source.replace(/\r\n/g, "\n");
+  const start = normalizedSource.indexOf("function buildExitIntentPayload(");
   if (start < 0) throw new Error("Exit intent payload builder was not found");
-  const end = source.indexOf("\n}\n\n// ---- Exit Flow", start);
+  const end = normalizedSource.indexOf("\n}\n\n// ---- Exit Flow", start);
   if (end < 0) throw new Error("Exit intent payload builder boundary was not found");
-  return source.slice(start, end + 2);
+  return normalizedSource.slice(start, end + 2);
 }
 
 // ---- Tests ----

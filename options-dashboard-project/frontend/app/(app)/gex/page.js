@@ -13,10 +13,11 @@
  * No directional trading signals. Market-structure intelligence only.
  */
 import { useEffect, useState, useMemo } from "react";
-import { C, fmtIN, useIsMobile } from "@/lib/ui";
+import { C, fmtIN, useIsMobile, SessionExpired } from "@/lib/ui";
 import { fmtGex } from "@/lib/gexFormatting";
 import { AppPanel, SectionTitle } from "@/components/app/styles";
 import {
+  getStatus,
   getGexHistory,
   getGexRegime,
   getGexFlip,
@@ -31,11 +32,15 @@ import GexFlipPanel from "@/components/GexFlipPanel";
 import GexDataQualityPanel from "@/components/GexDataQualityPanel";
 import GexCapturedSnapshotsPanel from "@/components/GexCapturedSnapshotsPanel";
 import PageHeader from "@/components/app/PageHeader";
+import TabBar from "@/components/app/TabBar";
 import { StatusPill } from "@/components/app/StatusPill";
 
 export default function GexPage() {
   const isMobile = useIsMobile();
   const [loggedIn, setLoggedIn] = useState(null);
+  const [sessionExpired, setSessionExpired] = useState(false);
+  const [statusError, setStatusError] = useState(null);
+  const [statusRetry, setStatusRetry] = useState(0);
   const [activeTab, setActiveTab] = useState("overview");
 
   // Data states
@@ -45,6 +50,7 @@ export default function GexPage() {
   const [walls, setWalls] = useState(null);
   const [quality, setQuality] = useState(null);
   const [lastFetchTime, setLastFetchTime] = useState(null);
+  const [now, setNow] = useState(() => Date.now());
 
   // Loading/error states
   const [loading, setLoading] = useState(true);
@@ -53,23 +59,41 @@ export default function GexPage() {
   // Data freshness indicator
   const dataFreshness = useMemo(() => {
     if (!lastFetchTime) return { label: "NO DATA", color: C.faint };
-    const ageSec = (Date.now() - lastFetchTime) / 1000;
+    const ageSec = (now - lastFetchTime) / 1000;
     // These labels describe when the CLIENT last fetched the GEX endpoints.
     // They are not a claim that the underlying GEX series is a live feed, so the
     // freshest band reads "JUST FETCHED" rather than "LIVE".
     if (ageSec < 30) return { label: "JUST FETCHED", color: C.green };
     if (ageSec < 120) return { label: `UPDATED ${Math.floor(ageSec)}s AGO`, color: C.gold };
     return { label: `STALE (${Math.floor(ageSec)}s)`, color: C.red };
-  }, [lastFetchTime]);
+  }, [lastFetchTime, now]);
 
-  // Check auth
+  // Advance the age label even when no network request succeeds.
   useEffect(() => {
-    import("@/lib/api").then(({ getStatus }) =>
-      getStatus()
-        .then((s) => setLoggedIn(s.logged_in))
-        .catch(() => setLoggedIn(false))
-    );
+    const timer = setInterval(() => setNow(Date.now()), 15000);
+    return () => clearInterval(timer);
   }, []);
+
+  // A failed status request is not evidence that the user signed out.
+  useEffect(() => {
+    let cancelled = false;
+    getStatus()
+      .then((s) => {
+        if (cancelled) return;
+        setStatusError(null);
+        setLoggedIn(!!s.logged_in);
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        if (isAuthError(e)) {
+          setSessionExpired(true);
+          setLoggedIn(false);
+        } else {
+          setStatusError(e.message || "Could not verify your session");
+        }
+      });
+    return () => { cancelled = true; };
+  }, [statusRetry]);
 
   // Fetch all GEX data.
   //
@@ -81,10 +105,13 @@ export default function GexPage() {
   useEffect(() => {
     if (!loggedIn) return;
     let cancelled = false;
+    let inFlight = false;
     setLoading(true);
     setErrors({});
 
     const fetchData = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
       const results = {};
       const fetches = [
         ["history", () => getGexHistory({ limit: 500 })],
@@ -94,27 +121,37 @@ export default function GexPage() {
         ["quality", () => getGexDataQuality()],
       ];
 
-      for (const [key, fn] of fetches) {
-        try {
-          results[key] = await fn();
-        } catch (e) {
-          if (isAuthError(e)) {
-            if (!cancelled) setLoggedIn(false);
-            return;
+      try {
+        for (const [key, fn] of fetches) {
+          try {
+            results[key] = await fn();
+          } catch (e) {
+            if (isAuthError(e)) {
+              if (!cancelled) {
+                setSessionExpired(true);
+                setLoggedIn(false);
+              }
+              return;
+            }
+            results[key] = null;
+            if (!cancelled) setErrors((prev) => ({ ...prev, [key]: e.message || "Request failed" }));
           }
-          results[key] = null;
-          if (!cancelled) setErrors((prev) => ({ ...prev, [key]: e.message }));
         }
-      }
 
-      if (cancelled) return;
-      setHistory(results.history || null);
-      setRegime(results.regime || null);
-      setFlip(results.flip || null);
-      setWalls(results.walls || null);
-      setQuality(results.quality || null);
-      setLastFetchTime(Date.now());
-      setLoading(false);
+        if (cancelled) return;
+        if (results.history !== null) setHistory(results.history);
+        if (results.regime !== null) setRegime(results.regime);
+        if (results.flip !== null) setFlip(results.flip);
+        if (results.walls !== null) setWalls(results.walls);
+        if (results.quality !== null) setQuality(results.quality);
+        // Only advance freshness when at least one endpoint returned successfully.
+        if (Object.values(results).some((value) => value != null)) {
+          setLastFetchTime(Date.now());
+        }
+      } finally {
+        inFlight = false;
+        if (!cancelled) setLoading(false);
+      }
     };
 
     fetchData();
@@ -131,10 +168,30 @@ export default function GexPage() {
     };
   }, [loggedIn]);
 
+  if (statusError) {
+    return (
+      <div>
+        <ErrorState message={statusError} />
+        <button
+          type="button"
+          onClick={() => {
+            setStatusError(null);
+            setStatusRetry((value) => value + 1);
+          }}
+          style={{ marginTop: 8, padding: "8px 14px", borderRadius: 8, border: "1px solid " + C.border, background: C.surface, color: C.text, cursor: "pointer" }}
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+
+  if (sessionExpired) return <SessionExpired />;
+
   if (loggedIn === null) {
     return (
       <div style={{ padding: 24, color: C.muted, fontSize: 13 }}>
-        Loading...
+        Checking your session…
       </div>
     );
   }
@@ -179,44 +236,10 @@ export default function GexPage() {
         }
       />
 
-      {/* Tabs */}
-      <div
-        role="tablist"
-        aria-label="GEX Intelligence views"
-        style={{
-          display: "flex",
-          gap: 6,
-          marginBottom: 16,
-          flexWrap: "wrap",
-          borderBottom: `1px solid ${C.border}`,
-        }}
-      >
-        {tabs.map((tab) => (
-          <button
-            key={tab.key}
-            role="tab"
-            type="button"
-            aria-selected={activeTab === tab.key}
-            onClick={() => setActiveTab(tab.key)}
-            style={{
-              fontSize: 12.5,
-              padding: "8px 13px",
-              border: "none",
-              borderBottom: `2px solid ${activeTab === tab.key ? C.gold : "transparent"}`,
-              background: "transparent",
-              color: activeTab === tab.key ? C.gold : C.muted,
-              cursor: "pointer",
-              fontWeight: activeTab === tab.key ? 700 : 500,
-              fontFamily: "inherit",
-              borderRadius: "6px 6px 0 0",
-            }}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </div>
+      <TabBar label="GEX Intelligence views" idPrefix="gex" tabs={tabs} active={activeTab} onChange={setActiveTab} />
 
       {/* Content */}
+      <div role="tabpanel" id={"gex-panel-" + activeTab} aria-labelledby={"gex-tab-" + activeTab}>
       {loading ? (
         <div
           style={{
@@ -263,6 +286,7 @@ export default function GexPage() {
           )}
         </>
       )}
+      </div>
     </div>
   );
 }
@@ -273,6 +297,7 @@ function OverviewTab({ history, regime, flip, walls, quality, errors, isMobile, 
   const latestTimestamp = history?.timestamps?.length
     ? history.timestamps[history.timestamps.length - 1]
     : null;
+  const failedSources = Object.entries(errors || {}).filter(([, message]) => Boolean(message));
 
   const latestRegime = regime?.regimes?.length
     ? regime.regimes[regime.regimes.length - 1]
@@ -300,6 +325,22 @@ function OverviewTab({ history, regime, flip, walls, quality, errors, isMobile, 
         gap: 12,
       }}
     >
+      {failedSources.length > 0 ? (
+        <div
+          role="status"
+          style={{ ...AppPanel, gridColumn: "1 / -1", borderColor: C.warning, padding: 14 }}
+        >
+          <div style={{ fontSize: 12, fontWeight: 700, color: C.warning, marginBottom: 5 }}>
+            Some GEX data sources did not refresh
+          </div>
+          <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.6 }}>
+            {failedSources.map(([source, message]) => source + ": " + message).join(" · ")}
+          </div>
+          <div style={{ fontSize: 10, color: C.faint, marginTop: 5 }}>
+            Freshness reflects the last successful fetch, not this failed refresh.
+          </div>
+        </div>
+      ) : null}
       {/* Net GEX Card */}
       <div style={AppPanel}>
         <div style={SectionTitle}>NET GEX</div>

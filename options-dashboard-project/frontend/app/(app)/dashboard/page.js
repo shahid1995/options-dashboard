@@ -199,6 +199,8 @@ function HomeCommandCentreInner() {
 
   const [loggedIn, setLoggedIn] = useState(null);
   const [sessionExpired, setSessionExpired] = useState(false);
+  const [statusError, setStatusError] = useState(null);
+  const [statusRetry, setStatusRetry] = useState(0);
 
   const [user, setUser] = useState(null);
   const [capital, setCapital] = useState(null);
@@ -206,6 +208,7 @@ function HomeCommandCentreInner() {
   const [orders, setOrders] = useState(null);
   const [ordersError, setOrdersError] = useState(null);
   const [analyticsToken, setAnalyticsToken] = useState(null);
+  const [analyticsTokenError, setAnalyticsTokenError] = useState(null);
   const [brokerProfile, setBrokerProfile] = useState(null);
   const [brokerError, setBrokerError] = useState(null);
   const [regime, setRegime] = useState(null);
@@ -219,13 +222,25 @@ function HomeCommandCentreInner() {
 
   useEffect(() => {
     captureSessionFromUrl();
+    let cancelled = false;
     getStatus()
-      .then((s) => setLoggedIn(!!s.logged_in))
+      .then((s) => {
+        if (cancelled) return;
+        setStatusError(null);
+        setLoggedIn(!!s.logged_in);
+        if (!s.logged_in) setSessionExpired(true);
+      })
       .catch((e) => {
-        if (isAuthError(e)) setSessionExpired(true);
-        setLoggedIn(false);
+        if (cancelled) return;
+        if (isAuthError(e)) {
+          setSessionExpired(true);
+          setLoggedIn(false);
+        } else {
+          setStatusError(e.message || "Could not verify your session");
+        }
       });
-  }, []);
+    return () => { cancelled = true; };
+  }, [statusRetry]);
 
   useEffect(() => {
     if (!loggedIn) return;
@@ -244,11 +259,13 @@ function HomeCommandCentreInner() {
     };
   }, [loggedIn, symbol]);
 
-  const { chain, lastUpdated, error: chainError, mode: feedMode } = useChainFeed(
-    symbol,
-    expiry,
-    !!loggedIn && !!expiry
-  );
+  const {
+    chain,
+    lastUpdated,
+    error: chainError,
+    mode: feedMode,
+    sessionExpired: chainSessionExpired,
+  } = useChainFeed(symbol, expiry, !!loggedIn && !!expiry);
 
   // Existing GEX snapshot hook: analytics only, no extra polling loop beyond it.
   const { analytics: gexAnalytics } = useGexCapture(chain, {
@@ -287,7 +304,13 @@ function HomeCommandCentreInner() {
       setOrdersError(null);
     } else setOrdersError(ord.reason?.message || "Orders unavailable");
 
-    if (at.status === "fulfilled") setAnalyticsToken(at.value);
+    if (at.status === "fulfilled") {
+      setAnalyticsToken(at.value);
+      setAnalyticsTokenError(null);
+    } else {
+      setAnalyticsToken(null);
+      setAnalyticsTokenError(at.reason?.message || "Market-data status unavailable");
+    }
     if (broker.status === "fulfilled") {
       setBrokerProfile(broker.value);
       setBrokerError(null);
@@ -305,11 +328,24 @@ function HomeCommandCentreInner() {
     if (loggedIn) loadAll();
   }, [loggedIn, loadAll]);
 
+  if (statusError) {
+    return (
+      <ErrorState
+        title="Could not verify your session"
+        message={statusError}
+        onRetry={() => {
+          setStatusError(null);
+          setStatusRetry((value) => value + 1);
+        }}
+      />
+    );
+  }
+
   if (loggedIn === null) {
     return <LoadingState message="Checking your session…" />;
   }
 
-  if (sessionExpired) {
+  if (sessionExpired || chainSessionExpired) {
     return (
       <div style={{ padding: "40px 0" }}>
         <ErrorState
@@ -345,17 +381,18 @@ function HomeCommandCentreInner() {
   const spot = chain?.underlying_spot_price ?? null;
   const priceMode = priceModeLabel(marketStatus);
   const connected = brokerProfile?.profile != null;
+  const brokerFailure = brokerProfile?.error || brokerError;
   const brokerState = connected
     ? "connected"
-    : brokerProfile?.session_expired || brokerProfile?.expired
+    : /EXPIRED/i.test(String(brokerProfile?.error || "")) || brokerProfile?.session_expired || brokerProfile?.expired
       ? "expired"
-      : brokerError
+      : brokerFailure
         ? "error"
         : "not_connected";
-  const analyticsConnected = analyticsToken?.connected === true || analyticsToken?.valid === true;
+  const analyticsConnected = analyticsToken?.has_analytics_token === true;
 
   const latestRegime = regime?.regimes?.length ? regime.regimes[regime.regimes.length - 1] : null;
-  const netGex = gexAnalytics?.summary?.netGex ?? latestRegime?.netGex ?? null;
+  const netGex = gexAnalytics?.current?.netGex ?? latestRegime?.netGex ?? null;
 
   const recentOrders = Array.isArray(orders?.orders)
     ? orders.orders
@@ -400,12 +437,14 @@ function HomeCommandCentreInner() {
           />
           <Tile
             label="Data freshness"
-            value={lastUpdated ? priceMode : "UNAVAILABLE"}
-            color={lastUpdated ? C.info : C.faint}
+            value={chainSessionExpired ? "SESSION EXPIRED" : chainError ? (lastUpdated ? "STALE" : "UNAVAILABLE") : lastUpdated ? priceMode : "UNAVAILABLE"}
+            color={chainSessionExpired ? C.red : chainError ? C.warning : lastUpdated ? C.info : C.faint}
             hint={
-              lastUpdated
-                ? `Last update ${lastUpdated.toLocaleTimeString("en-IN")}`
-                : "No market data loaded yet"
+              chainError
+                ? `Last successful update ${lastUpdated ? lastUpdated.toLocaleTimeString("en-IN") : "unavailable"}; refresh failed.`
+                : lastUpdated
+                  ? `Last update ${lastUpdated.toLocaleTimeString("en-IN")}`
+                  : "No market data loaded yet"
             }
           />
           <Tile
@@ -430,7 +469,7 @@ function HomeCommandCentreInner() {
         {chainError ? (
           <div style={{ marginTop: 10 }}>
             <StaleBanner>
-              Live market data is unavailable: {chainError}. Values above are the last known state.
+              Market-data refresh failed: {chainError}. The displayed values are the last successfully loaded state, not a live feed.
             </StaleBanner>
           </div>
         ) : null}
@@ -632,12 +671,14 @@ function HomeCommandCentreInner() {
             <ConnectionRow
               icon="market"
               label="Market data access"
-              tone={analyticsConnected ? "positive" : "warning"}
-              value={analyticsConnected ? "Connected" : "Not connected"}
+              tone={analyticsTokenError ? "neutral" : analyticsConnected ? "positive" : "warning"}
+              value={analyticsTokenError ? "Unavailable" : analyticsConnected ? "Connected" : "Not connected"}
               detail={
-                analyticsConnected
-                  ? "Read-only analytics token is configured."
-                  : "Connect read-only market data to load quotes. This is separate from broker access."
+                analyticsTokenError
+                  ? analyticsTokenError
+                  : analyticsConnected
+                    ? "Read-only analytics token is configured."
+                    : "Connect read-only market data to load quotes. This is separate from broker access."
               }
               href="/brokers"
               actionLabel="Connect"
@@ -650,7 +691,9 @@ function HomeCommandCentreInner() {
               detail={
                 connected
                   ? "Broker OAuth session is active for broker-dependent capabilities."
-                  : "Connect a broker separately for broker-dependent capabilities. Strategy drafting stays available."
+                  : brokerProfile?.message || (brokerProfile?.error
+                    ? String(brokerProfile.error).replace(/_/g, " ")
+                    : brokerError || "Connect a broker separately for broker-dependent capabilities. Strategy drafting stays available.")
               }
               href="/brokers"
               actionLabel="Manage"

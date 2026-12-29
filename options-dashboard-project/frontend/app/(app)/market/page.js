@@ -32,9 +32,9 @@ const TABS = [
   { key: "watchlists", label: "Watchlists & Alerts" },
 ];
 
-function OverviewPanel({ symbol, onChangeSymbol, expiries, expiry, onChangeExpiry, isMobile }) {
+function OverviewPanel({ symbol, onChangeSymbol, expiries, expiry, onChangeExpiry, isMobile, expiryLoading, expiryError, noBrokerToken, onRetryExpiries }) {
   const { status: marketStatus, marketStatus: statusPayload } = useMarketStatus();
-  const { chain, lastUpdated, error, mode } = useChainFeed(symbol, expiry, !!expiry);
+  const { chain, lastUpdated, error, mode, sessionExpired: feedSessionExpired, noBrokerToken: feedNoBrokerToken } = useChainFeed(symbol, expiry, !!expiry);
 
   const spot = chain?.underlying_spot_price ?? null;
   const priceMode = priceModeLabel(marketStatus);
@@ -47,6 +47,26 @@ function OverviewPanel({ symbol, onChangeSymbol, expiries, expiry, onChangeExpir
       aria-labelledby="market-tab-overview"
       style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 16 }}
     >
+      {feedSessionExpired ? (
+        <div style={{ gridColumn: "1 / -1" }}><SessionExpired /></div>
+      ) : feedNoBrokerToken || noBrokerToken ? (
+        <div style={{ gridColumn: "1 / -1" }}>
+          <NeedsConnection
+            title="Connect market data"
+            message="Market data access is not connected. Add the read-only Analytics Token in Connections."
+            actionLabel="Open Connections"
+            href="/brokers"
+          />
+        </div>
+      ) : expiryError ? (
+        <div style={{ gridColumn: "1 / -1" }}>
+          <ErrorState message={expiryError} onRetry={onRetryExpiries} />
+        </div>
+      ) : expiryLoading ? (
+        <div style={{ gridColumn: "1 / -1" }}>
+          <LoadingState message="Loading available expiries…" />
+        </div>
+      ) : null}
       <section style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 12, padding: 16 }}>
         <div style={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, textTransform: "uppercase", color: C.muted, marginBottom: 12 }}>
           Underlying snapshot
@@ -187,22 +207,38 @@ function MarketExplorerPageInner() {
   const [tab, setTab] = useState(TABS.some((t) => t.key === initialTab) ? initialTab : "overview");
 
   const [loggedIn, setLoggedIn] = useState(null);
+  const [statusError, setStatusError] = useState(null);
+  const [statusRetry, setStatusRetry] = useState(0);
   const [sessionExpired, setSessionExpired] = useState(false);
   const [symbol, setSymbol] = useState("NIFTY");
   const [expiries, setExpiries] = useState([]);
   const [expiry, setExpiry] = useState(null);
   const [expiryError, setExpiryError] = useState(null);
+  const [expiryLoading, setExpiryLoading] = useState(false);
+  const [expiryRetry, setExpiryRetry] = useState(0);
   const [noBrokerToken, setNoBrokerToken] = useState(false);
 
   useEffect(() => {
     captureSessionFromUrl();
+    let cancelled = false;
     getStatus()
-      .then((s) => setLoggedIn(!!s.logged_in))
+      .then((s) => {
+        if (cancelled) return;
+        setStatusError(null);
+        setLoggedIn(!!s.logged_in);
+        if (!s.logged_in) setSessionExpired(true);
+      })
       .catch((e) => {
-        if (isAuthError(e)) setSessionExpired(true);
-        setLoggedIn(false);
+        if (cancelled) return;
+        if (isAuthError(e)) {
+          setSessionExpired(true);
+          setLoggedIn(false);
+        } else {
+          setStatusError(e.message || "Could not verify your session");
+        }
       });
-  }, []);
+    return () => { cancelled = true; };
+  }, [statusRetry]);
 
   // Expiries are fetched only for the Overview snapshot. The chain surface owns
   // its own symbol/expiry selection and the single chain feed, so this page
@@ -210,6 +246,7 @@ function MarketExplorerPageInner() {
   useEffect(() => {
     if (!loggedIn || tab !== "overview") return;
     let cancelled = false;
+    setExpiryLoading(true);
     setExpiry(null);
     setExpiries([]);
     setExpiryError(null);
@@ -217,19 +254,21 @@ function MarketExplorerPageInner() {
     getExpiries(symbol)
       .then((d) => {
         if (cancelled) return;
-        setExpiries(d.expiries || []);
-        if (d.expiries?.length) setExpiry(d.expiries[0]);
+        const next = Array.isArray(d.expiries) ? d.expiries : [];
+        setExpiries(next);
+        if (next.length) setExpiry(next[0]);
       })
       .catch((e) => {
         if (cancelled) return;
         if (isAuthError(e)) setSessionExpired(true);
         else if (e?.response?.status === 403) setNoBrokerToken(true);
         else setExpiryError(e.message || "Could not load expiries");
+      })
+      .finally(() => {
+        if (!cancelled) setExpiryLoading(false);
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [loggedIn, symbol, tab]);
+    return () => { cancelled = true; };
+  }, [loggedIn, symbol, tab, expiryRetry]);
 
   const changeSymbol = (nextSymbol) => {
     if (nextSymbol === symbol) return;
@@ -240,8 +279,20 @@ function MarketExplorerPageInner() {
 
   const tabForPanel = tab === "watchlists" ? "watchlists" : "chain";
 
-  if (loggedIn === null) return <LoadingState message="Checking your session…" />;
+  if (statusError) {
+    return (
+      <ErrorState
+        title="Could not verify your session"
+        message={statusError}
+        onRetry={() => {
+          setStatusError(null);
+          setStatusRetry((value) => value + 1);
+        }}
+      />
+    );
+  }
   if (sessionExpired) return <SessionExpired />;
+  if (loggedIn === null) return <LoadingState message="Checking your session…" />;
   if (loggedIn === false) {
     return (
       <ErrorState
@@ -277,6 +328,10 @@ function MarketExplorerPageInner() {
           expiry={expiry}
           onChangeExpiry={setExpiry}
           isMobile={isMobile}
+          expiryLoading={expiryLoading}
+          expiryError={expiryError}
+          noBrokerToken={noBrokerToken}
+          onRetryExpiries={() => setExpiryRetry((value) => value + 1)}
         />
       )}
 
@@ -286,20 +341,12 @@ function MarketExplorerPageInner() {
           id={`market-panel-${tab}`}
           aria-labelledby={`market-tab-${tab}`}
         >
-          {noBrokerToken ? (
-            <NeedsConnection
-              title="Connect market data"
-              message="You are signed in to StrikeNova. Market data needs a broker/analytics data connection before the option chain can load."
-              actionLabel="Connect in Connections"
-              href="/brokers"
-            />
-          ) : expiryError ? (
-            <ErrorState message={expiryError} onRetry={() => setSymbol((s) => s)} />
-          ) : !expiry ? (
-            <LoadingState message="Loading expiries…" />
-          ) : (
-            <OptionChainSurface panel={tabForPanel} compactHeader />
-          )}
+          <OptionChainSurface
+            panel={tabForPanel}
+            compactHeader
+            symbol={symbol}
+            onSymbolChange={setSymbol}
+          />
         </div>
       )}
     </div>

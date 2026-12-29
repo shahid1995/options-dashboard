@@ -42,21 +42,50 @@ function legCount(template) {
   return Array.isArray(legs) ? legs.length : 0;
 }
 
-function StrategyCard({ t, onLoadInLab, onDuplicate, onRename, onDelete, busy }) {
+function StrategyCard({
+  t,
+  onDuplicate,
+  onRename,
+  onDelete,
+  busy,
+  renaming,
+  renameValue,
+  onRenameValueChange,
+  onSaveRename,
+  onCancelRename,
+  confirmingDelete,
+  onConfirmDelete,
+  onCancelDelete,
+}) {
   return (
     <article style={cardStyle}>
       <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "flex-start" }}>
-        <div style={{ minWidth: 0 }}>
-          <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0, color: C.text, overflow: "hidden", textOverflow: "ellipsis" }}>
-            {t.name || "Untitled strategy"}
-          </h2>
+        <div style={{ minWidth: 0, flex: 1 }}>
+          {renaming ? (
+            <form onSubmit={onSaveRename} style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <input
+                type="text"
+                value={renameValue}
+                onChange={(event) => onRenameValueChange(event.target.value)}
+                aria-label="Strategy name"
+                autoFocus
+                required
+                style={{ ...btn, flex: "1 1 150px", minWidth: 0, cursor: "text" }}
+              />
+              <button type="submit" disabled={busy} style={btn}>Save</button>
+              <button type="button" disabled={busy} onClick={onCancelRename} style={btn}>Cancel</button>
+            </form>
+          ) : (
+            <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0, color: C.text, overflow: "hidden", textOverflow: "ellipsis" }}>
+              {t.name || "Untitled strategy"}
+            </h2>
+          )}
           <div style={{ fontSize: 11.5, color: C.muted, marginTop: 4 }}>
             {t.symbol || "—"} · {legCount(t)} leg{legCount(t) === 1 ? "" : "s"}
           </div>
         </div>
         <a
           href={`/paper?template=${encodeURIComponent(t.id)}`}
-          onClick={onLoadInLab}
           style={{
             display: "inline-flex",
             alignItems: "center",
@@ -84,17 +113,30 @@ function StrategyCard({ t, onLoadInLab, onDuplicate, onRename, onDelete, busy })
         <button type="button" disabled={busy} onClick={onDuplicate} style={btn}>
           Duplicate
         </button>
-        <button type="button" disabled={busy} onClick={onRename} style={btn}>
-          Rename
-        </button>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={onDelete}
-          style={{ ...btn, color: C.red, borderColor: "rgba(228,90,90,0.4)" }}
-        >
-          Delete
-        </button>
+        {!renaming ? (
+          <button type="button" disabled={busy} onClick={onRename} style={btn}>
+            Rename
+          </button>
+        ) : null}
+        {confirmingDelete ? (
+          <>
+            <button type="button" disabled={busy} onClick={onConfirmDelete} style={{ ...btn, color: C.red, borderColor: "rgba(228,90,90,0.4)" }}>
+              Confirm delete
+            </button>
+            <button type="button" disabled={busy} onClick={onCancelDelete} style={btn}>
+              Keep
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            disabled={busy || renaming}
+            onClick={onDelete}
+            style={{ ...btn, color: C.red, borderColor: "rgba(228,90,90,0.4)" }}
+          >
+            Delete
+          </button>
+        )}
       </div>
     </article>
   );
@@ -123,6 +165,11 @@ export default function MyStrategiesPage() {
   const [query, setQuery] = useState("");
   const [busyId, setBusyId] = useState(null);
   const [notice, setNotice] = useState(null);
+  const [statusError, setStatusError] = useState(null);
+  const [statusRetry, setStatusRetry] = useState(0);
+  const [renamingId, setRenamingId] = useState(null);
+  const [renameValue, setRenameValue] = useState("");
+  const [deleteTargetId, setDeleteTargetId] = useState(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -144,13 +191,25 @@ export default function MyStrategiesPage() {
 
   useEffect(() => {
     captureSessionFromUrl();
+    let cancelled = false;
     getStatus()
-      .then((s) => setLoggedIn(!!s.logged_in))
+      .then((s) => {
+        if (cancelled) return;
+        setStatusError(null);
+        setLoggedIn(!!s.logged_in);
+        if (!s.logged_in) setSessionExpired(true);
+      })
       .catch((e) => {
-        if (isAuthError(e)) setSessionExpired(true);
-        setLoggedIn(false);
+        if (cancelled) return;
+        if (isAuthError(e)) {
+          setSessionExpired(true);
+          setLoggedIn(false);
+        } else {
+          setStatusError(e.message || "Could not verify your session");
+        }
       });
-  }, []);
+    return () => { cancelled = true; };
+  }, [statusRetry]);
 
   useEffect(() => {
     if (loggedIn) load();
@@ -166,11 +225,19 @@ export default function MyStrategiesPage() {
   }, [templates, query]);
 
   const handleDuplicate = async (t) => {
+    const existingNames = new Set((templates || []).map((item) => (item.name || "").trim().toLowerCase()));
+    const baseName = (t.name || "Strategy") + " (copy)";
+    let duplicateName = baseName;
+    let suffix = 2;
+    while (existingNames.has(duplicateName.toLowerCase())) {
+      duplicateName = (t.name || "Strategy") + " (copy " + suffix + ")";
+      suffix += 1;
+    }
     setBusyId(t.id);
     setNotice(null);
     try {
-      await duplicateStrategyTemplate(t.id, `${t.name || "Strategy"} (copy)`);
-      setNotice({ text: `Duplicated "${t.name}".`, tone: "positive" });
+      await duplicateStrategyTemplate(t.id, duplicateName);
+      setNotice({ text: `Duplicated as "${duplicateName}".`, tone: "positive" });
       await load();
     } catch (e) {
       if (isAuthError(e)) return setSessionExpired(true);
@@ -180,14 +247,25 @@ export default function MyStrategiesPage() {
     }
   };
 
-  const handleRename = async (t) => {
-    const next = typeof window !== "undefined" ? window.prompt("New strategy name", t.name || "") : null;
-    if (!next || next.trim() === "" || next.trim() === t.name) return;
+  const beginRename = (t) => {
+    setRenamingId(t.id);
+    setRenameValue(t.name || "");
+    setDeleteTargetId(null);
+  };
+
+  const handleRename = async (t, event) => {
+    event?.preventDefault();
+    const next = renameValue.trim();
+    if (!next || next === (t.name || "")) {
+      setRenamingId(null);
+      return;
+    }
     setBusyId(t.id);
     setNotice(null);
     try {
-      await updateStrategyTemplate(t.id, { name: next.trim(), symbol: t.symbol });
+      await updateStrategyTemplate(t.id, { name: next, symbol: t.symbol });
       setNotice({ text: "Strategy renamed.", tone: "positive" });
+      setRenamingId(null);
       await load();
     } catch (e) {
       if (isAuthError(e)) return setSessionExpired(true);
@@ -198,13 +276,17 @@ export default function MyStrategiesPage() {
   };
 
   const handleDelete = async (t) => {
-    const ok = typeof window !== "undefined" ? window.confirm(`Delete "${t.name || "this strategy"}"? This cannot be undone.`) : false;
-    if (!ok) return;
+    if (deleteTargetId !== t.id) {
+      setDeleteTargetId(t.id);
+      setRenamingId(null);
+      return;
+    }
     setBusyId(t.id);
     setNotice(null);
     try {
       await deleteStrategyTemplate(t.id);
       setNotice({ text: "Strategy deleted.", tone: "positive" });
+      setDeleteTargetId(null);
       await load();
     } catch (e) {
       if (isAuthError(e)) return setSessionExpired(true);
@@ -214,6 +296,18 @@ export default function MyStrategiesPage() {
     }
   };
 
+  if (statusError) {
+    return (
+      <ErrorState
+        title="Could not verify your session"
+        message={statusError}
+        onRetry={() => {
+          setStatusError(null);
+          setStatusRetry((value) => value + 1);
+        }}
+      />
+    );
+  }
   if (loggedIn === null) return <LoadingState message="Checking your session…" />;
   if (sessionExpired) return <SessionExpired />;
   if (loggedIn === false) {
@@ -334,9 +428,16 @@ export default function MyStrategiesPage() {
               key={t.id}
               t={t}
               busy={busyId === t.id}
-              onLoadInLab={() => {}}
+              renaming={renamingId === t.id}
+              renameValue={renameValue}
+              onRenameValueChange={setRenameValue}
+              onSaveRename={(event) => handleRename(t, event)}
+              onCancelRename={() => setRenamingId(null)}
+              confirmingDelete={deleteTargetId === t.id}
+              onConfirmDelete={() => handleDelete(t)}
+              onCancelDelete={() => setDeleteTargetId(null)}
               onDuplicate={() => handleDuplicate(t)}
-              onRename={() => handleRename(t)}
+              onRename={() => beginRename(t)}
               onDelete={() => handleDelete(t)}
             />
           ))}

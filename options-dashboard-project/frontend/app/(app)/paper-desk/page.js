@@ -22,6 +22,7 @@ import {
   getPaperCapital,
   getPaperPositionsFiltered,
   getPaperOrdersFiltered,
+  getPositionsValuation,
   getPaperJournal,
   isAuthError,
 } from "@/lib/api";
@@ -73,6 +74,7 @@ function OverviewPanel({ isMobile }) {
   const [capital, setCapital] = useState(null);
   const [positions, setPositions] = useState(null);
   const [orders, setOrders] = useState(null);
+  const [valuation, setValuation] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [sessionExpired, setSessionExpired] = useState(false);
@@ -103,6 +105,22 @@ function OverviewPanel({ isMobile }) {
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    let cancelled = false;
+    getPositionsValuation()
+      .then((data) => { if (!cancelled) setValuation(data); })
+      .catch(() => { if (!cancelled) setValuation(null); });
+    return () => { cancelled = true; };
+  }, []);
+
+  const valuationByPosition = useMemo(() => {
+    const values = {};
+    for (const item of valuation?.positions || []) {
+      values[item.position_id] = item;
+    }
+    return values;
+  }, [valuation]);
 
   if (sessionExpired) return <SessionExpired />;
   if (loading) return <LoadingState message="Loading paper account…" />;
@@ -190,6 +208,7 @@ function OverviewPanel({ isMobile }) {
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             {openPositions.slice(0, 6).map((p, i) => (
+
               <div
                 key={p.id ?? p.position_id ?? i}
                 style={{
@@ -212,10 +231,17 @@ function OverviewPanel({ isMobile }) {
                   </div>
                 </div>
                 <div style={{ textAlign: "right", whiteSpace: "nowrap" }}>
-                  <div style={{ fontSize: 12.5, fontWeight: 700, color: (p.realized_pnl ?? 0) >= 0 ? C.green : C.red }}>
-                    {signed(p.realized_pnl)}
-                  </div>
-                  <div style={{ fontSize: 10.5, color: C.faint }}>realized</div>
+                  {(() => {
+                    const livePnl = valuationByPosition[p.id ?? p.position_id]?.live_pnl;
+                    return (
+                      <>
+                        <div style={{ fontSize: 12.5, fontWeight: 700, color: livePnl == null ? C.faint : livePnl >= 0 ? C.green : C.red }}>
+                          {livePnl == null ? "Unavailable" : signed(livePnl)}
+                        </div>
+                        <div style={{ fontSize: 10.5, color: C.faint }}>live P&amp;L</div>
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
             ))}
@@ -298,7 +324,7 @@ function JournalPanel({ isMobile }) {
           color={C.gold}
           hint="Gross profit ÷ gross loss"
         />
-        <Tile label="Realized P&L" value={signed(stats.total_realized_pnl ?? stats.realized_pnl)} color={C.text} hint="Confirmed exits" />
+        <Tile label="Realized P&L" value={signed(journal?.account?.net_pnl)} color={C.text} hint="Confirmed exits" />
       </div>
 
       <section style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 12, padding: 16 }}>
@@ -344,6 +370,7 @@ function JournalPanel({ isMobile }) {
                   <th style={{ padding: "6px 8px" }}>Status</th>
                   <th style={{ padding: "6px 8px" }}>Opened</th>
                   <th style={{ padding: "6px 8px" }}>Closed</th>
+                  <th style={{ padding: "6px 8px" }}>Realized P&amp;L</th>
                 </tr>
               </thead>
               <tbody>
@@ -359,7 +386,10 @@ function JournalPanel({ isMobile }) {
                       </td>
                       <td style={{ padding: "7px 8px", color: closed ? C.green : C.gold }}>{t.status || "—"}</td>
                       <td style={{ padding: "7px 8px", color: C.muted, whiteSpace: "nowrap" }}>{fmtWhen(t.created_at || legs[0]?.entry_at)}</td>
-                      <td style={{ padding: "7px 8px", color: closed ? C.text : C.faint, whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}>
+                      <td style={{ padding: "7px 8px", color: closed ? C.text : C.faint, whiteSpace: "nowrap" }}>
+                        {closed ? fmtWhen(t.closed_at || t.exit_at) : "—"}
+                      </td>
+                      <td style={{ padding: "7px 8px", color: closed ? (realized >= 0 ? C.green : C.red) : C.faint, whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}>
                         {closed ? signed(realized) : "—"}
                       </td>
                     </tr>

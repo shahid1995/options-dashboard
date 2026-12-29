@@ -79,7 +79,7 @@ export function ErrorState({ message, onRetry, title = "Could not load this data
         textAlign: "center",
       }}
     >
-      <Icon name="alert" size={22} color={C.negative} />
+      <Icon name="alert" size={22} color={C.red} />
       <div style={{ fontSize: 13.5, fontWeight: 600, color: C.text }}>{title}</div>
       {message ? (
         <div style={{ fontSize: 12.5, color: C.muted, maxWidth: 420, lineHeight: 1.6 }}>{message}</div>
@@ -204,7 +204,7 @@ export function NeedsConnection({ title, message, actionLabel, onAction, href })
 /** Dismissible toast/notice row used for transient confirmations. */
 export function Notice({ tone = "gold", children, onDismiss, icon = "check" }) {
   const color =
-    tone === "negative" ? C.negative : tone === "positive" ? C.green : tone === "info" ? C.info : C.gold;
+    tone === "negative" ? C.red : tone === "positive" ? C.green : tone === "info" ? C.info : C.gold;
   const bg =
     tone === "negative"
       ? C.negativeDim

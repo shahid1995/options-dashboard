@@ -505,12 +505,16 @@ export default function Shell({ children, executionMode = "PAPER" }) {
           outline-offset: 2px;
           border-radius: 4px;
         }
+        .skip-to-content:focus {
+          left: 12px !important;
+        }
         ::selection { background: ${C.strategyGlow}; color: ${C.text}; }
         table { font-variant-numeric: tabular-nums; }
       `}</style>
 
       <a
         href="#main-content"
+        className="skip-to-content"
         style={{
           position: "absolute",
           left: -9999,

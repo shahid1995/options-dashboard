@@ -9,6 +9,7 @@ import {
   OrderFilters,
   OrderDetails,
   OrderRow,
+  matchesOrderStatusTab,
 } from "@/components/desk/OrdersView";
 
 // ---- Mock data ----
@@ -137,6 +138,21 @@ describe("OrderOptionBadge", () => {
 
   it("renders PE for put", () => {
     expect(html(() => <OrderOptionBadge type="put" />)).toContain("PE");
+  });
+});
+
+describe("order status tab buckets", () => {
+  it("matches every status in the same bucket counted by the badges", () => {
+    expect(matchesOrderStatusTab("PENDING", "open")).toBe(true);
+    expect(matchesOrderStatusTab("PARTIALLY_FILLED", "open")).toBe(true);
+    expect(matchesOrderStatusTab("FILLED", "open")).toBe(false);
+    expect(matchesOrderStatusTab("FILLED", "filled")).toBe(true);
+    expect(matchesOrderStatusTab("PARTIALLY_FILLED", "filled")).toBe(true);
+    expect(matchesOrderStatusTab("REJECTED", "rejected")).toBe(true);
+    expect(matchesOrderStatusTab("FAILED", "rejected")).toBe(true);
+    expect(matchesOrderStatusTab("CANCELLED", "cancelled")).toBe(true);
+    expect(matchesOrderStatusTab("EXPIRED", "cancelled")).toBe(true);
+    expect(matchesOrderStatusTab("PARTIALLY_FILLED", "all")).toBe(true);
   });
 });
 

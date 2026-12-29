@@ -1,9 +1,8 @@
 "use client";
 import React, { useEffect, useState, useMemo, useCallback } from "react";
-import { getPaperPositionsFiltered, previewExitIntent, confirmExitIntent, getPositionsValuation } from "@/lib/api";
+import { getPaperPositionsFiltered, previewExitIntent, confirmExitIntent, getPositionsValuation, getStatus, isAuthError } from "@/lib/api";
 import { C, fmtIN, SessionExpired, useIsMobile } from "@/lib/ui";
 import { captureSessionFromUrl } from "@/lib/session";
-import { getStatus } from "@/lib/api";
 import { FilterRow, filterSelectStyle } from "./FilterControls";
 import { loadPaperRecords } from "./requestState";
 
@@ -1025,15 +1024,28 @@ export default function PositionsPage() {
     });
   }, [activeTab, filters]);
 
-  useEffect(() => {
-    captureSessionFromUrl();
+  const checkSession = useCallback(() => {
+    setError(null);
+    setLoggedIn(null);
     getStatus()
-      .then((s) => setLoggedIn(s.logged_in))
+      .then((s) => {
+        setLoggedIn(!!s.logged_in);
+        if (!s.logged_in) setSessionExpired(true);
+      })
       .catch((e) => {
-        setError(e.message);
-        setLoggedIn(false);
+        if (isAuthError(e)) {
+          setSessionExpired(true);
+          setLoggedIn(false);
+        } else {
+          setError(e.message || "Could not verify your session");
+        }
       });
   }, []);
+
+  useEffect(() => {
+    captureSessionFromUrl();
+    checkSession();
+  }, [checkSession]);
 
   useEffect(() => {
     if (!loggedIn) return;
@@ -1087,14 +1099,16 @@ export default function PositionsPage() {
     return { openCount: openPositions.length, longCount, shortCount, realized, livePnl, totalMv };
   }, [positions, valuation]);
 
+  if (sessionExpired) return <SessionExpired />;
+  if (loggedIn === null && error) return <ErrorState message={error} onRetry={checkSession} />;
   if (loggedIn === null) {
     return (
       <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "60vh" }}>
-        Checking login\u2026
+        Checking login…
       </div>
     );
   }
-  if (sessionExpired) return <SessionExpired />;
+  if (loggedIn === false) return <SessionExpired />;
 
   return (
     <div style={{ maxWidth: 1200 }}>
@@ -1170,7 +1184,7 @@ export default function PositionsPage() {
           style={{ textAlign: "center", padding: 48, color: C.muted, fontSize: 13 }}
           data-testid="loading-state"
         >
-          Loading positions\u2026
+          Loading positions…
         </div>
       ) : error ? (
         <ErrorState message={error} onRetry={fetchPositions} />

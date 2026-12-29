@@ -7,9 +7,28 @@
  * `idPrefix` is given the tab also points at its panel through aria-controls,
  * so the panel's aria-labelledby can point back at the tab.
  */
+import { useRef } from "react";
 import { C } from "@/lib/ui";
 
 export default function TabBar({ label, tabs, active, onChange, idPrefix, compact = false }) {
+  const tabRefs = useRef([]);
+  const focusTab = (index) => {
+    if (!tabs.length) return;
+    const nextIndex = (index + tabs.length) % tabs.length;
+    onChange(tabs[nextIndex].key);
+    tabRefs.current[nextIndex]?.focus();
+  };
+  const handleKeyDown = (event, index) => {
+    let nextIndex = null;
+    if (event.key === "ArrowRight") nextIndex = index + 1;
+    else if (event.key === "ArrowLeft") nextIndex = index - 1;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = tabs.length - 1;
+    if (nextIndex == null) return;
+    event.preventDefault();
+    focusTab(nextIndex);
+  };
+
   return (
     <div
       role="tablist"
@@ -22,10 +41,13 @@ export default function TabBar({ label, tabs, active, onChange, idPrefix, compac
         borderBottom: `1px solid ${C.border}`,
       }}
     >
-      {tabs.map((tab) => {
+      {tabs.map((tab, index) => {
         const isActive = active === tab.key;
         return (
           <button
+            ref={(node) => { tabRefs.current[index] = node; }}
+            tabIndex={isActive ? 0 : -1}
+            onKeyDown={(event) => handleKeyDown(event, index)
             key={tab.key}
             role="tab"
             type="button"

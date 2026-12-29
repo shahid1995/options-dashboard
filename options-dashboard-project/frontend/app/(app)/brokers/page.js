@@ -13,7 +13,6 @@
  */
 import { useEffect, useState, useCallback, useMemo } from "react";
 import {
-  getStatus,
   getAnalyticsTokenStatus,
   getBrokerProfile,
   getPaperCapital,
@@ -39,7 +38,7 @@ const card = {
 };
 
 /** Analytics-token status is read here; the existing section owns the form. */
-function MarketDataAccessCard() {
+function MarketDataAccessCard({ refreshKey = 0 }) {
   const [status, setStatus] = useState(null);
   const [error, setError] = useState(null);
 
@@ -49,9 +48,10 @@ function MarketDataAccessCard() {
       setStatus(result);
       setError(null);
     } catch (e) {
+      setStatus(null);
       setError(e.message || "Could not check market data access");
     }
-  }, []);
+  }, [refreshKey]);
 
   useEffect(() => {
     check();
@@ -64,8 +64,8 @@ function MarketDataAccessCard() {
         <Icon name="market" size={18} color={C.info} />
         <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0, color: C.text }}>Market Data Access</h2>
         <StatusPill
-          tone={status == null ? "neutral" : has ? "positive" : "warning"}
-          label={status == null ? "Unknown" : has ? "Connected" : "Not connected"}
+          tone={error ? "neutral" : status == null ? "neutral" : has ? "positive" : "warning"}
+          label={error ? "Unavailable" : status == null ? "Unknown" : has ? "Connected" : "Not connected"}
         />
       </div>
       <p style={{ fontSize: 12.5, color: C.muted, margin: "0 0 6px", lineHeight: 1.6 }}>
@@ -81,8 +81,8 @@ export default function ConnectionsPage() {
   const isMobile = useIsMobile();
   const { user, isLoggedIn, loading: authLoading } = useAuth();
 
-  const [checkedIn, setCheckedIn] = useState(null);
   const [sessionExpired, setSessionExpired] = useState(false);
+  const [marketDataRefreshKey, setMarketDataRefreshKey] = useState(0);
   const [brokerProfile, setBrokerProfile] = useState(null);
   const [brokerError, setBrokerError] = useState(null);
   const [brokerLoading, setBrokerLoading] = useState(false);
@@ -92,12 +92,6 @@ export default function ConnectionsPage() {
 
   useEffect(() => {
     captureSessionFromUrl();
-    getStatus()
-      .then((s) => setCheckedIn(!!s.logged_in))
-      .catch((e) => {
-        if (isAuthError(e)) setSessionExpired(true);
-        setCheckedIn(false);
-      });
   }, []);
 
   const loadBroker = useCallback(async (refresh = false) => {
@@ -111,7 +105,13 @@ export default function ConnectionsPage() {
       setBrokerProfile(profileResult);
       setCapital(capitalResult);
       setMarketStatus(marketResult);
-      setBrokerError(null);
+      const payloadStatus = String(profileResult?.status || "").toUpperCase();
+      const payloadError = profileResult?.error || profileResult?.success === false || profileResult?.ok === false || ["ERROR", "FAILED"].includes(payloadStatus);
+      const payloadMessage =
+        typeof profileResult?.error === "string"
+          ? profileResult.error
+          : profileResult?.message || "Broker diagnostics returned an error";
+      setBrokerError(payloadError ? String(payloadMessage) : null);
       setCheckedAt(new Date().toISOString());
     } catch (e) {
       if (isAuthError(e)) {
@@ -125,12 +125,15 @@ export default function ConnectionsPage() {
   }, []);
 
   useEffect(() => {
-    if (checkedIn) loadBroker(false);
-  }, [checkedIn, loadBroker]);
+    if (isLoggedIn) loadBroker(false);
+  }, [isLoggedIn, loadBroker]);
 
-  const brokerConnected = useMemo(() => brokerProfile?.profile != null, [brokerProfile]);
+  const brokerConnected = useMemo(
+    () => (brokerProfile == null || brokerError ? null : brokerProfile.profile != null),
+    [brokerProfile, brokerError]
+  );
 
-  if (authLoading || checkedIn === null) return <LoadingState message="Checking your session…" />;
+  if (authLoading) return <LoadingState message="Checking your session…" />;
   if (sessionExpired) {
     return (
       <ErrorState
@@ -139,7 +142,7 @@ export default function ConnectionsPage() {
       />
     );
   }
-  if (!isLoggedIn && checkedIn === false) {
+  if (!isLoggedIn) {
     return (
       <ErrorState
         title="You are not signed in"
@@ -177,7 +180,7 @@ export default function ConnectionsPage() {
         </section>
 
         {/* 2. Market Data Access */}
-        <MarketDataAccessCard />
+        <MarketDataAccessCard refreshKey={marketDataRefreshKey} />
 
         {/* 3. Broker Connection summary */}
         <section style={card}>
@@ -185,8 +188,8 @@ export default function ConnectionsPage() {
             <Icon name="connections" size={18} color={C.intelligence} />
             <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0, color: C.text }}>Broker Connection</h2>
             <StatusPill
-              tone={brokerConnected ? "positive" : brokerError ? "negative" : "warning"}
-              label={brokerConnected ? "Connected" : brokerError ? "Error" : "Not connected"}
+              tone={brokerConnected === true ? "positive" : brokerConnected === false ? "warning" : "neutral"}
+              label={brokerConnected === true ? "Connected" : brokerConnected === false ? "Not connected" : "Unavailable"}
             />
           </div>
           <p style={{ fontSize: 12.5, color: C.muted, margin: "0 0 6px", lineHeight: 1.6 }}>
@@ -225,13 +228,16 @@ export default function ConnectionsPage() {
           <div style={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, textTransform: "uppercase", color: C.muted, marginBottom: 10 }}>
             Connect broker
           </div>
-          <BrokerSection />
+          <BrokerSection
+            connected={brokerError || brokerProfile == null ? null : brokerConnected}
+            onStatusChange={() => loadBroker(true)}
+          />
         </div>
         <div>
           <div style={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, textTransform: "uppercase", color: C.muted, marginBottom: 10 }}>
             Connect market data
           </div>
-          <AnalyticsTokenSection />
+          <AnalyticsTokenSection onStatusChange={() => setMarketDataRefreshKey((value) => value + 1)} />
         </div>
       </div>
     </div>

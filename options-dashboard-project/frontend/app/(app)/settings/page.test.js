@@ -133,7 +133,7 @@ describe("SettingsPage — logged in state (polished sections)", () => {
     expect(html).toContain("Broker Connection");
     expect(html).toContain("Upstox");
     expect(html).toContain("OAuth connection");
-    expect(html).toContain("NOT CONNECTED");
+    expect(html).toContain("STATUS UNAVAILABLE");
     expect(html).toContain("API Key");
     expect(html).toContain("API Secret");
     expect(html).toContain("Store Credentials");
@@ -143,7 +143,7 @@ describe("SettingsPage — logged in state (polished sections)", () => {
   it("shows Analytics Token section", () => {
     const html = renderToStaticMarkup(React.createElement(SettingsPage));
     expect(html).toContain("Analytics Token");
-    expect(html).toContain("NOT CONNECTED");
+    expect(html).toContain("CHECKING");
     expect(html).toContain("Analytics Token");
   });
 

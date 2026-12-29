@@ -13,7 +13,7 @@ const h = vi.hoisted(() => {
     capitalReject: null,
     orders: { orders: [] },
     ordersReject: null,
-    analyticsToken: { connected: false },
+    analyticsToken: { has_analytics_token: false },
     brokerProfile: { profile: null },
     regime: { regimes: [] },
     regimeReject: null,
@@ -165,7 +165,8 @@ describe("Home Command Centre (/dashboard)", () => {
     reset({ chainError: "feed down", lastUpdated: new Date() });
     const { container } = mount();
     await flush();
-    expect(container.textContent).toContain("Live market data is unavailable");
+    expect(container.textContent).toContain("Market-data refresh failed");
+    expect(container.textContent).toContain("STALE");
   });
 
   it("forwards the legacy ?view=chain deep link to the Market Explorer chain", async () => {

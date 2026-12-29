@@ -11,7 +11,8 @@ const h = vi.hoisted(() => {
     capital: null,
     positions: { positions: [] },
     orders: { orders: [] },
-    journal: { trades: [], stats: {} },
+    journal: { account: { net_pnl: 0 }, trades: [], stats: {} },
+    valuation: { positions: [] },
     tab: "overview",
   };
   return { state };
@@ -28,6 +29,7 @@ vi.mock("@/lib/api", () => ({
   getPaperCapital: vi.fn(() => Promise.resolve(h.state.capital)),
   getPaperPositionsFiltered: vi.fn(() => Promise.resolve(h.state.positions)),
   getPaperOrdersFiltered: vi.fn(() => Promise.resolve(h.state.orders)),
+  getPositionsValuation: vi.fn(() => Promise.resolve(h.state.valuation)),
   getPaperJournal: vi.fn(() => Promise.resolve(h.state.journal)),
   isAuthError: (e) => e?.response?.status === 401,
 }));
@@ -62,17 +64,20 @@ beforeEach(() => {
   };
   h.state.positions = { positions: [] };
   h.state.orders = { orders: [] };
+  h.state.valuation = { positions: [{ position_id: 42, live_pnl: 325 }] };
   h.state.journal = {
+    account: { net_pnl: 4500 },
     trades: [
       {
         id: 1,
         strategy_tag: "Iron Condor",
         status: "closed",
         created_at: "2026-12-20T10:00:00Z",
+        closed_at: "2026-12-21T14:30:00Z",
         legs: [{ realized_pnl: 4500, entry_at: "2026-12-20T10:00:00Z" }],
       },
     ],
-    stats: { closed_trades: 1, win_rate: 1, profit_factor: 2.5, total_realized_pnl: 4500 },
+    stats: { closed_trades: 1, win_rate: 1, profit_factor: 2.5 },
   };
 });
 afterEach(() => unmountAll());
@@ -97,6 +102,17 @@ describe("Paper Desk (/paper-desk)", () => {
     const { container } = mount();
     await flush();
     expect(container.querySelector('[data-testid="orders-view"]')).not.toBeNull();
+  });
+
+  it("shows live exposure from the server valuation response, not realized P&L", async () => {
+    h.state.positions = {
+      positions: [{ id: 42, position_id: 42, symbol: "NIFTY", strategy_tag: "Spread", net_quantity: 1, realized_pnl: 900 }],
+    };
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("live P&L");
+    expect(container.textContent).toContain("+₹325.00");
+    expect(container.textContent).not.toContain("+₹900.00");
   });
 
   it("shows real paper capital on the overview and never zero-fills missing values", async () => {

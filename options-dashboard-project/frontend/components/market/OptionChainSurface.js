@@ -17,9 +17,16 @@ import DashboardAnalyticsPanel from "@/components/dashboard/DashboardAnalyticsPa
 const WATCHLIST_KEY = "options_dashboard_watchlist_v1";
 const ALERTS_KEY = "options_dashboard_alerts_v1";
 
-export default function OptionChainSurface({ panel = "chain", compactHeader = false } = {}) {
+export default function OptionChainSurface({
+  panel = "chain",
+  compactHeader = false,
+  symbol: selectedSymbol,
+  onSymbolChange,
+} = {}) {
   const [loggedIn, setLoggedIn] = useState(null);
-  const [symbol, setSymbol] = useState("NIFTY");
+  const [internalSymbol, setInternalSymbol] = useState("NIFTY");
+  const symbol = selectedSymbol ?? internalSymbol;
+  const setSymbol = onSymbolChange ?? setInternalSymbol;
   const [expiries, setExpiries] = useState([]);
   const [expiry, setExpiry] = useState(null);
   const [watchlist, setWatchlist] = useState([]);
@@ -27,6 +34,9 @@ export default function OptionChainSurface({ panel = "chain", compactHeader = fa
   const [firedToasts, setFiredToasts] = useState([]);
   const [compact, setCompact] = useState(false);
   const [dashboardView, setDashboardView] = useState("chain");
+  useEffect(() => {
+    if (panel !== "chain") setDashboardView("chain");
+  }, [panel]);
   const isMobile = useIsMobile();
   const router = useRouter();
 
@@ -128,7 +138,7 @@ export default function OptionChainSurface({ panel = "chain", compactHeader = fa
 
   // Center the view on the ATM strike once per symbol+expiry (not on every refresh)
   useEffect(() => {
-    if (dashboardView !== "chain") {
+    if (panel !== "chain" || dashboardView !== "chain") {
       // Leaving the chain view unmounts the table; reset so returning to the
       // chain re-centers the freshly mounted table on the ATM strike.
       setCenteredKey(null);
@@ -143,7 +153,7 @@ export default function OptionChainSurface({ panel = "chain", compactHeader = fa
       setCenteredKey(key);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chain, symbol, expiry, dashboardView]);
+  }, [chain, symbol, expiry, dashboardView, panel]);
 
   // Evaluate price alerts on every chain update
   useEffect(() => {

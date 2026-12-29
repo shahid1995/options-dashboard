@@ -244,7 +244,9 @@ def get_regime(
 ):
     """Get gamma regime history."""
     engine = GexAnalyticsEngine(db)
-    timestamps = engine.get_timestamps(_parse_dt(start), _parse_dt(end))[:limit]
+    # get_timestamps() is ascending. Select the newest bounded window while
+    # preserving chronological order for regime transitions and the response.
+    timestamps = engine.get_timestamps(_parse_dt(start), _parse_dt(end))[-limit:]
     aggs = engine.aggregate_timestamps_bulk(timestamps)
     regimes = engine.compute_regime_series(aggs)
 
