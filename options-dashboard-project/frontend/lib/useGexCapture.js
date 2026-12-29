@@ -65,7 +65,8 @@ export function useGexCapture(chain, options = {}) {
     if (!loadHistory || !symbol || loaded) return;
 
     let cancelled = false;
-    (async () => {
+    // Fire-and-forget: every error is caught inside the IIFE below.
+    void (async () => {
       try {
         const snapshots = await loadSnapshots(symbol, { limit: bufferSize });
         if (!cancelled && snapshots.length > 0 && bufferRef.current) {

@@ -59,16 +59,16 @@ export default function GexPage() {
 
   // Check auth
   useEffect(() => {
-    import("@/lib/api").then(({ getStatus }) =>
-      getStatus()
-        .then((s) => setLoggedIn(s.logged_in))
-        .catch(() => setLoggedIn(false))
-    );
+    import("@/lib/api")
+      .then(({ getStatus }) => getStatus())
+      .then((s) => setLoggedIn(s.logged_in))
+      .catch(() => setLoggedIn(false));
   }, []);
 
-  // Fetch all GEX data
+  // Fetch all GEX data, then auto-refresh every 60s while the page is visible.
   useEffect(() => {
-    if (!loggedIn) return;
+    if (!loggedIn) return undefined;
+    let cancelled = false;
     setLoading(true);
     setErrors({});
 
@@ -86,6 +86,7 @@ export default function GexPage() {
         try {
           results[key] = await fn();
         } catch (e) {
+          if (cancelled) return;
           if (isAuthError(e)) {
             setLoggedIn(false);
             return;
@@ -94,6 +95,7 @@ export default function GexPage() {
         }
       }
 
+      if (cancelled) return;
       setHistory(results.history || null);
       setRegime(results.regime || null);
       setFlip(results.flip || null);
@@ -101,17 +103,21 @@ export default function GexPage() {
       setQuality(results.quality || null);
       setLastFetchTime(Date.now());
       setLoading(false);
-
-      // Auto-refresh every 60 seconds if page is visible
-      const refreshTimer = setInterval(() => {
-        if (!document.hidden) {
-          fetchData();
-        }
-      }, 60000);
-      return () => clearInterval(refreshTimer);
     };
 
-    fetchData();
+    // Initial load; any rejection is handled inside fetchData's per-fetch catch.
+    void fetchData();
+
+    // Auto-refresh every 60 seconds if the page is visible. The interval lives
+    // in the effect so the cleanup below actually clears it on unmount.
+    const refreshTimer = setInterval(() => {
+      if (!document.hidden) void fetchData();
+    }, 60000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(refreshTimer);
+    };
   }, [loggedIn]);
 
   if (loggedIn === null) {

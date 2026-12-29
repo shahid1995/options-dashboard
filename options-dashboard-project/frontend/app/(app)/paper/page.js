@@ -435,9 +435,9 @@ export default function PaperTradingPage() {
 
   useEffect(() => {
     if (!loggedIn) return;
-    loadPortfolio();
-    loadJournal();
-    loadBrokerProfile();
+    void loadPortfolio();
+    void loadJournal();
+    void loadBrokerProfile();
   }, [loggedIn, loadPortfolio, loadJournal, loadBrokerProfile]);
 
   // Closed-trade history for the CSV export + per-strategy stats is derived
@@ -1029,7 +1029,7 @@ export default function PaperTradingPage() {
       } catch (e) {
         setAnalyticsError(paperErrorMessage(e));
       }
-      loadJournal();
+      void loadJournal();
     } catch (e) {
       alert(paperErrorMessage(e));
     }

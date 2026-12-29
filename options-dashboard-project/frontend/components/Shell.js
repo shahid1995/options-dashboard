@@ -362,7 +362,8 @@ export default function Shell({ children, executionMode = "PAPER" }) {
   // Lightweight auth check — reads session from localStorage and checks status
   useEffect(() => {
     let cancelled = false;
-    (async () => {
+    // Fire-and-forget: every error is caught inside the IIFE below.
+    void (async () => {
       try {
         const { getSessionId } = await import("@/lib/session");
         const { getStatus, getMe } = await import("@/lib/api");
