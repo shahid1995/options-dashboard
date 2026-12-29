@@ -50,7 +50,7 @@ const PANELS = [
         ].map((g) => (
           <div key={g.l} style={{ textAlign: "center" }}>
             <div style={{ fontSize: "0.75rem", color: COLOR.textFaint }}>{g.l}</div>
-            <div style={{ fontSize: "0.6875rem", color: COLOR.textPrimary, fontFamily: TYPE.data }}>{g.v}</div>
+            <div style={{ fontSize: "0.6875rem", color: COLOR.textPrimary, fontFamily: TYPE.fontData }}>{g.v}</div>
           </div>
         ))}
       </div>
@@ -70,7 +70,7 @@ const PANELS = [
           <div key={level.l} style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
             <span style={{ fontSize: "0.625rem", color: level.c, fontWeight: 700, width: 12 }}>{level.l}</span>
             <div style={{ flex: 1, height: 1, background: `${level.c}40` }} />
-            <span style={{ fontSize: "0.625rem", color: COLOR.textFaint, fontFamily: TYPE.data }}>{level.v}</span>
+            <span style={{ fontSize: "0.625rem", color: COLOR.textFaint, fontFamily: TYPE.fontData }}>{level.v}</span>
           </div>
         ))}
       </div>

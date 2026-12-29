@@ -287,7 +287,7 @@ export default function MarketIntelligenceClientPage() {
                   fontSize: TYPE.h4.size,
                   fontWeight: TYPE.h4.weight,
                   color: COLOR.textPrimary,
-                  fontFamily: TYPE.data,
+                  fontFamily: TYPE.fontData,
                 }}
               >
                 {DEMO_SIGNAL_STATE.marketState.label}
@@ -356,7 +356,7 @@ export default function MarketIntelligenceClientPage() {
                       fontSize: TYPE.data.size,
                       fontWeight: 700,
                       color: dim.color,
-                      fontFamily: TYPE.data,
+                      fontFamily: TYPE.fontData,
                       flexShrink: 0,
                     }}
                   >
@@ -476,7 +476,7 @@ export default function MarketIntelligenceClientPage() {
                           border: `1px solid ${dim.color}25`,
                           borderRadius: RADIUS.sm,
                           padding: "0.25rem 0.5rem",
-                          fontFamily: TYPE.data,
+                          fontFamily: TYPE.fontData,
                           textTransform: "uppercase",
                         }}
                       >
@@ -542,7 +542,7 @@ export default function MarketIntelligenceClientPage() {
                         fontSize: TYPE.h4.size,
                         fontWeight: 700,
                         color: COLOR.textPrimary,
-                        fontFamily: TYPE.data,
+                        fontFamily: TYPE.fontData,
                       }}
                     >
                       MARKET STATE

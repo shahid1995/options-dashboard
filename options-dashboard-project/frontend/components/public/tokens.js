@@ -80,9 +80,13 @@ export const COLOR = {
 
 export const TYPE = {
   // --- Font families ---
-  display: "'Inter', system-ui, -apple-system, sans-serif",
-  body: "'Inter', system-ui, -apple-system, sans-serif",
-  data: "'JetBrains Mono', 'SF Mono', 'Fira Code', ui-monospace, monospace",
+  // Namespaced (fontX) so they never collide with the size scales below
+  // (`body`, `data`, `dataSmall` are size objects, not font stacks).
+  fontDisplay: "'Inter', system-ui, -apple-system, sans-serif",
+  fontBody: "'Inter', system-ui, -apple-system, sans-serif",
+  fontData: "'JetBrains Mono', 'SF Mono', 'Fira Code', ui-monospace, monospace",
+  // Compact data/mono family used by the HomeHero readouts.
+  fontDataSmall: "'JetBrains Mono', 'SF Mono', 'Fira Code', ui-monospace, monospace",
 
   // --- Display scale ---
   displayHero: { size: "clamp(2.375rem, 5vw, 4.75rem)", lineHeight: 1.08, weight: 800, letterSpacing: "-0.04em" },

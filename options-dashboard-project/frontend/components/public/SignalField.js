@@ -126,7 +126,7 @@ export function SignalField({ state = DEMO_SIGNAL_STATE, style, ...rest }) {
       style={{
         width: "100%",
         position: "relative",
-        fontFamily: TYPE.data,
+        fontFamily: TYPE.fontData,
         ...style,
       }}
       role="img"
@@ -151,7 +151,7 @@ export function SignalField({ state = DEMO_SIGNAL_STATE, style, ...rest }) {
           textAnchor="middle"
           fill={COLOR.textFaint}
           fontSize={9}
-          fontFamily={TYPE.data}
+          fontFamily={TYPE.fontData}
           fontWeight={600}
         >
           OPEN INTEREST · CONTRACTS
@@ -162,7 +162,7 @@ export function SignalField({ state = DEMO_SIGNAL_STATE, style, ...rest }) {
           textAnchor="middle"
           fill={COLOR.negative}
           fontSize={8}
-          fontFamily={TYPE.data}
+          fontFamily={TYPE.fontData}
           fontWeight={600}
         >
           CALL OI
@@ -173,7 +173,7 @@ export function SignalField({ state = DEMO_SIGNAL_STATE, style, ...rest }) {
           textAnchor="middle"
           fill={COLOR.positive}
           fontSize={8}
-          fontFamily={TYPE.data}
+          fontFamily={TYPE.fontData}
           fontWeight={600}
         >
           PUT OI
@@ -217,7 +217,7 @@ export function SignalField({ state = DEMO_SIGNAL_STATE, style, ...rest }) {
               textAnchor="middle"
               fill={pos.isSpot ? COLOR.strategy : COLOR.textFaint}
               fontSize={10}
-              fontFamily={TYPE.data}
+              fontFamily={TYPE.fontData}
               fontWeight={pos.isSpot ? 700 : 400}
             >
               {pos.value ? pos.value.toLocaleString("en-IN") : "—"}
@@ -245,7 +245,7 @@ export function SignalField({ state = DEMO_SIGNAL_STATE, style, ...rest }) {
                 textAnchor="end"
                 fill={COLOR.textFaint}
                 fontSize={8}
-                fontFamily={TYPE.data}
+                fontFamily={TYPE.fontData}
               >
                 {tick >= 1000 ? `${tick / 1000}k` : tick}
               </text>
@@ -280,7 +280,7 @@ export function SignalField({ state = DEMO_SIGNAL_STATE, style, ...rest }) {
           textAnchor="middle"
           fill={COLOR.negative}
           fontSize={9}
-          fontFamily={TYPE.data}
+          fontFamily={TYPE.fontData}
         >
           {oi.call.toLocaleString("en-IN")}
         </text>
@@ -301,7 +301,7 @@ export function SignalField({ state = DEMO_SIGNAL_STATE, style, ...rest }) {
           textAnchor="middle"
           fill={COLOR.positive}
           fontSize={9}
-          fontFamily={TYPE.data}
+          fontFamily={TYPE.fontData}
         >
           {oi.put.toLocaleString("en-IN")}
         </text>
@@ -323,7 +323,7 @@ export function SignalField({ state = DEMO_SIGNAL_STATE, style, ...rest }) {
           textAnchor="middle"
           fill={COLOR.intelligence}
           fontSize={10}
-          fontFamily={TYPE.data}
+          fontFamily={TYPE.fontData}
           fontWeight={600}
         >
           IMPLIED VOLATILITY · DEMO
@@ -381,7 +381,7 @@ export function SignalField({ state = DEMO_SIGNAL_STATE, style, ...rest }) {
           strokeDasharray="2 4"
           opacity={0.5}
         />
-        <text x={width - padding.right} y={structureY - 24} textAnchor="end" fill={COLOR.negative} fontSize={8} fontFamily={TYPE.data}>
+        <text x={width - padding.right} y={structureY - 24} textAnchor="end" fill={COLOR.negative} fontSize={8} fontFamily={TYPE.fontData}>
           R {structure.resistance.toLocaleString("en-IN")}
         </text>
         {/* Pivot */}
@@ -395,7 +395,7 @@ export function SignalField({ state = DEMO_SIGNAL_STATE, style, ...rest }) {
           strokeDasharray="4 4"
           opacity={0.5}
         />
-        <text x={width - padding.right} y={structureY - 4} textAnchor="end" fill={COLOR.strategy} fontSize={8} fontFamily={TYPE.data}>
+        <text x={width - padding.right} y={structureY - 4} textAnchor="end" fill={COLOR.strategy} fontSize={8} fontFamily={TYPE.fontData}>
           P {structure.pivot.toLocaleString("en-IN")}
         </text>
         {/* Support */}
@@ -409,7 +409,7 @@ export function SignalField({ state = DEMO_SIGNAL_STATE, style, ...rest }) {
           strokeDasharray="2 4"
           opacity={0.5}
         />
-        <text x={width - padding.right} y={structureY + 32} textAnchor="end" fill={COLOR.positive} fontSize={8} fontFamily={TYPE.data}>
+        <text x={width - padding.right} y={structureY + 32} textAnchor="end" fill={COLOR.positive} fontSize={8} fontFamily={TYPE.fontData}>
           S {structure.support.toLocaleString("en-IN")}
         </text>
 
@@ -425,7 +425,7 @@ export function SignalField({ state = DEMO_SIGNAL_STATE, style, ...rest }) {
           y={height - padding.bottom + 14}
           fill={COLOR.textMuted}
           fontSize={9}
-          fontFamily={TYPE.data}
+          fontFamily={TYPE.fontData}
         >
           {marketState.label}
         </text>
@@ -442,22 +442,22 @@ export function SignalField({ state = DEMO_SIGNAL_STATE, style, ...rest }) {
       >
         <div>
           <div style={{ fontSize: TYPE.caption.size, fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, textTransform: "uppercase" }}>Delta</div>
-          <div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>{greeks.delta}</div>
+          <div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.fontData }}>{greeks.delta}</div>
           <div style={{ fontSize: "0.6875rem", color: COLOR.textFaint }}>Price sensitivity</div>
         </div>
         <div>
           <div style={{ fontSize: TYPE.caption.size, fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, textTransform: "uppercase" }}>Gamma</div>
-          <div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>{greeks.gamma}</div>
+          <div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.fontData }}>{greeks.gamma}</div>
           <div style={{ fontSize: "0.6875rem", color: COLOR.textFaint }}>Delta change</div>
         </div>
         <div>
           <div style={{ fontSize: TYPE.caption.size, fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, textTransform: "uppercase" }}>Theta</div>
-          <div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.positive, fontFamily: TYPE.data }}>{greeks.theta}</div>
+          <div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.positive, fontFamily: TYPE.fontData }}>{greeks.theta}</div>
           <div style={{ fontSize: "0.6875rem", color: COLOR.textFaint }}>Time decay</div>
         </div>
         <div>
           <div style={{ fontSize: TYPE.caption.size, fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, textTransform: "uppercase" }}>Vega</div>
-          <div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.negative, fontFamily: TYPE.data }}>{greeks.vega}</div>
+          <div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.negative, fontFamily: TYPE.fontData }}>{greeks.vega}</div>
           <div style={{ fontSize: "0.6875rem", color: COLOR.textFaint }}>Volatility sensitivity</div>
         </div>
       </div>

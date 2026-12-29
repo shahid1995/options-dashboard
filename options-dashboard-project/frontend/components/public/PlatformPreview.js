@@ -112,7 +112,7 @@ export default function PlatformPreview() {
                 fontSize: TYPE.data.size,
                 fontWeight: 700,
                 color: COLOR.textPrimary,
-                fontFamily: TYPE.data,
+                fontFamily: TYPE.fontData,
               }}
             >
               {m.value}
@@ -181,7 +181,7 @@ export default function PlatformPreview() {
               style={{
                 fontSize: "0.625rem",
                 color: COLOR.textFaint,
-                fontFamily: TYPE.data,
+                fontFamily: TYPE.fontData,
               }}
             >
               {s}k
@@ -217,7 +217,7 @@ export default function PlatformPreview() {
                 fontSize: TYPE.dataSmall.size,
                 fontWeight: 700,
                 color: COLOR.textPrimary,
-                fontFamily: TYPE.data,
+                fontFamily: TYPE.fontData,
               }}
             >
               {g.value}

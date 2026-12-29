@@ -19,14 +19,14 @@ function Metric({ label, value, accent = false, note }) {
   return (
     <div>
       <div style={{ fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textFaint, marginBottom: SPACE.xs }}>{label}</div>
-      <div style={{ fontSize: "1.125rem", fontWeight: 700, color: accent ? COLOR.strategy : COLOR.textPrimary, fontFamily: TYPE.data }}>{value}</div>
+      <div style={{ fontSize: "1.125rem", fontWeight: 700, color: accent ? COLOR.strategy : COLOR.textPrimary, fontFamily: TYPE.fontData }}>{value}</div>
       {note && <div style={{ marginTop: SPACE.xs, fontSize: "0.6875rem", color: COLOR.textMuted, lineHeight: 1.45 }}>{note}</div>}
     </div>
   );
 }
 
 const PANEL_LABEL_STYLE = { fontSize: "0.625rem", fontWeight: 600, letterSpacing: "0.06em", color: COLOR.textMuted, marginBottom: SPACE.xs };
-const PANEL_HEADLINE_STYLE = { fontSize: "clamp(1.75rem, 4vw, 2.25rem)", fontWeight: 700, fontFamily: TYPE.data, lineHeight: 1 };
+const PANEL_HEADLINE_STYLE = { fontSize: "clamp(1.75rem, 4vw, 2.25rem)", fontWeight: 700, fontFamily: TYPE.fontData, lineHeight: 1 };
 
 function StrategyMarketPanel() {
   const s = STRATEGY_SCENARIO;
@@ -76,14 +76,14 @@ function StrategyStructurePanel() {
       <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: SPACE.cardLg }}>
         <div>
           <div style={PANEL_LABEL_STYLE}>STRUCTURE</div>
-          <div style={{ fontSize: "1.5rem", fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data, lineHeight: 1.1 }}>{strategy.name}</div>
+          <div style={{ fontSize: "1.5rem", fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.fontData, lineHeight: 1.1 }}>{strategy.name}</div>
           <div style={{ marginTop: SPACE.small, color: COLOR.textMuted, fontSize: "0.75rem", lineHeight: 1.5 }}>{strategy.description}</div>
         </div>
         <div>
           <div style={{ ...PANEL_LABEL_STYLE, marginBottom: SPACE.small }}>MARKET FIT</div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: SPACE.xs }}>
             {strategy.fit.map((item) => (
-              <span key={item} style={{ display: "inline-flex", padding: `${SPACE.xs} ${SPACE.small}`, border: `1px solid ${COLOR.borderSubtle}`, color: item === accentChip ? COLOR.strategy : COLOR.textSecondary, fontFamily: TYPE.data, fontSize: "0.6875rem", borderRadius: RADIUS.sm }}>{item}</span>
+              <span key={item} style={{ display: "inline-flex", padding: `${SPACE.xs} ${SPACE.small}`, border: `1px solid ${COLOR.borderSubtle}`, color: item === accentChip ? COLOR.strategy : COLOR.textSecondary, fontFamily: TYPE.fontData, fontSize: "0.6875rem", borderRadius: RADIUS.sm }}>{item}</span>
             ))}
           </div>
         </div>
@@ -95,9 +95,9 @@ function StrategyStructurePanel() {
           <div style={{ display: "flex", flexDirection: "column", gap: SPACE.xs }}>
             {legs.map((leg) => (
               <div key={`${leg.action}-${leg.strike}-${leg.type}`} style={{ display: "grid", gridTemplateColumns: "60px 1fr 40px", alignItems: "center", gap: SPACE.small, padding: `${SPACE.small} ${SPACE.comp}`, borderTop: `1px solid ${COLOR.borderSubtle}` }}>
-                <span style={{ fontWeight: 700, color: leg.action === "BUY" ? COLOR.strategy : COLOR.textMuted, fontFamily: TYPE.data, fontSize: "0.75rem" }}>{leg.action}</span>
-                <span style={{ color: COLOR.textPrimary, fontFamily: TYPE.data }}>{leg.strike}</span>
-                <span style={{ color: COLOR.textMuted, fontFamily: TYPE.data }}>{leg.type}</span>
+                <span style={{ fontWeight: 700, color: leg.action === "BUY" ? COLOR.strategy : COLOR.textMuted, fontFamily: TYPE.fontData, fontSize: "0.75rem" }}>{leg.action}</span>
+                <span style={{ color: COLOR.textPrimary, fontFamily: TYPE.fontData }}>{leg.strike}</span>
+                <span style={{ color: COLOR.textMuted, fontFamily: TYPE.fontData }}>{leg.type}</span>
               </div>
             ))}
           </div>
@@ -268,8 +268,8 @@ export default function WorkflowTabs({ steps, defaultStep, ariaLabel }) {
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: SPACE.small, width: "100%" }}>
-                  <span style={{ fontSize: "0.625rem", fontWeight: 700, fontFamily: TYPE.data, color: isActive ? COLOR.strategy : COLOR.textFaint, letterSpacing: "0.04em" }}>{step.number}</span>
-                  <span style={{ fontSize: TYPE.caption.size, fontWeight: 700, letterSpacing: "0.06em", fontFamily: TYPE.data, textTransform: "uppercase", color: isActive ? COLOR.textPrimary : COLOR.textMuted }}>{step.label}</span>
+                  <span style={{ fontSize: "0.625rem", fontWeight: 700, fontFamily: TYPE.fontData, color: isActive ? COLOR.strategy : COLOR.textFaint, letterSpacing: "0.04em" }}>{step.number}</span>
+                  <span style={{ fontSize: TYPE.caption.size, fontWeight: 700, letterSpacing: "0.06em", fontFamily: TYPE.fontData, textTransform: "uppercase", color: isActive ? COLOR.textPrimary : COLOR.textMuted }}>{step.label}</span>
                 </div>
                 <span style={{ fontSize: "0.6875rem", color: isActive ? COLOR.textSecondary : COLOR.textFaint, lineHeight: 1.4 }}>{step.sublabel}</span>
               </button>

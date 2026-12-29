@@ -227,7 +227,7 @@ function CapabilityModule({ cap }) {
                 fontSize: TYPE.data.size,
                 fontWeight: 700,
                 color: cap.color,
-                fontFamily: TYPE.data,
+                fontFamily: TYPE.fontData,
               }}
             >
               {m.value}
@@ -266,7 +266,7 @@ function CapabilityModule({ cap }) {
                     fontSize: TYPE.bodySmall.size,
                     fontWeight: 600,
                     color: COLOR.textSecondary,
-                    fontFamily: TYPE.data,
+                    fontFamily: TYPE.fontData,
                   }}
                 >
                   {h.label}
@@ -328,7 +328,7 @@ function ResearchPanel() {
               fontSize: TYPE.labelSmall.size,
               color: COLOR.textFaint,
               letterSpacing: TYPE.labelSmall.letterSpacing,
-              fontFamily: TYPE.data,
+              fontFamily: TYPE.fontData,
             }}
           >
             ROADMAP · V1.3+
@@ -418,7 +418,7 @@ export default function FeaturesClientPage() {
                 margin: 0,
                 letterSpacing: TYPE.displayH1.letterSpacing,
                 lineHeight: TYPE.displayH1.lineHeight,
-                fontFamily: TYPE.display,
+                fontFamily: TYPE.fontDisplay,
               }}
             >
               The StrikeNova Workflow
@@ -432,7 +432,7 @@ export default function FeaturesClientPage() {
                 lineHeight: TYPE.bodyLarge.lineHeight,
                 maxWidth: 540,
                 margin: 0,
-                fontFamily: TYPE.body,
+                fontFamily: TYPE.fontBody,
               }}
             >
               Market intelligence, strategy design, risk analysis and paper-trading
