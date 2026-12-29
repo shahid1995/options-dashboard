@@ -10,6 +10,7 @@ import {
   OrderDetails,
   OrderRow,
   matchesOrderStatusTab,
+  orderStatusesForTab,
 } from "@/components/desk/OrdersView";
 
 // ---- Mock data ----
@@ -142,6 +143,14 @@ describe("OrderOptionBadge", () => {
 });
 
 describe("order status tab buckets", () => {
+  it("queries the backend with each status before its result limit", () => {
+    expect(orderStatusesForTab("all")).toEqual([null]);
+    expect(orderStatusesForTab("open")).toEqual(["PENDING", "PARTIALLY_FILLED"]);
+    expect(orderStatusesForTab("filled")).toEqual(["FILLED", "PARTIALLY_FILLED"]);
+    expect(orderStatusesForTab("rejected")).toEqual(["REJECTED", "FAILED"]);
+    expect(orderStatusesForTab("cancelled")).toEqual(["CANCELLED", "EXPIRED"]);
+  });
+
   it("matches every status in the same bucket counted by the badges", () => {
     expect(matchesOrderStatusTab("PENDING", "open")).toBe(true);
     expect(matchesOrderStatusTab("PARTIALLY_FILLED", "open")).toBe(true);

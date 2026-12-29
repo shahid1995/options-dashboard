@@ -183,7 +183,9 @@ def get_history(
 ):
     """Get historical GEX time-series with change and acceleration."""
     engine = GexAnalyticsEngine(db)
-    timestamps = engine.get_timestamps(_parse_dt(start), _parse_dt(end))[:limit]
+    # get_timestamps() is ascending. Use the same newest bounded window as
+    # /regime so independently fetched history and regime series stay aligned.
+    timestamps = engine.get_timestamps(_parse_dt(start), _parse_dt(end))[-limit:]
 
     aggs = engine.aggregate_timestamps_bulk(timestamps)
 

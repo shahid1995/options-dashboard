@@ -172,7 +172,8 @@ function PaperTradingPageInner() {
   const [dynamicResolution, setDynamicResolution] = useState(null); // last resolution result
   const [dynamicResolutionLoading, setDynamicResolutionLoading] = useState(false);
   const [dynamicResolutionError, setDynamicResolutionError] = useState(null);
-  const [dynamicTemplateId, setDynamicTemplateId] = useState(null); // currently loaded dynamic template ID  const [dynamicResolutionSnapshot, setDynamicResolutionSnapshot] = useState(null); // snapshot for change detection
+  const [dynamicTemplateId, setDynamicTemplateId] = useState(null); // currently loaded dynamic template ID
+  const [dynamicResolutionSnapshot, setDynamicResolutionSnapshot] = useState(null); // snapshot for change detection
   // Phase 6.9: execution-time change confirmation state
   const [executePreviewResult, setExecutePreviewResult] = useState(null);
   const [executeConfirmOpen, setExecuteConfirmOpen] = useState(false);

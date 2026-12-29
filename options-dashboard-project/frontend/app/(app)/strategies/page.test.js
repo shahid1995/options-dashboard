@@ -13,6 +13,7 @@ const h = vi.hoisted(() => {
     duplicateCalls: [],
     deleteCalls: [],
     renameCalls: [],
+    renamePromise: null,
   };
   return { state };
 });
@@ -30,7 +31,7 @@ vi.mock("@/lib/api", () => ({
   ),
   updateStrategyTemplate: vi.fn((id, payload) => {
     h.state.renameCalls.push([id, payload]);
-    return Promise.resolve({});
+    return h.state.renamePromise || Promise.resolve({});
   }),
   duplicateStrategyTemplate: vi.fn((id, newName) => {
     h.state.duplicateCalls.push([id, newName]);
@@ -64,6 +65,7 @@ beforeEach(() => {
   h.state.duplicateCalls = [];
   h.state.deleteCalls = [];
   h.state.renameCalls = [];
+  h.state.renamePromise = null;
 });
 afterEach(() => unmountAll());
 
@@ -153,6 +155,45 @@ describe("My Strategies (/strategies)", () => {
     await flush();
     expect(window.prompt).not.toHaveBeenCalled();
     expect(h.state.renameCalls).toEqual([[12, { name: "New name", symbol: "NIFTY" }]]);
+  });
+
+  it("does not close another template's editor when a pending rename completes", async () => {
+    h.state.templates = [
+      { id: 21, name: "Template A", symbol: "NIFTY", legs: [] },
+      { id: 22, name: "Template B", symbol: "BANKNIFTY", legs: [] },
+    ];
+    let resolveRename;
+    h.state.renamePromise = new Promise((resolve) => { resolveRename = resolve; });
+
+    const { container } = mount();
+    await flush();
+    const cards = [...container.querySelectorAll("article")];
+    click([...cards[0].querySelectorAll("button")].find((button) => button.textContent === "Rename"));
+    await flush();
+
+    const firstEditor = cards[0].querySelector('input[aria-label="Strategy name"]');
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+      setter.call(firstEditor, "Template A renamed");
+      firstEditor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    click([...cards[0].querySelectorAll("button")].find((button) => button.textContent === "Save"));
+    await flush();
+
+    // A remains pending; open a different template's editor.
+    click([...cards[1].querySelectorAll("button")].find((button) => button.textContent === "Rename"));
+    await flush();
+    expect(cards[1].querySelector('input[aria-label="Strategy name"]')).not.toBeNull();
+
+    await act(async () => {
+      resolveRename({});
+      await h.state.renamePromise;
+    });
+    await flush();
+
+    expect(cards[1].querySelector('input[aria-label="Strategy name"]')).not.toBeNull();
+    expect(cards[1].querySelector('input[aria-label="Strategy name"]').value).toBe("Template B");
   });
 
   it("surfaces a load error with a retry rather than an empty list", async () => {

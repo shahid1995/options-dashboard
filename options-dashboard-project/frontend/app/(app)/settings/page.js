@@ -615,7 +615,9 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
       await connectAnalyticsToken(tokenInput);
       setMessage("Analytics Token stored successfully.");
       setTokenInput("");
-      await checkStatus();
+      // The token mutation is already confirmed. Do not keep its loading
+      // state hostage to a separate status read that may stall or time out.
+      void checkStatus();
       onStatusChange?.();
     } catch (err) {
       setMessage(err?.response?.data?.detail || err.message || "Failed to store token");
@@ -632,7 +634,9 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
     try {
       await removeAnalyticsToken();
       setMessage("Analytics Token removed.");
-      await checkStatus();
+      // The token mutation is already confirmed. Do not keep its loading
+      // state hostage to a separate status read that may stall or time out.
+      void checkStatus();
       onStatusChange?.();
     } catch (err) {
       setMessage(err?.response?.data?.detail || err.message || "Failed to remove token");

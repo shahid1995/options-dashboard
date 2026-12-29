@@ -64,7 +64,7 @@ beforeEach(() => {
   };
   h.state.positions = { positions: [] };
   h.state.orders = { orders: [] };
-  h.state.valuation = { positions: [{ position_id: 42, live_pnl: 325 }] };
+  h.state.valuation = { positions: [{ position_id: 42, live_pnl: 325, price_status: "available" }] };
   h.state.journal = {
     account: { net_pnl: 4500 },
     trades: [
@@ -113,6 +113,33 @@ describe("Paper Desk (/paper-desk)", () => {
     expect(container.textContent).toContain("live P&L");
     expect(container.textContent).toContain("+₹325.00");
     expect(container.textContent).not.toContain("+₹900.00");
+  });
+
+  it("labels a numeric stale valuation as a stale snapshot, never live P&L", async () => {
+    h.state.positions = {
+      positions: [{ id: 42, position_id: 42, symbol: "NIFTY", strategy_tag: "Spread", net_quantity: 1, realized_pnl: 900 }],
+    };
+    h.state.valuation = {
+      positions: [{ position_id: 42, live_pnl: 325, price_status: "stale" }],
+    };
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("+₹325.00");
+    expect(container.textContent).toContain("Stale snapshot P&L");
+    expect(container.textContent).not.toContain("live P&L");
+  });
+
+  it("keeps an unavailable quote unavailable even if a payload has no P&L", async () => {
+    h.state.positions = {
+      positions: [{ id: 42, position_id: 42, symbol: "NIFTY", strategy_tag: "Spread", net_quantity: 1 }],
+    };
+    h.state.valuation = {
+      positions: [{ position_id: 42, live_pnl: null, price_status: "unavailable" }],
+    };
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("Unavailable");
+    expect(container.textContent).toContain("P&L unavailable");
   });
 
   it("shows real paper capital on the overview and never zero-fills missing values", async () => {

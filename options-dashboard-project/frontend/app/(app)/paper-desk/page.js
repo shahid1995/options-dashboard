@@ -232,13 +232,19 @@ function OverviewPanel({ isMobile }) {
                 </div>
                 <div style={{ textAlign: "right", whiteSpace: "nowrap" }}>
                   {(() => {
-                    const livePnl = valuationByPosition[p.id ?? p.position_id]?.live_pnl;
+                    const positionValuation = valuationByPosition[p.id ?? p.position_id];
+                    const livePnl = positionValuation?.live_pnl;
+                    const priceStatus = positionValuation?.price_status;
+                    const hasValue = livePnl != null && Number.isFinite(livePnl);
+                    const isAvailable = priceStatus === "available";
+                    const isStale = priceStatus === "stale";
+                    const label = isAvailable ? "Live P&amp;L" : isStale ? "Stale snapshot P&amp;L" : "P&amp;L unavailable";
                     return (
                       <>
-                        <div style={{ fontSize: 12.5, fontWeight: 700, color: livePnl == null ? C.faint : livePnl >= 0 ? C.green : C.red }}>
-                          {livePnl == null ? "Unavailable" : signed(livePnl)}
+                        <div style={{ fontSize: 12.5, fontWeight: 700, color: !hasValue || priceStatus === "unavailable" ? C.faint : livePnl >= 0 ? C.green : C.red }}>
+                          {hasValue && (isAvailable || isStale) ? signed(livePnl) : "Unavailable"}
                         </div>
-                        <div style={{ fontSize: 10.5, color: C.faint }}>live P&amp;L</div>
+                        <div style={{ fontSize: 10.5, color: isStale ? C.warning : C.faint }}>{label}</div>
                       </>
                     );
                   })()}

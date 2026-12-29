@@ -93,6 +93,23 @@ describe("GEX Intelligence polling lifecycle", () => {
     expect(container.textContent).not.toMatch(/\\bLIVE\\b/);
   });
 
+  it("clears a source warning after that source succeeds on the next refresh", async () => {
+    vi.useFakeTimers();
+    h.state.historyError = "history endpoint unavailable";
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("history: history endpoint unavailable");
+
+    h.state.historyError = null;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60000);
+    });
+    await flush();
+
+    expect(container.textContent).not.toContain("history: history endpoint unavailable");
+    expect(container.textContent).not.toContain("Some GEX data sources did not refresh");
+  });
+
   it("shows a retriable error when session status cannot be verified", async () => {
     h.state.statusError = { message: "session check unavailable" };
     const { container } = mount();

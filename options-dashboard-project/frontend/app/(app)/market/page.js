@@ -12,7 +12,7 @@
  * single `useChainFeed` subscription. This page adds no second feed or poller.
  */
 import { Suspense, useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { getStatus, getExpiries, isAuthError, getPaperCapital } from "@/lib/api";
 import { captureSessionFromUrl } from "@/lib/session";
 import { C, SYMBOLS, fmtIN, useIsMobile, SessionExpired } from "@/lib/ui";
@@ -202,9 +202,25 @@ function OverviewPanel({ symbol, onChangeSymbol, expiries, expiry, onChangeExpir
 
 function MarketExplorerPageInner() {
   const isMobile = useIsMobile();
+  const router = useRouter();
   const searchParams = useSearchParams();
-  const initialTab = searchParams.get("tab") || "overview";
-  const [tab, setTab] = useState(TABS.some((t) => t.key === initialTab) ? initialTab : "overview");
+  const requestedTab = searchParams.get("tab") || "overview";
+  const initialTab = TABS.some((t) => t.key === requestedTab) ? requestedTab : "overview";
+  const [tab, setTab] = useState(initialTab);
+
+  // Keep local tab state in sync with shared/reloaded URLs and browser history.
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
+
+  const changeTab = (nextTab) => {
+    setTab(nextTab);
+    const params = new URLSearchParams(searchParams.toString());
+    if (nextTab === "overview") params.delete("tab");
+    else params.set("tab", nextTab);
+    const query = params.toString();
+    router.replace(query ? `/market?${query}` : "/market", { scroll: false });
+  };
 
   const [loggedIn, setLoggedIn] = useState(null);
   const [statusError, setStatusError] = useState(null);
@@ -318,7 +334,7 @@ function MarketExplorerPageInner() {
         }
       />
 
-      <TabBar label="Market Explorer views" idPrefix="market" tabs={TABS} active={tab} onChange={setTab} />
+      <TabBar label="Market Explorer views" idPrefix="market" tabs={TABS} active={tab} onChange={changeTab} />
 
       {tab === "overview" && (
         <OverviewPanel

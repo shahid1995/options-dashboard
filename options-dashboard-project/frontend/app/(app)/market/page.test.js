@@ -5,6 +5,8 @@ import { createMounter, stubMatchMedia, click } from "@/test/appTestUtils";
 
 const h = vi.hoisted(() => ({
   tab: "overview",
+  search: null,
+  routerReplace: vi.fn(),
   expiryReject: null,
   expiryCalls: [],
   sessionError: null,
@@ -13,7 +15,8 @@ const h = vi.hoisted(() => ({
 }));
 
 vi.mock("next/navigation", () => ({
-  useSearchParams: () => new URLSearchParams("tab=" + h.tab),
+  useSearchParams: () => new URLSearchParams(h.search ?? ("tab=" + h.tab)),
+  useRouter: () => ({ replace: (...args) => h.routerReplace(...args) }),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -57,6 +60,8 @@ beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   stubMatchMedia();
   h.tab = "overview";
+  h.search = null;
+  h.routerReplace = vi.fn();
   h.expiryReject = null;
   h.expiryCalls = [];
   h.sessionError = null;
@@ -72,6 +77,16 @@ describe("Market Explorer chain and expiry state", () => {
     await flush();
     expect(container.querySelector('[data-testid="option-chain"]')).not.toBeNull();
     expect(h.expiryCalls).toEqual([]);
+  });
+
+  it("updates the URL when the user switches tabs and preserves other query values", async () => {
+    h.search = "tab=overview&symbol=BANKNIFTY";
+    const { container } = mount();
+    await flush();
+    const chainTab = [...container.querySelectorAll('[role="tab"]')].find((tab) => tab.textContent.includes("Option Chain"));
+    click(chainTab);
+    await flush();
+    expect(h.routerReplace).toHaveBeenCalledWith("/market?tab=chain&symbol=BANKNIFTY", { scroll: false });
   });
 
   it("loads expiry errors with a functional retry", async () => {

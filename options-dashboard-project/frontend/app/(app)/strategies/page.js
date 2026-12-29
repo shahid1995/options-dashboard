@@ -265,7 +265,9 @@ export default function MyStrategiesPage() {
     try {
       await updateStrategyTemplate(t.id, { name: next, symbol: t.symbol });
       setNotice({ text: "Strategy renamed.", tone: "positive" });
-      setRenamingId(null);
+      // A different template may have opened its editor while this request
+      // was pending. Only close the editor owned by this rename operation.
+      setRenamingId((currentId) => currentId === t.id ? null : currentId);
       await load();
     } catch (e) {
       if (isAuthError(e)) return setSessionExpired(true);

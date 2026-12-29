@@ -47,6 +47,17 @@ export function matchesOrderStatusTab(status, tab) {
   return false;
 }
 
+// Query each status separately so the backend applies the status predicate
+// before its limit. PARTIALLY_FILLED intentionally belongs to both open and
+// executed tabs, matching the visible tab predicates.
+export function orderStatusesForTab(tab) {
+  if (tab === "open") return ["PENDING", "PARTIALLY_FILLED"];
+  if (tab === "filled") return ["FILLED", "PARTIALLY_FILLED"];
+  if (tab === "rejected") return ["REJECTED", "FAILED"];
+  if (tab === "cancelled") return ["CANCELLED", "EXPIRED"];
+  return [null];
+}
+
 // ---- Helpers ----
 
 function formatTime(iso) {
@@ -551,15 +562,27 @@ export default function OrdersPage() {
     setLoading(true);
     setError(null);
 
-    // Fetch all matching statuses for the selected non-status filters. The
-    // active tab is applied locally using the same buckets as the tab counts.
-    const params = {};
-    if (filters.symbol) params.symbol = filters.symbol;
-    if (filters.action) params.action = filters.action;
-    if (filters.option_type) params.option_type = filters.option_type;
-    if (filters.kind) params.kind = filters.kind;
+    // Ask the backend for each status in this tab separately. This applies
+    // the status predicate before the backend's per-request limit, so older
+    // rejected/failed/cancelled orders cannot be hidden by newer filled orders.
+    const baseParams = { limit: 200 };
+    if (filters.symbol) baseParams.symbol = filters.symbol;
+    if (filters.action) baseParams.action = filters.action;
+    if (filters.option_type) baseParams.option_type = filters.option_type;
+    if (filters.kind) baseParams.kind = filters.kind;
+    const statuses = orderStatusesForTab(activeTab);
+    const page = Promise.all(
+      statuses.map((status) =>
+        getPaperOrdersFiltered(status ? { ...baseParams, status } : baseParams)
+      )
+    ).then((responses) => {
+      const rows = responses.flatMap((response) =>
+        Array.isArray(response) ? response : Array.isArray(response?.orders) ? response.orders : []
+      );
+      return rows.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+    });
 
-    void loadPaperRecords(getPaperOrdersFiltered(params), {
+    void loadPaperRecords(page, {
       setData: setOrders,
       setLoading,
       setError,

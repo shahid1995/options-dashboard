@@ -139,6 +139,16 @@ export default function GexPage() {
         }
 
         if (cancelled) return;
+        // A successful retry clears only that source's prior error; failures
+        // from other sources remain visible until their own recovery.
+        const recoveredSources = Object.keys(results).filter((key) => results[key] !== null);
+        if (recoveredSources.length) {
+          setErrors((previous) => {
+            const next = { ...previous };
+            recoveredSources.forEach((key) => { delete next[key]; });
+            return next;
+          });
+        }
         if (results.history !== null) setHistory(results.history);
         if (results.regime !== null) setRegime(results.regime);
         if (results.flip !== null) setFlip(results.flip);

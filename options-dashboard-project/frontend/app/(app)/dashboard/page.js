@@ -48,6 +48,12 @@ const money = (v) => (v == null || !Number.isFinite(v) ? "—" : `₹${fmtIN(v, 
 const signed = (v) =>
   v == null || !Number.isFinite(v) ? "—" : `${v >= 0 ? "+" : "−"}₹${fmtIN(Math.abs(v), 2)}`;
 
+const fmtSnapshotTime = (value) => {
+  if (!value) return "timestamp unavailable";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "timestamp unavailable" : date.toLocaleString("en-IN");
+};
+
 function PanelTitle({ children, action }) {
   return (
     <div
@@ -392,7 +398,10 @@ function HomeCommandCentreInner() {
   const analyticsConnected = analyticsToken?.has_analytics_token === true;
 
   const latestRegime = regime?.regimes?.length ? regime.regimes[regime.regimes.length - 1] : null;
-  const netGex = gexAnalytics?.current?.netGex ?? latestRegime?.netGex ?? null;
+  // Keep the live chain metric independent from the last persisted regime
+  // observation; missing live GEX must remain unavailable, not be backfilled
+  // with a historical value from a different observation.
+  const netGex = gexAnalytics?.current?.netGex ?? null;
 
   const recentOrders = Array.isArray(orders?.orders)
     ? orders.orders
@@ -460,10 +469,10 @@ function HomeCommandCentreInner() {
             }
           />
           <Tile
-            label="Net GEX"
+            label="Live chain Net GEX"
             value={netGex != null ? fmtGex(netGex) : "—"}
             color={C.intelligence}
-            hint={netGex != null ? "Market-structure intelligence" : "No GEX data available"}
+            hint={netGex != null ? "Calculated from the current option-chain payload" : "Live chain GEX unavailable"}
           />
         </div>
         {chainError ? (
@@ -505,13 +514,13 @@ function HomeCommandCentreInner() {
                 }}
               >
                 <Tile
-                  label="Net GEX"
+                  label="Live chain Net GEX"
                   value={netGex != null ? fmtGex(netGex) : "—"}
                   color={C.intelligence}
                   hint="Gamma × OI × spot² × 0.01 (CE +, PE −)"
                 />
                 <Tile
-                  label="Gamma regime"
+                  label="Historical gamma regime"
                   value={latestRegime ? String(latestRegime.regime).replace(/_/g, " ") : "—"}
                   color={
                     latestRegime?.regime === "POSITIVE_GAMMA"
@@ -521,9 +530,9 @@ function HomeCommandCentreInner() {
                         : C.muted
                   }
                   hint={
-                    latestRegime?.regimeTransition
-                      ? `Transition: ${latestRegime.regimeTransition}`
-                      : "Market-structure state"
+                    latestRegime
+                      ? `Last stored observation: ${fmtSnapshotTime(latestRegime.timestamp)}${latestRegime.regimeTransition ? ` · Transition: ${latestRegime.regimeTransition}` : ""}`
+                      : "No stored gamma-regime observation"
                   }
                 />
               </div>
@@ -567,10 +576,10 @@ function HomeCommandCentreInner() {
                 }}
               >
                 <Tile
-                  label="Equity"
+                  label="Available cash"
                   value={money(cap.paperAvailableCash.value)}
                   color={C.text}
-                  hint="Paper available cash"
+                  hint="Server-reported paper cash"
                 />
                 <Tile
                   label="Capital used"

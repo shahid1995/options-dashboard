@@ -17,10 +17,12 @@ const h = vi.hoisted(() => {
     brokerProfile: { profile: null },
     regime: { regimes: [] },
     regimeReject: null,
+    gexAnalytics: null,
     marketStatus: "unknown",
     chain: null,
     lastUpdated: null,
     chainError: null,
+    chainSessionExpired: false,
     feedMode: "polling",
     routerReplace: null,
     searchParams: new URLSearchParams(),
@@ -64,11 +66,12 @@ vi.mock("@/lib/useChainFeed", () => ({
     lastUpdated: h.state.lastUpdated,
     error: h.state.chainError,
     mode: h.state.feedMode,
+    sessionExpired: h.state.chainSessionExpired,
   }),
 }));
 
 vi.mock("@/lib/useGexCapture", () => ({
-  useGexCapture: () => ({ analytics: null, captureCount: 0, latestSnapshot: null }),
+  useGexCapture: () => ({ analytics: h.state.gexAnalytics, captureCount: 0, latestSnapshot: null }),
 }));
 
 import HomeCommandCentre from "./page";
@@ -101,10 +104,12 @@ function reset(overrides = {}) {
       brokerProfile: { profile: null },
       regime: { regimes: [] },
       regimeReject: null,
+      gexAnalytics: null,
       marketStatus: "open",
       chain: null,
       lastUpdated: null,
       chainError: null,
+      chainSessionExpired: false,
       feedMode: "polling",
       routerReplace: vi.fn(),
       searchParams: new URLSearchParams(),
@@ -151,6 +156,33 @@ describe("Home Command Centre (/dashboard)", () => {
     expect(container.textContent).toContain("₹5,00,000.00");
   });
 
+  it("labels live chain GEX separately from a timestamped historical regime", async () => {
+    reset({
+      gexAnalytics: { current: { netGex: 123456 } },
+      regime: {
+        regimes: [{
+          timestamp: "2026-12-29T03:45:00Z",
+          regime: "NEGATIVE_GAMMA",
+          netGex: -987654,
+          regimeTransition: null,
+        }],
+      },
+    });
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("Live chain Net GEX");
+    expect(container.textContent).toContain("Historical gamma regime");
+    expect(container.textContent).toContain("Last stored observation:");
+    expect(container.textContent).toContain("29/12/2026");
+  });
+
+  it("labels paper cash as available cash rather than equity", async () => {
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("Available cash");
+    expect(container.textContent).not.toContain("Equity");
+  });
+
   it("keeps distinct connection states (identity, market data, broker)", async () => {
     reset({ analyticsToken: { connected: false }, brokerProfile: { profile: null } });
     const { container } = mount();
@@ -159,6 +191,14 @@ describe("Home Command Centre (/dashboard)", () => {
     expect(container.textContent).toContain("Market data access");
     expect(container.textContent).toContain("Broker connection");
     expect(container.textContent).toContain("Not connected");
+  });
+
+  it("honors the market-data feed's session-expired signal after identity verification", async () => {
+    reset({ chainSessionExpired: true });
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("Your session has expired");
+    expect(container.textContent).not.toContain("Welcome back");
   });
 
   it("shows a stale banner instead of claiming live data when the chain feed errors", async () => {
