@@ -353,6 +353,7 @@ class TestPreviousKeyRepresentation:
             self._set_keys(config_mod, orig_key, orig_prev)
 
     def test_malformed_configuration_fails_closed(self):
+        from app.crypto import CryptoConfigurationError
         import app.crypto as crypto_mod
         import app.config as config_mod
 
@@ -360,10 +361,20 @@ class TestPreviousKeyRepresentation:
         orig_prev = config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS
         try:
             self._set_keys(config_mod, "new-key", "")
-            for bad in ['["unterminated', '["ok", 123]', '[""]', '{"k":"v"}', "a,,b", "a,"]:
+            # Malformed explicitly selected JSON fails closed
+            for bad in ['json:[', 'json:["ok", 123]', 'json:[""]', 'json:{"k":"v"}']:
                 config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = bad
-                with pytest.raises(ValueError):
+                with pytest.raises(CryptoConfigurationError):
                     crypto_mod._previous_keys()
+            # Empty entries in legacy comma-separated lists fail closed
+            for bad in ["a,,b", "a,"]:
+                config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = bad
+                with pytest.raises(CryptoConfigurationError):
+                    crypto_mod._previous_keys()
+            # Legacy keys beginning with { or [ are preserved (no error)
+            for legacy in ['{old-key', '[old-key']:
+                config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = legacy
+                assert crypto_mod._previous_keys() == [legacy]
         finally:
             self._set_keys(config_mod, orig_key, orig_prev)
 
