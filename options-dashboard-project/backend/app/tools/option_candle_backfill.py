@@ -72,6 +72,10 @@ DEFAULT_BACKFILL_INTERVAL = "3min"  # for record_option_candles
 # Rate limiting: 200ms between requests (5 req/sec, well under 50/sec)
 REQUEST_DELAY_SECONDS = 0.2
 
+# Module-local async sleep seam (same convention as upstox_client): tests may
+# replace it without mutating the shared asyncio module. Non-blocking.
+_async_sleep = asyncio.sleep
+
 # Progress tracking table name (stored in contract_specs via backfill_status)
 STATUS_FETCHED = "fetched"
 STATUS_PENDING = "pending"
@@ -326,9 +330,9 @@ async def run_backfill(
                 stats["errors"].append(result["error"])
                 logger.warning("  -> ERROR: %s", result["error"])
 
-            # Rate limiting: delay between requests
+            # Rate limiting: delay between requests (non-blocking)
             if i < len(contracts):
-                time.sleep(REQUEST_DELAY_SECONDS)
+                await _async_sleep(REQUEST_DELAY_SECONDS)
 
     finally:
         db.close()

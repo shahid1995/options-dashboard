@@ -78,6 +78,11 @@ DEFAULT_INTERVAL_API = "3minute"
 CANDLE_CHUNK_DAYS = 28  # Upstox 3-min limit: 1 month
 REQUEST_DELAY_SECONDS = 3.0  # Conservative delay to avoid rate limiting
 
+# Module-local async sleep seam (same convention as upstox_client): tests may
+# replace it without mutating the shared asyncio module. Production uses the
+# non-blocking asyncio.sleep.
+_async_sleep = asyncio.sleep
+
 # Phase 7.24.8C: Concurrency constants (rate limiter replaces old adaptive logic)
 DEFAULT_CONCURRENCY = 1       # Start conservatively; rate limiter auto-widens
 MAX_CONCURRENCY = 6           # Safe ceiling from Phase 7.24.8A benchmarks
@@ -473,7 +478,8 @@ class BackfillOrchestrator:
                     result.rows_inserted += inserted
                     result.rows_skipped += idempotent
 
-                    time.sleep(REQUEST_DELAY_SECONDS)
+                    # Non-blocking delay so other async work keeps running.
+                    await _async_sleep(REQUEST_DELAY_SECONDS)
 
                 except UpstoxAuthenticationError:
                     raise
@@ -599,7 +605,8 @@ class BackfillOrchestrator:
                         inserted = record_candles(self.db, valid)
                         result.rows_inserted += inserted
 
-                    time.sleep(REQUEST_DELAY_SECONDS)
+                    # Non-blocking delay so other async work keeps running.
+                    await _async_sleep(REQUEST_DELAY_SECONDS)
 
                 except UpstoxAuthenticationError:
                     raise

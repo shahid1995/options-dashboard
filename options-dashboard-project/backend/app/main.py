@@ -179,7 +179,11 @@ async def _gex_capture_loop(user_id: str | None = None):
                     db.close()
 
         except asyncio.CancelledError:
-            break
+            # Cancellation must propagate (python:S7497): the loop exits by
+            # raising, not by swallowing. Cleanup already ran in the inner
+            # finally (DB session closed) before this handler sees it.
+            logger.info("GEX capture loop cancelled")
+            raise
         except Exception as exc:  # pylint: disable=broad-exception-caught  # loop isolation boundary: a failed capture cycle must never kill the background task
             consecutive_failures += 1
             logger.error(
@@ -328,20 +332,25 @@ async def lifespan(_app: FastAPI):
     elif gex_capture_enabled and not gex_user_id:
         logger.warning("GEX_CAPTURE_ENABLED but GEX_USER_ID not set — capture disabled")
 
-    yield
+    try:
+        yield
+    finally:
+        # Shutdown: stop the capture loop. In a finally block so cleanup still
+        # runs if the generator is closed early (python:S9152).
+        if _capture_task is not None and not _capture_task.done():
+            _stop_event.set()
+            try:
+                await asyncio.wait_for(_capture_task, timeout=10)
+            except asyncio.TimeoutError:
+                _capture_task.cancel()
+            except asyncio.CancelledError:
+                _capture_task.cancel()
+                raise
+            logger.info("Background GEX capture task stopped")
 
-    # Shutdown: stop the capture loop
-    if _capture_task is not None and not _capture_task.done():
-        _stop_event.set()
-        try:
-            await asyncio.wait_for(_capture_task, timeout=10)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
-            _capture_task.cancel()
-        logger.info("Background GEX capture task stopped")
-
-    # Cleanup rate limiter stale entries
-    from app.services.rate_limiter import rate_limiter
-    rate_limiter.cleanup()
+        # Cleanup rate limiter stale entries
+        from app.services.rate_limiter import rate_limiter
+        rate_limiter.cleanup()
 
 
 app = FastAPI(title="Options Dashboard API", lifespan=lifespan, docs_url="/docs" if getattr(settings, "DEBUG", False) else None)
