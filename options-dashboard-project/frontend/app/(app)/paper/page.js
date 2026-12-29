@@ -166,6 +166,16 @@ export default function PaperTradingPage() {
   const [editingTemplateId, setEditingTemplateId] = useState(null);
   const [renameDialogTemplateId, setRenameDialogTemplateId] = useState(null);
   const [renameValue, setRenameValue] = useState("");
+
+  // Focus the inline rename field when it opens. Replaces an `autoFocus`
+  // attribute, which could steal focus on unrelated re-renders
+  // (javascript:S9379). Focuses only when the rename row becomes active.
+  const renameInputRef = useRef(null);
+  useEffect(() => {
+    if (renameDialogTemplateId && renameInputRef.current) {
+      renameInputRef.current.focus();
+    }
+  }, [renameDialogTemplateId]);
   const [deleteConfirmId, setDeleteConfirmId] = useState(null);
   // Phase 6.8E: dynamic template re-evaluation state
   const [dynamicResolution, setDynamicResolution] = useState(null); // last resolution result
@@ -2139,13 +2149,14 @@ export default function PaperTradingPage() {
                               {renameDialogTemplateId === t.id ? (
                                 <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
                                   <input
+                                    ref={renameInputRef}
+                                    aria-label={`Rename strategy template ${t.name}`}
                                     value={renameValue}
                                     onChange={(e) => setRenameValue(e.target.value)}
                                     onKeyDown={(e) => {
                                       if (e.key === "Enter") renameTemplate(t.id);
                                       if (e.key === "Escape") { setRenameDialogTemplateId(null); setRenameValue(""); }
                                     }}
-                                    autoFocus
                                     style={{ fontSize: 11.5, fontWeight: 700, background: C.surface, border: `1px solid ${C.gold}`, borderRadius: 4, padding: "2px 6px", color: C.text, width: "100%" }}
                                   />
                                   <button onClick={() => renameTemplate(t.id)} style={{ fontSize: 10, color: C.gold, background: "none", border: "none", cursor: "pointer" }}>✓</button>
@@ -3547,8 +3558,8 @@ function AddLegForm({ onAdd, chainByStrike, strikesSorted, atmIndex }) {
       {showFormula && (
         <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "8px 0", borderTop: `1px solid ${C.border}` }}>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <label style={{ fontSize: 10, color: C.muted, minWidth: 70 }}>Strike:</label>
-            <select value={strikeMode} onChange={(e) => setStrikeMode(e.target.value)} style={selectStyle}>
+            <label htmlFor="formula-strike-mode" style={{ fontSize: 10, color: C.muted, minWidth: 70 }}>Strike:</label>
+            <select id="formula-strike-mode" value={strikeMode} onChange={(e) => setStrikeMode(e.target.value)} style={selectStyle}>
               {STRIKE_MODES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
             </select>
             {(strikeMode === "atm_offset_steps" || strikeMode === "atm_offset" || strikeMode === "spot_offset") && (
@@ -3565,8 +3576,8 @@ function AddLegForm({ onAdd, chainByStrike, strikesSorted, atmIndex }) {
             )}
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <label style={{ fontSize: 10, color: C.muted, minWidth: 70 }}>Expiry:</label>
-            <select value={expiryMode} onChange={(e) => setExpiryMode(e.target.value)} style={selectStyle}>
+            <label htmlFor="formula-expiry-mode" style={{ fontSize: 10, color: C.muted, minWidth: 70 }}>Expiry:</label>
+            <select id="formula-expiry-mode" value={expiryMode} onChange={(e) => setExpiryMode(e.target.value)} style={selectStyle}>
               {EXPIRY_MODES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
             </select>
             {expiryMode === "dte_range" && (

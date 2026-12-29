@@ -39,7 +39,7 @@ export function normalPdf(x) {
 // Standard normal CDF via the Abramowitz & Stegun 7.1.26 erf approximation
 // (max abs error ~1.5e-7, dependency-free, saturates cleanly at ±∞).
 export function normalCdf(x) {
-  if (Number.isNaN(x)) return NaN;
+  if (Number.isNaN(x)) return Number.NaN;
   if (x === Infinity) return 1;
   if (x === -Infinity) return 0;
   if (x === 0) return 0.5; // exact (the rational approximation is off at 0 by ~1e-10)
@@ -56,7 +56,7 @@ export function normalCdf(x) {
 // callers short-circuit those cases before calling this.
 export function bsD1D2(S, K, T, sigma, r = 0, q = 0) {
   const volT = sigma * Math.sqrt(T);
-  if (volT <= 0) return { d1: NaN, d2: NaN };
+  if (volT <= 0) return { d1: Number.NaN, d2: Number.NaN };
   const logSk = Math.log(S / K);
   return {
     d1: (logSk + (r - q + (sigma * sigma) / 2) * T) / volT,
@@ -74,8 +74,8 @@ function validInputs(S, K, T, sigma, r, q) {
 
 // Black-Scholes call value.
 export function bsCall(S, K, T, sigma, r = 0, q = 0) {
-  if (!validInputs(S, K, T, sigma, r, q)) return NaN;
-  if (!(S > 0) || !(K > 0)) return NaN;
+  if (!validInputs(S, K, T, sigma, r, q)) return Number.NaN;
+  if (!(S > 0) || !(K > 0)) return Number.NaN;
   if (T <= 0) return Math.max(S - K, 0); // expiry: intrinsic value
   const s = Math.max(sigma, MIN_VOLATILITY);
   if (sigma <= 0) return Math.max(S * Math.exp(-q * T) - K * Math.exp(-r * T), 0);
@@ -85,8 +85,8 @@ export function bsCall(S, K, T, sigma, r = 0, q = 0) {
 
 // Black-Scholes put value.
 export function bsPut(S, K, T, sigma, r = 0, q = 0) {
-  if (!validInputs(S, K, T, sigma, r, q)) return NaN;
-  if (!(S > 0) || !(K > 0)) return NaN;
+  if (!validInputs(S, K, T, sigma, r, q)) return Number.NaN;
+  if (!(S > 0) || !(K > 0)) return Number.NaN;
   if (T <= 0) return Math.max(K - S, 0); // expiry: intrinsic value
   const s = Math.max(sigma, MIN_VOLATILITY);
   if (sigma <= 0) return Math.max(K * Math.exp(-r * T) - S * Math.exp(-q * T), 0);
@@ -110,7 +110,7 @@ export function bsValue(type, S, K, T, sigma, r = 0, q = 0) {
 // (delta 0/±1, gamma/vega 0, theta 0) so nothing leaks NaN/Infinity.
 export function bsGreeks(type, S, K, T, sigma, r = 0, q = 0) {
   if (!validInputs(S, K, T, sigma, r, q) || !(S > 0) || !(K > 0)) {
-    return { delta: NaN, gamma: NaN, theta: NaN, vega: NaN };
+    return { delta: Number.NaN, gamma: Number.NaN, theta: Number.NaN, vega: Number.NaN };
   }
   if (T <= 0) {
     if (type === "call") return { delta: S > K ? 1 : 0, gamma: 0, theta: 0, vega: 0 };

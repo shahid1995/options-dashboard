@@ -26,7 +26,7 @@ function isActive(currentPath, href) {
 
 // Public navigation switches to the mobile menu below the design-system `lg`
 // breakpoint. styles.js derives the matching media queries from BREAKPOINT.lg.
-const MOBILE_NAV_MAX_WIDTH = parseInt(BREAKPOINT.lg, 10) - 1;
+const MOBILE_NAV_MAX_WIDTH = Number.parseInt(BREAKPOINT.lg, 10) - 1;
 
 export default function PublicHeader() {
   const isMobile = useIsMobile(MOBILE_NAV_MAX_WIDTH);
