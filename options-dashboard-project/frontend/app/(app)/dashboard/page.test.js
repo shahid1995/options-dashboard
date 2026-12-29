@@ -9,6 +9,7 @@ const h = vi.hoisted(() => {
   const state = {
     loggedIn: true,
     me: { email: "trader@example.com", display_name: "Trader" },
+    expiriesReject: null,
     capital: null,
     capitalReject: null,
     orders: { orders: [] },
@@ -39,7 +40,7 @@ vi.mock("next/navigation", () => ({
 vi.mock("@/lib/api", () => ({
   getStatus: vi.fn(() => Promise.resolve({ logged_in: h.state.loggedIn })),
   getMe: vi.fn(() => Promise.resolve(h.state.me)),
-  getExpiries: vi.fn(() => Promise.resolve({ expiries: ["2026-12-31"] })),
+  getExpiries: vi.fn(() => h.state.expiriesReject ? Promise.reject(h.state.expiriesReject) : Promise.resolve({ expiries: ["2026-12-31"] })),
   getPaperCapital: vi.fn(() =>
     h.state.capitalReject ? Promise.reject(h.state.capitalReject) : Promise.resolve(h.state.capital)
   ),
@@ -91,6 +92,7 @@ function reset(overrides = {}) {
     {
       loggedIn: true,
       me: { email: "trader@example.com", display_name: "Trader" },
+      expiriesReject: null,
       capital: {
         paper_available_cash: { value: 100000, source: "CALCULATED", status: "available" },
         capital_used: { value: 12500, source: "CALCULATED", status: "available" },
@@ -191,6 +193,14 @@ describe("Home Command Centre (/dashboard)", () => {
     expect(container.textContent).toContain("Market data access");
     expect(container.textContent).toContain("Broker connection");
     expect(container.textContent).toContain("Not connected");
+  });
+
+  it("turns an expiry-request 401 into an expired-session state", async () => {
+    reset({ expiriesReject: { response: { status: 401 }, message: "session expired" } });
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("Your session has expired");
+    expect(container.textContent).not.toContain("Welcome back");
   });
 
   it("honors the market-data feed's session-expired signal after identity verification", async () => {

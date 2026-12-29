@@ -257,8 +257,14 @@ function HomeCommandCentreInner() {
         setExpiries(d.expiries || []);
         if (d.expiries?.length) setExpiry(d.expiries[0]);
       })
-      .catch(() => {
-        /* instrument list unavailable — quote summary stays unavailable */
+      .catch((error) => {
+        if (cancelled) return;
+        if (isAuthError(error)) {
+          setSessionExpired(true);
+          setLoggedIn(false);
+        }
+        // A non-auth expiry lookup failure leaves live quote/GEX unavailable,
+        // but must not be mistaken for a signed-out or expired session.
       });
     return () => {
       cancelled = true;
