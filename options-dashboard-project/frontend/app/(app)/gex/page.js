@@ -58,14 +58,14 @@ export default function GexPage() {
 
   // Data freshness indicator
   const dataFreshness = useMemo(() => {
-    if (!lastFetchTime) return { label: "NO DATA", color: C.faint };
+    if (!lastFetchTime) return { label: "NO DATA", color: C.faint, tone: "neutral" };
     const ageSec = (now - lastFetchTime) / 1000;
     // These labels describe when the CLIENT last fetched the GEX endpoints.
     // They are not a claim that the underlying GEX series is a live feed, so the
     // freshest band reads "JUST FETCHED" rather than "LIVE".
-    if (ageSec < 30) return { label: "JUST FETCHED", color: C.green };
-    if (ageSec < 120) return { label: `UPDATED ${Math.floor(ageSec)}s AGO`, color: C.gold };
-    return { label: `STALE (${Math.floor(ageSec)}s)`, color: C.red };
+    if (ageSec < 30) return { label: "JUST FETCHED", color: C.green, tone: "positive" };
+    if (ageSec < 120) return { label: `UPDATED ${Math.floor(ageSec)}s AGO`, color: C.gold, tone: "gold" };
+    return { label: `STALE (${Math.floor(ageSec)}s)`, color: C.red, tone: "negative" };
   }, [lastFetchTime, now]);
 
   // Advance the age label even when no network request succeeds.
@@ -141,7 +141,7 @@ export default function GexPage() {
         if (cancelled) return;
         // A successful retry clears only that source's prior error; failures
         // from other sources remain visible until their own recovery.
-        const recoveredSources = Object.keys(results).filter((key) => results[key] !== null);
+        const recoveredSources = Object.keys(results).filter((key) => results[key] !== null && results[key] !== undefined);
         if (recoveredSources.length) {
           setErrors((previous) => {
             const next = { ...previous };
@@ -155,7 +155,7 @@ export default function GexPage() {
         if (results.walls !== null) setWalls(results.walls);
         if (results.quality !== null) setQuality(results.quality);
         // Only advance freshness when at least one endpoint returned successfully.
-        if (Object.values(results).some((value) => value != null)) {
+        if (Object.values(results).some((value) => value !== null && value !== undefined)) {
           setLastFetchTime(Date.now());
         }
       } finally {
@@ -214,10 +214,6 @@ export default function GexPage() {
     );
   }
 
-  // Freshness pill tone matches the freshness band. This label describes when the
-  // client last fetched; it is NOT a claim that the underlying GEX is live.
-  const freshnessTone =
-    dataFreshness.color === C.green ? "positive" : dataFreshness.color === C.gold ? "gold" : dataFreshness.color === C.red ? "negative" : "neutral";
 
   const tabs = [
     { key: "overview", label: "Overview" },
@@ -238,7 +234,7 @@ export default function GexPage() {
         isMobile={isMobile}
         actions={
           <>
-            <StatusPill tone={freshnessTone} label={dataFreshness.label} title="Freshness of the last GEX fetch (client clock)" />
+            <StatusPill tone={dataFreshness.tone} label={dataFreshness.label} title="Freshness of the last GEX fetch (client clock)" />
             <span style={{ fontSize: 11.5, color: C.faint, alignSelf: "center" }}>
               raw_gex = γ × OI × spot² × 0.01 · CE +, PE −
             </span>

@@ -61,8 +61,16 @@ afterEach(() => {
 describe("GEX Intelligence polling lifecycle", () => {
   it("creates the 60s auto-refresh interval at the effect level and clears it on unmount", async () => {
     vi.useFakeTimers();
-    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
-    const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
+    const handles = [];
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval").mockImplementation((cb, delay) => {
+      const handle = delay;
+      handles.push(handle);
+      return handle;
+    });
+    const cleared = [];
+    const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval").mockImplementation((h) => {
+      cleared.push(h);
+    });
 
     const { root } = mount();
     await flush();
@@ -75,9 +83,9 @@ describe("GEX Intelligence polling lifecycle", () => {
     expect(delays.filter((delay) => delay === 15000)).toHaveLength(1);
 
     act(() => root.unmount());
-    // The interval must be cleared on unmount — previously the cleanup returned
-    // from inside the async fetch function was never registered.
-    expect(clearIntervalSpy).toHaveBeenCalled();
+    // Both registered interval handles must be cleared on unmount.
+    expect(cleared).toEqual(expect.arrayContaining(handles));
+    expect(cleared.length).toBeGreaterThanOrEqual(handles.length);
 
     setIntervalSpy.mockRestore();
     clearIntervalSpy.mockRestore();

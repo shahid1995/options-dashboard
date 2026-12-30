@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { C, useIsMobile } from "@/lib/ui";
 import { useAuth } from "@/lib/useAuth";
 import PageHeader from "@/components/app/PageHeader";
@@ -596,11 +596,21 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
   const [message, setMessage] = useState(null);
   const [isError, setIsError] = useState(false);
 
+  const requestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    return () => { mountedRef.current = false; };
+  }, []);
+
   const checkStatus = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
     try {
       const result = await getAnalyticsTokenStatus();
+      if (!mountedRef.current || requestId !== requestIdRef.current) return;
       setHasToken(result.has_analytics_token);
     } catch {
+      if (!mountedRef.current || requestId !== requestIdRef.current) return;
       setHasToken(null);
     }
   }, []);
@@ -611,6 +621,8 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
 
   const handleStore = async (e) => {
     e.preventDefault();
+    // Invalidate any in-flight status read so it cannot overwrite the mutation.
+    requestIdRef.current += 1;
     setLoading(true);
     setMessage(null);
     setIsError(false);
@@ -631,6 +643,8 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
   };
 
   const handleRemove = async () => {
+    // Invalidate any in-flight status read so it cannot overwrite the mutation.
+    requestIdRef.current += 1;
     setLoading(true);
     setMessage(null);
     setIsError(false);

@@ -1,10 +1,9 @@
 "use client";
-import { useEffect, useState, useMemo, useCallback } from "react";
-import { getPaperOrdersFiltered, getStatus, isAuthError } from "@/lib/api";
+import { useEffect, useState, useMemo, useCallback, useRef } from "react";
+import { getPaperOrdersFiltered, getPaperOrderCounts, getStatus, isAuthError } from "@/lib/api";
 import { C, fmtIN, SessionExpired, useIsMobile } from "@/lib/ui";
 import { captureSessionFromUrl } from "@/lib/session";
-import { FilterRow, filterSelectStyle } from "./FilterControls";
-import { loadPaperRecords } from "./requestState";
+import { FilterRow, filterSelectStyle, DetailSection, DetailItem } from "./FilterControls";
 
 // ---- Constants ----
 
@@ -255,49 +254,6 @@ export function OrderFilters({ filters, onFilterChange, isMobile }) {
         </button>
       )}
     </FilterRow>
-  );
-}
-
-// ---- Detail sections ----
-
-function DetailSection({ title, children }) {
-  return (
-    <div style={{ marginBottom: 12 }}>
-      <div
-        style={{
-          fontSize: 10,
-          fontWeight: 700,
-          color: C.gold,
-          letterSpacing: 1,
-          marginBottom: 6,
-          paddingBottom: 4,
-          borderBottom: `1px solid ${C.border}`,
-        }}
-      >
-        {title}
-      </div>
-      <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>{children}</div>
-    </div>
-  );
-}
-
-function DetailItem({ label, value, color, mono }) {
-  return (
-    <div>
-      <div style={{ fontSize: 9, color: C.faint, letterSpacing: 0.5, marginBottom: 2 }}>
-        {label}
-      </div>
-      <div
-        style={{
-          fontSize: 11.5,
-          fontWeight: 500,
-          color: color || C.text,
-          fontFamily: mono ? "monospace" : "inherit",
-        }}
-      >
-        {value}
-      </div>
-    </div>
   );
 }
 
@@ -558,7 +514,10 @@ export default function OrdersPage() {
   const [filters, setFilters] = useState({ symbol: "", action: "", option_type: "", kind: "" });
   const isMobile = useIsMobile();
 
+  const fetchRequestIdRef = useRef(0);
+
   const fetchOrders = useCallback(() => {
+    const thisRequestId = ++fetchRequestIdRef.current;
     setLoading(true);
     setError(null);
 
@@ -582,12 +541,18 @@ export default function OrdersPage() {
       return rows.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
     });
 
-    void loadPaperRecords(page, {
-      setData: setOrders,
-      setLoading,
-      setError,
-      setSessionExpired,
-    });
+    page
+      .then((rows) => {
+        if (thisRequestId !== fetchRequestIdRef.current) return;
+        setOrders(rows);
+        setLoading(false);
+      })
+      .catch((error) => {
+        if (thisRequestId !== fetchRequestIdRef.current) return;
+        if (isAuthError(error)) setSessionExpired(true);
+        else setError(error?.message || "Request failed");
+        setLoading(false);
+      });
   }, [activeTab, filters]);
 
   const checkSession = useCallback(() => {
@@ -618,12 +583,17 @@ export default function OrdersPage() {
     fetchOrders();
   }, [loggedIn, fetchOrders]);
 
-  // Client-side counts (from all orders, fetched once)
-  const [allOrders, setAllOrders] = useState(null);
+  // Server-authoritative counts (not derived from a bounded order list).
+  const [statusCounts, setStatusCounts] = useState(null);
+  const countsRequestIdRef = useRef(0);
   useEffect(() => {
     if (!loggedIn) return;
-    getPaperOrdersFiltered({})
-      .then((data) => setAllOrders(data))
+    const thisRequestId = ++countsRequestIdRef.current;
+    getPaperOrderCounts()
+      .then((data) => {
+        if (thisRequestId !== countsRequestIdRef.current) return;
+        setStatusCounts(data || null);
+      })
       .catch(() => {});
   }, [loggedIn]);
 
@@ -633,17 +603,15 @@ export default function OrdersPage() {
   );
 
   const counts = useMemo(() => {
-    const src = allOrders || orders || [];
-    if (!src.length && !allOrders) return { total: 0, open: 0, filled: 0, rejected: 0, cancelled: 0 };
-    const pool = allOrders || src;
-    return {
-      total: pool.length,
-      open: pool.filter((o) => matchesOrderStatusTab(o.status, "open")).length,
-      filled: pool.filter((o) => matchesOrderStatusTab(o.status, "filled")).length,
-      rejected: pool.filter((o) => matchesOrderStatusTab(o.status, "rejected")).length,
-      cancelled: pool.filter((o) => matchesOrderStatusTab(o.status, "cancelled")).length,
-    };
-  }, [orders, allOrders]);
+    if (!statusCounts) return { total: 0, open: 0, filled: 0, rejected: 0, cancelled: 0 };
+    const byStatus = statusCounts;
+    const total = Object.values(byStatus).reduce((a, b) => a + (Number(b) || 0), 0);
+    const open = (byStatus.PENDING || 0) + (byStatus.PARTIALLY_FILLED || 0);
+    const filled = (byStatus.FILLED || 0) + (byStatus.PARTIALLY_FILLED || 0);
+    const rejected = (byStatus.REJECTED || 0) + (byStatus.FAILED || 0);
+    const cancelled = (byStatus.CANCELLED || 0) + (byStatus.EXPIRED || 0);
+    return { total, open, filled, rejected, cancelled };
+  }, [statusCounts]);
 
   if (sessionExpired) return <SessionExpired />;
   if (loggedIn === null && error) return <ErrorState message={error} onRetry={checkSession} />;

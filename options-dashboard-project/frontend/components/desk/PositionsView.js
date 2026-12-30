@@ -3,7 +3,7 @@ import React, { useEffect, useState, useMemo, useCallback } from "react";
 import { getPaperPositionsFiltered, previewExitIntent, confirmExitIntent, getPositionsValuation, getStatus, isAuthError } from "@/lib/api";
 import { C, fmtIN, SessionExpired, useIsMobile } from "@/lib/ui";
 import { captureSessionFromUrl } from "@/lib/session";
-import { FilterRow, filterSelectStyle } from "./FilterControls";
+import { FilterRow, filterSelectStyle, DetailSection, DetailItem } from "./FilterControls";
 import { loadPaperRecords } from "./requestState";
 
 // ---- Constants ----
@@ -171,40 +171,6 @@ function PositionFilters({ filters, onFilterChange, isMobile }) {
     </FilterRow>
   );
 }
-// ---- Detail sections ----
-
-function DetailSection({ title, children }) {
-  return (
-    <div style={{ marginBottom: 12 }}>
-      <div
-        style={{
-          fontSize: 10, fontWeight: 700, color: C.gold, letterSpacing: 1,
-          marginBottom: 6, paddingBottom: 4, borderBottom: `1px solid ${C.border}`,
-        }}
-      >
-        {title}
-      </div>
-      <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>{children}</div>
-    </div>
-  );
-}
-
-function DetailItem({ label, value, color, mono }) {
-  return (
-    <div>
-      <div style={{ fontSize: 9, color: C.faint, letterSpacing: 0.5, marginBottom: 2 }}>{label}</div>
-      <div
-        style={{
-          fontSize: 11.5, fontWeight: 500, color: color || C.text,
-          fontFamily: mono ? "monospace" : "inherit",
-        }}
-      >
-        {value}
-      </div>
-    </div>
-  );
-}
-
 function OrderTraceTable({ orders, title, includePnl = false }) {
   const headers = ["ORDER ID", "SIDE", "QTY", "FILL PRICE"];
   if (includePnl) headers.push("P&L");

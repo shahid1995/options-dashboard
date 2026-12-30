@@ -68,7 +68,7 @@ function RegimeTooltip({ active, payload }) {
       {d.regimeTransition && (
         <div style={{ color: C.faint }}>Transition: {d.regimeTransition}</div>
       )}
-      <div style={{ color: C.faint }}>Duration: {d.regimeDuration} periods</div>
+      <div style={{ color: C.faint }}>Duration: at least {d.regimeDuration} periods (lower bound)</div>
     </div>
   );
 }

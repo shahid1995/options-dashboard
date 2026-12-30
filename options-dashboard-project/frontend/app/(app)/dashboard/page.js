@@ -280,8 +280,9 @@ function HomeCommandCentreInner() {
   } = useChainFeed(symbol, expiry, !!loggedIn && !!expiry);
 
   // Existing GEX snapshot hook: analytics only, no extra polling loop beyond it.
-  const { analytics: gexAnalytics } = useGexCapture(chain, {
+  const { analytics: gexAnalytics, latestSnapshot } = useGexCapture(chain, {
     symbol,
+    expiry,
     persistToBackend: false,
     loadHistory: !!loggedIn,
     enableSweep: true,
@@ -407,7 +408,24 @@ function HomeCommandCentreInner() {
   // Keep the live chain metric independent from the last persisted regime
   // observation; missing live GEX must remain unavailable, not be backfilled
   // with a historical value from a different observation.
-  const netGex = gexAnalytics?.current?.netGex ?? null;
+  // Only a capture produced from the active option-chain payload counts as
+  // live. Persisted snapshots loaded into the ring buffer never set
+  // latestSnapshot, so they cannot be presented as live Net GEX.
+  // A capture is fresh only when its timestamp is valid and younger than two
+  // capture cycles (10 minutes); older or invalid captures are stale.
+  const GEX_LIVE_FRESHNESS_MS = 10 * 60 * 1000;
+  const captureTime = latestSnapshot?.timestamp ? new Date(latestSnapshot.timestamp).getTime() : NaN;
+  const isFreshCapture =
+    Number.isFinite(captureTime) &&
+    captureTime <= Date.now() + 60 * 1000 &&
+    Date.now() - captureTime <= GEX_LIVE_FRESHNESS_MS;
+  const netGex = latestSnapshot && isFreshCapture ? (gexAnalytics?.current?.netGex ?? null) : null;
+  const gexStatusHint =
+    netGex != null
+      ? "Calculated from the current option-chain payload"
+      : latestSnapshot
+        ? "Live GEX capture is stale"
+        : "Live chain GEX unavailable";
 
   const recentOrders = Array.isArray(orders?.orders)
     ? orders.orders
@@ -478,7 +496,7 @@ function HomeCommandCentreInner() {
             label="Live chain Net GEX"
             value={netGex != null ? fmtGex(netGex) : "—"}
             color={C.intelligence}
-            hint={netGex != null ? "Calculated from the current option-chain payload" : "Live chain GEX unavailable"}
+            hint={gexStatusHint}
           />
         </div>
         {chainError ? (

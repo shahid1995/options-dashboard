@@ -249,8 +249,24 @@ def get_regime(
     # get_timestamps() is ascending. Select the newest bounded window while
     # preserving chronological order for regime transitions and the response.
     timestamps = engine.get_timestamps(_parse_dt(start), _parse_dt(end))[-limit:]
-    aggs = engine.aggregate_timestamps_bulk(timestamps)
+    if not timestamps:
+        return RegimeResponse(regimes=[], count=0)
+
+    # Establish the true start of a regime that began before the requested
+    # window. Fetch up to `limit` immediately preceding observations so the
+    # leading regime's duration is not silently capped at the window size.
+    # Duration is accurate up to this bounded look-back; if the regime extends
+    # further back, the value is a lower bound rather than an exact count.
+    prior_candidates = [
+        ts for ts in engine.get_timestamps(None, None)
+        if ts < timestamps[0]
+    ][-limit:]
+    combined = prior_candidates + timestamps
+    aggs = engine.aggregate_timestamps_bulk(combined)
     regimes = engine.compute_regime_series(aggs)
+    # Return only the requested window, but with durations computed over the
+    # combined (prior + window) series so the leading regime is not truncated.
+    regimes = regimes[-len(timestamps):]
 
     return RegimeResponse(
         regimes=[
@@ -279,7 +295,7 @@ def get_flip(
 ):
     """Get gamma flip detection history."""
     engine = GexAnalyticsEngine(db)
-    timestamps = engine.get_timestamps(_parse_dt(start), _parse_dt(end))[:limit]
+    timestamps = engine.get_timestamps(_parse_dt(start), _parse_dt(end))[-limit:]
     flips = [engine.detect_gamma_flip(ts) for ts in timestamps]
 
     return FlipResponse(
@@ -309,7 +325,7 @@ def get_walls(
 ):
     """Get gamma wall detection history."""
     engine = GexAnalyticsEngine(db)
-    timestamps = engine.get_timestamps(_parse_dt(start), _parse_dt(end))[:limit]
+    timestamps = engine.get_timestamps(_parse_dt(start), _parse_dt(end))[-limit:]
 
     walls_list = []
     prev = None
@@ -357,8 +373,8 @@ def get_analytics(
     engine = GexAnalyticsEngine(db)
     series = engine.build_price_gex_series(_parse_dt(start), _parse_dt(end))
 
-    # Apply limit
-    series = series[:limit]
+    # Apply limit: keep the newest observations, preserving chronological order.
+    series = series[-limit:] if limit and len(series) > limit else series
 
     return AnalyticsResponse(
         series=[

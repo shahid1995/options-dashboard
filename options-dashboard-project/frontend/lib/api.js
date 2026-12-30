@@ -159,6 +159,9 @@ export const getPaperOrders = () => api.get("/paper/orders").then((r) => r.data)
 export const getPaperOrdersFiltered = (params = {}) =>
   api.get("/paper/orders", { params }).then((r) => r.data);
 
+export const getPaperOrderCounts = () =>
+  api.get("/paper/orders/counts").then((r) => r.data);
+
 export const getPaperPortfolio = () => api.get("/paper/portfolio").then((r) => r.data);
 
 export const getPaperReconcile = () => api.get("/paper/reconcile").then((r) => r.data);

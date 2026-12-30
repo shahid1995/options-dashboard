@@ -115,6 +115,7 @@ export default function OptionChainSurface({
   // Phase 7.6: GEX snapshot capture with sweep enrichment for gamma flip / walls
   const { analytics: gexAnalytics, captureCount: gexCaptureCount, latestSnapshot: gexSnapshot } = useGexCapture(chain, {
     symbol,
+    expiry,
     persistToBackend: !!loggedIn,
     loadHistory: !!loggedIn,
     enableSweep: true,

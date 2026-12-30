@@ -129,3 +129,39 @@ describe("Market Explorer chain and expiry state", () => {
     expect(container.textContent).toContain("Open Connections");
   });
 });
+
+describe("Market symbol and expiry transitions", () => {
+  it("clears the selected expiry when the symbol changes", async () => {
+    h.tab = "overview";
+    const { container } = mount();
+    await flush();
+    const banknifty = [...container.querySelectorAll("button")].find((b) => b.textContent === "BANKNIFTY");
+    banknifty.click();
+    await flush();
+    expect(h.expiryCalls).toContain("BANKNIFTY");
+  });
+
+  it("uses the latest symbol after rapid changes", async () => {
+    h.tab = "overview";
+    const { container } = mount();
+    await flush();
+    const banknifty = [...container.querySelectorAll("button")].find((b) => b.textContent === "BANKNIFTY");
+    const finnifty = [...container.querySelectorAll("button")].find((b) => b.textContent === "FINNIFTY");
+    banknifty.click();
+    finnifty.click();
+    await flush();
+    expect(h.expiryCalls[h.expiryCalls.length - 1]).toBe("FINNIFTY");
+  });
+
+  it("retries expiry fetch using the current symbol", async () => {
+    h.tab = "overview";
+    h.expiryReject = { message: "expiry service unavailable" };
+    const { container } = mount();
+    await flush();
+    h.expiryReject = null;
+    const retry = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("Retry"));
+    retry.click();
+    await flush();
+    expect(h.expiryCalls[h.expiryCalls.length - 1]).toBe("NIFTY");
+  });
+});
