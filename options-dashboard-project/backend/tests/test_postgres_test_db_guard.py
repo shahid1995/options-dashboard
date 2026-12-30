@@ -26,11 +26,18 @@ def _clean_guard_env(monkeypatch):
     monkeypatch.delenv(TEST_POSTGRES_URL_ENV, raising=False)
     monkeypatch.delenv(TEST_POSTGRES_ALLOW_DESTRUCTIVE_ENV, raising=False)
     monkeypatch.delenv("DATABASE_URL", raising=False)
+    # The integration module captures its default target at import time (for
+    # collection/skip logic). The CI postgres job exports an approved target,
+    # so reset that captured value too and let each test set it explicitly.
+    monkeypatch.setattr(pg_mod, "TEST_POSTGRES_URL", "")
 
 
 def _set_env(monkeypatch, url=None, allow=None, app_url=None):
     if url is not None:
         monkeypatch.setenv(TEST_POSTGRES_URL_ENV, url)
+        monkeypatch.setattr(pg_mod, "TEST_POSTGRES_URL", url)
+    else:
+        monkeypatch.setattr(pg_mod, "TEST_POSTGRES_URL", "")
     if allow is not None:
         monkeypatch.setenv(TEST_POSTGRES_ALLOW_DESTRUCTIVE_ENV, allow)
     if app_url is not None:
