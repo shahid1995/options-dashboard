@@ -33,13 +33,8 @@ jobs:
         run: python -m pytest tests/test_candle_validation.py tests/test_candle_normalization.py tests/test_candle_coverage.py -q
       - name: Run scenario matrix tests
         run: python -m pytest tests/test_scenario_matrix.py tests/test_scenario_matrix_service.py tests/test_scenario_matrix_router.py tests/test_phase724_2_upstox_client.py -q
-
-
-  # ---------------------------------------------------------------------------
-  # PR #233 review remediation tests
-  # ---------------------------------------------------------------------------
-  - name: Run PR #233 review remediation tests
-    run: python -m pytest tests/test_pr233_review_remediation.py -v
+      - name: Run PR #233 review remediation tests
+        run: python -m pytest tests/test_pr233_review_remediation.py -v
 
   frontend:
     runs-on: ubuntu-latest
