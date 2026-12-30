@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { isAuthError, chainWsUrl, submitPaperFill, closePaperLeg, getPaperJournal, getMarketStatus, getPaperAnalytics, getBrokerProfile, api, getStrategyTemplates, createStrategyTemplate, updateStrategyTemplate, duplicateStrategyTemplate, deleteStrategyTemplate, registerEmail, loginEmail, getMe, logoutUser, connectBroker, connectAnalyticsToken, getAnalyticsTokenStatus, removeAnalyticsToken, getScenarioMatrix } from "./api";
+import { isAuthError, chainWsUrl, submitPaperFill, closePaperLeg, getPaperJournal, getMarketStatus, getPaperAnalytics, getBrokerProfile, api, getStrategyTemplates, createStrategyTemplate, updateStrategyTemplate, duplicateStrategyTemplate, deleteStrategyTemplate, registerEmail, loginEmail, getMe, logoutUser, connectBroker, connectAnalyticsToken, getAnalyticsTokenStatus, removeAnalyticsToken, getScenarioMatrix, getGexHistory, getGexRegime, getGexFlip, getGexWalls, getGexDataQuality } from "./api";
 
 beforeEach(() => {
   vi.stubEnv("NEXT_PUBLIC_API_URL", "http://localhost:8000");
@@ -19,6 +19,25 @@ describe("getScenarioMatrix", () => {
       params: { expiry_date: "2026-12-29" },
     });
     expect(result.reason).toBe("insufficient_history");
+    spy.mockRestore();
+  });
+});
+
+describe("GEX API helpers", () => {
+  it.each([
+    ["getGexHistory", getGexHistory, "/gex/history", { limit: 500 }],
+    ["getGexRegime", getGexRegime, "/gex/regime", { limit: 500 }],
+    ["getGexFlip", getGexFlip, "/gex/flip", { limit: 200 }],
+    ["getGexWalls", getGexWalls, "/gex/walls", { limit: 200, top_n: 5 }],
+    ["getGexDataQuality", getGexDataQuality, "/gex/data-quality", undefined],
+  ])("%s applies the 30s timeout and returns response data", async (_name, fn, path, params) => {
+    const spy = vi.spyOn(api, "get").mockResolvedValue({ data: { ok: true } });
+    const result = await fn(params);
+    const expectedOptions = params === undefined
+      ? { timeout: 30000 }
+      : { params, timeout: 30000 };
+    expect(spy).toHaveBeenCalledWith(path, expectedOptions);
+    expect(result).toEqual({ ok: true });
     spy.mockRestore();
   });
 });

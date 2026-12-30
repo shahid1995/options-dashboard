@@ -13,6 +13,7 @@ a WebSocket (Phase 8C).  It computes GEX on demand from the current chain.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date
 from typing import Optional
 
@@ -21,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from app.brokers.adapters.upstox.mapper import UPSTOX_INSTRUMENT_KEYS as INSTRUMENT_KEYS
 from app.brokers.domain.enums import BROKER_ID_UPSTOX
-from app.brokers.domain.errors import BrokerError, BrokerErrorCode
+from app.brokers.domain.errors import BrokerError, BrokerErrorCode, user_message_for
 from app.brokers.gateway import gateway
 from app.routers.deps import get_session_id
 from app.services import token_store
@@ -49,6 +50,27 @@ def _require_token(session_id: str | None) -> str:
 
     # No broker token — check if session is valid at all
     if session_id and token_store.has_platform_session(session_id):
+        raise HTTPException(
+            status_code=403,
+            detail="No broker token available. Connect your broker to view market data.",
+        )
+    raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
+
+
+async def _require_token_async(session_id: str | None) -> str:
+    """Async variant of _require_token for event-loop callers.
+
+    Warm cache hits resolve inline; a cold cache miss offloads the durable
+    session + decrypt work to a worker thread (token_store.get_token_async).
+    """
+    token = await token_store.get_token_async(session_id) if session_id else None
+    if token:
+        return token
+
+    # No broker token — check if session is valid at all
+    if session_id and await asyncio.to_thread(
+        token_store.has_platform_session, session_id
+    ):
         raise HTTPException(
             status_code=403,
             detail="No broker token available. Connect your broker to view market data.",
@@ -91,7 +113,7 @@ async def _fetch_chain(symbol: str, expiry_date: str, token: str, session_id: st
             ) from e
         raise HTTPException(
             status_code=502,
-            detail=f"Upstox API error ({e.status_code}): {e.message}",
+            detail=f"Upstox API error ({e.status_code}): {user_message_for(e.code)}",
         ) from e
 
 
@@ -152,7 +174,7 @@ async def get_live_gex(
     """
     symbol = _resolve_symbol(symbol)
     expiry_date = _validate_expiry_date(expiry_date)
-    token = _require_token(session_id)
+    token = await _require_token_async(session_id)
 
     # Phase 9B: rate limit check
     from app.services.rate_limiter import rate_limiter

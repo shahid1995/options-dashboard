@@ -52,10 +52,6 @@ async def _gex_capture_loop(user_id: str | None = None):
     """
     import time as _time
     from app.services.gex_capture import GexCaptureService, run_retention_cleanup
-    from app.services.gex_history import (
-        DATA_SOURCE_ANALYTICS_TOKEN,
-        DATA_SOURCE_BROKER_OAUTH,
-    )
 
     interval = getattr(settings, "GEX_HISTORY_SAMPLE_SECONDS", 60)
     capture_service = GexCaptureService()
@@ -88,14 +84,10 @@ async def _gex_capture_loop(user_id: str | None = None):
             # 1. Analytics Token via explicit connection (1-year, read-only)
             # 2. OAuth session token (daily expiry, fallback)
             # 3. Skip if no token available
-            connection_id = _find_default_connection_id(user_id) if user_id else None
-            token = _get_analytics_token_for_gex(user_id, connection_id=connection_id) if user_id and connection_id else None
-            token_source = DATA_SOURCE_ANALYTICS_TOKEN
-            oauth_connection_id = None
-            if not token:
-                token, oauth_connection_id = _get_oauth_token_for_gex(user_id) if user_id else (None, None)
-                token_source = DATA_SOURCE_BROKER_OAUTH
-                connection_id = oauth_connection_id
+            # The resolution performs synchronous DB reads and possibly cold
+            # PBKDF2-backed token decryption, so it runs in a worker thread
+            # and never blocks the event loop.
+            connection_id, token, token_source = await _resolve_gex_credentials_async(user_id)
 
             if not token or not connection_id:
                 logger.debug("GEX capture skipped: no available token or broker connection")
@@ -298,6 +290,46 @@ def _get_oauth_token_for_gex(user_id: str) -> tuple[str | None, str | None]:
         return token, session.broker_connection_id
     finally:
         db.close()
+
+
+def _resolve_gex_credentials(user_id: str | None) -> tuple[str | None, str | None, str]:
+    """Resolve the GEX capture broker token + connection (synchronous).
+
+    Token priority (user-scoped — never platform-wide):
+      1. Analytics Token via explicit connection (1-year, read-only)
+      2. OAuth session token (daily expiry, fallback)
+      3. (None, None) when no token is available
+
+    Performs synchronous DB reads and possibly cold token decryption, so it
+    must only be invoked from a worker thread (see
+    _resolve_gex_credentials_async / asyncio.to_thread).
+    """
+    from app.services.gex_history import (
+        DATA_SOURCE_ANALYTICS_TOKEN,
+        DATA_SOURCE_BROKER_OAUTH,
+    )
+
+    connection_id = _find_default_connection_id(user_id) if user_id else None
+    token = (
+        _get_analytics_token_for_gex(user_id, connection_id=connection_id)
+        if user_id and connection_id
+        else None
+    )
+    token_source = DATA_SOURCE_ANALYTICS_TOKEN
+    if not token:
+        token, oauth_connection_id = (
+            _get_oauth_token_for_gex(user_id) if user_id else (None, None)
+        )
+        token_source = DATA_SOURCE_BROKER_OAUTH
+        connection_id = oauth_connection_id
+    return connection_id, token, token_source
+
+
+async def _resolve_gex_credentials_async(
+    user_id: str | None,
+) -> tuple[str | None, str | None, str]:
+    """Offload _resolve_gex_credentials to a worker thread (non-blocking)."""
+    return await asyncio.to_thread(_resolve_gex_credentials, user_id)
 
 
 async def _interruptible_sleep(seconds: float):

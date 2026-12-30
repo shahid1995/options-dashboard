@@ -25,6 +25,7 @@ import app.routers.auth as auth_mod
 from app.brokers.domain.errors import BrokerError, BrokerErrorCode
 from app.config import settings
 from app.identity import BrokerToken, UserSession, hash_session_id
+from app.routers.deps import SessionContext
 from app.services import token_store
 
 from tests._auth_callback_harness import (  # noqa: F401  (fixtures)
@@ -335,7 +336,9 @@ async def _scenario_login_credential_resolution_failure(
         "app.routers.auth.resolve_user_credentials", exploding_resolver
     )
 
-    resp = auth_mod.login(broker="UPSTOX", session_id=sid)
+    resp = auth_mod.login(
+        broker="UPSTOX", session=SessionContext(session_id=sid, source="header")
+    )
 
     assert resp.status_code == 307
     assert resp.headers["location"] == (
@@ -369,12 +372,21 @@ async def _scenario_broker_exchange_error(db, _TestSession, _auth_db, monkeypatc
     resp = await auth_mod.callback(code="auth-code", state=state, broker="UPSTOX")
 
     assert resp.status_code == 307
-    # Redirect behavior is preserved: BrokerError.message has a documented
-    # safe-message contract and is still passed to the frontend redirect; it
-    # must never be interpolated into logs.
+    # The redirect carries only the vetted static login-failure message for
+    # the canonical error code. BrokerError.message (which may echo provider
+    # text) is never reflected to the browser or interpolated into logs.
+    login_error = "Upstox login failed. Please try again later."
     assert resp.headers["location"] == (
-        f"{settings.FRONTEND_ORIGIN}?login_error={quote(upstream_message)}"
+        f"{settings.FRONTEND_ORIGIN}?login_error={quote(login_error)}"
     )
+    assert "upstream rejected request" not in resp.headers["location"]
+    for token in (
+        "USER_API_KEY_LOG_SENTINEL",
+        "USER_API_SECRET_LOG_SENTINEL",
+        "ACCESS_TOKEN_LOG_SENTINEL",
+        "CIPHERTEXT_LOG_SENTINEL",
+    ):
+        assert token not in resp.headers["location"]
     return (
         "auth.callback.token_exchange_failed",
         _all_forbidden(

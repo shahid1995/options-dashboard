@@ -393,7 +393,10 @@ class TestGetExpiredExpiries:
         with pytest.raises(upstox.UpstoxError) as exc_info:
             await upstox.get_expired_expiries(TOKEN, NIFTY_KEY)
         assert exc_info.value.status_code == 403
-        assert "Plus plan" in exc_info.value.message
+        # Provider error bodies are untrusted: only the vetted static message
+        # for the HTTP status crosses the provider boundary.
+        assert exc_info.value.message == "Upstox authorization failed."
+        assert "Plus plan" not in exc_info.value.message
 
     @respx.mock
     async def test_raises_on_500(self):

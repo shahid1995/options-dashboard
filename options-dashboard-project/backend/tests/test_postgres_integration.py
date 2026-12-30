@@ -1,8 +1,14 @@
 """PostgreSQL 16 transaction-integrity integration tests for the backfill pipeline.
 
-Runs against a real PostgreSQL server when ``DATABASE_URL`` points at one
-(the CI ``postgres-integration`` job provides ``postgres:16``). These tests
-replace the previous connectivity-only checks with real persistence checks:
+Runs against a real PostgreSQL server only when the dedicated
+``TEST_POSTGRES_URL`` variable points at an approved destructive-test
+database, the explicit ``TEST_POSTGRES_ALLOW_DESTRUCTIVE=1`` opt-in is set,
+and ``_postgres_test_db_guard.validate_destructive_test_database`` accepts
+the target (loopback host, database name in the test allowlist, and not the
+application ``DATABASE_URL`` target). The CI ``postgres-integration`` job
+provides ``postgres:16`` with the dedicated ``strikenova_test`` database.
+``DATABASE_URL`` is never used here. These tests replace the previous
+connectivity-only checks with real persistence checks:
 
 * committed batches persist and are visible through brand-new sessions;
 * failed batches roll back uncommitted work and never leak partial rows;
@@ -41,11 +47,16 @@ from app.services.backfill_orchestrator import (
     _generate_date_chunks,
 )
 from app.services.rate_limiter import GlobalRateLimiter
+from tests._postgres_test_db_guard import validate_destructive_test_database
 
-DATABASE_URL = os.getenv("DATABASE_URL", "")
+# Dedicated destructive-test target only; never DATABASE_URL (the application
+# database). When this is absent or not PostgreSQL the module is skipped; when
+# it is set to an unapproved target every test fails closed in the fixtures
+# before any engine, DDL or TRUNCATE is created.
+TEST_POSTGRES_URL = os.getenv("TEST_POSTGRES_URL", "")
 pytestmark = pytest.mark.skipif(
-    not DATABASE_URL.startswith("postgresql"),
-    reason="Requires PostgreSQL (DATABASE_URL not set or not PostgreSQL)",
+    not TEST_POSTGRES_URL.strip().lower().startswith("postgresql"),
+    reason="Requires PostgreSQL (TEST_POSTGRES_URL not set or not PostgreSQL)",
 )
 
 EXPIRY = "2026-01-29"
@@ -66,12 +77,30 @@ _TABLES = (
 # Fixtures
 # ---------------------------------------------------------------------------
 
-@pytest.fixture(scope="module")
-def pg_engine():
-    engine = sqlalchemy.create_engine(DATABASE_URL, pool_pre_ping=True)
+def _create_pg_engine():
+    """Validate the destructive-test target, then create the engine.
+
+    The guard runs before ``create_engine`` so an unapproved target can never
+    open a connection, run DDL or reach ``TRUNCATE``.
+    """
+    url = validate_destructive_test_database(TEST_POSTGRES_URL)
+    engine = sqlalchemy.create_engine(url, pool_pre_ping=True)
     with engine.connect() as conn:
         conn.execute(text("SELECT 1"))
     Base.metadata.create_all(engine, checkfirst=True)
+    return engine
+
+
+def _truncate_ingestion_tables(engine):
+    """Validate again immediately before the destructive TRUNCATE."""
+    validate_destructive_test_database(TEST_POSTGRES_URL)
+    with engine.begin() as conn:
+        conn.execute(text(f"TRUNCATE TABLE {', '.join(_TABLES)} RESTART IDENTITY CASCADE"))
+
+
+@pytest.fixture(scope="module")
+def pg_engine():
+    engine = _create_pg_engine()
     try:
         yield engine
     finally:
@@ -81,8 +110,7 @@ def pg_engine():
 @pytest.fixture
 def pg_session(pg_engine):
     """One real PostgreSQL session; ingestion tables are cleared per test."""
-    with pg_engine.begin() as conn:
-        conn.execute(text(f"TRUNCATE TABLE {', '.join(_TABLES)} RESTART IDENTITY CASCADE"))
+    _truncate_ingestion_tables(pg_engine)
     Session = sessionmaker(bind=pg_engine, autocommit=False, autoflush=False)
     session = Session()
     try:

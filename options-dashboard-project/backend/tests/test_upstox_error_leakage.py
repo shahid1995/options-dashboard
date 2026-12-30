@@ -1,0 +1,610 @@
+"""Independent-audit regression: Upstox provider-error leakage boundary (PR #233).
+
+Drives the REAL code path — ``upstox._request()`` -> ``UpstoxAdapter`` ->
+``BrokerError`` -> auth callback redirect / API routes — against respx-mocked
+provider responses whose bodies (and transport exceptions) embed credential
+shaped sentinels. Asserts that:
+
+  * raw provider response bodies are never stored on ``UpstoxError``, logged,
+    chained into a traceback, or returned to a client;
+  * raw network exception text is never stored, logged or chained;
+  * the adapter maps real provider failures to the canonical code with a
+    vetted static message only;
+  * the OAuth callback redirect carries only a vetted static login-failure
+    message selected by the canonical code;
+  * API routes derive user-facing text from the canonical code only, even if a
+    raw BrokerError.message were ever supplied.
+
+No BrokerError is constructed directly in the provider/callback tests: the
+failure always originates from a mocked HTTP response through ``_request()``.
+"""
+
+from __future__ import annotations
+
+import logging
+import traceback
+from types import SimpleNamespace
+from urllib.parse import quote
+
+import httpx
+import pytest
+import respx
+from fastapi import HTTPException
+
+import app.routers.auth as auth_mod
+from app.brokers.adapters.upstox.adapter import UpstoxAdapter
+from app.brokers.domain.errors import (
+    BrokerError,
+    BrokerErrorCode,
+    user_message_for,
+)
+from app.config import settings
+from app.services import upstox
+
+from tests._auth_callback_harness import (  # noqa: F401  (fixtures)
+    USER_A_KEY,
+    USER_A_SECRET,
+    TestSession,
+    auth_db,
+    bound_state,
+    db,
+    engine,
+    make_bound_session,
+    make_user,
+    no_cli_token_cache,
+    store_user_credentials,
+    tmp_db_path,
+)
+
+# Credential-shaped sentinels placed inside provider bodies / transport text.
+BODY_SENTINELS = (
+    "UPSTOX_ACCESS_TOKEN_SENTINEL",
+    "UPSTOX_REFRESH_TOKEN_SENTINEL",
+    "UPSTOX_API_KEY_SENTINEL",
+    "UPSTOX_API_SECRET_SENTINEL",
+    "UPSTOX_AUTH_CODE_SENTINEL",
+    "UPSTOX_CIPHERTEXT_SENTINEL",
+)
+PROVIDER_TEXT = "provider echoed: " + " ".join(BODY_SENTINELS)
+TOKEN_URL = f"{upstox.BASE_URL}/login/authorization/token"
+PROFILE_URL = f"{upstox.BASE_URL}/user/profile"
+CHAIN_URL = f"{upstox.BASE_URL}/option/chain"
+
+
+def _error_body() -> dict:
+    return {
+        "status": "error",
+        "errors": [
+            {
+                "errorCode": "UDAPI10000",
+                "message": PROVIDER_TEXT,
+                "data": {"echo": PROVIDER_TEXT},
+            }
+        ],
+    }
+
+
+def _assert_sentinels_absent(text: str, *, extra=()) -> None:
+    for marker in (*BODY_SENTINELS, *extra):
+        assert marker not in text, f"{marker} leaked"
+
+
+def _assert_no_sentinels_in_logs(caplog, *, extra=()) -> None:
+    _assert_sentinels_absent(caplog.text, extra=extra)
+    for record in caplog.records:
+        fields = repr(record.__dict__)
+        _assert_sentinels_absent(fields, extra=extra)
+        # No provider/transport exception is ever attached to our log records.
+        if record.name in ("app.services.upstox", "app.routers.auth"):
+            assert record.exc_info is None
+            assert record.exc_text is None
+
+
+def _upstox_records(caplog):
+    return [r for r in caplog.records if r.name == "app.services.upstox"]
+
+
+# ---------------------------------------------------------------------------
+# upstox._request: HTTP error bodies
+# ---------------------------------------------------------------------------
+
+
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status",
+    [400, 401, 403, 404, 409, 422, 423, 429, 500, 502, 503, 504],
+)
+async def test_request_http_error_never_stores_logs_or_chains_provider_body(
+    status, caplog
+):
+    route = respx.get(PROFILE_URL).mock(
+        return_value=httpx.Response(status, json=_error_body())
+    )
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(upstox.UpstoxError) as exc_info:
+            await upstox.get_broker_profile("tok")
+
+    assert route.called
+    exc = exc_info.value
+    assert exc.status_code == status
+    assert exc.message == upstox.error_message_for_status(status)
+    assert exc.is_network_error is False
+    # Nothing is chained that could resurface the body.
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    _assert_sentinels_absent("".join(traceback.format_exception(exc)))
+    _assert_sentinels_absent(str(exc))
+
+    records = _upstox_records(caplog)
+    assert len(records) == 1
+    record = records[0]
+    assert record.event == "upstox.request.failed"
+    assert record.method == "GET"
+    assert record.path == "/user/profile"
+    assert record.upstream_status == status
+    assert record.error_code == upstox.error_code_for_status(status)
+    assert record.getMessage() == "Upstox request failed"
+    _assert_no_sentinels_in_logs(caplog)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_request_plaintext_provider_body_never_leaks(caplog):
+    body = f"<html><body>Bad gateway echoed {PROVIDER_TEXT}</body></html>"
+    respx.get(PROFILE_URL).mock(return_value=httpx.Response(502, text=body))
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(upstox.UpstoxError) as exc_info:
+            await upstox.get_broker_profile("tok")
+
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.message == "Upstox is temporarily unavailable."
+    _assert_sentinels_absent("".join(traceback.format_exception(exc_info.value)))
+    records = _upstox_records(caplog)
+    assert [r.event for r in records] == ["upstox.request.failed"]
+    _assert_no_sentinels_in_logs(caplog)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_request_network_error_text_is_never_stored_logged_or_chained(caplog):
+    transport_error = httpx.ConnectError(
+        "dial failed for https://api.upstox.com/v2/user/profile "
+        f"Authorization: Bearer {PROVIDER_TEXT}"
+    )
+    respx.get(PROFILE_URL).mock(side_effect=transport_error)
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(upstox.UpstoxError) as exc_info:
+            await upstox.get_broker_profile("tok")
+
+    exc = exc_info.value
+    assert exc.status_code == 502
+    assert exc.message == upstox.UPSTOX_NETWORK_ERROR_MESSAGE
+    assert exc.is_network_error is True
+    assert exc.__cause__ is None
+    # Raised with `from None`: formatted traceback suppresses the context.
+    assert exc.__suppress_context__ is True
+    formatted = "".join(traceback.format_exception(exc))
+    _assert_sentinels_absent(formatted)
+    _assert_sentinels_absent(str(exc))
+
+    records = _upstox_records(caplog)
+    assert len(records) == 1
+    record = records[0]
+    assert record.event == "upstox.request.network_error"
+    assert record.error_code == "NETWORK_ERROR"
+    assert record.upstream_status == 502
+    assert record.getMessage() == "Could not reach Upstox"
+    _assert_no_sentinels_in_logs(caplog)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_request_non_json_success_body_is_never_stored_or_logged(caplog):
+    respx.get(PROFILE_URL).mock(
+        return_value=httpx.Response(200, text=f"<html>{PROVIDER_TEXT}</html>")
+    )
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(upstox.UpstoxError) as exc_info:
+            await upstox.get_broker_profile("tok")
+
+    exc = exc_info.value
+    assert exc.status_code == 502
+    assert exc.message == upstox.UPSTOX_UNREADABLE_RESPONSE_MESSAGE
+    assert exc.__cause__ is None
+    assert exc.__suppress_context__ is True
+    _assert_sentinels_absent("".join(traceback.format_exception(exc)))
+    records = _upstox_records(caplog)
+    assert [r.event for r in records] == ["upstox.request.unreadable_response"]
+    _assert_no_sentinels_in_logs(caplog)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_token_exchange_missing_access_token_does_not_log_keys_or_values(
+    caplog,
+):
+    # A 200 response that echoes secrets in keys/values but lacks access_token.
+    respx.post(TOKEN_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "status": "error",
+                "UPSTOX_ACCESS_TOKEN_SENTINEL": PROVIDER_TEXT,
+                "echo": PROVIDER_TEXT,
+            },
+        )
+    )
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(upstox.UpstoxError) as exc_info:
+            await upstox.exchange_code_for_token(
+                "UPSTOX_AUTH_CODE_SENTINEL",
+                client_id="UPSTOX_API_KEY_SENTINEL",
+                client_secret="UPSTOX_API_SECRET_SENTINEL",
+            )
+
+    exc = exc_info.value
+    assert exc.status_code == 502
+    assert exc.message == "Upstox token response did not include an access token"
+    _assert_sentinels_absent("".join(traceback.format_exception(exc)))
+    records = _upstox_records(caplog)
+    assert len(records) == 1
+    assert records[0].event == "upstox.token.missing_access_token"
+    assert records[0].getMessage() == "Upstox token response missing access token"
+    _assert_no_sentinels_in_logs(caplog)
+
+
+# ---------------------------------------------------------------------------
+# Adapter: real UpstoxError -> canonical BrokerError with static message
+# ---------------------------------------------------------------------------
+
+
+ADAPTER_CASES = [
+    (401, BrokerErrorCode.TOKEN_EXPIRED, "Upstox session expired or unauthorized."),
+    (403, BrokerErrorCode.TOKEN_EXPIRED, "Upstox session expired or unauthorized."),
+    (423, BrokerErrorCode.MAINTENANCE, "Upstox is in its daily maintenance window."),
+    (429, BrokerErrorCode.RATE_LIMITED, "Upstox rate limit reached — try again shortly."),
+    (400, BrokerErrorCode.UPSTREAM_ERROR, "Upstox request failed. Please try again later."),
+    (500, BrokerErrorCode.UPSTREAM_ERROR, "Upstox request failed. Please try again later."),
+    (502, BrokerErrorCode.UPSTREAM_ERROR, "Upstox request failed. Please try again later."),
+]
+
+
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,expected_code,expected_message", ADAPTER_CASES)
+async def test_adapter_maps_real_provider_failure_to_static_canonical_error(
+    status, expected_code, expected_message, caplog
+):
+    route = respx.get(CHAIN_URL).mock(
+        return_value=httpx.Response(status, json=_error_body())
+    )
+    adapter = UpstoxAdapter(access_token="tok")
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(BrokerError) as exc_info:
+            await adapter.get_option_chain("NIFTY", "2026-01-08")
+
+    assert route.called
+    err = exc_info.value
+    assert err.code is expected_code
+    assert err.message == expected_message
+    assert err.status_code == status
+    # No sentinel in the error, its canonical user message, or the chained
+    # traceback (BrokerError -> UpstoxError -> suppressed context).
+    rendered = "".join(traceback.format_exception(err))
+    _assert_sentinels_absent(rendered)
+    _assert_sentinels_absent(str(err))
+    _assert_sentinels_absent(user_message_for(err.code))
+    _assert_sentinels_absent(user_message_for(err))
+    _assert_no_sentinels_in_logs(caplog)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_adapter_maps_real_network_failure_to_static_network_error(caplog):
+    respx.get(CHAIN_URL).mock(
+        side_effect=httpx.ConnectError(f"connect failed: {PROVIDER_TEXT}")
+    )
+    adapter = UpstoxAdapter(access_token="tok")
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(BrokerError) as exc_info:
+            await adapter.get_option_chain("NIFTY", "2026-01-08")
+
+    err = exc_info.value
+    assert err.code is BrokerErrorCode.NETWORK_ERROR
+    assert err.message == "Could not reach Upstox. Please try again."
+    assert err.status_code == 502
+    _assert_sentinels_absent("".join(traceback.format_exception(err)))
+    assert "upstox.request.network_error" in [r.event for r in _upstox_records(caplog)]
+    _assert_no_sentinels_in_logs(caplog)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_adapter_maps_non_json_success_to_static_upstream_error(caplog):
+    respx.get(CHAIN_URL).mock(
+        return_value=httpx.Response(200, text=f"<html>{PROVIDER_TEXT}</html>")
+    )
+    adapter = UpstoxAdapter(access_token="tok")
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(BrokerError) as exc_info:
+            await adapter.get_option_chain("NIFTY", "2026-01-08")
+
+    err = exc_info.value
+    assert err.code is BrokerErrorCode.UPSTREAM_ERROR
+    assert err.message == "Upstox request failed. Please try again later."
+    _assert_sentinels_absent("".join(traceback.format_exception(err)))
+    _assert_no_sentinels_in_logs(caplog)
+
+
+# ---------------------------------------------------------------------------
+# OAuth callback: real path (real adapter + real gateway) -> static redirect
+# ---------------------------------------------------------------------------
+
+
+CALLBACK_CASES = [
+    (401, "Upstox authentication failed. Please try again."),
+    (403, "Upstox authentication failed. Please try again."),
+    (429, "Upstox rate limit reached. Please try again shortly."),
+    (423, "Upstox is currently unavailable for maintenance. Please try again later."),
+    (400, "Upstox login failed. Please try again later."),
+    (500, "Upstox login failed. Please try again later."),
+    (502, "Upstox login failed. Please try again later."),
+]
+
+
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,expected_login_error", CALLBACK_CASES)
+async def test_callback_real_token_exchange_failure_redirects_with_vetted_message(
+    status, expected_login_error, db, auth_db, caplog
+):
+    user = make_user(db, f"leak-callback-{status}")
+    store_user_credentials(db, user, USER_A_KEY, USER_A_SECRET)
+    sid = make_bound_session(db, user, create_record=True)
+    state = bound_state(sid)
+
+    route = respx.post(TOKEN_URL).mock(
+        return_value=httpx.Response(status, json=_error_body())
+    )
+    profile_route = respx.get(PROFILE_URL).mock(
+        return_value=httpx.Response(500, json=_error_body())
+    )
+    with caplog.at_level(logging.DEBUG):
+        resp = await auth_mod.callback(
+            code="UPSTOX_AUTH_CODE_SENTINEL", state=state, broker="UPSTOX"
+        )
+
+    assert route.called
+    assert not profile_route.called, "exchange failure must short-circuit"
+    assert resp.status_code == 307
+    location = resp.headers["location"]
+    assert location == (
+        f"{settings.FRONTEND_ORIGIN}?login_error={quote(expected_login_error)}"
+    )
+    _assert_sentinels_absent(location, extra=(USER_A_KEY, USER_A_SECRET))
+    assert "provider echoed" not in location
+
+    auth_recs = [
+        r
+        for r in caplog.records
+        if getattr(r, "event", None) == "auth.callback.token_exchange_failed"
+    ]
+    assert len(auth_recs) == 1
+    assert auth_recs[0].status_code == status
+    assert "upstox.request.failed" in [r.event for r in _upstox_records(caplog)]
+    _assert_no_sentinels_in_logs(caplog, extra=(USER_A_KEY, USER_A_SECRET))
+
+
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "profile_status,expected_login_error",
+    [
+        (401, "Upstox authentication failed. Please try again."),
+        (429, "Upstox rate limit reached. Please try again shortly."),
+        (423, "Upstox is currently unavailable for maintenance. Please try again later."),
+        (502, "Upstox login failed. Please try again later."),
+    ],
+)
+async def test_callback_real_profile_failure_redirects_with_vetted_message(
+    profile_status, expected_login_error, db, auth_db, caplog
+):
+    user = make_user(db, f"leak-profile-{profile_status}")
+    store_user_credentials(db, user, USER_A_KEY, USER_A_SECRET)
+    sid = make_bound_session(db, user, create_record=True)
+    state = bound_state(sid)
+
+    token_route = respx.post(TOKEN_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "status": "success",
+                "access_token": "UPSTOX_ACCESS_TOKEN_SENTINEL",
+            },
+        )
+    )
+    profile_route = respx.get(PROFILE_URL).mock(
+        return_value=httpx.Response(profile_status, json=_error_body())
+    )
+    with caplog.at_level(logging.DEBUG):
+        resp = await auth_mod.callback(
+            code="UPSTOX_AUTH_CODE_SENTINEL", state=state, broker="UPSTOX"
+        )
+
+    assert token_route.called and profile_route.called
+    assert resp.status_code == 307
+    location = resp.headers["location"]
+    assert location == (
+        f"{settings.FRONTEND_ORIGIN}?login_error={quote(expected_login_error)}"
+    )
+    _assert_sentinels_absent(location, extra=(USER_A_KEY, USER_A_SECRET))
+    _assert_no_sentinels_in_logs(caplog, extra=(USER_A_KEY, USER_A_SECRET))
+
+
+# ---------------------------------------------------------------------------
+# Vetted user-message mapping
+# ---------------------------------------------------------------------------
+
+
+def test_user_message_for_is_vetted_static_and_code_keyed():
+    for code in BrokerErrorCode:
+        message = user_message_for(code)
+        assert isinstance(message, str) and message
+        assert "\n" not in message
+        # Every canonical code resolves to the exact same vetted text whether
+        # passed as code, str, or a BrokerError carrying arbitrary raw text.
+        assert user_message_for(code.value) == message
+        assert user_message_for(BrokerError(code, PROVIDER_TEXT)) == message
+        _assert_sentinels_absent(message)
+
+    assert user_message_for("NOT_A_CODE") == "Broker request failed. Please try again later."
+    assert user_message_for("NOT_A_CODE") == user_message_for(None)
+
+
+def test_callback_login_error_message_is_code_keyed_and_never_echoes_raw_text():
+    cases = {
+        BrokerErrorCode.AUTH_REQUIRED: "Upstox authentication failed. Please try again.",
+        BrokerErrorCode.TOKEN_EXPIRED: "Upstox authentication failed. Please try again.",
+        BrokerErrorCode.RATE_LIMITED: "Upstox rate limit reached. Please try again shortly.",
+        BrokerErrorCode.MAINTENANCE: (
+            "Upstox is currently unavailable for maintenance. Please try again later."
+        ),
+        BrokerErrorCode.NETWORK_ERROR: "Could not reach Upstox. Please try again.",
+        BrokerErrorCode.UPSTREAM_ERROR: "Upstox login failed. Please try again later.",
+    }
+    for code, expected in cases.items():
+        got = auth_mod._broker_login_error_message(code)
+        assert got == expected
+        _assert_sentinels_absent(got)
+    assert auth_mod._broker_login_error_message("NOT_A_CODE") == (
+        "Broker login failed. Please try again later."
+    )
+    assert auth_mod._broker_login_error_message(
+        BrokerError(BrokerErrorCode.ORDER_REJECTED, PROVIDER_TEXT)
+    ) == "Broker login failed. Please try again later."
+
+
+# ---------------------------------------------------------------------------
+# Route defense-in-depth: raw BrokerError.message is never reflected
+# ---------------------------------------------------------------------------
+
+
+class _RaisingAdapter:
+    def __init__(self, exc: BrokerError):
+        self._exc = exc
+
+    async def get_option_chain(self, *_args, **_kwargs):
+        raise self._exc
+
+
+class _RaisingGateway:
+    def __init__(self, exc: BrokerError):
+        self._exc = exc
+
+    def create(self, *_args, **_kwargs):
+        return _RaisingAdapter(self._exc)
+
+
+def _raw_broker_error(code=BrokerErrorCode.UPSTREAM_ERROR, status=502):
+    return BrokerError(code, f"provider echoed {PROVIDER_TEXT}", status_code=status)
+
+
+@pytest.mark.asyncio
+async def test_chains_call_upstox_never_reflects_raw_broker_error_message():
+    from app.routers.chains import call_upstox
+
+    async def boom():
+        raise _raw_broker_error()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await call_upstox(boom())
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.detail == (
+        "Upstox API error (502): Broker request failed. Please try again later."
+    )
+    _assert_sentinels_absent(str(exc_info.value.detail))
+
+
+@pytest.mark.asyncio
+async def test_live_gex_fetch_chain_never_reflects_raw_broker_error_message(
+    monkeypatch,
+):
+    from app.routers import live_gex
+
+    monkeypatch.setattr(live_gex, "gateway", _RaisingGateway(_raw_broker_error()))
+    with pytest.raises(HTTPException) as exc_info:
+        await live_gex._fetch_chain("NIFTY", "2026-01-08", "tok")
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.detail == (
+        "Upstox API error (502): Broker request failed. Please try again later."
+    )
+    _assert_sentinels_absent(str(exc_info.value.detail))
+
+
+@pytest.mark.asyncio
+async def test_gex_trigger_capture_never_reflects_raw_broker_error_message(
+    monkeypatch,
+):
+    from app.routers import gex
+
+    # trigger_capture resolves the gateway singleton at call time via
+    # ``from app.brokers.gateway import gateway``. The package attribute
+    # ``app.brokers.gateway`` is the singleton itself, so patch the module.
+    import sys
+
+    gateway_module = sys.modules["app.brokers.gateway"]
+    monkeypatch.setattr(
+        gateway_module, "gateway", _RaisingGateway(_raw_broker_error())
+    )
+    monkeypatch.setattr(gex, "require_session", lambda _user: "user-1")
+    with pytest.raises(HTTPException) as exc_info:
+        await gex.trigger_capture(
+            symbol="NIFTY",
+            expiry_date="2026-01-08",
+            session_id=None,
+            user=SimpleNamespace(access_token="tok"),
+            db=None,
+        )
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.detail == (
+        "Upstox API error: Broker request failed. Please try again later."
+    )
+    _assert_sentinels_absent(str(exc_info.value.detail))
+
+
+@pytest.mark.asyncio
+async def test_paper_price_resolvers_never_reflect_raw_broker_error_message(
+    monkeypatch,
+):
+    from app.routers import paper
+
+    leg = SimpleNamespace(
+        expiration_date="2026-01-08", strike_price=25000.0, option_type="CE"
+    )
+    position = SimpleNamespace(
+        symbol="NIFTY", expiry="2026-01-08", strike=25000.0, option_type="CE"
+    )
+    for code, status in (
+        (BrokerErrorCode.UPSTREAM_ERROR, 502),
+        (BrokerErrorCode.RATE_LIMITED, 429),
+        (BrokerErrorCode.NETWORK_ERROR, 502),
+    ):
+        monkeypatch.setattr(
+            paper, "gateway", _RaisingGateway(_raw_broker_error(code, status))
+        )
+        with pytest.raises(paper.PaperExecutionError) as single_exc:
+            await paper.resolve_market_prices("tok", "NIFTY", [leg])
+        assert single_exc.value.code == "EXECUTION_FAILED"
+        assert single_exc.value.message == (
+            f"Could not load market data for NIFTY: {user_message_for(code)}"
+        )
+        _assert_sentinels_absent(str(single_exc.value.message))
+
+        with pytest.raises(paper.PaperExecutionError) as bulk_exc:
+            await paper.resolve_bulk_market_prices("tok", [position])
+        assert bulk_exc.value.code == "EXECUTION_FAILED"
+        assert bulk_exc.value.message == (
+            f"Could not load market data: {user_message_for(code)}"
+        )
+        _assert_sentinels_absent(str(bulk_exc.value.message))

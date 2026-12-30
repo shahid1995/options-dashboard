@@ -112,9 +112,35 @@ def _make_user(db, suffix=None):
     return user
 
 
-def _make_session(db, user, *, revoked=False, expired=False, session_id=None):
-    session_id = session_id or token_store.set_token(TOKEN_SECRET, persist_to_db=False)
-    create_session_record(db, user.id, session_id)
+def _make_session(
+    db, user, *, revoked=False, expired=False, session_id=None, broker_bound=False
+):
+    """Create a durable session.
+
+    ``broker_bound=False`` (default) matches platform-only sessions created by
+    email/Google login: no ``broker_connection_id``, no ``BrokerToken`` row.
+    ``broker_bound=True`` creates a broker connection + durable BrokerToken so
+    the session is genuinely broker-bound (broker-token rules apply).
+    """
+    connection_id = None
+    if broker_bound:
+        conn = BrokerConnection(
+            id=str(uuid4()),
+            user_id=user.id,
+            broker="UPSTOX",
+            broker_account_id=f"broker-acct-{uuid4().hex[:8]}",
+            status="connected",
+        )
+        db.add(conn)
+        db.flush()
+        connection_id = conn.id
+    if session_id is None:
+        session_id = token_store.set_token(
+            TOKEN_SECRET,
+            connection_id=connection_id,
+            persist_to_db=broker_bound,
+        )
+    create_session_record(db, user.id, session_id, broker_connection_id=connection_id)
     record = (
         db.query(UserSession)
         .filter(UserSession.session_hash == hash_session_id(session_id))
@@ -343,12 +369,15 @@ def test_supplied_session_without_any_token_is_rejected(
 def test_expired_in_memory_token_with_active_db_session_is_rejected(
     client, gateway_mock, db, auth_logs, monkeypatch
 ):
-    """An in-memory token whose cache entry expired must not downgrade; with no
-    durable BrokerToken to fall back to, the supplied session is rejected."""
+    """A broker-bound session whose in-memory token expired must not downgrade.
+
+    The session has a broker connection and a durable BrokerToken, so it is
+    genuinely broker-bound (not a platform-only session); once the in-memory
+    entry expires the token lookup returns None and login is rejected."""
     _mock_gw, adapter = gateway_mock
     user = _make_user(db)
     _store_user_credentials(db, user)
-    session_id, _ = _make_session(db, user)
+    session_id, _ = _make_session(db, user, broker_bound=True)
 
     # Force the in-memory entry to look expired.
     import app.services.token_store as ts

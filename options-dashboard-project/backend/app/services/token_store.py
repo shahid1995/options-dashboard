@@ -17,6 +17,7 @@ Security properties:
 - OAuth state is HMAC-signed to prevent tampering and carry session binding.
 """
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -177,6 +178,42 @@ def get_token(session_id: str | None) -> str | None:
         return token
 
     return None
+
+
+async def get_token_async(session_id: str | None) -> str | None:
+    """Async-safe token lookup for event-loop callers.
+
+    Identical semantics to get_token(), but safe to await from an async
+    route / WebSocket / background task:
+
+    - Empty session id and the warm in-memory cache hit (including inline
+      eviction of an expired cache entry — no DB fallback, same as
+      get_token()) are cheap and run inline on the event loop.
+    - A cold cache miss runs the COMPLETE slow path (durable-session check,
+      DB read, Fernet/PBKDF2 decryption, cache populate) inside a worker
+      thread via asyncio.to_thread. get_token() opens and closes its own
+      SessionLocal inside that worker thread, so no synchronous database
+      session or key derivation ever blocks the event loop and no SQLAlchemy
+      session crosses threads.
+    """
+    if not session_id:
+        return None
+
+    entry = _sessions.get(session_id)
+    if entry is not None:
+        age = time.time() - entry["created_at"]
+        if age <= _SESSION_TTL_SECONDS:
+            return entry["access_token"]
+        # Expired in-memory entry: evict and return None without touching the
+        # DB (mirrors get_token()).
+        _sessions.pop(session_id, None)
+        logger.info(
+            "Session expired",
+            extra={"event": "auth.session.expired", "session_prefix": session_id[:8]},
+        )
+        return None
+
+    return await asyncio.to_thread(get_token, session_id)
 
 
 def clear_token(session_id: str | None = None) -> None:

@@ -8,7 +8,7 @@ from app.brokers.adapters.upstox.mapper import (
     UPSTOX_INSTRUMENT_KEYS as INSTRUMENT_KEYS,  # compat re-export (adapter mapping)
 )
 from app.brokers.domain.enums import BROKER_ID_UPSTOX
-from app.brokers.domain.errors import BrokerError, BrokerErrorCode
+from app.brokers.domain.errors import BrokerError, BrokerErrorCode, user_message_for
 from app.brokers.gateway import gateway
 from app.routers.deps import AuthenticatedUser, CurrentUser, get_session_id
 from app.services import token_store
@@ -54,22 +54,12 @@ def ws_session(websocket: WebSocket) -> tuple[str | None, str | None]:
     return websocket.cookies.get("session_id"), None
 
 
-def require_token(session_id: str | None) -> str:
-    """Return the broker access token for the session.
-
-    Raises 401 if session is invalid/expired (not logged in).
-    Raises 403 if session is valid but no broker token is available
-    (Google/email session without broker connection).
-    """
-    token = token_store.get_token(session_id)
-    if token and not _is_platform_session_marker(token):
-        return token
-
+def _raise_missing_broker_token_http(token: str | None, platform_session: bool):
+    """Shared 401/403 decision for the sync and async require_token helpers."""
     # A cached email:/google: identity marker is not a broker access token.
     # Reject it without clearing the platform session; for a cache miss, check
     # whether the session itself is a valid platform-only session.
-    from app.services.token_store import has_platform_session
-    if token or has_platform_session(session_id):
+    if token or platform_session:
         # Valid platform session exists but no broker token
         raise HTTPException(
             status_code=403,
@@ -78,6 +68,41 @@ def require_token(session_id: str | None) -> str:
 
     # No valid session at all
     raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
+
+
+def require_token(session_id: str | None) -> str:
+    """Return the broker access token for the session.
+
+    Raises 401 if session is invalid/expired (not logged in).
+    Raises 403 if session is valid but no broker token is available
+    (Google/email session without broker connection).
+
+    Sync helper for tests and threadpool callers. Async routes must await
+    require_token_async so a cold DB-backed token decryption never blocks
+    the event loop.
+    """
+    token = token_store.get_token(session_id)
+    if token and not _is_platform_session_marker(token):
+        return token
+
+    from app.services.token_store import has_platform_session
+    _raise_missing_broker_token_http(token, has_platform_session(session_id))
+
+
+async def require_token_async(session_id: str | None) -> str:
+    """Async variant of require_token for event-loop callers.
+
+    A warm cache hit resolves inline; a cold cache miss performs the durable
+    session check + token decryption in a worker thread (see
+    token_store.get_token_async).
+    """
+    token = await token_store.get_token_async(session_id)
+    if token and not _is_platform_session_marker(token):
+        return token
+
+    from app.services.token_store import has_platform_session
+    platform_session = await asyncio.to_thread(has_platform_session, session_id)
+    _raise_missing_broker_token_http(token, platform_session)
 
 
 def resolve_symbol(symbol: str) -> str:
@@ -109,13 +134,18 @@ async def call_upstox(coro, *, session_id: str | None = None):
             if session_id:
                 token_store.clear_token(session_id)
             raise HTTPException(status_code=401, detail="Upstox session expired. Please log in again.") from e
-        raise HTTPException(status_code=502, detail=f"Upstox API error ({e.status_code}): {e.message}") from e
+        # Only the canonical code's vetted message crosses the API boundary;
+        # provider bodies / transport text never reach the client.
+        raise HTTPException(
+            status_code=502,
+            detail=f"Upstox API error ({e.status_code}): {user_message_for(e.code)}",
+        ) from e
 
 
 @router.get("/{symbol}/expiries")
 async def list_expiries(symbol: str, session_id: str | None = Depends(get_session_id)):
     symbol = resolve_symbol(symbol)
-    token = require_token(session_id)
+    token = await require_token_async(session_id)
     adapter = gateway.create(BROKER_ID_UPSTOX, access_token=token)
     return await call_upstox(adapter.get_option_contracts(symbol), session_id=session_id)
 
@@ -135,7 +165,7 @@ async def get_scenario_matrix(
     """
     symbol = resolve_symbol(symbol)
     expiry_date = validate_expiry_date(expiry_date)
-    token = require_token(session_id)
+    token = await require_token_async(session_id)
     rate_limiter.check(session_id, "/chains/scenario-matrix")
     try:
         return await _scenario_matrix_service.get_matrix(token, symbol, expiry_date)
@@ -156,7 +186,7 @@ async def get_chain(
 ):
     symbol = resolve_symbol(symbol)
     expiry_date = validate_expiry_date(expiry_date)
-    token = require_token(session_id)
+    token = await require_token_async(session_id)
     adapter = gateway.create(BROKER_ID_UPSTOX, access_token=token)
     return await call_upstox(adapter.get_option_chain(symbol, expiry_date), session_id=session_id)
 
@@ -194,9 +224,11 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
         return
 
     # Get the broker token
-    # get_token() returns None for platform-only sessions (Google/email)
-    # and real broker tokens for broker sessions.
-    token = token_store.get_token(session_id)
+    # get_token_async() returns None for platform-only sessions (Google/email)
+    # and real broker tokens for broker sessions. A cold cache miss offloads
+    # the DB lookup + decryption to a worker thread so this socket's event
+    # loop stays responsive.
+    token = await token_store.get_token_async(session_id)
     if not token:
         await websocket.close(code=4401)
         return
@@ -272,7 +304,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                     break
 
                 # Check token validity periodically
-                current_token = token_store.get_token(session_id)
+                current_token = await token_store.get_token_async(session_id)
                 if not current_token:
                     await websocket.close(code=4401)
                     return
@@ -318,7 +350,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                 extra={"symbol": symbol, "expiry": expiry_date},
             )
             while True:
-                token = token_store.get_token(session_id)
+                token = await token_store.get_token_async(session_id)
                 if not token:
                     await websocket.close(code=4401)
                     return

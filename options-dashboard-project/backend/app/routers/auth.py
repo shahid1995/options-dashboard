@@ -9,12 +9,13 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from fastapi.responses import JSONResponse, RedirectResponse
 
-from app.brokers.domain.errors import BrokerError
+from app.brokers.domain.errors import BrokerError, BrokerErrorCode
 from app.brokers.gateway import gateway
 from app.config import settings
 from app.db import SessionLocal, get_db
 from app.identity import (
     BrokerConnection,
+    BrokerToken,
     User,
     create_session_record,
     get_active_session,
@@ -22,6 +23,7 @@ from app.identity import (
     get_or_create_user_from_google,
     get_or_create_user_from_upstox,
     hash_password,
+    hash_session_id,
     remove_analytics_token,
     resolve_user_credentials,
     revoke_session,
@@ -29,7 +31,13 @@ from app.identity import (
     store_credentials,
     verify_password,
 )
-from app.routers.deps import CurrentUser, AuthenticatedUser, get_session_id
+from app.routers.deps import (
+    CurrentUser,
+    AuthenticatedUser,
+    SessionContext,
+    get_session_context,
+    get_session_id,
+)
 from app.services import token_store
 
 logger = logging.getLogger(__name__)
@@ -53,25 +61,112 @@ SESSION_COOKIE = "session_id"
 
 
 # ---------------------------------------------------------------------------
+# Session cookie helpers
+# ---------------------------------------------------------------------------
+
+def _set_session_cookie(response, session_id: str) -> None:
+    """Set the HttpOnly session cookie with the canonical attributes.
+
+    The cookie value is the session ID only; it is never readable by scripts
+    and only sent over HTTPS. ``path="/"`` is explicit so deletion uses the
+    exact same scope.
+    """
+    response.set_cookie(
+        SESSION_COOKIE,
+        session_id,
+        path="/",
+        httponly=True,
+        secure=True,
+        samesite="none",
+        max_age=60 * 60 * 24,
+    )
+
+
+def _clear_session_cookie(response) -> None:
+    """Expire the session cookie using the same attributes it was set with.
+
+    Browsers only remove a cookie when the deletion matches its name, path
+    and domain. The cookie is set without a Domain attribute (host-only) with
+    ``path="/"``, so deletion must use exactly the same combination.
+    """
+    response.delete_cookie(
+        SESSION_COOKIE,
+        path="/",
+        httponly=True,
+        secure=True,
+        samesite="none",
+    )
+
+
+# ---------------------------------------------------------------------------
+# OAuth callback — vetted login-failure messages
+# ---------------------------------------------------------------------------
+#
+# A login failure is reported to the browser via the login_error query
+# parameter only as a vetted static message selected by the canonical broker
+# error code. Provider response bodies, transport exception text and raw
+# BrokerError.message values are never reflected into the redirect URL.
+
+_BROKER_LOGIN_ERROR_MESSAGES = {
+    BrokerErrorCode.AUTH_REQUIRED: "Upstox authentication failed. Please try again.",
+    BrokerErrorCode.TOKEN_EXPIRED: "Upstox authentication failed. Please try again.",
+    BrokerErrorCode.RATE_LIMITED: (
+        "Upstox rate limit reached. Please try again shortly."
+    ),
+    BrokerErrorCode.MAINTENANCE: (
+        "Upstox is currently unavailable for maintenance. Please try again later."
+    ),
+    BrokerErrorCode.NETWORK_ERROR: "Could not reach Upstox. Please try again.",
+    BrokerErrorCode.UPSTREAM_ERROR: "Upstox login failed. Please try again later.",
+    BrokerErrorCode.ACCOUNT_RESTRICTED: "Upstox login failed. Please try again later.",
+}
+_BROKER_LOGIN_ERROR_FALLBACK = "Broker login failed. Please try again later."
+
+
+def _broker_login_error_message(code) -> str:
+    """Vetted, user-readable login-failure message for a canonical error code."""
+    try:
+        key = code if isinstance(code, BrokerErrorCode) else BrokerErrorCode(code)
+    except ValueError:
+        return _BROKER_LOGIN_ERROR_FALLBACK
+    return _BROKER_LOGIN_ERROR_MESSAGES.get(key, _BROKER_LOGIN_ERROR_FALLBACK)
+
+
+# ---------------------------------------------------------------------------
 # GET /auth/login — Phase 10.2B-2: BYOB-aware login
 # ---------------------------------------------------------------------------
 
-def _login_rejected(error_code: str) -> RedirectResponse:
+def _login_rejected(
+    error_code: str,
+    *,
+    session: SessionContext | None = None,
+    clear_cookie: bool = False,
+) -> RedirectResponse:
     """Consistent, non-leaking rejection for a login that must not proceed.
 
     Only a fixed, generic error code is placed in the redirect. Tokens,
     credentials, ciphertext, key material and internal exception text never
     appear in the response.
+
+    ``clear_cookie`` is honoured only when the rejected credential was
+    actually supplied by the browser's HttpOnly ``session_id`` cookie. That
+    lets a stale cookie be dropped so the user can retry OAuth, while an
+    invalid X-Session-Id header (which may accompany a valid cookie) and
+    operational failures on a valid session never delete a cookie. The
+    request itself is still rejected.
     """
-    return RedirectResponse(
+    response = RedirectResponse(
         f"{settings.FRONTEND_ORIGIN}?login_error={quote(error_code)}"
     )
+    if clear_cookie and session is not None and session.source == "cookie":
+        _clear_session_cookie(response)
+    return response
 
 
 @router.get("/login")
 def login(
     broker: str = Query(default="UPSTOX"),
-    session_id: str | None = Depends(get_session_id),
+    session: SessionContext = Depends(get_session_context),
 ):
     """Redirect the browser to the broker's OAuth login page.
 
@@ -80,21 +175,37 @@ def login(
     - No session identifier supplied: genuinely anonymous request. The
       documented backward-compatible platform-credential OAuth flow is used
       and the OAuth state is unbound.
-    - Session identifier supplied: it must resolve to a live token AND an
-      active (existing, non-expired, non-revoked) database session. Invalid,
-      expired or revoked sessions are rejected — they never downgrade to a
-      platform-credential or unbound OAuth flow.
+    - Session identifier supplied: the durable ``UserSession`` is the source
+      of truth. It must exist and be active (not expired, not revoked), and
+      its owner account must be active. Invalid, expired or revoked sessions
+      are rejected — they never downgrade to a platform-credential or unbound
+      OAuth flow.
+    - A valid *platform-only* session (active ``UserSession`` with no broker
+      binding — no ``broker_connection_id`` and no ``BrokerToken`` row, as
+      created by email/password and Google login) stays valid after a restart
+      without an in-memory or DB broker token. It proceeds with session-bound
+      OAuth state and the same BYOB credential rules below.
+    - A valid *broker-bound* session (has a ``broker_connection_id`` or a
+      ``BrokerToken`` row) must still resolve a usable broker access token;
+      a missing token or credentials that exist but cannot be decrypted are
+      rejected with distinct log events.
     - Active session with genuinely absent broker credentials: platform
       fallback is permitted (BYOB credentials are optional per user).
     - Active session with stored credentials: they are decrypted and
       validated for THIS user; any database, decryption, configuration or
       validation error rejects the request.
 
+    A rejected cookie-supplied session identifier also clears the stale
+    HttpOnly session cookie so the user can retry OAuth without manually
+    deleting it. Nothing is cleared for failures on a valid session or for
+    header-supplied identifiers.
+
     ``gateway.create()`` is only reached after the session (when supplied)
     has been validated, so an invalid session can never create a broker
     adapter or receive platform credentials.
     """
     broker_id = broker.upper()
+    session_id = session.session_id
 
     # Resolve per-user credentials (BYOB path).
     user_credentials: dict = {}
@@ -102,54 +213,117 @@ def login(
         # A supplied session identifier must be honoured or rejected; it must
         # never silently become an anonymous/platform-credential request.
         try:
-            token = token_store.get_token(session_id)
-        except Exception:  # pylint: disable=broad-exception-caught  # fail closed on token-store/DB errors
-            logger.error(
-                "Login rejected: session token lookup failed",
-                extra={"event": "auth.login.token_lookup_failed"},
-            )
-            return _login_rejected("session_invalid")
-        if token is None:
-            # Expired/unknown in-memory token, or no durable token either.
-            logger.warning(
-                "Login rejected: supplied session has no active token",
-                extra={"event": "auth.login.session_invalid"},
-            )
-            return _login_rejected("session_invalid")
-
-        try:
             db = SessionLocal()
         except Exception:  # pylint: disable=broad-exception-caught  # fail closed on DB errors
             logger.error(
                 "Login rejected: session lookup failed",
                 extra={"event": "auth.login.session_lookup_failed"},
             )
-            return _login_rejected("session_invalid")
+            return _login_rejected("session_invalid", session=session)
 
         try:
             try:
-                session = get_active_session(db, session_id)
+                db_session = get_active_session(db, session_id)
             except Exception:  # pylint: disable=broad-exception-caught  # fail closed on DB errors
                 logger.error(
                     "Login rejected: session lookup failed",
                     extra={"event": "auth.login.session_lookup_failed"},
                 )
-                return _login_rejected("session_invalid")
-            if session is None:
-                # In-memory token exists but the durable session is
-                # inactive, expired, revoked or missing: reject.
+                return _login_rejected("session_invalid", session=session)
+            if db_session is None:
+                # The supplied identifier is not a live durable session
+                # (missing, expired or revoked). Reject. If it came from the
+                # browser cookie it is stale, so expire that cookie too —
+                # otherwise every retry would resend the same rejected value.
                 logger.warning(
                     "Login rejected: bound session is not active",
                     extra={"event": "auth.login.session_inactive"},
                 )
-                return _login_rejected("session_invalid")
+                return _login_rejected(
+                    "session_invalid", session=session, clear_cookie=True
+                )
+
+            try:
+                user = db.query(User).filter(User.id == db_session.user_id).one_or_none()
+            except Exception:  # pylint: disable=broad-exception-caught  # fail closed on DB errors
+                logger.error(
+                    "Login rejected: session lookup failed",
+                    extra={"event": "auth.login.session_lookup_failed"},
+                )
+                return _login_rejected("session_invalid", session=session)
+            if user is None or user.status != "active":
+                logger.warning(
+                    "Login rejected: account is not active",
+                    extra={"event": "auth.login.account_inactive"},
+                )
+                return _login_rejected("session_invalid", session=session)
+
+            # Session-type-aware policy: distinguish a genuine platform-only
+            # session from a broker-bound session that is missing its token.
+            try:
+                broker_token_row = (
+                    db.query(BrokerToken)
+                    .filter(BrokerToken.session_hash == hash_session_id(session_id))
+                    .first()
+                )
+            except Exception:  # pylint: disable=broad-exception-caught  # fail closed on DB errors
+                logger.error(
+                    "Login rejected: session lookup failed",
+                    extra={"event": "auth.login.session_lookup_failed"},
+                )
+                return _login_rejected("session_invalid", session=session)
+            is_broker_bound = (
+                db_session.broker_connection_id is not None
+                or broker_token_row is not None
+            )
+            if is_broker_bound:
+                try:
+                    token = token_store.get_token(session_id)
+                except Exception:  # pylint: disable=broad-exception-caught  # fail closed on token-store/DB errors
+                    logger.error(
+                        "Login rejected: session token lookup failed",
+                        extra={"event": "auth.login.token_lookup_failed"},
+                    )
+                    return _login_rejected("session_invalid", session=session)
+                if token is None:
+                    # Distinguish "no broker token is stored" from "a broker
+                    # token exists but is not usable (decryption/config
+                    # failure, or expired cache entry)". Both fail closed.
+                    if (
+                        broker_token_row is not None
+                        and broker_token_row.broker_token_encrypted
+                    ):
+                        # Operational possibility (bad key config / corrupt
+                        # ciphertext): keep the cookie on a valid durable
+                        # session rather than logging the browser out.
+                        logger.warning(
+                            "Login rejected: broker credentials could not be decrypted",
+                            extra={
+                                "event": "auth.login.broker_credentials_unreadable"
+                            },
+                        )
+                        return _login_rejected("session_invalid", session=session)
+                    # The broker token was cleared or never stored (for example
+                    # after a broker session error). Retrying with the same
+                    # cookie would fail identically, so a cookie-supplied
+                    # identifier is stale: expire it to break the OAuth retry
+                    # loop. A header-supplied identifier never touches the cookie.
+                    logger.warning(
+                        "Login rejected: broker session has no broker token",
+                        extra={"event": "auth.login.broker_token_missing"},
+                    )
+                    return _login_rejected(
+                        "session_invalid", session=session, clear_cookie=True
+                    )
+            # Platform-only session: durable session + active user are
+            # sufficient; no broker token is required.
 
             try:
                 # Check for genuinely absent credentials first.
                 conn = (
                     db.query(BrokerConnection)
                     .filter(
-                        BrokerConnection.user_id == session.user_id,
+                        BrokerConnection.user_id == db_session.user_id,
                         BrokerConnection.broker == broker_id,
                         BrokerConnection.broker_api_key_encrypted.isnot(None),
                     )
@@ -159,7 +333,7 @@ def login(
                     # Stored credentials exist: decrypt and validate. Any
                     # crypto/config/ciphertext/empty-key failure raises.
                     user_credentials = resolve_user_credentials(
-                        session.user_id, broker_id, db
+                        db_session.user_id, broker_id, db
                     )
                 # conn is None: genuinely absent — platform fallback permitted.
             except Exception:  # pylint: disable=broad-exception-caught  # fail closed on DB/crypto/credential errors
@@ -170,7 +344,7 @@ def login(
                     "Login rejected: credential resolution failed",
                     extra={"event": "auth.login.credential_resolution_failed"},
                 )
-                return _login_rejected("credential_resolution_failed")
+                return _login_rejected("credential_resolution_failed", session=session)
         finally:
             db.close()
 
@@ -187,7 +361,7 @@ def login(
             "Login rejected: could not create OAuth state",
             extra={"event": "auth.login.state_creation_failed"},
         )
-        return _login_rejected("login_unavailable")
+        return _login_rejected("login_unavailable", session=session)
 
     adapter = gateway.create(broker_id, **user_credentials)
     return RedirectResponse(adapter.get_authorization_url(state))
@@ -409,8 +583,9 @@ async def callback(
         ).get_profile()
     except BrokerError as e:
         # Log only the stable error code / HTTP status. The exception object
-        # and message stay out of logs (the redirect below is unchanged and
-        # keeps its existing safe contract).
+        # and message stay out of logs, and the browser receives only the
+        # vetted static message for the canonical code — never provider
+        # response text or transport exception details.
         logger.error(
             "Token/profile exchange failed",
             extra={
@@ -419,7 +594,10 @@ async def callback(
                 "status_code": e.status_code,
             },
         )
-        return RedirectResponse(f"{settings.FRONTEND_ORIGIN}?login_error={quote(e.message)}")
+        login_error = _broker_login_error_message(e.code)
+        return RedirectResponse(
+            f"{settings.FRONTEND_ORIGIN}?login_error={quote(login_error)}"
+        )
 
     # Phase 10.1: persist StrikeNova identity and durable session ownership.
     #
@@ -516,14 +694,7 @@ async def callback(
     response = RedirectResponse(
         f"{settings.FRONTEND_ORIGIN}/dashboard#session_id={session_id}"
     )
-    response.set_cookie(
-        SESSION_COOKIE,
-        session_id,
-        httponly=True,
-        secure=True,
-        samesite="none",
-        max_age=60 * 60 * 24,
-    )
+    _set_session_cookie(response, session_id)
     return response
 
 
@@ -966,16 +1137,34 @@ def me(session_id: str | None = Depends(get_session_id), db: Session = Depends(g
 
 
 @router.post("/logout")
-def logout(session_id: str | None = Depends(get_session_id), db: Session = Depends(get_db)):
-    if token_store.get_token(session_id) is None:
+def logout(
+    session: SessionContext = Depends(get_session_context),
+    db: Session = Depends(get_db),
+):
+    """Revoke the supplied session and expire the browser's session cookie.
+
+    Recovery-safe: logout must always be able to clear a stale HttpOnly cookie
+    even when the broker token is already gone in memory and in the database
+    (expired, cleared after a broker error, or lost across a restart). It
+    therefore does NOT require a live token lookup to succeed.
+
+    Scoped strictly to the supplied session identifier (``revoke_session``
+    matches by the hash of that exact ID), so it can never revoke another
+    user's or another browser's session. A request that supplies no session
+    identifier at all still fails with 401.
+    """
+    session_id = session.session_id
+    if not session_id:
         raise HTTPException(status_code=401, detail="Not logged in")
 
     revoke_session(db, session_id)
     db.commit()
 
+    # Best-effort for a session that may already be absent: removes the
+    # in-memory entry and any durable BrokerToken row for this session only.
     token_store.clear_token(session_id)
     response = JSONResponse({"ok": True})
-    response.delete_cookie(SESSION_COOKIE, httponly=True, secure=True, samesite="none")
+    _clear_session_cookie(response)
     return response
 
 

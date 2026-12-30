@@ -106,10 +106,13 @@ class UpstoxAdapter:
 
     @staticmethod
     def _map_error(exc: UpstoxError) -> BrokerError:
-        """Map an Upstox HTTP failure to the canonical taxonomy.
+        """Map an Upstox failure to the canonical taxonomy with a safe message.
 
-        The upstream message is preserved (it is broker diagnostics, not a
-        credential); the canonical code is what the app branches on.
+        Only vetted static messages cross the adapter boundary. The upstream
+        provider body / transport exception text is never forwarded: the
+        canonical code + upstream HTTP status are the safe metadata the app
+        branches on. Routes that need user-facing text must use
+        ``user_message_for(error.code)``.
         """
         status = exc.status_code
         if status in (401, 403):
@@ -130,15 +133,17 @@ class UpstoxAdapter:
                 "Upstox rate limit reached — try again shortly.",
                 status_code=status,
             )
-        if status == 502 and str(exc.message).startswith("Could not reach Upstox"):
+        if getattr(exc, "is_network_error", False) or (
+            status == 502 and str(exc.message).startswith("Could not reach Upstox")
+        ):
             return BrokerError(
                 BrokerErrorCode.NETWORK_ERROR,
-                f"Could not reach Upstox: {exc.message}",
+                "Could not reach Upstox. Please try again.",
                 status_code=status,
             )
         return BrokerError(
             BrokerErrorCode.UPSTREAM_ERROR,
-            exc.message,
+            "Upstox request failed. Please try again later.",
             status_code=status,
         )
 

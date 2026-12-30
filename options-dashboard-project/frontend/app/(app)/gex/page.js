@@ -12,7 +12,7 @@
  *
  * No directional trading signals. Market-structure intelligence only.
  */
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState } from "react";
 import { C, fmtIN, useIsMobile } from "@/lib/ui";
 import { fmtGex } from "@/lib/gexFormatting";
 import { AppPanel, SectionTitle } from "@/components/app/styles";
@@ -31,6 +31,19 @@ import GexFlipPanel from "@/components/GexFlipPanel";
 import GexDataQualityPanel from "@/components/GexDataQualityPanel";
 import GexCapturedSnapshotsPanel from "@/components/GexCapturedSnapshotsPanel";
 
+// Number of independent GEX endpoints refreshed together by this page.
+const GEX_ENDPOINT_COUNT = 5;
+
+// Freshness is derived at render time (not memoized) so a failed refresh that
+// leaves lastFetchTime untouched still ages visibly instead of staying LIVE.
+function gexFreshness(lastFetchTime) {
+  if (!lastFetchTime) return { label: "NO DATA", color: C.faint };
+  const ageSec = (Date.now() - lastFetchTime) / 1000;
+  if (ageSec < 30) return { label: "LIVE", color: C.green };
+  if (ageSec < 120) return { label: `UPDATED ${Math.floor(ageSec)}s AGO`, color: C.gold };
+  return { label: `STALE (${Math.floor(ageSec)}s)`, color: C.red };
+}
+
 export default function GexPage() {
   const isMobile = useIsMobile();
   const [loggedIn, setLoggedIn] = useState(null);
@@ -48,14 +61,17 @@ export default function GexPage() {
   const [loading, setLoading] = useState(true);
   const [errors, setErrors] = useState({});
 
-  // Data freshness indicator
-  const dataFreshness = useMemo(() => {
-    if (!lastFetchTime) return { label: "NO DATA", color: C.faint };
-    const ageSec = (Date.now() - lastFetchTime) / 1000;
-    if (ageSec < 30) return { label: "LIVE", color: C.green };
-    if (ageSec < 120) return { label: `UPDATED ${Math.floor(ageSec)}s AGO`, color: C.gold };
-    return { label: `STALE (${Math.floor(ageSec)}s)`, color: C.red };
-  }, [lastFetchTime]);
+  // Data freshness indicator. It advances only when at least one endpoint
+  // returns fresh data; a failed refresh never makes stale data look live.
+  const dataFreshness = gexFreshness(lastFetchTime);
+
+  // Partial-failure indicator. Shown separately from freshness so successful
+  // endpoints can refresh normally while failed ones remain visible.
+  const failedEndpointCount = Object.keys(errors).length;
+  const allEndpointsFailed = failedEndpointCount >= GEX_ENDPOINT_COUNT;
+  const failureLabel = allEndpointsFailed
+    ? `REFRESH FAILED · ${failedEndpointCount}/${GEX_ENDPOINT_COUNT} ENDPOINTS`
+    : `PARTIAL DATA · ${failedEndpointCount}/${GEX_ENDPOINT_COUNT} ENDPOINTS FAILED`;
 
   // Check auth
   useEffect(() => {
@@ -80,18 +96,30 @@ export default function GexPage() {
       if (inFlight) return;
       inFlight = true;
       try {
-        const results = {};
+        // Each entry applies its own result so a successful endpoint updates
+        // only its own data/error; a failed endpoint keeps its last valid data
+        // and records its own error until a later refresh for it succeeds.
         const fetches = [
-          ["history", () => getGexHistory({ limit: 500 })],
-          ["regime", () => getGexRegime({ limit: 500 })],
-          ["flip", () => getGexFlip({ limit: 200 })],
-          ["walls", () => getGexWalls({ limit: 200, top_n: 5 })],
-          ["quality", () => getGexDataQuality()],
+          ["history", () => getGexHistory({ limit: 500 }), setHistory],
+          ["regime", () => getGexRegime({ limit: 500 }), setRegime],
+          ["flip", () => getGexFlip({ limit: 200 }), setFlip],
+          ["walls", () => getGexWalls({ limit: 200, top_n: 5 }), setWalls],
+          ["quality", () => getGexDataQuality(), setQuality],
         ];
 
-        for (const [key, fn] of fetches) {
+        for (const [key, fn, apply] of fetches) {
           try {
-            results[key] = await fn();
+            const data = await fn();
+            if (cancelled) return;
+            apply(data ?? null);
+            setErrors((prev) => {
+              if (!(key in prev)) return prev;
+              const next = { ...prev };
+              delete next[key];
+              return next;
+            });
+            // Freshness advances only when a fresh, valid result arrived.
+            setLastFetchTime(Date.now());
           } catch (e) {
             if (cancelled) return;
             if (isAuthError(e)) {
@@ -103,12 +131,6 @@ export default function GexPage() {
         }
 
         if (cancelled) return;
-        setHistory(results.history || null);
-        setRegime(results.regime || null);
-        setFlip(results.flip || null);
-        setWalls(results.walls || null);
-        setQuality(results.quality || null);
-        setLastFetchTime(Date.now());
         setLoading(false);
       } finally {
         inFlight = false;
@@ -181,17 +203,36 @@ export default function GexPage() {
           GEX INTELLIGENCE
         </h1>
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <div style={{
-            fontSize: 9,
-            fontWeight: 700,
-            padding: "2px 8px",
-            borderRadius: 4,
-            background: dataFreshness.color === C.green ? "rgba(34,197,94,0.15)" :
-                        dataFreshness.color === C.gold ? "rgba(201,161,90,0.15)" :
-                        dataFreshness.color === C.red ? "rgba(239,68,68,0.15)" : "transparent",
-            color: dataFreshness.color,
-            letterSpacing: 0.5,
-          }}>
+          {failedEndpointCount > 0 && (
+            <div
+              data-testid="gex-failure-indicator"
+              style={{
+                fontSize: 9,
+                fontWeight: 700,
+                padding: "2px 8px",
+                borderRadius: 4,
+                background: allEndpointsFailed ? "rgba(239,68,68,0.15)" : "rgba(201,161,90,0.15)",
+                color: allEndpointsFailed ? C.red : C.gold,
+                letterSpacing: 0.5,
+              }}
+            >
+              {failureLabel}
+            </div>
+          )}
+          <div
+            data-testid="gex-freshness"
+            style={{
+              fontSize: 9,
+              fontWeight: 700,
+              padding: "2px 8px",
+              borderRadius: 4,
+              background: dataFreshness.color === C.green ? "rgba(34,197,94,0.15)" :
+                          dataFreshness.color === C.gold ? "rgba(201,161,90,0.15)" :
+                          dataFreshness.color === C.red ? "rgba(239,68,68,0.15)" : "transparent",
+              color: dataFreshness.color,
+              letterSpacing: 0.5,
+            }}
+          >
             {dataFreshness.label}
           </div>
           <div style={{ fontSize: 11, color: C.faint }}>
