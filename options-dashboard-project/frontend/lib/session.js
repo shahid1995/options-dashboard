@@ -114,6 +114,19 @@ export const clearPendingMfaChallenge = () => {
   pendingMfaChallenge = null;
 };
 
+// Only same-origin relative paths may be used as post-login redirect
+// destinations. A value like "//evil.com" passes a plain startsWith("/")
+// check but is a protocol-relative URL that navigates cross-origin, so it
+// must be rejected along with backslash variants. Anything that is not a
+// safe in-app path falls back to /dashboard.
+export const safeRedirectPath = (value) => {
+  if (typeof value !== "string") return "/dashboard";
+  if (!value.startsWith("/") || value.startsWith("//") || value.startsWith("/\\")) {
+    return "/dashboard";
+  }
+  return value;
+};
+
 // Reads #id_token=... left by Google OAuth redirect flow.
 // Returns { idToken, redirectPath, state } and IMMEDIATELY scrubs the URL.
 // Security: the JWT is stripped from the address bar before any async work.
@@ -133,7 +146,7 @@ export const captureGoogleIdTokenFromUrl = () => {
     const stateStr = params.get("state");
     if (stateStr) {
       const state = JSON.parse(decodeURIComponent(stateStr));
-      if (state.redirect) redirectPath = state.redirect;
+      if (state.redirect) redirectPath = safeRedirectPath(state.redirect);
     }
   } catch {
     // Ignore non-JSON state — default to /dashboard

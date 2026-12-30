@@ -78,4 +78,33 @@ describe("session — cookie-only transport", () => {
     vi.setSystemTime(new Date("2026-01-01T00:11:00Z"));
     expect(session.consumePendingMfaChallenge()).toBeNull();
   });
+
+  it("allows only same-origin relative redirect paths", () => {
+    expect(session.safeRedirectPath("/portfolio")).toBe("/portfolio");
+    expect(session.safeRedirectPath("/settings#section")).toBe("/settings#section");
+    // Absolute and protocol-relative URLs must fall back to /dashboard.
+    expect(session.safeRedirectPath("//evil.com")).toBe("/dashboard");
+    expect(session.safeRedirectPath("https://evil.com")).toBe("/dashboard");
+    expect(session.safeRedirectPath("/\\evil.com")).toBe("/dashboard");
+    expect(session.safeRedirectPath("evil.com")).toBe("/dashboard");
+    expect(session.safeRedirectPath("")).toBe("/dashboard");
+    expect(session.safeRedirectPath(null)).toBe("/dashboard");
+    expect(session.safeRedirectPath(undefined)).toBe("/dashboard");
+  });
+
+  it("sanitizes a protocol-relative redirect from a legacy JSON OAuth state", () => {
+    const rawState = JSON.stringify({ redirect: "//evil.com" });
+    setUrl(`/dashboard#state=${encodeURIComponent(rawState)}&id_token=some-jwt`);
+    const result = session.captureGoogleIdTokenFromUrl();
+    expect(result.redirectPath).toBe("/dashboard");
+    expect(result.state).toBe(rawState);
+    expect(window.location.hash).toBe("");
+  });
+
+  it("keeps a safe in-app redirect from a legacy JSON OAuth state", () => {
+    const state = encodeURIComponent(JSON.stringify({ redirect: "/portfolio" }));
+    setUrl(`/dashboard#state=${state}&id_token=some-jwt`);
+    const result = session.captureGoogleIdTokenFromUrl();
+    expect(result.redirectPath).toBe("/portfolio");
+  });
 });
