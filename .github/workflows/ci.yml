@@ -36,7 +36,7 @@ jobs:
       - name: Run PR #233 review remediation tests
         run: python -m pytest tests/test_pr233_review_remediation.py -v
       - name: Run crypto, token-store and auth session-policy regression tests
-        run: python -m pytest tests/test_crypto.py tests/test_token_store.py tests/test_session_token_separation.py tests/test_auth_router.py tests/test_auth_login_session_policy.py tests/test_auth_callback_bound_session.py tests/test_auth_callback_cancellation.py -q
+        run: python -m pytest tests/test_crypto.py tests/test_token_store.py tests/test_session_token_separation.py tests/test_auth_router.py tests/test_auth_login_session_policy.py tests/test_auth_callback_bound_session.py tests/test_auth_callback_cancellation.py tests/test_auth_logging_sanitization.py -q
 
   postgres-integration:
     runs-on: ubuntu-latest

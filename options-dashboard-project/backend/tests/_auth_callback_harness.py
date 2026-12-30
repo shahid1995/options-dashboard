@@ -39,6 +39,15 @@ USER_B_SECRET = "user-B-api-secret-SECRET"
 REDIRECT_URI = "https://app.example.test/auth/callback"
 OLD_SESSION_TOKEN = "pre-existing-session-token-SECRET"
 
+# Runtime sentinels for log-sanitization regression tests. Any appearance of
+# one of these strings in a log record (formatted message, args, extras or
+# exception/traceback text) means credential-adjacent exception detail reached
+# the logs and must fail the test.
+USER_API_KEY_LOG_SENTINEL = "USER_API_KEY_LOG_SENTINEL"
+USER_API_SECRET_LOG_SENTINEL = "USER_API_SECRET_LOG_SENTINEL"
+ACCESS_TOKEN_LOG_SENTINEL = "ACCESS_TOKEN_LOG_SENTINEL"
+CIPHERTEXT_LOG_SENTINEL = "CIPHERTEXT_LOG_SENTINEL"
+
 
 class FakeAdapter:
     """Broker adapter double: records exchange/profile and returns canned data."""

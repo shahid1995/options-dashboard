@@ -257,7 +257,10 @@ def _persist_oauth_identity_sync(
                 # rolled back, so _clear_token_in_db is a no-op.
                 token_store.clear_token(session_id)
             except Exception:  # pylint: disable=broad-exception-caught  # pragma: no cover - defensive cleanup
-                logger.exception("Failed to clear token after callback persistence error")
+                logger.error(
+                    "Failed to clear token after callback persistence error",
+                    extra={"event": "auth.callback.persist_cleanup_failed"},
+                )
         raise
     finally:
         db.close()
@@ -381,7 +384,12 @@ async def callback(
                 _resolve_credentials_sync
             )
         except Exception:  # pylint: disable=broad-exception-caught  # fail closed
-            logger.exception("Credential resolution failed for bound session")
+            # Fixed message + event only: the exception may carry credential
+            # material (API key/secret, ciphertext, key) and must never be logged.
+            logger.error(
+                "Credential resolution failed for bound session",
+                extra={"event": "auth.callback.credential_resolution_failed"},
+            )
             return RedirectResponse(
                 f"{settings.FRONTEND_ORIGIN}?login_error=credential_resolution_failed"
             )
@@ -400,7 +408,17 @@ async def callback(
             broker_id, access_token=access_token, **user_credentials
         ).get_profile()
     except BrokerError as e:
-        logger.error("Token/profile exchange failed: %s", e)
+        # Log only the stable error code / HTTP status. The exception object
+        # and message stay out of logs (the redirect below is unchanged and
+        # keeps its existing safe contract).
+        logger.error(
+            "Token/profile exchange failed",
+            extra={
+                "event": "auth.callback.token_exchange_failed",
+                "error_code": e.code.value,
+                "status_code": e.status_code,
+            },
+        )
         return RedirectResponse(f"{settings.FRONTEND_ORIGIN}?login_error={quote(e.message)}")
 
     # Phase 10.1: persist StrikeNova identity and durable session ownership.
@@ -424,7 +442,10 @@ async def callback(
             )
         )
     except Exception:  # pylint: disable=broad-exception-caught  # pragma: no cover - scheduling failure: any error means redirect with login error
-        logger.exception("Failed to schedule OAuth identity persistence")
+        logger.error(
+            "Failed to schedule OAuth identity persistence",
+            extra={"event": "auth.callback.persistence_schedule_failed"},
+        )
         return RedirectResponse(
             f"{settings.FRONTEND_ORIGIN}?login_error=account_setup_failed"
         )
@@ -443,7 +464,12 @@ async def callback(
         try:
             result = await _await_worker_settled(work)
         except Exception:  # pylint: disable=broad-exception-caught  # worker failure boundary: log; cancellation still propagates
-            logger.exception("OAuth persistence worker failed during cancellation")
+            # Event only: the failure may embed the broker access token or
+            # credentials, and the original CancelledError still propagates.
+            logger.error(
+                "OAuth persistence worker failed during cancellation",
+                extra={"event": "auth.callback.persistence_worker_failed"},
+            )
         if result is not None:
             committed_session_id = result[0]
             # Run cleanup in a single shielded worker so repeated cancellation
@@ -460,12 +486,18 @@ async def callback(
                 # logged; the original CancelledError still propagates below.
                 await _await_worker_settled(cleanup_work)
             except Exception:  # pylint: disable=broad-exception-caught  # defensive cleanup: log; cancellation still propagates
-                logger.exception("Cleanup after cancelled OAuth callback failed")
+                logger.error(
+                    "Cleanup after cancelled OAuth callback failed",
+                    extra={"event": "auth.callback.cleanup_worker_failed"},
+                )
         raise
     except HTTPException:
         raise
     except Exception:  # pylint: disable=broad-exception-caught  # OAuth callback boundary: redirect with a login error instead of a 500
-        logger.exception("Failed to persist StrikeNova identity/session")
+        logger.error(
+            "Failed to persist StrikeNova identity/session",
+            extra={"event": "auth.callback.persistence_failed"},
+        )
         return RedirectResponse(
             f"{settings.FRONTEND_ORIGIN}?login_error=account_setup_failed"
         )
@@ -745,7 +777,10 @@ def google_auth(
         )
     except Exception as exc:
         db.rollback()
-        logger.exception("Failed to create/link Google user")
+        logger.error(
+            "Failed to create/link Google user",
+            extra={"event": "auth.google.user_link_failed"},
+        )
         raise HTTPException(status_code=500, detail="Account creation failed") from exc
 
     if user.status != "active":
@@ -881,13 +916,13 @@ def _verify_google_token(credential: str, expected_nonce: str) -> dict | None:
             "name": payload.get("name"),
             "picture": payload.get("picture"),
         }
-    except Exception as e:  # pylint: disable=broad-exception-caught  # fail-closed verification boundary: any malformed/invalid credential returns None
+    except Exception:  # pylint: disable=broad-exception-caught  # fail-closed verification boundary: any malformed/invalid credential returns None
         # Phase A fix: remove debug print, use structured logging only.
-        # Never log the credential/token itself.
+        # Never log the credential/token itself, the exception text (which
+        # may embed the token) or a traceback: fixed message + event only.
         logger.warning(
-            "Google token verification failed: %s: %s",
-            type(e).__name__, e,
-            exc_info=True,
+            "Google token verification failed",
+            extra={"event": "auth.google.token_verification_failed"},
         )
         return None
 

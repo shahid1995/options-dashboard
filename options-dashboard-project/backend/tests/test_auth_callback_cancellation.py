@@ -21,8 +21,12 @@ from app.identity import BrokerConnection, BrokerToken, User, UserSession, hash_
 from app.services import token_store
 
 from tests._auth_callback_harness import (  # noqa: F401  (fixtures)
+    ACCESS_TOKEN_LOG_SENTINEL,
     ACCESS_TOKEN_NEW,
+    CIPHERTEXT_LOG_SENTINEL,
     OLD_SESSION_TOKEN,
+    USER_API_KEY_LOG_SENTINEL,
+    USER_API_SECRET_LOG_SENTINEL,
     USER_A_KEY,
     USER_A_SECRET,
     FakeAdapter,
@@ -171,7 +175,11 @@ class TestCallbackCancellation:
         def failing_persist(*_args, **_kwargs):
             gate.entered.set()
             gate.wait_release()
-            raise RuntimeError("persistence worker exploded")
+            raise RuntimeError(
+                "persistence worker exploded: "
+                f"{ACCESS_TOKEN_LOG_SENTINEL} {USER_API_SECRET_LOG_SENTINEL} "
+                f"{USER_API_KEY_LOG_SENTINEL} {CIPHERTEXT_LOG_SENTINEL}"
+            )
 
         cleanup_spy = []
         monkeypatch.setattr(auth_mod, "_persist_oauth_identity_sync", failing_persist)
@@ -193,7 +201,22 @@ class TestCallbackCancellation:
                 await task
 
         assert "OAuth persistence worker failed during cancellation" in caplog.text
-        assert "persistence worker exploded" in caplog.text  # failure is logged
+        auth_records = [r for r in caplog.records if r.name == "app.routers.auth"]
+        assert "auth.callback.persistence_worker_failed" in [
+            getattr(r, "event", None) for r in auth_records
+        ]
+        # Failure is observable as a fixed message + event, never as exception
+        # text or a traceback (which may embed credentials/tokens).
+        assert "persistence worker exploded" not in caplog.text
+        assert "Traceback (most recent call last)" not in caplog.text
+        assert all(r.exc_info is None and r.exc_text is None for r in auth_records)
+        for sentinel in (
+            ACCESS_TOKEN_LOG_SENTINEL,
+            USER_API_SECRET_LOG_SENTINEL,
+            USER_API_KEY_LOG_SENTINEL,
+            CIPHERTEXT_LOG_SENTINEL,
+        ):
+            assert sentinel not in caplog.text
         assert cleanup_spy == []  # nothing persisted -> no cleanup worker
         _assert_only_bound_login_remains_in_memory(bound_sid)
         with TestSession() as verify:
@@ -296,7 +319,10 @@ class TestCallbackCancellation:
             cleanup_calls.append(session_id)
             cleanup_gate.entered.set()
             cleanup_gate.wait_release()
-            raise RuntimeError("cleanup worker exploded")
+            raise RuntimeError(
+                "cleanup worker exploded: "
+                f"{ACCESS_TOKEN_LOG_SENTINEL} {USER_API_SECRET_LOG_SENTINEL}"
+            )
 
         monkeypatch.setattr(auth_mod, "_persist_oauth_identity_sync", gated_persist)
         monkeypatch.setattr(auth_mod, "_discard_cancelled_login_sync", failing_cleanup)
@@ -320,7 +346,15 @@ class TestCallbackCancellation:
                 await task
 
         assert "Cleanup after cancelled OAuth callback failed" in caplog.text
-        assert "cleanup worker exploded" in caplog.text
+        auth_records = [r for r in caplog.records if r.name == "app.routers.auth"]
+        assert "auth.callback.cleanup_worker_failed" in [
+            getattr(r, "event", None) for r in auth_records
+        ]
+        assert "cleanup worker exploded" not in caplog.text
+        assert "Traceback (most recent call last)" not in caplog.text
+        assert all(r.exc_info is None and r.exc_text is None for r in auth_records)
+        assert ACCESS_TOKEN_LOG_SENTINEL not in caplog.text
+        assert USER_API_SECRET_LOG_SENTINEL not in caplog.text
         # Cleanup truly failed: it is NOT represented as success; the
         # worker-committed session is still live in the database.
         with TestSession() as verify:
