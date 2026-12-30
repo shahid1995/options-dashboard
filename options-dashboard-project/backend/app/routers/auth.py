@@ -860,9 +860,11 @@ def _verify_google_token(credential: str, expected_nonce: str) -> dict | None:
         # non-Google issuers.
         valid_issuers = {"https://accounts.google.com", "accounts.google.com"}
         if payload_pre.get("iss") not in valid_issuers:
+            # Do not log the untrusted issuer value: it is credential-derived
+            # and attacker-controlled. Fixed message + event only.
             logger.warning(
-                "Google token rejected: invalid issuer %s",
-                payload_pre.get("iss"),
+                "Google token rejected: invalid issuer",
+                extra={"event": "auth.google.token_rejected_invalid_issuer"},
             )
             return None
 

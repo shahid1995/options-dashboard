@@ -482,6 +482,35 @@ async def _scenario_google_token_verification_failure(
     )
 
 
+async def _scenario_google_invalid_issuer_not_logged(
+    db, _TestSession, _auth_db, monkeypatch
+):
+    assert db is not None
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "log-test-google-client-id")
+    nonce = "expected-nonce-log-test"
+    bad_issuer = f"https://evil.example.test/{USER_API_KEY_LOG_SENTINEL}"
+    credential = ".".join(
+        (
+            _b64url_for_auth_padding({"alg": "RS256", "kid": "kid-log-test"}),
+            _b64url_for_auth_padding(
+                {
+                    "iss": bad_issuer,
+                    "nonce": nonce,
+                    "sub": "google-sub-log-test",
+                }
+            ),
+            "signature-not-used",
+        )
+    )
+
+    assert auth_mod._verify_google_token(credential, expected_nonce=nonce) is None
+    return (
+        "auth.google.token_rejected_invalid_issuer",
+        _all_forbidden("evil.example.test", bad_issuer, credential, nonce),
+        None,
+    )
+
+
 async def _scenario_google_user_link_failure(db, _TestSession, _auth_db, monkeypatch):
     state = token_store.create_google_oauth_state()
     credential = f"fake-google-credential-{USER_API_KEY_LOG_SENTINEL}"
@@ -521,6 +550,7 @@ async def _scenario_google_user_link_failure(db, _TestSession, _auth_db, monkeyp
         _scenario_persistence_failure,
         _scenario_persist_cleanup_failure,
         _scenario_google_token_verification_failure,
+        _scenario_google_invalid_issuer_not_logged,
         _scenario_google_user_link_failure,
     ],
     ids=[
@@ -529,6 +559,7 @@ async def _scenario_google_user_link_failure(db, _TestSession, _auth_db, monkeyp
         "callback-persistence-failure",
         "callback-persist-cleanup-failure",
         "google-token-verification",
+        "google-invalid-issuer",
         "google-user-link",
     ],
 )
