@@ -60,6 +60,17 @@ def raw_conn():
     return engine.connect()
 
 
+def _raw_sql(sql: str):
+    """Wrap a raw SQL string for execution on a SQLAlchemy connection.
+
+    SQLAlchemy 2.0 requires textual SQL to be declared via text();
+    executing a plain string raises ArgumentError. Bound parameters
+    must use the :name style (not the sqlite3 ``?`` placeholder).
+    """
+    from sqlalchemy import text
+    return text(sql)
+
+
 def _ensure_checkpoint_table(_conn=None) -> None:
     """Create the reconstruction checkpoint table if it does not exist.
 
@@ -181,7 +192,7 @@ def _check_integrity() -> bool:
 # PART 5 — Determine missing instruments
 # ---------------------------------------------------------------------------
 
-def _get_missing_instruments(conn: sqlite3.Connection, limit: int | None = None) -> list[str]:
+def _get_missing_instruments(conn, limit: int | None = None) -> list[str]:
     """Return instrument_keys that have option_candles but lack current-version Greeks.
 
     The authoritative test is whether option_greeks rows exist for the
@@ -206,21 +217,21 @@ def _get_missing_instruments(conn: sqlite3.Connection, limit: int | None = None)
     """
     if limit:
         query += f" LIMIT {int(limit)}"
-    return [r[0] for r in conn.execute(query).fetchall()]
+    return [r[0] for r in conn.execute(_raw_sql(query)).fetchall()]
 
 
-def _get_status_counts(conn: sqlite3.Connection) -> dict:
+def _get_status_counts(conn) -> dict:
     """Return counts for status display."""
     _ensure_checkpoint_table(conn)
-    total = conn.execute("SELECT COUNT(DISTINCT instrument_key) FROM option_candles").fetchone()[0]
+    total = conn.execute(_raw_sql("SELECT COUNT(DISTINCT instrument_key) FROM option_candles")).fetchone()[0]
     completed = conn.execute(
-        "SELECT COUNT(*) FROM greeks_checkpoint WHERE status = 'COMPLETED'"
+        _raw_sql("SELECT COUNT(*) FROM greeks_checkpoint WHERE status = 'COMPLETED'")
     ).fetchone()[0]
     failed = conn.execute(
-        "SELECT COUNT(*) FROM greeks_checkpoint WHERE status = 'FAILED'"
+        _raw_sql("SELECT COUNT(*) FROM greeks_checkpoint WHERE status = 'FAILED'")
     ).fetchone()[0]
     running = conn.execute(
-        "SELECT COUNT(*) FROM greeks_checkpoint WHERE status = 'RUNNING'"
+        _raw_sql("SELECT COUNT(*) FROM greeks_checkpoint WHERE status = 'RUNNING'")
     ).fetchone()[0]
     missing = _get_missing_instruments(conn)
     return {
@@ -313,7 +324,7 @@ def cmd_retry_failed(_args):
     conn = raw_conn()
     _ensure_checkpoint_table(conn)
     failed_keys = [r[0] for r in conn.execute(
-        "SELECT instrument_key FROM greeks_checkpoint WHERE status = 'FAILED'"
+        _raw_sql("SELECT instrument_key FROM greeks_checkpoint WHERE status = 'FAILED'")
     ).fetchall()]
     conn.close()
 
@@ -345,39 +356,45 @@ def cmd_verify(_args):
 
     # Sample option candles
     opt_sample = conn.execute(
-        "SELECT id, open, high, low, close, volume, open_interest "
-        "FROM option_candles ORDER BY id LIMIT 20"
+        _raw_sql(
+            "SELECT id, open, high, low, close, volume, open_interest "
+            "FROM option_candles ORDER BY id LIMIT 20"
+        )
     ).fetchall()
     print(f"Sampled {len(opt_sample)} option candles")
 
     # Sample nifty candles
     nifty_sample = conn.execute(
-        "SELECT id, open, high, low, close FROM nifty_candles ORDER BY id LIMIT 10"
+        _raw_sql(
+            "SELECT id, open, high, low, close FROM nifty_candles ORDER BY id LIMIT 10"
+        )
     ).fetchall()
     print(f"Sampled {len(nifty_sample)} NIFTY candles")
 
     # Sample contract specs
     spec_sample = conn.execute(
-        "SELECT instrument_key, strike_price, lot_size, instrument_type "
-        "FROM contract_specs LIMIT 10"
+        _raw_sql(
+            "SELECT instrument_key, strike_price, lot_size, instrument_type "
+            "FROM contract_specs LIMIT 10"
+        )
     ).fetchall()
     print(f"Sampled {len(spec_sample)} contract specs")
 
     # Greeks integrity
     print("\n=== GREEKS INTEGRITY ===")
     greeks_status = conn.execute(
-        "SELECT status, COUNT(*) FROM option_greeks GROUP BY status"
+        _raw_sql("SELECT status, COUNT(*) FROM option_greeks GROUP BY status")
     ).fetchall()
     for s, c in greeks_status:
         print(f"  {s}: {c:,}")
 
     # Duplicate check
-    dups = conn.execute("""
+    dups = conn.execute(_raw_sql("""
         SELECT instrument_key, interval, open_time, calc_version, COUNT(*)
         FROM option_greeks
         GROUP BY instrument_key, interval, open_time, calc_version
         HAVING COUNT(*) > 1
-    """).fetchall()
+    """)).fetchall()
     print(f"\nDuplicate Greeks rows: {len(dups)}")
     if dups:
         for d in dups[:5]:
@@ -385,12 +402,12 @@ def cmd_verify(_args):
 
     # Spot alignment check
     print("\n=== SPOT ALIGNMENT SAMPLE ===")
-    spot_check = conn.execute("""
+    spot_check = conn.execute(_raw_sql("""
         SELECT og.instrument_key, og.open_time, og.spot, og.status
         FROM option_greeks og
         WHERE og.status = 'SUCCESS'
         LIMIT 3
-    """).fetchall()
+    """)).fetchall()
     for ik, ot, spot, _status in spot_check:
         print(f"  {ik} @ {ot}: spot={spot}")
 
@@ -398,13 +415,13 @@ def cmd_verify(_args):
     print("\n=== CHECKPOINT STATUS ===")
     _ensure_checkpoint_table(conn)
     cp = conn.execute(
-        "SELECT status, COUNT(*) FROM greeks_checkpoint GROUP BY status"
+        _raw_sql("SELECT status, COUNT(*) FROM greeks_checkpoint GROUP BY status")
     ).fetchall()
     for s, c in cp:
         print(f"  {s}: {c}")
 
     # Ghost checkpoint check
-    ghosts = conn.execute("""
+    ghosts = conn.execute(_raw_sql("""
         SELECT COUNT(*) FROM greeks_checkpoint gc
         WHERE gc.status = 'COMPLETED'
           AND NOT EXISTS (
@@ -413,7 +430,7 @@ def cmd_verify(_args):
                 AND og.calc_version = '1.0.0'
                 AND og.interval = '3min'
           )
-    """).fetchone()[0]
+    """)).fetchone()[0]
     print(f"\nGhost COMPLETED checkpoints (no Greek rows): {ghosts}")
 
     conn.close()
@@ -439,8 +456,8 @@ def _process_one_instrument(
 
     # Check if current-version Greek rows already exist (authoritative)
     greek_count = conn.execute(
-        "SELECT COUNT(*) FROM option_greeks WHERE instrument_key = ? AND calc_version = '1.0.0' AND interval = '3min'",
-        (instrument_key,),
+        _raw_sql("SELECT COUNT(*) FROM option_greeks WHERE instrument_key = :ik AND calc_version = '1.0.0' AND interval = '3min'"),
+        {"ik": instrument_key},
     ).fetchone()[0]
     if greek_count > 0:
         stats["skipped"] += 1
@@ -454,10 +471,11 @@ def _process_one_instrument(
     # Mark as RUNNING
     conn = raw_conn()
     conn.execute(
-        """INSERT OR REPLACE INTO greeks_checkpoint
+        _raw_sql("""INSERT OR REPLACE INTO greeks_checkpoint
            (instrument_key, status, run_id, started_at)
-           VALUES (?, 'RUNNING', ?, ?)""",
-        (instrument_key, run_id, datetime.now(timezone.utc).isoformat()),
+           VALUES (:ik, 'RUNNING', :run_id, :started_at)"""),
+        {"ik": instrument_key, "run_id": run_id,
+         "started_at": datetime.now(timezone.utc).isoformat()},
     )
     conn.commit()
     conn.close()
@@ -495,8 +513,8 @@ def _process_one_instrument(
         # Verify persistence before marking COMPLETED
         verify_conn = raw_conn()
         actual_greek_rows = verify_conn.execute(
-            "SELECT COUNT(*) FROM option_greeks WHERE instrument_key = ? AND calc_version = '1.0.0' AND interval = '3min'",
-            (instrument_key,),
+            _raw_sql("SELECT COUNT(*) FROM option_greeks WHERE instrument_key = :ik AND calc_version = '1.0.0' AND interval = '3min'"),
+            {"ik": instrument_key},
         ).fetchone()[0]
         verify_conn.close()
 
@@ -505,19 +523,21 @@ def _process_one_instrument(
             print(f"  WARNING: persisted={persisted} but actual_greek_rows=0 — marking FAILED")
             conn = raw_conn()
             conn.execute(
-                """UPDATE greeks_checkpoint
+                _raw_sql("""UPDATE greeks_checkpoint
                    SET status = 'FAILED',
-                       error_message = ?,
-                       candle_count = ?,
-                       success_count = ?,
-                       failure_count = ?,
-                       rows_persisted = ?,
+                       error_message = :error_message,
+                       candle_count = :candle_count,
+                       success_count = :success_count,
+                       failure_count = :failure_count,
+                       rows_persisted = :rows_persisted,
                        calc_version = '1.0.0',
-                       completed_at = ?
-                   WHERE instrument_key = ?""",
-                ("Persistence verification failed: 0 rows after persist",
-                 candle_count, success, failed, persisted,
-                 datetime.now(timezone.utc).isoformat(), instrument_key),
+                       completed_at = :completed_at
+                   WHERE instrument_key = :ik"""),
+                {"error_message": "Persistence verification failed: 0 rows after persist",
+                 "candle_count": candle_count, "success_count": success,
+                 "failure_count": failed, "rows_persisted": persisted,
+                 "completed_at": datetime.now(timezone.utc).isoformat(),
+                 "ik": instrument_key},
             )
             conn.commit()
             conn.close()
@@ -528,17 +548,19 @@ def _process_one_instrument(
         # Update checkpoint — only after verified persistence
         conn = raw_conn()
         conn.execute(
-            """UPDATE greeks_checkpoint
+            _raw_sql("""UPDATE greeks_checkpoint
                SET status = 'COMPLETED',
-                   candle_count = ?,
-                   success_count = ?,
-                   failure_count = ?,
-                   rows_persisted = ?,
+                   candle_count = :candle_count,
+                   success_count = :success_count,
+                   failure_count = :failure_count,
+                   rows_persisted = :rows_persisted,
                    calc_version = '1.0.0',
-                   completed_at = ?
-               WHERE instrument_key = ?""",
-            (candle_count, success, failed, persisted,
-             datetime.now(timezone.utc).isoformat(), instrument_key),
+                   completed_at = :completed_at
+               WHERE instrument_key = :ik"""),
+            {"candle_count": candle_count, "success_count": success,
+             "failure_count": failed, "rows_persisted": persisted,
+             "completed_at": datetime.now(timezone.utc).isoformat(),
+             "ik": instrument_key},
         )
         conn.commit()
         conn.close()
@@ -554,12 +576,14 @@ def _process_one_instrument(
         # Record failure
         conn = raw_conn()
         conn.execute(
-            """UPDATE greeks_checkpoint
+            _raw_sql("""UPDATE greeks_checkpoint
                SET status = 'FAILED',
-                   error_message = ?,
-                   completed_at = ?
-               WHERE instrument_key = ?""",
-            (str(e), datetime.now(timezone.utc).isoformat(), instrument_key),
+                   error_message = :error_message,
+                   completed_at = :completed_at
+               WHERE instrument_key = :ik"""),
+            {"error_message": str(e),
+             "completed_at": datetime.now(timezone.utc).isoformat(),
+             "ik": instrument_key},
         )
         conn.commit()
         conn.close()
