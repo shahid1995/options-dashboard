@@ -28,6 +28,7 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.utils.db_dialect import dialect_insert
+from app.utils.market_time import IST
 
 from app.models import OptionCandle, ContractSpec, NiftyCandle, OptionGreeks
 
@@ -257,14 +258,22 @@ def solve_iv(
 def compute_time_to_expiry(valuation_utc: datetime, expiry_date_str: str) -> float:
     """Compute T in year fractions (calendar days / 365.25).
 
-    The expiry reference is 15:30 IST = 10:00 UTC on the expiry date.
-    Handles both naive and aware datetimes for valuation_utc.
+    The expiry reference is 15:30 IST on the expiry date.
+
+    Handles both naive and aware datetimes for valuation_utc:
+      - aware datetimes are converted to IST before comparison;
+      - naive datetimes are treated as IST, matching the Phase 7.24.4
+        storage convention (candle open_time is naive IST).
     """
     expiry_date = datetime.strptime(expiry_date_str, "%Y-%m-%d")
-    # Expiry time reference: 15:30 IST = 10:00 UTC (settlement reference)
-    expiry_naive = expiry_date.replace(hour=10, minute=0)
-    # Ensure both datetimes are naive for comparison
-    val_naive = valuation_utc.replace(tzinfo=None) if valuation_utc.tzinfo else valuation_utc
+    # Expiry time reference: 15:30 IST (settlement reference)
+    expiry_naive = expiry_date.replace(hour=15, minute=30)
+    # Normalize the valuation timestamp to naive IST so it is compared
+    # against the naive-IST expiry reference in the same frame.
+    if valuation_utc.tzinfo is not None:
+        val_naive = valuation_utc.astimezone(IST).replace(tzinfo=None)
+    else:
+        val_naive = valuation_utc
     delta = expiry_naive - val_naive
     return max(0.0, delta.total_seconds() / (365.25 * 86400))
 

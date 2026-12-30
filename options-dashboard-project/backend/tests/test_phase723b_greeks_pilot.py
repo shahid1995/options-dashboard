@@ -664,12 +664,13 @@ class TestMathValidation:
 
     def test_compute_time_to_expiry(self):
         """T should be positive for future expiry, zero for past."""
-        val = datetime(2026, 7, 28, 10, 0)
-        T = compute_time_to_expiry(val, "2026-07-28")
-        # Expiry reference is 10:00 UTC on expiry date → T should be 0
+        # Phase 7.24.4: naive candle timestamps are IST; the expiry
+        # reference is 15:30 IST on the expiry date.
+        val_naive_ist = datetime(2026, 7, 28, 15, 30)
+        T = compute_time_to_expiry(val_naive_ist, "2026-07-28")
         assert T == 0.0
 
-        T2 = compute_time_to_expiry(val, "2026-08-28")
+        T2 = compute_time_to_expiry(val_naive_ist, "2026-08-28")
         assert T2 > 0
 
     def test_align_spot_basic(self):
