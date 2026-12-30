@@ -312,14 +312,19 @@ async def callback(
         result = await _await_worker_settled(work)
         if result is not None:
             committed_session_id = result[0]
+            # Run cleanup in a single shielded worker so repeated cancellation
+            # cannot start overlapping cleanup threads. _discard_cancelled_login_sync
+            # is already idempotent at the DB level (revoke_session checks
+            # revoked_at IS NULL, clear_token is safe to repeat).
+            cleanup_work = asyncio.ensure_future(
+                asyncio.to_thread(_discard_cancelled_login_sync, committed_session_id)
+            )
             try:
-                await asyncio.to_thread(_discard_cancelled_login_sync, committed_session_id)
+                await asyncio.shield(cleanup_work)
             except asyncio.CancelledError:
-                # Repeated cancellation: run cleanup in a worker thread
-                # (never synchronously on the event loop).
-                await asyncio.to_thread(
-                    _discard_cancelled_login_sync, committed_session_id
-                )
+                # Repeated cancellation: keep shielding the same cleanup worker
+                # until it finishes; never start a second one.
+                await _await_worker_settled(cleanup_work)
                 raise
             except Exception:  # pylint: disable=broad-exception-caught  # pragma: no cover - defensive cleanup
                 logger.exception("Cleanup after cancelled OAuth callback failed")

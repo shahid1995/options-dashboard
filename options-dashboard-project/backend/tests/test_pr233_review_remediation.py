@@ -28,7 +28,7 @@ class TestAuthCallbackOffload:
         from app.routers import auth
 
         source = inspect.getsource(auth.callback)
-        assert "await asyncio.to_thread(" in source
+        assert "asyncio.to_thread(" in source
         assert "_persist_oauth_identity_sync" in source
 
     @pytest.mark.asyncio
