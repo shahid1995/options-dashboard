@@ -14,7 +14,7 @@ jobs:
       # Disable the CLI's background updater so it cannot replace the pinned executable mid-job.
       OCR_NO_UPDATE: '1'
 
-    # SECURITY: Gate automatic PR reviews to prevent abuse of the SandBase API credential.
+    # SECURITY: Gate automatic PR reviews to prevent abuse of the configured LLM API credential.
     # 
     # Automatic reviews run only when:
     # 1. PR is internal (not from a fork), OR
