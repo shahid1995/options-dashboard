@@ -305,6 +305,31 @@ class TestTimeToExpiry:
         T14 = compute_time_to_expiry(base, "2024-10-29")
         assert abs(T14 / T7 - 2.0) < 1e-6
 
+    def test_naive_ist_expiry_day_candle_is_not_expired(self):
+        """Phase 7.24.4: candle timestamps are stored as naive IST.
+
+        A 12:00 IST candle on expiry day still has 3.5 hours of life
+        (until 15:30 IST) and must not be classified as expired.
+        """
+        v = datetime(2024, 10, 31, 12, 0)  # naive IST
+        T = compute_time_to_expiry(v, "2024-10-31")
+        assert abs(T - 3.5 / (365.25 * 24)) < 1e-9
+
+    def test_naive_ist_measured_against_1530_ist_reference(self):
+        """Naive IST valuation is measured against the 15:30 IST expiry."""
+        v = datetime(2024, 10, 30, 15, 0)  # naive IST
+        T = compute_time_to_expiry(v, "2024-10-31")
+        assert abs(T - 24.5 / (365.25 * 24)) < 1e-9
+
+    def test_aware_utc_equivalent_to_naive_ist(self):
+        """Aware UTC and the equivalent naive IST input give the same T."""
+        aware = datetime(2024, 10, 31, 6, 30, tzinfo=timezone.utc)  # 12:00 IST
+        naive = datetime(2024, 10, 31, 12, 0)
+        assert (
+            compute_time_to_expiry(aware, "2024-10-31")
+            == compute_time_to_expiry(naive, "2024-10-31")
+        )
+
 
 # ============================================================================
 # F. Full Calculation Pipeline
