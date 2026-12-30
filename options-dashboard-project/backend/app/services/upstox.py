@@ -89,6 +89,7 @@ class UpstoxError(Exception):
 async def _request(method: str, path: str, base_url: str = BASE_URL, **kwargs) -> dict:
     resp: httpx.Response | None = None
     network_error = False
+    unexpected_transport_error = False
     try:
         async with httpx.AsyncClient() as client:
             resp = await client.request(method, f"{base_url}{path}", **kwargs)
@@ -97,6 +98,11 @@ async def _request(method: str, path: str, base_url: str = BASE_URL, **kwargs) -
         # (not even as __context__): raising happens OUTSIDE the except block
         # so no implicit exception context is created.
         network_error = True
+    except Exception:  # pylint: disable=broad-exception-caught  # provider boundary: never expose an unexpected transport exception
+        # Any other transport/provider exception may carry raw request URLs,
+        # headers, or provider text. Reduce it to a static error after leaving
+        # the handler so no exception context is attached.
+        unexpected_transport_error = True
 
     if network_error:
         logger.error(
@@ -110,6 +116,19 @@ async def _request(method: str, path: str, base_url: str = BASE_URL, **kwargs) -
             },
         )
         raise UpstoxError(502, UPSTOX_NETWORK_ERROR_MESSAGE, network_error=True)
+
+    if unexpected_transport_error:
+        logger.error(
+            "Upstox request failed unexpectedly",
+            extra={
+                "event": "upstox.request.unexpected_error",
+                "method": method,
+                "path": path,
+                "upstream_status": 502,
+                "error_code": "UNEXPECTED_ERROR",
+            },
+        )
+        raise UpstoxError(502, UPSTOX_DEFAULT_ERROR_MESSAGE)
 
     assert resp is not None
 
@@ -133,9 +152,10 @@ async def _request(method: str, path: str, base_url: str = BASE_URL, **kwargs) -
     data: dict = {}
     try:
         data = resp.json()
-    except ValueError:
-        # JSONDecodeError.doc contains the raw provider body. Leave the except
-        # block before raising so that exception cannot become __context__.
+    except Exception:  # pylint: disable=broad-exception-caught  # provider boundary: any response-decoding failure is treated as unreadable
+        # JSONDecodeError.doc contains the raw provider body (and other
+        # decoding failures may carry provider text). Leave the except block
+        # before raising so that exception cannot become __context__.
         unreadable = True
 
     if unreadable:

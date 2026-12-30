@@ -153,6 +153,16 @@ def validate_destructive_test_database(
             )
         app_backend = app_url.get_backend_name()
         if app_backend == "postgresql":
+            # libpq query parameters (host, hostaddr, port, dbname, service,
+            # ...) can redirect the application connection independently of
+            # the parsed host/database. Fail closed rather than compare only
+            # the pre-query components.
+            if app_url.query:
+                _reject(
+                    f"{APP_DATABASE_URL_ENV} PostgreSQL URL contains query "
+                    f"parameters; cannot verify {TEST_POSTGRES_URL_ENV} is a "
+                    f"distinct database"
+                )
             app_host = (app_url.host or "").strip()
             if not app_host:
                 _reject(

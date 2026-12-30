@@ -212,6 +212,36 @@ class TestGuardRejectsUnsafeTargets:
         assert SECRET_PASSWORD not in message
         assert app_url not in message
 
+    @pytest.mark.parametrize(
+        "app_url",
+        [
+            # Query parameters can redirect libpq to the test database even
+            # when the parsed host/database look different.
+            (
+                "postgresql+psycopg://app:app@db.example.com:5432/"
+                "strikenova_test?host=localhost"
+            ),
+            (
+                "postgresql+psycopg://app:app@localhost:5432/"
+                "strikenova?dbname=strikenova_test"
+            ),
+            (
+                f"postgresql+psycopg://app:{SECRET_PASSWORD}@db.example.com:5432/"
+                "strikenova?service=production&host=127.0.0.1"
+            ),
+        ],
+    )
+    def test_postgresql_application_url_with_query_parameters_fails_closed(
+        self, app_url
+    ):
+        with pytest.raises(UnsafeTestDatabaseError) as exc_info:
+            validate_destructive_test_database(
+                APPROVED_URL, app_database_url=app_url, allow_destructive="1"
+            )
+        message = str(exc_info.value)
+        assert SECRET_PASSWORD not in message
+        assert app_url not in message
+
     def test_malformed_or_hostless_application_env_fails_closed(self, monkeypatch):
         monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg:///strikenova_test")
         monkeypatch.setenv(TEST_POSTGRES_URL_ENV, APPROVED_URL)

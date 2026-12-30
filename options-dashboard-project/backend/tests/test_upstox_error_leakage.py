@@ -66,6 +66,11 @@ BODY_SENTINELS = (
     "UPSTOX_CIPHERTEXT_SENTINEL",
 )
 PROVIDER_TEXT = "provider echoed: " + " ".join(BODY_SENTINELS)
+TRANSPORT_SENTINEL = "UPSTOX_TRANSPORT_TEXT_SENTINEL"
+NETWORK_URL_SENTINEL = (
+    "https://network-url-sentinel.invalid/upstox-transport-path"
+)
+ALL_SENTINELS = (*BODY_SENTINELS, TRANSPORT_SENTINEL, NETWORK_URL_SENTINEL)
 TOKEN_URL = f"{upstox.BASE_URL}/login/authorization/token"
 PROFILE_URL = f"{upstox.BASE_URL}/user/profile"
 CHAIN_URL = f"{upstox.BASE_URL}/option/chain"
@@ -85,7 +90,7 @@ def _error_body() -> dict:
 
 
 def _assert_sentinels_absent(text: str, *, extra=()) -> None:
-    for marker in (*BODY_SENTINELS, *extra):
+    for marker in (*ALL_SENTINELS, *extra):
         assert marker not in text, f"{marker} leaked"
 
 
@@ -101,22 +106,87 @@ def _assert_no_sentinels_in_logs(caplog, *, extra=()) -> None:
 
 
 def _assert_exception_graph_clean(exc: BaseException, *, extra=()) -> None:
-    """Walk cause/context and string payloads of an exception graph."""
+    """Walk the complete exception graph and every payload it can expose.
+
+    No sentinel may appear in the exception's string/repr, args, any
+    attribute (including ``__dict__`` entries such as ``doc``/``message``),
+    nested values, or the ``__cause__``/``__context__`` chain.
+    """
     seen: set[int] = set()
-    stack: list[BaseException | None] = [exc]
-    while stack:
-        current = stack.pop()
-        if current is None or id(current) in seen:
-            continue
+
+    def _check_value(value, depth: int = 0) -> None:
+        if value is None or depth > 12:
+            return
+        if isinstance(value, BaseException):
+            _walk_exception(value)
+            return
+        if isinstance(value, str):
+            _assert_sentinels_absent(value, extra=extra)
+            return
+        if isinstance(value, (bytes, bytearray)):
+            _assert_sentinels_absent(
+                bytes(value).decode("utf-8", errors="replace"), extra=extra
+            )
+            return
+        if id(value) in seen:
+            return
+        if isinstance(value, dict):
+            seen.add(id(value))
+            for key, item in value.items():
+                _check_value(key, depth + 1)
+                _check_value(item, depth + 1)
+            return
+        if isinstance(value, (list, tuple, set, frozenset)):
+            seen.add(id(value))
+            for item in value:
+                _check_value(item, depth + 1)
+            return
+        seen.add(id(value))
+        try:
+            rendered = repr(value)
+        except Exception:  # pylint: disable=broad-exception-caught  # diagnostic helper only
+            return
+        _assert_sentinels_absent(rendered, extra=extra)
+
+    def _walk_exception(current: BaseException) -> None:
+        if id(current) in seen:
+            return
         seen.add(id(current))
         _assert_sentinels_absent(type(current).__name__, extra=extra)
         _assert_sentinels_absent(str(current), extra=extra)
-        _assert_sentinels_absent(repr(current.args), extra=extra)
-        for attr in ("doc", "message", "detail"):
-            value = getattr(current, attr, None)
-            if isinstance(value, str):
-                _assert_sentinels_absent(value, extra=extra)
-        stack.extend([current.__cause__, current.__context__])
+        _assert_sentinels_absent(repr(current), extra=extra)
+        for arg in current.args:
+            _check_value(arg)
+        for attr_name in dir(current):
+            if attr_name.startswith("__") and attr_name not in (
+                "__cause__",
+                "__context__",
+                "__notes__",
+                "__dict__",
+            ):
+                continue
+            if attr_name == "__traceback__":
+                continue
+            try:
+                attr_value = getattr(current, attr_name)
+            except Exception:  # pylint: disable=broad-exception-caught  # diagnostic helper only
+                continue
+            if callable(attr_value):
+                continue
+            _check_value(attr_value)
+        try:
+            instance_dict = object.__getattribute__(current, "__dict__")
+        except AttributeError:
+            instance_dict = None
+        if isinstance(instance_dict, dict):
+            _check_value(instance_dict)
+        notes = getattr(current, "__notes__", None)
+        if notes:
+            _check_value(notes)
+        _walk_exception(current.__cause__) if current.__cause__ else None
+        _walk_exception(current.__context__) if current.__context__ else None
+
+    _walk_exception(exc)
     _assert_sentinels_absent(
         "".join(traceback.format_exception(exc)), extra=extra
     )
@@ -155,6 +225,7 @@ async def test_request_http_error_never_stores_logs_or_chains_provider_body(
     # Nothing is chained that could resurface the body.
     assert exc.__cause__ is None
     assert exc.__context__ is None
+    _assert_exception_graph_clean(exc)
     _assert_sentinels_absent("".join(traceback.format_exception(exc)))
     _assert_sentinels_absent(str(exc))
 
@@ -191,8 +262,8 @@ async def test_request_plaintext_provider_body_never_leaks(caplog):
 @pytest.mark.asyncio
 async def test_request_network_error_text_is_never_stored_logged_or_chained(caplog):
     transport_error = httpx.ConnectError(
-        "dial failed for https://api.upstox.com/v2/user/profile "
-        f"Authorization: Bearer {PROVIDER_TEXT}"
+        f"dial failed for {NETWORK_URL_SENTINEL} "
+        f"Authorization: Bearer {PROVIDER_TEXT} {TRANSPORT_SENTINEL}"
     )
     respx.get(PROFILE_URL).mock(side_effect=transport_error)
     with caplog.at_level(logging.DEBUG):
@@ -238,6 +309,67 @@ async def test_request_non_json_success_body_is_never_stored_or_logged(caplog):
     assert exc.__cause__ is None
     # JSONDecodeError.doc would otherwise carry the provider body via
     # __context__ even when raised with `from None`.
+    assert exc.__context__ is None
+    _assert_exception_graph_clean(exc)
+    _assert_sentinels_absent("".join(traceback.format_exception(exc)))
+    records = _upstox_records(caplog)
+    assert [r.event for r in records] == ["upstox.request.unreadable_response"]
+    _assert_no_sentinels_in_logs(caplog)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_request_unexpected_transport_exception_is_sanitized(caplog):
+    # A non-httpx exception raised by the transport may carry raw URLs,
+    # headers, or provider text. It must be reduced to a static UpstoxError
+    # with no exception context attached.
+    respx.get(PROFILE_URL).mock(
+        side_effect=RuntimeError(
+            f"{PROVIDER_TEXT} {TRANSPORT_SENTINEL} {NETWORK_URL_SENTINEL}"
+        )
+    )
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(upstox.UpstoxError) as exc_info:
+            await upstox.get_broker_profile("tok")
+
+    exc = exc_info.value
+    assert exc.status_code == 502
+    assert exc.message == upstox.UPSTOX_DEFAULT_ERROR_MESSAGE
+    assert exc.is_network_error is False
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    _assert_exception_graph_clean(exc)
+    _assert_sentinels_absent("".join(traceback.format_exception(exc)))
+    records = _upstox_records(caplog)
+    assert len(records) == 1
+    assert records[0].event == "upstox.request.unexpected_error"
+    assert records[0].error_code == "UNEXPECTED_ERROR"
+    assert records[0].getMessage() == "Upstox request failed unexpectedly"
+    _assert_no_sentinels_in_logs(caplog)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_request_unexpected_json_decoder_exception_is_sanitized(
+    caplog, monkeypatch
+):
+    def _breaking_json(_self, **_kwargs):
+        raise RuntimeError(
+            f"{PROVIDER_TEXT} {TRANSPORT_SENTINEL} {NETWORK_URL_SENTINEL}"
+        )
+
+    monkeypatch.setattr(httpx.Response, "json", _breaking_json)
+    respx.get(PROFILE_URL).mock(
+        return_value=httpx.Response(200, content=b"{}")
+    )
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(upstox.UpstoxError) as exc_info:
+            await upstox.get_broker_profile("tok")
+
+    exc = exc_info.value
+    assert exc.status_code == 502
+    assert exc.message == upstox.UPSTOX_UNREADABLE_RESPONSE_MESSAGE
+    assert exc.__cause__ is None
     assert exc.__context__ is None
     _assert_exception_graph_clean(exc)
     _assert_sentinels_absent("".join(traceback.format_exception(exc)))
@@ -330,7 +462,10 @@ async def test_adapter_maps_real_provider_failure_to_static_canonical_error(
 @pytest.mark.asyncio
 async def test_adapter_maps_real_network_failure_to_static_network_error(caplog):
     respx.get(CHAIN_URL).mock(
-        side_effect=httpx.ConnectError(f"connect failed: {PROVIDER_TEXT}")
+        side_effect=httpx.ConnectError(
+            f"connect failed: {NETWORK_URL_SENTINEL} {PROVIDER_TEXT} "
+            f"{TRANSPORT_SENTINEL}"
+        )
     )
     adapter = UpstoxAdapter(access_token="tok")
     with caplog.at_level(logging.DEBUG):
@@ -660,7 +795,6 @@ async def test_request_http_error_exception_graph_is_clean(caplog):
 # ---------------------------------------------------------------------------
 
 LEGACY_EXPIRIES_URL = "https://api.upstox.com/v2/expired-instruments/expiries"
-TRANSPORT_SENTINEL = "UPSTOX_TRANSPORT_TEXT_SENTINEL"
 
 
 class _LegacyStaticTokenProvider:
@@ -671,14 +805,21 @@ class _LegacyStaticTokenProvider:
         return self._token
 
 
-def _legacy_client():
+def _legacy_client(max_attempts: int = 1):
     from app.services.upstox_client import RetryPolicy, UpstoxClient
+
+    async def _no_sleep(_delay: float) -> None:
+        return None
 
     return UpstoxClient(
         token_provider=_LegacyStaticTokenProvider(),
         retry_policy=RetryPolicy(
-            max_attempts=1, base_delay=0.01, max_delay=0.01, jitter=0.0
+            max_attempts=max_attempts,
+            base_delay=0.01,
+            max_delay=0.01,
+            jitter=0.0,
         ),
+        async_sleep_fn=_no_sleep,
     )
 
 
@@ -786,11 +927,17 @@ async def test_legacy_client_entitlement_heuristic_never_stores_provider_text(ca
     "transport_error, expected_message",
     [
         (
-            httpx.ConnectError(f"dial failed {PROVIDER_TEXT} {TRANSPORT_SENTINEL}"),
+            httpx.ConnectError(
+                f"dial failed {PROVIDER_TEXT} {TRANSPORT_SENTINEL} "
+                f"{NETWORK_URL_SENTINEL}"
+            ),
             "Could not reach Upstox.",
         ),
         (
-            httpx.ReadTimeout(f"timeout {PROVIDER_TEXT} {TRANSPORT_SENTINEL}"),
+            httpx.ReadTimeout(
+                f"timeout {PROVIDER_TEXT} {TRANSPORT_SENTINEL} "
+                f"{NETWORK_URL_SENTINEL}"
+            ),
             "Upstox request timed out.",
         ),
     ],
@@ -815,6 +962,168 @@ async def test_legacy_client_transport_errors_never_expose_transport_text(
     _assert_sentinels_absent(caplog.text, extra=(TRANSPORT_SENTINEL,))
     for record in caplog.records:
         assert record.exc_info is None
+
+
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status, exc_type, category_name, expected_message",
+    [
+        (400, "UpstoxValidationError", "BAD_REQUEST", "Upstox rejected the request (HTTP 400)."),
+        (401, "UpstoxAuthenticationError", "AUTH_EXPIRED", "Upstox authentication failed (HTTP 401)."),
+        (403, "UpstoxClientError", "FORBIDDEN", "Upstox authorization failed (HTTP 403)."),
+        (404, "UpstoxNotFoundError", "NOT_FOUND", "Upstox resource was not found (HTTP 404)."),
+        (429, "UpstoxRateLimitError", "RATE_LIMIT", "Rate limit exceeded after 1 attempts"),
+        (500, "UpstoxServerError", "SERVER_ERROR", "Server error 500 after 1 attempts"),
+        (503, "UpstoxServerError", "SERVER_ERROR", "Server error 503 after 1 attempts"),
+    ],
+)
+async def test_legacy_client_plaintext_html_error_bodies_never_leak(
+    status, exc_type, category_name, expected_message, caplog
+):
+    from app.services import upstox_client as legacy
+
+    body = (
+        f"<html><body>gateway error {PROVIDER_TEXT} {TRANSPORT_SENTINEL} "
+        f"{NETWORK_URL_SENTINEL}</body></html>"
+    )
+    respx.get(LEGACY_EXPIRIES_URL).mock(
+        return_value=httpx.Response(status, text=body)
+    )
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(getattr(legacy, exc_type)) as exc_info:
+            await _legacy_client().get_expiries("NSE_INDEX|Nifty 50")
+
+    exc = exc_info.value
+    assert exc.category.value == category_name
+    assert exc.message == expected_message
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    _assert_exception_graph_clean(exc)
+    _assert_sentinels_absent(str(exc))
+    _assert_no_sentinels_in_logs(caplog)
+    for record in caplog.records:
+        assert record.exc_info is None
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_legacy_client_unexpected_transport_exception_never_leaks(caplog):
+    from app.services import upstox_client as legacy
+
+    respx.get(LEGACY_EXPIRIES_URL).mock(
+        side_effect=RuntimeError(
+            f"unexpected transport failure {PROVIDER_TEXT} "
+            f"{TRANSPORT_SENTINEL} {NETWORK_URL_SENTINEL}"
+        )
+    )
+    client = _legacy_client()
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(legacy.UpstoxClientError) as exc_info:
+            await client.get_expiries("NSE_INDEX|Nifty 50")
+
+    exc = exc_info.value
+    assert exc.category == legacy.ErrorCategory.UNKNOWN
+    assert exc.message == "Unexpected Upstox client error."
+    assert exc.status_code is None
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    _assert_exception_graph_clean(exc)
+    _assert_sentinels_absent(str(exc))
+    _assert_no_sentinels_in_logs(caplog)
+    for record in caplog.records:
+        assert record.exc_info is None
+    assert client.metrics.total_requests == 1
+    assert client.metrics.failed_requests == 1
+    assert client.metrics.successful_requests == 0
+
+
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status, exc_type, category_name, expected_message",
+    [
+        (500, "UpstoxServerError", "SERVER_ERROR", "Server error 500 after 3 attempts"),
+        (503, "UpstoxServerError", "SERVER_ERROR", "Server error 503 after 3 attempts"),
+        (429, "UpstoxRateLimitError", "RATE_LIMIT", "Rate limit exceeded after 3 attempts"),
+    ],
+)
+async def test_legacy_client_retry_exhaustion_stays_sanitized(
+    status, exc_type, category_name, expected_message, caplog
+):
+    from app.services import upstox_client as legacy
+
+    calls = {"count": 0}
+
+    def _handler(_request):
+        calls["count"] += 1
+        return httpx.Response(
+            status,
+            text=f"<html>{PROVIDER_TEXT} {TRANSPORT_SENTINEL} {NETWORK_URL_SENTINEL}</html>",
+            headers={"Retry-After": "7"} if status == 429 else None,
+        )
+
+    respx.get(LEGACY_EXPIRIES_URL).mock(side_effect=_handler)
+    client = _legacy_client(max_attempts=3)
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(getattr(legacy, exc_type)) as exc_info:
+            await client.get_expiries("NSE_INDEX|Nifty 50")
+
+    exc = exc_info.value
+    assert calls["count"] == 3
+    assert exc.category.value == category_name
+    assert exc.message == expected_message
+    if status == 429:
+        assert exc.retry_after == 7.0
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    _assert_exception_graph_clean(exc)
+    _assert_sentinels_absent(str(exc))
+    _assert_no_sentinels_in_logs(caplog)
+    for record in caplog.records:
+        assert record.exc_info is None
+    assert client.metrics.total_requests == 3
+    assert client.metrics.retry_count == 2
+    assert client.metrics.failed_requests == 1
+    assert client.metrics.successful_requests == 0
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_legacy_client_network_retry_exhaustion_stays_sanitized(caplog):
+    from app.services import upstox_client as legacy
+
+    calls = {"count": 0}
+
+    def _handler(_request):
+        calls["count"] += 1
+        raise httpx.ConnectError(
+            f"dial failed {NETWORK_URL_SENTINEL} {PROVIDER_TEXT} "
+            f"{TRANSPORT_SENTINEL}"
+        )
+
+    respx.get(LEGACY_EXPIRIES_URL).mock(side_effect=_handler)
+    client = _legacy_client(max_attempts=3)
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(legacy.UpstoxNetworkError) as exc_info:
+            await client.get_expiries("NSE_INDEX|Nifty 50")
+
+    exc = exc_info.value
+    assert calls["count"] == 3
+    assert exc.category == legacy.ErrorCategory.NETWORK
+    assert exc.message == "Could not reach Upstox."
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    _assert_exception_graph_clean(exc)
+    _assert_sentinels_absent(str(exc))
+    _assert_no_sentinels_in_logs(caplog)
+    for record in caplog.records:
+        assert record.exc_info is None
+    assert client.metrics.total_requests == 3
+    assert client.metrics.network_failures == 3
+    assert client.metrics.retry_count == 2
+    assert client.metrics.failed_requests == 1
+    assert client.metrics.successful_requests == 0
 
 
 @respx.mock
