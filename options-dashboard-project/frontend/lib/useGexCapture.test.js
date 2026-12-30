@@ -349,4 +349,34 @@ describe("useGexCapture instrument identity and history scoping", () => {
     expect(state.analytics).toBeNull();
     expect(state.buffer.getAll()).toEqual([]);
   });
+
+  it("does not let a late history response replace or invalidate a live capture", async () => {
+    const history = deferred();
+    loadSnapshots.mockImplementationOnce(() => history.promise);
+    render(root, {
+      chain: makeChain(),
+      symbol: "NIFTY",
+      expiry: "2026-12-31",
+      loadHistory: true,
+      persistToBackend: false,
+      onState: (next) => (state = next),
+    });
+    await flush();
+
+    const liveNetGex = state.latestSnapshot?.netGex;
+    expect(Number.isFinite(liveNetGex)).toBe(true);
+    expect(state.buffer.size()).toBe(1);
+
+    await act(async () => {
+      history.resolve([
+        makeHistoryRecord({ netGex: 111, capturedAt: "2026-12-31T09:15:00.000Z" }),
+      ]);
+      await Promise.resolve();
+    });
+    await flush();
+
+    expect(state.latestSnapshot.netGex).toBe(liveNetGex);
+    expect(state.buffer.size()).toBe(1);
+    expect(state.buffer.getAll().map((snapshot) => snapshot.netGex)).toEqual([liveNetGex]);
+  });
 });

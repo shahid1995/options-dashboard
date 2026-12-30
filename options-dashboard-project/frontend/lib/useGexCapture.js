@@ -98,11 +98,15 @@ export function useGexCapture(chain, options = {}) {
               return true;
             })
           : [];
-        if (!cancelled && matching.length > 0 && bufferRef.current && prevInstrumentRef.current === instrument) {
-          bufferRef.current.load(matching);
-          setCaptureCount(bufferRef.current.size());
+        // A late history response must never replace a live capture that has
+        // already landed for this instrument. Persisted snapshots only seed
+        // an empty buffer; the live capture remains the authoritative value.
+        const buf = bufferRef.current;
+        if (!cancelled && matching.length > 0 && buf && prevInstrumentRef.current === instrument && buf.size() === 0) {
+          buf.load(matching);
+          setCaptureCount(buf.size());
           // Compute analytics from loaded history
-          const result = computeGexAnalytics(bufferRef.current, { valuationDate });
+          const result = computeGexAnalytics(buf, { valuationDate });
           setAnalytics(result);
         }
       } catch {

@@ -3,13 +3,14 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { act } from "react-dom/test-utils";
-import { createMounter, stubMatchMedia } from "@/test/appTestUtils";
+import { createMounter, click, stubMatchMedia } from "@/test/appTestUtils";
 
 const h = vi.hoisted(() => {
   const state = {
     loggedIn: true,
     me: { email: "trader@example.com", display_name: "Trader" },
     expiriesReject: null,
+    expiries: ["2026-12-31"],
     capital: null,
     capitalReject: null,
     orders: { orders: [] },
@@ -20,6 +21,7 @@ const h = vi.hoisted(() => {
     regimeReject: null,
     gexAnalytics: null,
     latestSnapshot: null,
+    gexOptions: null,
     marketStatus: "unknown",
     chain: null,
     lastUpdated: null,
@@ -41,7 +43,7 @@ vi.mock("next/navigation", () => ({
 vi.mock("@/lib/api", () => ({
   getStatus: vi.fn(() => Promise.resolve({ logged_in: h.state.loggedIn })),
   getMe: vi.fn(() => Promise.resolve(h.state.me)),
-  getExpiries: vi.fn(() => h.state.expiriesReject ? Promise.reject(h.state.expiriesReject) : Promise.resolve({ expiries: ["2026-12-31"] })),
+  getExpiries: vi.fn(() => h.state.expiriesReject ? Promise.reject(h.state.expiriesReject) : Promise.resolve({ expiries: h.state.expiries ?? ["2026-12-31"] })),
   getPaperCapital: vi.fn(() =>
     h.state.capitalReject ? Promise.reject(h.state.capitalReject) : Promise.resolve(h.state.capital)
   ),
@@ -73,10 +75,24 @@ vi.mock("@/lib/useChainFeed", () => ({
 }));
 
 vi.mock("@/lib/useGexCapture", () => ({
-  useGexCapture: () => ({ analytics: h.state.gexAnalytics, captureCount: 0, latestSnapshot: h.state.latestSnapshot }),
+  useGexCapture: (_chain, options) => {
+    h.state.gexOptions = options;
+    return { analytics: h.state.gexAnalytics, captureCount: 0, latestSnapshot: h.state.latestSnapshot };
+  },
 }));
 
 import HomeCommandCentre from "./page";
+import { getBrokerProfile, getExpiries, getPaperCapital, getPaperOrdersFiltered } from "@/lib/api";
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 function makeChain() {
   return {
@@ -94,6 +110,7 @@ function reset(overrides = {}) {
       loggedIn: true,
       me: { email: "trader@example.com", display_name: "Trader" },
       expiriesReject: null,
+      expiries: ["2026-12-31"],
       capital: {
         paper_available_cash: { value: 100000, source: "CALCULATED", status: "available" },
         capital_used: { value: 12500, source: "CALCULATED", status: "available" },
@@ -109,6 +126,7 @@ function reset(overrides = {}) {
       regimeReject: null,
       gexAnalytics: null,
       latestSnapshot: null,
+      gexOptions: null,
       marketStatus: "open",
       chain: null,
       lastUpdated: null,
@@ -124,6 +142,17 @@ function reset(overrides = {}) {
 
 const { mount, flush, unmountAll } = createMounter(HomeCommandCentre);
 
+function findButton(container, text) {
+  return [...container.querySelectorAll("button")].find((b) => b.textContent.trim().includes(text));
+}
+
+function retryForMessage(container, message) {
+  const alert = [...container.querySelectorAll('[role="alert"]')].find((el) =>
+    el.textContent.includes(message)
+  );
+  return alert?.querySelector("button") ?? null;
+}
+
 function tileContents(container, label) {
   return [...container.querySelectorAll("div")]
     .filter((el) => el.children.length === 0 && el.textContent.trim() === label)
@@ -135,6 +164,22 @@ beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   stubMatchMedia();
   reset();
+  getExpiries.mockReset();
+  getExpiries.mockImplementation(() =>
+    h.state.expiriesReject
+      ? Promise.reject(h.state.expiriesReject)
+      : Promise.resolve({ expiries: h.state.expiries ?? ["2026-12-31"] })
+  );
+  getPaperCapital.mockReset();
+  getPaperCapital.mockImplementation(() =>
+    h.state.capitalReject ? Promise.reject(h.state.capitalReject) : Promise.resolve(h.state.capital)
+  );
+  getPaperOrdersFiltered.mockReset();
+  getPaperOrdersFiltered.mockImplementation(() =>
+    h.state.ordersReject ? Promise.reject(h.state.ordersReject) : Promise.resolve(h.state.orders)
+  );
+  getBrokerProfile.mockReset();
+  getBrokerProfile.mockImplementation(() => Promise.resolve(h.state.brokerProfile));
 });
 afterEach(() => unmountAll());
 
@@ -203,12 +248,67 @@ describe("Home Command Centre (/dashboard)", () => {
     expect(container.textContent).toContain("Not connected");
   });
 
+  it("does not load persisted GEX history on the dashboard hook", async () => {
+    mount();
+    await flush();
+    expect(h.state.gexOptions).toMatchObject({ loadHistory: false, symbol: "NIFTY" });
+  });
+
+  it("shows a network expiry error with Retry and recovers on the same symbol", async () => {
+    getExpiries.mockRejectedValueOnce(new Error("network down"));
+    const { container } = mount();
+    await flush();
+
+    const alert = [...container.querySelectorAll('[role="alert"]')].find((el) =>
+      el.textContent.includes("network down")
+    );
+    expect(alert).toBeTruthy();
+    expect(container.textContent).toContain("Welcome back");
+    expect(container.textContent).not.toContain("Your session has expired");
+    expect(container.textContent).not.toContain("Connect market data to load quotes");
+    expect(getExpiries).toHaveBeenNthCalledWith(1, "NIFTY");
+
+    const retry = alert.querySelector("button");
+    expect(retry).toBeTruthy();
+    click(retry);
+    await flush();
+
+    expect(getExpiries).toHaveBeenCalledTimes(2);
+    expect(getExpiries).toHaveBeenNthCalledWith(2, "NIFTY");
+    expect(container.textContent).not.toContain("network down");
+    expect(h.state.gexOptions.expiry).toBe("2026-12-31");
+  });
+
+  it("shows an HTTP 5xx expiry error without signing the user out", async () => {
+    getExpiries.mockRejectedValueOnce({
+      response: { status: 503 },
+      message: "Service Unavailable",
+    });
+    const { container } = mount();
+    await flush();
+
+    expect(container.textContent).toContain("Service Unavailable");
+    expect(container.textContent).toContain("Welcome back");
+    expect(container.textContent).not.toContain("Your session has expired");
+    expect(retryForMessage(container, "Service Unavailable")).toBeTruthy();
+  });
+
   it("turns an expiry-request 401 into an expired-session state", async () => {
     reset({ expiriesReject: { response: { status: 401 }, message: "session expired" } });
     const { container } = mount();
     await flush();
     expect(container.textContent).toContain("Your session has expired");
     expect(container.textContent).not.toContain("Welcome back");
+  });
+
+  it("explains an empty expiry list instead of asking to connect market data", async () => {
+    getExpiries.mockResolvedValueOnce({ expiries: [] });
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("No expiries available for NIFTY");
+    expect(container.textContent).not.toContain("Connect market data to load quotes");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(findButton(container, "Retry")).toBeUndefined();
   });
 
   it("honors the market-data feed's session-expired signal after identity verification", async () => {
@@ -326,5 +426,88 @@ describe("Home Command Centre (/dashboard)", () => {
     expect(tile).not.toContain("+₹1.23 L");
     expect(tile).toContain("Live GEX capture is stale");
     expect(container.textContent).toContain("Market-data refresh failed");
+  });
+
+  it("clears a stale broker profile when a later refresh fails and restores it on success", async () => {
+    const capital = {
+      paper_available_cash: { value: 100000, source: "CALCULATED", status: "available" },
+      capital_used: { value: 12500, source: "CALCULATED", status: "available" },
+      paper_starting_capital: { value: 500000, source: "CALCULATED", status: "available" },
+      status: "available",
+    };
+    getBrokerProfile
+      .mockResolvedValueOnce({ profile: { name: "Trader One" } })
+      .mockRejectedValueOnce(new Error("broker refresh failed"))
+      .mockResolvedValueOnce({ profile: { name: "Trader Two" } });
+    getPaperCapital
+      .mockRejectedValueOnce(new Error("capital unavailable"))
+      .mockResolvedValueOnce(capital)
+      .mockResolvedValueOnce(capital);
+    getPaperOrdersFiltered
+      .mockResolvedValueOnce({ orders: [] })
+      .mockRejectedValueOnce(new Error("orders unavailable"))
+      .mockResolvedValueOnce({ orders: [] });
+
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("Broker OAuth session is active");
+
+    click(retryForMessage(container, "capital unavailable"));
+    await flush();
+    expect(container.textContent).toContain("broker refresh failed");
+    expect(container.textContent).toContain("Error");
+    expect(container.textContent).not.toContain("Broker OAuth session is active");
+    expect(getBrokerProfile).toHaveBeenCalledTimes(2);
+
+    click(retryForMessage(container, "orders unavailable"));
+    await flush();
+    expect(container.textContent).not.toContain("broker refresh failed");
+    expect(container.textContent).toContain("Broker OAuth session is active");
+    expect(container.textContent).toContain("Connected");
+    expect(getBrokerProfile).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not let an older loadAll broker response overwrite a newer refresh", async () => {
+    const capital = {
+      paper_available_cash: { value: 100000, source: "CALCULATED", status: "available" },
+      capital_used: { value: 12500, source: "CALCULATED", status: "available" },
+      paper_starting_capital: { value: 500000, source: "CALCULATED", status: "available" },
+      status: "available",
+    };
+    const older = deferred();
+    const newer = deferred();
+    getBrokerProfile.mockResolvedValueOnce({ profile: { name: "Initial" } });
+    getPaperCapital
+      .mockRejectedValueOnce(new Error("capital unavailable"))
+      .mockResolvedValue(capital);
+    getPaperOrdersFiltered.mockRejectedValueOnce(new Error("orders unavailable"));
+    getBrokerProfile
+      .mockImplementationOnce(() => older.promise)
+      .mockImplementationOnce(() => newer.promise);
+
+    const { container } = mount();
+    await flush();
+    const retries = [...container.querySelectorAll('[role="alert"] button')].filter((b) =>
+      b.textContent.includes("Retry")
+    );
+    expect(retries.length).toBeGreaterThanOrEqual(2);
+
+    // Two retries start in one batch before React removes the error controls.
+    act(() => {
+      retries[0].dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      retries[1].dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+    expect(getBrokerProfile).toHaveBeenCalledTimes(3);
+
+    newer.resolve({ profile: { name: "Newer" } });
+    await flush();
+    expect(container.textContent).toContain("Broker OAuth session is active");
+
+    older.reject(new Error("older refresh failed"));
+    await flush();
+    expect(container.textContent).not.toContain("older refresh failed");
+    expect(container.textContent).toContain("Broker OAuth session is active");
+    expect(container.textContent).not.toContain("Error");
   });
 });

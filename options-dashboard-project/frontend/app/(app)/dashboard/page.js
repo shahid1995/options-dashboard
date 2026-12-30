@@ -10,11 +10,10 @@
  * never zero-filled, never fabricated. Identity, market-data access and broker
  * connection are shown as three independent states.
  */
-import { Suspense, useEffect, useState, useCallback } from "react";
+import { Suspense, useEffect, useState, useCallback, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
   getMe,
-  getExpiries,
   getPaperCapital,
   getPaperOrdersFiltered,
   getAnalyticsTokenStatus,
@@ -27,6 +26,7 @@ import { useSessionStatus } from "@/lib/useSessionStatus";
 import { useMarketStatus } from "@/components/MarketStatusProvider";
 import { useChainFeed } from "@/lib/useChainFeed";
 import { useGexCapture } from "@/lib/useGexCapture";
+import { useExpirySelection } from "@/lib/useExpirySelection";
 import { capitalDisplay } from "@/lib/capital";
 import { fmtGex } from "@/lib/gexFormatting";
 import { priceModeLabel } from "@/lib/marketStatus";
@@ -216,34 +216,19 @@ function HomeCommandCentreInner() {
   const [regime, setRegime] = useState(null);
   const [regimeError, setRegimeError] = useState(null);
   const [loading, setLoading] = useState(true);
+  const loadRequestIdRef = useRef(0);
 
   // Instrument context for the live quote/GEX summary (existing chain hook).
   const [symbol] = useState("NIFTY");
-  const [expiries, setExpiries] = useState([]);
-  const [expiry, setExpiry] = useState(null);
-
-  useEffect(() => {
-    if (!loggedIn) return;
-    let cancelled = false;
-    getExpiries(symbol)
-      .then((d) => {
-        if (cancelled) return;
-        setExpiries(d.expiries || []);
-        if (d.expiries?.length) setExpiry(d.expiries[0]);
-      })
-      .catch((error) => {
-        if (cancelled) return;
-        if (isAuthError(error)) {
-          setSessionExpired(true);
-          setLoggedIn(false);
-        }
-        // A non-auth expiry lookup failure leaves live quote/GEX unavailable,
-        // but must not be mistaken for a signed-out or expired session.
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [loggedIn, symbol]);
+  const handleExpiryAuthError = useCallback(() => {
+    setSessionExpired(true);
+    setLoggedIn(false);
+  }, [setSessionExpired, setLoggedIn]);
+  const { expiries, expiry, expiryError, expiryLoading, retryExpiries } = useExpirySelection(
+    symbol,
+    !!loggedIn,
+    { onAuthError: handleExpiryAuthError }
+  );
 
   const {
     chain,
@@ -254,15 +239,20 @@ function HomeCommandCentreInner() {
   } = useChainFeed(symbol, expiry, !!loggedIn && !!expiry);
 
   // Existing GEX snapshot hook: live snapshot only, no extra polling loop.
+  // Do not load persisted history here: GexRingBuffer.load() advances the
+  // capture gate from the saved snapshot time, which can block the first live
+  // capture while latestSnapshot is still null. This dashboard shows live GEX
+  // from the current chain and historical regime from the separate endpoint.
   const { latestSnapshot } = useGexCapture(chain, {
     symbol,
     expiry,
     persistToBackend: false,
-    loadHistory: !!loggedIn,
+    loadHistory: false,
     enableSweep: true,
   });
 
   const loadAll = useCallback(async () => {
+    const requestId = ++loadRequestIdRef.current;
     setLoading(true);
     const results = await Promise.allSettled([
       getMe(),
@@ -272,6 +262,7 @@ function HomeCommandCentreInner() {
       getBrokerProfile(false),
       getGexRegime({ limit: 1 }),
     ]);
+    if (requestId !== loadRequestIdRef.current) return;
     const [me, cap, ord, at, broker, reg] = results;
 
     if (me.status === "fulfilled") setUser(me.value);
@@ -301,7 +292,13 @@ function HomeCommandCentreInner() {
     if (broker.status === "fulfilled") {
       setBrokerProfile(broker.value);
       setBrokerError(null);
-    } else setBrokerError(broker.reason?.message || "Broker status unavailable");
+    } else {
+      // A failed refresh must not keep presenting the previous profile as the
+      // current connected state. The error now owns the broker status until a
+      // later refresh succeeds.
+      setBrokerProfile(null);
+      setBrokerError(broker.reason?.message || "Broker status unavailable");
+    }
 
     if (reg.status === "fulfilled") {
       setRegime(reg.value);
@@ -468,7 +465,13 @@ function HomeCommandCentreInner() {
                 ? chain?.expiry_date
                   ? `Expiry ${chain.expiry_date}`
                   : "Underlying price"
-                : "Connect market data to load quotes"
+                : expiryError
+                  ? "Expiry list unavailable; retry loading"
+                  : expiryLoading
+                    ? "Loading expiries…"
+                    : expiries.length === 0
+                      ? `No expiries available for ${symbol}`
+                      : "Connect market data to load quotes"
             }
           />
           <Tile
@@ -478,6 +481,46 @@ function HomeCommandCentreInner() {
             hint={gexStatusHint}
           />
         </div>
+        {expiryError ? (
+          <div
+            role="alert"
+            style={{
+              marginTop: 10,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
+              padding: "8px 12px",
+              borderRadius: 8,
+              border: `1px solid ${C.red}44`,
+              background: "rgba(225,82,82,0.08)",
+              color: C.red,
+              fontSize: 12,
+              lineHeight: 1.5,
+            }}
+          >
+            <span>Expiry list unavailable: {expiryError}</span>
+            <button
+              type="button"
+              onClick={() => { void retryExpiries(); }}
+              disabled={expiryLoading}
+              style={{
+                fontSize: 11.5,
+                fontWeight: 700,
+                color: C.gold,
+                background: C.surface,
+                border: `1px solid ${C.border}`,
+                borderRadius: 6,
+                padding: "4px 10px",
+                cursor: expiryLoading ? "default" : "pointer",
+                opacity: expiryLoading ? 0.6 : 1,
+              }}
+            >
+              {expiryLoading ? "Retrying…" : "Retry"}
+            </button>
+          </div>
+        ) : null}
         {chainError ? (
           <div style={{ marginTop: 10 }}>
             <StaleBanner>

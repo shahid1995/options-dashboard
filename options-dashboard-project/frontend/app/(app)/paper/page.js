@@ -131,7 +131,12 @@ function PaperTradingPageInner() {
   const searchParams = useSearchParams();
   const [loggedIn, setLoggedIn] = useState(null);
   const [sessionExpired, setSessionExpired] = useState(false);
-  const [error, setError] = useState(null);
+  const [statusError, setStatusError] = useState(null);
+  const [expiryError, setExpiryError] = useState(null);
+  const [chainError, setChainError] = useState(null);
+  const [expiriesLoading, setExpiriesLoading] = useState(true);
+  const expiryRequestIdRef = useRef(0);
+  const expiryInFlightRef = useRef(false);
   const [symbol, setSymbol] = useState("NIFTY");
   const symbolRef = useRef("NIFTY");
   useEffect(() => { symbolRef.current = symbol; }, [symbol]);
@@ -254,22 +259,29 @@ function PaperTradingPageInner() {
       // must never populate the current symbol's cache or state.
       if (sym !== symbolRef.current) return;
       setChainCache((prev) => ({ ...prev, [expiryDate]: data }));
-      setError(null);
+      setChainError(null);
     } catch (e) {
       if (sym !== symbolRef.current) return;
       if (isAuthError(e)) setSessionExpired(true);
-      else setError(e.message);
+      else setChainError(e.message);
     }
   }, [symbol]);
 
   // Manual retry for expiry loading (used after a failed expiry fetch).
+  // Expiry errors are owned separately from chain errors so a leg-chain
+  // success cannot erase an unrelated expiry-list failure.
   const retryExpiries = useCallback(async () => {
-    setError(null);
+    if (expiryInFlightRef.current) return;
+    const requestedSymbol = symbol;
+    const requestId = ++expiryRequestIdRef.current;
+    expiryInFlightRef.current = true;
+    setExpiriesLoading(true);
     try {
-      const d = await getExpiries(symbol);
-      if (symbol !== symbolRef.current) return;
+      const d = await getExpiries(requestedSymbol);
+      if (symbolRef.current !== requestedSymbol || requestId !== expiryRequestIdRef.current) return;
       const exps = d.expiries || [];
       setExpiries(exps);
+      setExpiryError(null);
       if (exps.length) {
         const pending = pendingTemplateExpiryRef.current;
         const explicitExpiry = explicitExpiryRef.current;
@@ -288,13 +300,24 @@ function PaperTradingPageInner() {
           explicitExpiryRef.current = null;
           setExpiry(exps[0]);
         }
+      } else {
+        // An empty expiry list is a valid response, not an endless loading
+        // state. Clear any expiry-derived selection so the UI can explain it.
+        setExpiry(null);
+        pendingTemplateExpiryRef.current = null;
+        explicitExpiryRef.current = null;
       }
     } catch (e) {
-      if (symbol !== symbolRef.current) return;
+      if (symbolRef.current !== requestedSymbol || requestId !== expiryRequestIdRef.current) return;
       if (isAuthError(e)) setSessionExpired(true);
-      else setError(e.message);
+      else setExpiryError(e.message || "Expiry list unavailable");
       if (pendingTemplateExpiryRef.current) {
         pendingTemplateExpiryRef.current = null;
+      }
+    } finally {
+      if (symbolRef.current === requestedSymbol && requestId === expiryRequestIdRef.current) {
+        expiryInFlightRef.current = false;
+        setExpiriesLoading(false);
       }
     }
   }, [symbol]);
@@ -304,7 +327,7 @@ function PaperTradingPageInner() {
     getStatus()
       .then((s) => setLoggedIn(s.logged_in))
       .catch((e) => {
-        setError(e.message);
+        setStatusError(e.message);
         setLoggedIn(false);
       });
   }, []);
@@ -312,12 +335,17 @@ function PaperTradingPageInner() {
   useEffect(() => {
     if (!loggedIn) return;
     let cancelled = false;
+    const requestId = ++expiryRequestIdRef.current;
+    expiryInFlightRef.current = true;
     // Snapshot the pending expiry owned by THIS request so an obsolete
     // completion handler can never clear/modify a newer request's state.
     const pendingExpiryAtStart = pendingTemplateExpiryRef.current;
     explicitExpiryRef.current = null;
     setExpiry(null);
     setExpiries([]);
+    setExpiryError(null);
+    setChainError(null);
+    setExpiriesLoading(true);
     setChainCache({});
     setLegs([]);
     setStrategyName(null);
@@ -326,9 +354,10 @@ function PaperTradingPageInner() {
     setSpotChg(null);
     getExpiries(symbol)
       .then((d) => {
-        if (cancelled) return;
+        if (cancelled || requestId !== expiryRequestIdRef.current) return;
         const exps = d.expiries || [];
         setExpiries(exps);
+        setExpiryError(null);
         if (exps.length) {
           const ownsPending = pendingTemplateExpiryRef.current === pendingExpiryAtStart;
           const explicitExpiry = explicitExpiryRef.current;
@@ -349,22 +378,32 @@ function PaperTradingPageInner() {
             explicitExpiryRef.current = null;
             setExpiry(exps[0]);
           }
-        } else if (pendingTemplateExpiryRef.current === pendingExpiryAtStart) {
-          pendingTemplateExpiryRef.current = null;
+        } else {
+          setExpiry(null);
+          if (pendingTemplateExpiryRef.current === pendingExpiryAtStart) {
+            pendingTemplateExpiryRef.current = null;
+          }
         }
       })
       .catch((e) => {
-        if (cancelled) return;
+        if (cancelled || requestId !== expiryRequestIdRef.current) return;
         if (isAuthError(e)) setSessionExpired(true);
-        else setError(e.message);
+        else setExpiryError(e.message || "Expiry list unavailable");
         // Release pending expiry state safely (only if owned by this request)
         // so the pending template is not wedged and can recover.
         if (pendingTemplateExpiryRef.current === pendingExpiryAtStart) {
           pendingTemplateExpiryRef.current = null;
         }
+      })
+      .finally(() => {
+        if (cancelled || requestId !== expiryRequestIdRef.current) return;
+        expiryInFlightRef.current = false;
+        setExpiriesLoading(false);
       });
     return () => {
       cancelled = true;
+      expiryRequestIdRef.current += 1;
+      expiryInFlightRef.current = false;
     };
   }, [loggedIn, symbol]);
 
@@ -382,6 +421,11 @@ function PaperTradingPageInner() {
   // a re-priced legs array (same expiries) never restarts the interval.
   const pollKey = [expiry, ...requiredExps].filter(Boolean).join(",");
   const pollTargets = useMemo(() => (pollKey ? pollKey.split(",") : []), [pollKey]);
+
+  const retryChains = useCallback(() => {
+    if (pollTargets.length === 0) return;
+    pollTargets.forEach((exp) => loadChain(exp, symbol));
+  }, [pollTargets, loadChain, symbol]);
 
   // Phase 6.4.1: option-chain diagnostic input — how many of the currently
   // required chains are loaded (derived from the EXISTING chain cache; the
@@ -479,6 +523,17 @@ function PaperTradingPageInner() {
   // Exact expiry chosen by a template or by the user. The expiry-list
   // response must not replace it with the default exps[0].
   const explicitExpiryRef = useRef(null);
+
+  // Any explicit builder selection establishes manual intent and cancels a
+  // pending template application. A delayed URL template checks the dirty
+  // guard, so it cannot overwrite the user's choice afterwards.
+  const markManualBuilderIntent = useCallback(() => {
+    strategyDirtyRef.current = true;
+    pendingTemplateSourceRef.current = null;
+    pendingTemplateExpiryRef.current = null;
+    setPendingTemplate(null);
+  }, []);
+
   useEffect(() => {
     if (!loggedIn || !searchParams) return;
     const wanted = searchParams.get("template");
@@ -1287,7 +1342,9 @@ function PaperTradingPageInner() {
 
   const loadStrategy = (strategyDef) => {
     if (!primaryChain) return;
-    strategyDirtyRef.current = false;
+    // Selecting a ready-made strategy is explicit user intent: protect it from
+    // a URL template that is still waiting for the template list to resolve.
+    markManualBuilderIntent();
     // Multi-expiry strategies (calendar / diagonal) need the other expiries'
     // chains too; buildStrategyContext maps every fetched expiry to its
     // strike->row map.
@@ -1374,7 +1431,9 @@ function PaperTradingPageInner() {
   const deleteDraft = (id) => setDrafts((prev) => prev.filter((d) => d.id !== id));
 
   const loadDraft = (d) => {
-    strategyDirtyRef.current = false;
+    // Loading a draft is explicit user intent immediately, even when the
+    // symbol change defers applying its legs to the next task.
+    markManualBuilderIntent();
     const sameSymbol = (d.symbol ?? "NIFTY") === symbol;
     setStrategyName(d.name ?? null);
     setStrategySource("draft");
@@ -1390,14 +1449,19 @@ function PaperTradingPageInner() {
       if (d.expiry && !chainCache[d.expiry]) loadChain(d.expiry);
     } else {
       // The symbol-change effect resets the builder; re-apply the draft's legs
-      // after it has run.
+      // and identity after it has run. Keep manual intent asserted here too so
+      // the deferred callback cannot reopen the door for a URL template.
       setSymbol(d.symbol ?? "NIFTY");
       setTimeout(() => {
+        strategyDirtyRef.current = true;
+        setStrategyName(d.name ?? null);
+        setStrategySource("draft");
+        setStrategyId(newStrategyId());
+        setStrategyCreatedAt(new Date().toISOString());
         setLegs(d.legs.map((l) => ({ ...l })));
         explicitExpiryRef.current = d.expiry ?? null;
         setExpiry(d.expiry ?? null);
         if (d.expiry && !chainCache[d.expiry]) loadChain(d.expiry);
-        strategyDirtyRef.current = false;
       }, 0);
     }
   };
@@ -1564,7 +1628,7 @@ function PaperTradingPageInner() {
 
   // ---- Render ----
   if (loggedIn === null) return <Centered>Checking login…</Centered>;
-  if (error && loggedIn === false) return <Centered>Something went wrong: {error}</Centered>;
+  if (statusError && loggedIn === false) return <Centered>Something went wrong: {statusError}</Centered>;
   if (loggedIn === false)
     return (
       <Centered>
@@ -1832,10 +1896,28 @@ function PaperTradingPageInner() {
       />
 
       {!primaryChain ? (
-        error ? (
+        expiryError ? (
           <Centered>
-            <div style={{ color: C.red, fontSize: 12 }}>
-              {error}
+            <div role="alert" style={{ color: C.red, fontSize: 12 }}>
+              {expiryError}
+              <button onClick={retryExpiries} disabled={expiriesLoading} style={{ marginLeft: 8, fontSize: 11, color: C.gold, background: "none", border: "none", cursor: expiriesLoading ? "default" : "pointer", textDecoration: "underline" }}>
+                {expiriesLoading ? "Retrying…" : "Retry"}
+              </button>
+            </div>
+          </Centered>
+        ) : chainError ? (
+          <Centered>
+            <div role="alert" style={{ color: C.red, fontSize: 12 }}>
+              {chainError}
+              <button onClick={retryChains} style={{ marginLeft: 8, fontSize: 11, color: C.gold, background: "none", border: "none", cursor: "pointer", textDecoration: "underline" }}>
+                Retry
+              </button>
+            </div>
+          </Centered>
+        ) : !expiriesLoading && expiries.length === 0 ? (
+          <Centered>
+            <div style={{ color: C.muted, fontSize: 12 }}>
+              No expiries available for {symbol}.
               <button onClick={retryExpiries} style={{ marginLeft: 8, fontSize: 11, color: C.gold, background: "none", border: "none", cursor: "pointer", textDecoration: "underline" }}>
                 Retry
               </button>
@@ -1916,10 +1998,18 @@ function PaperTradingPageInner() {
                   </span>
                 )}
               </div>
-              {error && (
-                <div style={{ color: C.red, fontSize: 11.5, marginTop: 8 }}>
-                  {error}
-                  <button onClick={retryExpiries} style={{ marginLeft: 8, fontSize: 11, color: C.gold, background: "none", border: "none", cursor: "pointer", textDecoration: "underline" }}>
+              {expiryError && (
+                <div role="alert" style={{ color: C.red, fontSize: 11.5, marginTop: 8 }}>
+                  {expiryError}
+                  <button onClick={retryExpiries} disabled={expiriesLoading} style={{ marginLeft: 8, fontSize: 11, color: C.gold, background: "none", border: "none", cursor: expiriesLoading ? "default" : "pointer", textDecoration: "underline" }}>
+                    {expiriesLoading ? "Retrying…" : "Retry"}
+                  </button>
+                </div>
+              )}
+              {chainError && (
+                <div role="alert" style={{ color: C.red, fontSize: 11.5, marginTop: 8 }}>
+                  {chainError}
+                  <button onClick={retryChains} style={{ marginLeft: 8, fontSize: 11, color: C.gold, background: "none", border: "none", cursor: "pointer", textDecoration: "underline" }}>
                     Retry
                   </button>
                 </div>

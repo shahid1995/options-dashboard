@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { act } from "react-dom/test-utils";
 import { createMounter, click, stubMatchMedia } from "@/test/appTestUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const navState = vi.hoisted(() => ({ template: null }));
+const storageState = vi.hoisted(() => ({ drafts: [] }));
 
 vi.mock("next/navigation", () => ({
   useSearchParams: () => ({
@@ -26,7 +28,8 @@ vi.mock("@/components/MarketStatusProvider", () => ({
 }));
 
 vi.mock("@/lib/storage", () => ({
-  loadJSON: () => [],
+  loadJSON: (key, fallback) =>
+    key === "options_dashboard_drafts_v1" ? storageState.drafts : fallback,
   saveJSON: () => {},
 }));
 
@@ -99,7 +102,7 @@ function makeTemplate(overrides = {}) {
   const expiry = overrides.expiry ?? "2025-01-30";
   const symbol = overrides.symbol ?? "NIFTY";
   return {
-    id: 7,
+    id: overrides.id ?? 7,
     name: overrides.name ?? "Late Template",
     symbol,
     legs: [
@@ -129,6 +132,34 @@ function expirySelect(container) {
   );
 }
 
+function strategyNameInput(container) {
+  return container.querySelector('input[placeholder="Strategy name"]');
+}
+
+function makeDraft(overrides = {}) {
+  const expiry = overrides.expiry ?? "2025-01-30";
+  return {
+    id: overrides.id ?? "draft-1",
+    name: overrides.name ?? "My Draft",
+    symbol: overrides.symbol ?? "NIFTY",
+    expiry,
+    legs: [
+      {
+        id: "draft-leg-1",
+        type: "call",
+        action: "buy",
+        strike: overrides.strike ?? 33333,
+        qty: 1,
+        expiry,
+        price: 100,
+      },
+    ],
+    source: "custom",
+    strategyId: "draft-strategy-1",
+    createdAt: "2025-01-01T09:15:00.000Z",
+  };
+}
+
 let mounted = [];
 
 function mountPage() {
@@ -146,6 +177,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mounted = [];
   navState.template = null;
+  storageState.drafts = [];
   stubMatchMedia(false);
 
   api.isAuthError.mockReturnValue(false);
@@ -326,6 +358,49 @@ describe("Paper page — expiry failure recovery", () => {
     expect(api.getChain).toHaveBeenCalledWith("BANKNIFTY", "2025-02-27");
     expect(container.textContent).toContain("51,234");
   });
+
+  it("keeps an expiry failure visible after a template leg chain succeeds", async () => {
+    navState.template = "7";
+    const bankExpiries = deferred();
+    const bankChain = deferred();
+    api.getStrategyTemplates.mockResolvedValue([
+      makeTemplate({ symbol: "BANKNIFTY", expiry: "2025-02-27", strike: 51234 }),
+    ]);
+    api.getExpiries.mockImplementation((symbol) =>
+      symbol === "BANKNIFTY"
+        ? bankExpiries.promise
+        : Promise.resolve({ expiries: ["2025-01-30"] })
+    );
+    api.getChain.mockImplementation((symbol) =>
+      symbol === "BANKNIFTY" ? bankChain.promise : Promise.resolve(chainResponse(12345))
+    );
+
+    const { harness, container } = mountPage();
+    await flushTimes(harness, 8);
+
+    bankExpiries.reject(new Error("bank expiries down"));
+    await flushTimes(harness, 4);
+    expect(container.textContent).toContain("bank expiries down");
+
+    bankChain.resolve(chainResponse(46000));
+    await flushTimes(harness, 4);
+
+    expect(container.textContent).toContain("bank expiries down");
+    expect(findButton(container, "Retry")).toBeTruthy();
+    expect(container.textContent).not.toContain("Loading chain…");
+  });
+
+  it("does not stay on Loading chain when the expiry list is empty", async () => {
+    api.getExpiries.mockResolvedValue({ expiries: [] });
+
+    const { harness, container } = mountPage();
+    await flushTimes(harness, 6);
+
+    expect(container.textContent).toContain("No expiries available for NIFTY.");
+    expect(findButton(container, "Retry")).toBeTruthy();
+    expect(container.textContent).not.toContain("Loading chain…");
+    expect(api.getChain).not.toHaveBeenCalled();
+  });
 });
 
 describe("Paper page — dirty-state protection", () => {
@@ -376,6 +451,113 @@ describe("Paper page — dirty-state protection", () => {
 
     expect(api.getStrategyTemplates).toHaveBeenCalledTimes(1);
     expect(container.textContent).not.toContain("61,234");
+  });
+
+  it("keeps a manually selected ready-made strategy when the template list resolves late", async () => {
+    navState.template = "7";
+    const templates = deferred();
+    api.getStrategyTemplates.mockImplementationOnce(() => templates.promise).mockResolvedValue([]);
+
+    const { harness, container } = mountPage();
+    await flushTimes(harness, 6);
+
+    click(findButton(container, "Buy Call"));
+    await harness.flush();
+    expect(strategyNameInput(container).value).toBe("Buy Call");
+
+    templates.resolve([makeTemplate()]);
+    await flushTimes(harness, 8);
+
+    expect(strategyNameInput(container).value).toBe("Buy Call");
+    expect(container.textContent).toContain("25,000");
+    expect(container.textContent).not.toContain("61,234");
+    expect(container.textContent).not.toContain("Late Template");
+  });
+
+  it("keeps a manually loaded draft when the template list resolves late", async () => {
+    navState.template = "7";
+    storageState.drafts = [makeDraft()];
+    const templates = deferred();
+    api.getStrategyTemplates.mockImplementationOnce(() => templates.promise).mockResolvedValue([]);
+
+    const { harness, container } = mountPage();
+    await flushTimes(harness, 6);
+    click(findButton(container, "Draft Portfolios"));
+    await harness.flush();
+    click(findButton(container, "Load"));
+    await harness.flush();
+    expect(strategyNameInput(container).value).toBe("My Draft");
+
+    templates.resolve([makeTemplate()]);
+    await flushTimes(harness, 8);
+
+    expect(strategyNameInput(container).value).toBe("My Draft");
+    expect(container.textContent).toContain("33,333");
+    expect(container.textContent).not.toContain("61,234");
+  });
+});
+
+describe("Paper page — deferred draft intent", () => {
+  it("keeps a cross-symbol draft after its deferred callback and blocks the URL template", async () => {
+    navState.template = "7";
+    storageState.drafts = [
+      makeDraft({ symbol: "BANKNIFTY", expiry: "2025-02-27", strike: 33333 }),
+    ];
+    const templates = deferred();
+    api.getStrategyTemplates.mockImplementationOnce(() => templates.promise).mockResolvedValue([]);
+    api.getExpiries.mockImplementation((symbol) =>
+      Promise.resolve({ expiries: symbol === "BANKNIFTY" ? ["2025-02-27"] : ["2025-01-30"] })
+    );
+    api.getChain.mockResolvedValue(chainResponse(20000));
+
+    const { harness, container } = mountPage();
+    await flushTimes(harness, 6);
+    click(findButton(container, "Draft Portfolios"));
+    await harness.flush();
+    click(findButton(container, "Load"));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await flushTimes(harness, 4);
+
+    expect(strategyNameInput(container).value).toBe("My Draft");
+    expect(container.textContent).toContain("33,333");
+
+    templates.resolve([makeTemplate()]);
+    await flushTimes(harness, 8);
+
+    expect(strategyNameInput(container).value).toBe("My Draft");
+    expect(container.textContent).toContain("33,333");
+    expect(container.textContent).not.toContain("61,234");
+  });
+
+  it("still loads an explicitly selected saved template after a manual selection", async () => {
+    navState.template = "7";
+    const templates = deferred();
+    api.getStrategyTemplates.mockImplementationOnce(() => templates.promise);
+
+    const { harness, container } = mountPage();
+    await flushTimes(harness, 6);
+    click(findButton(container, "Buy Call"));
+    await harness.flush();
+
+    templates.resolve([
+      makeTemplate(),
+      makeTemplate({ id: 8, name: "Other Saved", strike: 44444 }),
+    ]);
+    await flushTimes(harness, 8);
+
+    click(findButton(container, "My Strategies"));
+    await harness.flush();
+    const loadButtons = [...container.querySelectorAll("button")].filter(
+      (button) => button.textContent.trim() === "Load"
+    );
+    expect(loadButtons.length).toBe(2);
+    click(loadButtons[1]);
+    await flushTimes(harness, 4);
+
+    expect(strategyNameInput(container).value).toBe("Other Saved");
+    expect(container.textContent).toContain("44,444");
   });
 });
 

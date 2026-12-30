@@ -507,6 +507,18 @@ describe("AnalyticsTokenSection — status and mutation coordination", () => {
     expect(container.textContent).not.toContain("token-secret-value");
     expect(container.textContent).not.toContain("CHECKING");
 
+    // The mutation's loading state must settle before the background status
+    // read resolves. The Remove control is enabled only after finally runs,
+    // so an implementation that awaited checkStatus() would leave it disabled.
+    const remove = findButtonWithText(container, "Remove Analytics Token");
+    expect(remove).toBeTruthy();
+    expect(remove.disabled).toBe(false);
+    expect(container.textContent).not.toContain("Removing…");
+    expect(getAnalyticsTokenStatus).toHaveBeenCalledTimes(2);
+    let refreshSettled = false;
+    refresh.promise.then(() => { refreshSettled = true; });
+    expect(refreshSettled).toBe(false);
+
     refresh.resolve({ has_analytics_token: true });
     await harness.flush();
     expect(container.textContent).toContain("CONNECTED");
