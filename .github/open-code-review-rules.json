@@ -235,5 +235,8 @@
       "description": "Python functions should have type hints for parameters and return values.",
       "check": "Verify type hints on public APIs."
     }
+  ],
+  "include": [
+    "**/package-lock.json"
   ]
 }
