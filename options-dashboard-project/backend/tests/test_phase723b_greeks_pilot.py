@@ -707,3 +707,171 @@ class TestMathValidation:
         assert g["gamma"] == 0.0
         assert g["vega"] == 0.0
         assert g["theta"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Phase 10B regression — CLI raw SQL must run on the SQLAlchemy engine
+# ---------------------------------------------------------------------------
+
+class TestCliRunsOnSqlalchemyEngine:
+    """run_greeks_pilot.py must execute its raw SQL via SQLAlchemy 2.0.
+
+    Phase 10B swapped raw_conn() from sqlite3 to
+    engine.connect(), but the call sites kept plain-string SQL with
+    sqlite3 ``?`` placeholders — SQLAlchemy 2.0 raises ArgumentError
+    for those, making every CLI command except --backup crash.  These
+    tests exercise the read paths, the checkpoint writes, and the full
+    _process_one_instrument flow against a private engine.
+    """
+
+    @pytest.fixture()
+    def pilot_env(self, monkeypatch):
+        """Private engine wired into the CLI via get_engine/get_session."""
+        import run_greeks_pilot as pilot
+        from sqlalchemy.pool import StaticPool
+
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(bind=engine)
+        Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+        monkeypatch.setattr(pilot, "get_engine", lambda: engine)
+        monkeypatch.setattr(pilot, "get_session", lambda: Session())
+        pilot._ensure_checkpoint_table()
+        yield pilot, engine, Session
+        engine.dispose()
+
+    @staticmethod
+    def _add_option_candle(Session, key="NSE_FO|63935|28-07-2026"):
+        s = Session()
+        s.add(OptionCandle(
+            instrument_key=key,
+            interval="3min",
+            open_time=datetime(2026, 7, 28, 9, 15),
+            open=100.0, high=110.0, low=95.0, close=105.0,
+            volume=10.0, open_interest=5.0,
+            fetched_at=datetime(2026, 7, 28, 16, 0),
+        ))
+        s.commit()
+        s.close()
+
+    def test_get_missing_instruments_detects_missing_greeks(self, pilot_env):
+        pilot, _engine, Session = pilot_env
+        self._add_option_candle(Session)
+
+        conn = pilot.raw_conn()
+        missing = pilot._get_missing_instruments(conn)
+        conn.close()
+
+        assert missing == ["NSE_FO|63935|28-07-2026"]
+
+    def test_get_status_counts_reports_checkpoint_rows(self, pilot_env):
+        pilot, _engine, Session = pilot_env
+        self._add_option_candle(Session)
+
+        conn = pilot.raw_conn()
+        counts = pilot._get_status_counts(conn)
+        conn.close()
+
+        assert counts["total_instruments"] == 1
+        assert counts["completed"] == 0
+        assert counts["missing"] == 1
+
+    def test_process_one_instrument_checkpoints_completion(self, pilot_env, monkeypatch):
+        """Full flow: RUNNING insert → calculation → verified COMPLETED update."""
+        pilot, _engine, Session = pilot_env
+        self._add_option_candle(Session)
+
+        from app.services import historical_greeks as hg
+
+        class FakeEngine:
+            def __init__(self, db):  # pylint: disable=unused-argument
+                pass
+
+            def run_instrument(self, key):  # pylint: disable=unused-argument
+                # Persist one current-version Greeks row so the CLI's
+                # verification query finds it.
+                s = Session()
+                s.add(OptionGreeks(
+                    instrument_key="NSE_FO|63935|28-07-2026",
+                    interval="3min",
+                    open_time=datetime(2026, 7, 28, 9, 15),
+                    spot=24000.0, strike=24000.0, expiry="2026-07-28",
+                    option_type="CE", option_price=105.0, lot_size=75,
+                    time_to_expiry=0.01, risk_free_rate=0.065,
+                    intrinsic_value=0.0,
+                    implied_volatility=0.18,
+                    delta=0.5, gamma=0.001, vega=10.0, theta=-5.0,
+                    calc_version="1.0.0", status="SUCCESS",
+                    calculated_at=datetime(2026, 7, 28, 16, 0),
+                ))
+                s.commit()
+                s.close()
+                return {"success": 1, "failed": 0, "persisted": 1}
+
+        monkeypatch.setattr(hg, "HistoricalGreeksEngine", FakeEngine)
+
+        stats = {"completed": 0, "failed": 0, "skipped": 0, "total_persisted": 0}
+        pilot._process_one_instrument(
+            "NSE_FO|63935|28-07-2026", 1, 1, "run-1", stats
+        )
+
+        assert stats["completed"] == 1
+        assert stats["failed"] == 0
+        assert stats["total_persisted"] == 1
+
+        conn = pilot.raw_conn()
+        counts = pilot._get_status_counts(conn)
+        conn.close()
+
+        assert counts["completed"] == 1
+        assert counts["missing"] == 0
+
+    def test_process_one_instrument_skips_existing_greeks(self, pilot_env):
+        """Second run skips an instrument that already has Greeks rows."""
+        pilot, _engine, Session = pilot_env
+        self._add_option_candle(Session)
+        s = Session()
+        s.add(OptionGreeks(
+            instrument_key="NSE_FO|63935|28-07-2026",
+            interval="3min",
+            open_time=datetime(2026, 7, 28, 9, 15),
+            spot=24000.0, strike=24000.0, expiry="2026-07-28",
+            option_type="CE", option_price=105.0, lot_size=75,
+            time_to_expiry=0.01, risk_free_rate=0.065,
+            intrinsic_value=0.0,
+            implied_volatility=0.18,
+            delta=0.5, gamma=0.001, vega=10.0, theta=-5.0,
+            calc_version="1.0.0", status="SUCCESS",
+            calculated_at=datetime(2026, 7, 28, 16, 0),
+        ))
+        s.commit()
+        s.close()
+
+        stats = {"completed": 0, "failed": 0, "skipped": 0, "total_persisted": 0}
+        pilot._process_one_instrument(
+            "NSE_FO|63935|28-07-2026", 1, 1, "run-1", stats
+        )
+
+        assert stats["skipped"] == 1
+        assert stats["completed"] == 0
+
+    def test_failed_checkpoints_counted_in_status(self, pilot_env):
+        pilot, _engine, _Session = pilot_env
+        conn = pilot.raw_conn()
+        conn.execute(pilot._raw_sql(
+            "INSERT OR REPLACE INTO greeks_checkpoint"
+            " (instrument_key, status, run_id, started_at)"
+            " VALUES (:ik, 'FAILED', :run_id, :started_at)"
+        ), {"ik": "NSE_FO|X", "run_id": "run-1", "started_at": "2026-01-01T00:00:00"})
+        conn.commit()
+        conn.close()
+
+        conn = pilot.raw_conn()
+        counts = pilot._get_status_counts(conn)
+        conn.close()
+
+        assert counts["failed"] == 1
