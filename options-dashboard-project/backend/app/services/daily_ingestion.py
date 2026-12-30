@@ -483,12 +483,23 @@ def _calculate_gex(  # pylint: disable=unused-argument  # run_id is part of the 
         result = service.run_batch()
 
         instruments = result.get("instruments_processed", 0)
-        calculated = result.get("gex_calculated", 0)
-        skipped = result.get("gex_skipped", 0)
-        failed = result.get("failed_instruments", 0)
+        # HistoricalGexService.run_batch() returns total_persisted /
+        # total_excluded / total_success / total_candles — per-row
+        # failures are isolated and reported as "excluded" rows, and an
+        # instrument-level exception propagates to the except branch
+        # below. Any candle neither successful nor excluded is a failure
+        # the batch did not account for.
+        calculated = result.get("total_persisted", 0)
+        skipped = result.get("total_excluded", 0)
+        failed = max(
+            0,
+            result.get("total_candles", 0)
+            - result.get("total_success", 0)
+            - result.get("total_excluded", 0),
+        )
 
         if failed > 0:
-            errors.append(f"GEX: {failed} instruments failed")
+            errors.append(f"GEX: {failed} candles unaccounted for by the batch")
 
         logger.info(
             "GEX: %d instruments, %d calculated, %d skipped, %d failed",

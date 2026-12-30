@@ -561,3 +561,67 @@ class TestMarketHours:
         # This test verifies the function exists and is callable.
         # The actual time-dependent behavior is tested via integration.
         assert callable(_is_after_market_close)
+
+
+# ---------------------------------------------------------------------------
+# Stage 5 (GEX) reporting tests
+# ---------------------------------------------------------------------------
+
+class TestGexStageReporting:
+    def test_calculate_gex_maps_run_batch_result_keys(self, monkeypatch):
+        """_calculate_gex must report the keys run_batch actually returns.
+
+        Regression guard: the stage used to read gex_calculated /
+        gex_skipped / failed_instruments — keys that
+        HistoricalGexService.run_batch() never returns — so the daily
+        report always showed 0 calculated / 0 skipped and could never
+        surface a failure.
+        """
+        from app.services import daily_ingestion
+        from app.services import historical_gex
+
+        def fake_run_batch(self):  # pylint: disable=unused-argument
+            return {
+                "instruments_processed": 3,
+                "total_candles": 10,
+                "total_success": 8,
+                "total_excluded": 2,
+                "total_persisted": 8,
+                "instruments": [],
+            }
+
+        monkeypatch.setattr(
+            historical_gex.HistoricalGexService, "run_batch", fake_run_batch
+        )
+
+        instruments, calculated, skipped, errors = daily_ingestion._calculate_gex(
+            None, "run-1"
+        )
+
+        assert (instruments, calculated, skipped) == (3, 8, 2)
+        assert errors == []
+
+    def test_calculate_gex_flags_unaccounted_candles(self, monkeypatch):
+        """Candles neither successful nor excluded surface as an error."""
+        from app.services import daily_ingestion
+        from app.services import historical_gex
+
+        def fake_run_batch(self):  # pylint: disable=unused-argument
+            return {
+                "instruments_processed": 1,
+                "total_candles": 10,
+                "total_success": 7,
+                "total_excluded": 2,
+                "total_persisted": 7,
+                "instruments": [],
+            }
+
+        monkeypatch.setattr(
+            historical_gex.HistoricalGexService, "run_batch", fake_run_batch
+        )
+
+        _instruments, _calculated, _skipped, errors = daily_ingestion._calculate_gex(
+            None, "run-1"
+        )
+
+        assert errors == ["GEX: 1 candles unaccounted for by the batch"]
