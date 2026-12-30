@@ -85,42 +85,19 @@ jobs:
             core.setOutput('base_ref', pr.base.ref);
             core.setOutput('head_sha', pr.head.sha);
       
-      - name: Normalize SandBase Chat Completions endpoint
-        id: sandbase-endpoint
-        shell: bash
-        env:
-          SANDBASE_LLM_URL: ${{ secrets.OCR_LLM_URL }}
-        run: |
-          set -euo pipefail
-          url="${SANDBASE_LLM_URL%/}"
-          case "$url" in
-            https://api.sandbase.ai/v1)
-              url="${url}/chat/completions"
-              ;;
-            https://api.sandbase.ai/v1/chat/completions)
-              ;;
-            *)
-              echo "::error::OCR_LLM_URL must be SandBase's https://api.sandbase.ai/v1 base URL or its full /v1/chat/completions endpoint."
-              exit 1
-              ;;
-          esac
-          echo "::add-mask::$url"
-          echo "url=$url" >> "$GITHUB_OUTPUT"
-
       - name: Run OpenCodeReview
         uses: alibaba/open-code-review@a758d9cbfb689937c7857ad64b2dd66adb58c0c2 # v1.12.11
         with:
           # Pin OCR CLI version for reproducibility
           ocr_version: '1.12.11'
-          
-          # SandBase OpenAI-compatible LLM configuration (credentials remain GitHub Actions secrets).
-          llm_url: ${{ steps.sandbase-endpoint.outputs.url }}
+
+          # OpenRouter OpenAI-compatible configuration (credential remains a GitHub Actions secret).
+          llm_url: https://openrouter.ai/api/v1/chat/completions
           llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
-          # Pin the latest published free DeepSeek V4.1 Flash checkpoint with native function calling.
-          llm_model: deepseek/deepseek-v4.1-flash-1214:free
-          llm_use_anthropic: ${{ vars.OCR_LLM_USE_ANTHROPIC }}
+          llm_model: openrouter/free
+          llm_use_anthropic: 'false'
           llm_protocol: openai
-          # Keep OCR's provider-specific thinking extension out of SandBase's OpenAI-compatible request body.
+          # Use an empty provider extension body for broad OpenAI-compatible model support.
           llm_extra_body: '{}'
           
           # For issue_comment events, use the resolved PR metadata from the previous step.
