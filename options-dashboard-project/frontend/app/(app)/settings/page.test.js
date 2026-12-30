@@ -20,8 +20,9 @@ vi.mock("@/lib/api", () => ({
   removeAnalyticsToken: vi.fn(),
 }));
 
-import SettingsPage from "./page";
+import SettingsPage, { AnalyticsTokenSection } from "./page";
 import { useAuth } from "@/lib/useAuth";
+import { getAnalyticsTokenStatus, connectAnalyticsToken, removeAnalyticsToken } from "@/lib/api";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -430,5 +431,197 @@ describe("SettingsPage — failed registration interaction", () => {
     expect(displayNameInput.value).toBe("Test User");
     expect(emailInput.value).toBe("new@example.com");
     expect(container.textContent).toContain("Email already registered");
+  });
+});
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function findButtonWithText(container, text) {
+  return [...container.querySelectorAll("button")].find((b) => b.textContent.trim().includes(text));
+}
+
+describe("AnalyticsTokenSection — status and mutation coordination", () => {
+  let harness;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    harness = createMounter(AnalyticsTokenSection);
+  });
+
+  afterEach(() => {
+    harness?.unmountAll();
+    harness = null;
+    document.body.innerHTML = "";
+  });
+
+  it("loads the token status under React Strict Mode effect replay", async () => {
+    const strictHarness = createMounter(function StrictAnalyticsTokenSection() {
+      return React.createElement(React.StrictMode, null, React.createElement(AnalyticsTokenSection));
+    });
+    const first = deferred();
+    getAnalyticsTokenStatus
+      .mockImplementationOnce(() => first.promise)
+      .mockResolvedValue({ has_analytics_token: true });
+    const { container } = strictHarness.mount();
+    await strictHarness.flush();
+
+    // Strict Mode replays setup -> cleanup -> setup. The replayed setup must
+    // restore the mounted ref so the latest response is accepted.
+    expect(getAnalyticsTokenStatus).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("CONNECTED");
+    expect(container.textContent).not.toContain("CHECKING");
+    expect(findButtonWithText(container, "Remove Analytics Token")).toBeTruthy();
+
+    first.resolve({ has_analytics_token: false });
+    await strictHarness.flush();
+    expect(container.textContent).toContain("CONNECTED");
+    strictHarness.unmountAll();
+  });
+
+  it("stores a token without holding mutation loading on the status refresh", async () => {
+    const refresh = deferred();
+    getAnalyticsTokenStatus
+      .mockResolvedValueOnce({ has_analytics_token: false })
+      .mockImplementationOnce(() => refresh.promise);
+    connectAnalyticsToken.mockResolvedValue({ ok: true });
+    const { container } = harness.mount();
+    await harness.flush();
+    expect(container.textContent).toContain("NOT CONNECTED");
+
+    typeInto(container.querySelector('input[type="password"]'), "token-secret-value");
+    click(container.querySelector('button[type="submit"]'));
+    await harness.flush();
+
+    expect(connectAnalyticsToken).toHaveBeenCalledWith("token-secret-value");
+    expect(container.textContent).toContain("CONNECTED");
+    expect(container.textContent).toContain("Analytics Token stored successfully.");
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+    expect(container.textContent).not.toContain("token-secret-value");
+    expect(container.textContent).not.toContain("CHECKING");
+
+    refresh.resolve({ has_analytics_token: true });
+    await harness.flush();
+    expect(container.textContent).toContain("CONNECTED");
+  });
+
+  it("restores the accurate status after a failed save while the initial read is pending", async () => {
+    const initial = deferred();
+    const refresh = deferred();
+    getAnalyticsTokenStatus
+      .mockImplementationOnce(() => initial.promise)
+      .mockImplementationOnce(() => refresh.promise);
+    connectAnalyticsToken.mockRejectedValue({
+      response: { data: { detail: "token storage failed" } },
+      message: "token storage failed",
+    });
+    const { container } = harness.mount();
+    await harness.flush();
+    expect(container.textContent).toContain("CHECKING");
+
+    typeInto(container.querySelector('input[type="password"]'), "token-secret-value");
+    click(container.querySelector('button[type="submit"]'));
+    await harness.flush();
+
+    expect(container.textContent).toContain("token storage failed");
+    expect(getAnalyticsTokenStatus).toHaveBeenCalledTimes(2);
+
+    refresh.resolve({ has_analytics_token: true });
+    await harness.flush();
+    expect(container.textContent).toContain("CONNECTED");
+    expect(container.textContent).not.toContain("CHECKING");
+    expect(findButtonWithText(container, "Remove Analytics Token")).toBeTruthy();
+
+    // The invalidated initial response must not clear the refreshed status.
+    initial.resolve({ has_analytics_token: false });
+    await harness.flush();
+    expect(container.textContent).toContain("CONNECTED");
+    expect(findButtonWithText(container, "Remove Analytics Token")).toBeTruthy();
+  });
+
+  it("removes a stored token and shows the confirmed disconnected state", async () => {
+    getAnalyticsTokenStatus
+      .mockResolvedValueOnce({ has_analytics_token: true })
+      .mockResolvedValue({ has_analytics_token: false });
+    removeAnalyticsToken.mockResolvedValue({ ok: true });
+    const { container } = harness.mount();
+    await harness.flush();
+    expect(container.textContent).toContain("CONNECTED");
+
+    click(findButtonWithText(container, "Remove Analytics Token"));
+    await harness.flush();
+
+    expect(removeAnalyticsToken).toHaveBeenCalled();
+    expect(container.textContent).toContain("NOT CONNECTED");
+    expect(container.textContent).toContain("Analytics Token removed.");
+    expect(container.textContent).not.toContain("Remove Analytics Token");
+  });
+
+  it("keeps the latest status when overlapping status responses resolve out of order", async () => {
+    const first = deferred();
+    const second = deferred();
+    getAnalyticsTokenStatus
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+    connectAnalyticsToken.mockResolvedValue({ ok: true });
+    const { container } = harness.mount();
+    await harness.flush();
+
+    typeInto(container.querySelector('input[type="password"]'), "token-secret-value");
+    click(container.querySelector('button[type="submit"]'));
+    await harness.flush();
+    expect(getAnalyticsTokenStatus).toHaveBeenCalledTimes(2);
+
+    second.resolve({ has_analytics_token: true });
+    await harness.flush();
+    expect(container.textContent).toContain("CONNECTED");
+
+    first.resolve({ has_analytics_token: false });
+    await harness.flush();
+    expect(container.textContent).toContain("CONNECTED");
+  });
+
+  it("shows a status error with a working retry instead of remaining at CHECKING", async () => {
+    getAnalyticsTokenStatus
+      .mockRejectedValueOnce(new Error("status endpoint down"))
+      .mockResolvedValueOnce({ has_analytics_token: true });
+    const { container } = harness.mount();
+    await harness.flush();
+
+    expect(container.textContent).toContain("status endpoint down");
+    expect(container.textContent).toContain("STATUS UNAVAILABLE");
+    const retry = findButtonWithText(container, "Retry");
+    expect(retry).toBeTruthy();
+
+    click(retry);
+    await harness.flush();
+
+    expect(getAnalyticsTokenStatus).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("CONNECTED");
+    expect(container.textContent).not.toContain("status endpoint down");
+  });
+
+  it("does not update state after unmounting during a pending status request", async () => {
+    const pending = deferred();
+    getAnalyticsTokenStatus.mockImplementationOnce(() => pending.promise);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { container } = harness.mount();
+    await harness.flush();
+    expect(container.textContent).toContain("CHECKING");
+
+    harness.unmountAll();
+    pending.resolve({ has_analytics_token: true });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(errorSpy).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
   });
 });

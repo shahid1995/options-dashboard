@@ -8,7 +8,11 @@ const h = vi.hoisted(() => ({
   search: null,
   routerReplace: vi.fn(),
   expiryReject: null,
+  expiryRejectBySymbol: {},
+  deferredExpiries: {},
+  expiriesBySymbol: null,
   expiryCalls: [],
+  chainFeedCalls: [],
   sessionError: null,
   feedSessionExpired: false,
   feedNoBrokerToken: false,
@@ -23,8 +27,12 @@ vi.mock("@/lib/api", () => ({
   getStatus: vi.fn(() => h.sessionError ? Promise.reject(h.sessionError) : Promise.resolve({ logged_in: true })),
   getExpiries: vi.fn((symbol) => {
     h.expiryCalls.push(symbol);
-    if (h.expiryReject) return Promise.reject(h.expiryReject);
-    return Promise.resolve({ expiries: ["2026-12-31"] });
+    const reject = h.expiryRejectBySymbol[symbol] ?? h.expiryReject;
+    if (reject) return Promise.reject(reject);
+    const pending = h.deferredExpiries[symbol];
+    if (pending) return pending.promise;
+    const expiries = h.expiriesBySymbol?.[symbol] ?? ["2026-12-31"];
+    return Promise.resolve({ expiries });
   }),
   isAuthError: (error) => error?.response?.status === 401,
 }));
@@ -34,14 +42,17 @@ vi.mock("@/components/MarketStatusProvider", () => ({
   useMarketStatus: () => ({ status: "closed", marketStatus: { status: "closed" } }),
 }));
 vi.mock("@/lib/useChainFeed", () => ({
-  useChainFeed: () => ({
-    chain: null,
-    lastUpdated: null,
-    error: null,
-    mode: "polling",
-    sessionExpired: h.feedSessionExpired,
-    noBrokerToken: h.feedNoBrokerToken,
-  }),
+  useChainFeed: (...args) => {
+    h.chainFeedCalls.push(args);
+    return {
+      chain: null,
+      lastUpdated: null,
+      error: null,
+      mode: "polling",
+      sessionExpired: h.feedSessionExpired,
+      noBrokerToken: h.feedNoBrokerToken,
+    };
+  },
 }));
 vi.mock("@/components/market/OptionChainSurface", () => ({
   default: ({ panel, symbol, onSymbolChange }) => (
@@ -52,8 +63,27 @@ vi.mock("@/components/market/OptionChainSurface", () => ({
 }));
 
 import MarketExplorerPage from "./page";
+import * as api from "@/lib/api";
 
 const { mount, flush, unmountAll } = createMounter(MarketExplorerPage);
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function symbolButton(container, symbol) {
+  return [...container.querySelectorAll("button")].find((button) => button.textContent.trim() === symbol);
+}
+
+function expirySelectValue(container) {
+  return container.querySelector("#me-expiry")?.value ?? null;
+}
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -63,7 +93,11 @@ beforeEach(() => {
   h.search = null;
   h.routerReplace = vi.fn();
   h.expiryReject = null;
+  h.expiryRejectBySymbol = {};
+  h.deferredExpiries = {};
+  h.expiriesBySymbol = null;
   h.expiryCalls = [];
+  h.chainFeedCalls = [];
   h.sessionError = null;
   h.feedSessionExpired = false;
   h.feedNoBrokerToken = false;
@@ -131,37 +165,105 @@ describe("Market Explorer chain and expiry state", () => {
 });
 
 describe("Market symbol and expiry transitions", () => {
-  it("clears the selected expiry when the symbol changes", async () => {
+  it("clears the previous expiry and never reuses it for the new symbol", async () => {
     h.tab = "overview";
+    h.expiriesBySymbol = {
+      NIFTY: ["2026-12-31"],
+      BANKNIFTY: ["2027-01-28"],
+      FINNIFTY: ["2027-02-25"],
+    };
+    const bankExpiries = deferred();
+    h.deferredExpiries = { BANKNIFTY: bankExpiries };
     const { container } = mount();
     await flush();
-    const banknifty = [...container.querySelectorAll("button")].find((b) => b.textContent === "BANKNIFTY");
-    banknifty.click();
+
+    expect(expirySelectValue(container)).toBe("2026-12-31");
+    expect(h.chainFeedCalls).toContainEqual(["NIFTY", "2026-12-31", true]);
+
+    click(symbolButton(container, "BANKNIFTY"));
     await flush();
-    expect(h.expiryCalls).toContain("BANKNIFTY");
+
+    expect(api.getExpiries).toHaveBeenCalledWith("BANKNIFTY");
+    expect(expirySelectValue(container)).toBe("");
+    expect(
+      h.chainFeedCalls.some(([symbol, expiry, enabled]) => symbol === "BANKNIFTY" && expiry === "2026-12-31" && enabled)
+    ).toBe(false);
+
+    bankExpiries.resolve({ expiries: ["2027-01-28"] });
+    await flush();
+
+    expect(expirySelectValue(container)).toBe("2027-01-28");
+    expect(h.chainFeedCalls).toContainEqual(["BANKNIFTY", "2027-01-28", true]);
   });
 
-  it("uses the latest symbol after rapid changes", async () => {
+  it("ignores late expiry responses from symbols that were superseded", async () => {
     h.tab = "overview";
+    h.expiriesBySymbol = {
+      NIFTY: ["2026-12-31"],
+      BANKNIFTY: ["2027-01-28"],
+      FINNIFTY: ["2027-02-25"],
+    };
+    const niftyExpiries = deferred();
+    const bankExpiries = deferred();
+    const finniftyExpiries = deferred();
+    h.deferredExpiries = {
+      NIFTY: niftyExpiries,
+      BANKNIFTY: bankExpiries,
+      FINNIFTY: finniftyExpiries,
+    };
     const { container } = mount();
     await flush();
-    const banknifty = [...container.querySelectorAll("button")].find((b) => b.textContent === "BANKNIFTY");
-    const finnifty = [...container.querySelectorAll("button")].find((b) => b.textContent === "FINNIFTY");
-    banknifty.click();
-    finnifty.click();
+
+    click(symbolButton(container, "BANKNIFTY"));
     await flush();
-    expect(h.expiryCalls[h.expiryCalls.length - 1]).toBe("FINNIFTY");
+    click(symbolButton(container, "FINNIFTY"));
+    await flush();
+
+    expect(api.getExpiries).toHaveBeenCalledWith("BANKNIFTY");
+    expect(api.getExpiries).toHaveBeenCalledWith("FINNIFTY");
+
+    finniftyExpiries.resolve({ expiries: ["2027-02-25"] });
+    await flush();
+    expect(expirySelectValue(container)).toBe("2027-02-25");
+    expect(h.chainFeedCalls).toContainEqual(["FINNIFTY", "2027-02-25", true]);
+
+    // Resolve the obsolete requests last: they must not overwrite the state.
+    bankExpiries.resolve({ expiries: ["2027-01-28"] });
+    niftyExpiries.resolve({ expiries: ["2026-12-31"] });
+    await flush();
+
+    expect(expirySelectValue(container)).toBe("2027-02-25");
+    expect(container.textContent).toContain("FINNIFTY");
+    expect(
+      h.chainFeedCalls.some(
+        ([symbol, expiry, enabled]) =>
+          enabled &&
+          ((symbol === "NIFTY" && expiry === "2026-12-31") ||
+            (symbol === "BANKNIFTY" && expiry === "2027-01-28"))
+      )
+    ).toBe(false);
   });
 
-  it("retries expiry fetch using the current symbol", async () => {
+  it("retries expiry fetch using the currently selected symbol, not the default", async () => {
     h.tab = "overview";
-    h.expiryReject = { message: "expiry service unavailable" };
+    h.expiriesBySymbol = { NIFTY: ["2026-12-31"], BANKNIFTY: ["2027-01-28"] };
+    h.expiryRejectBySymbol = { BANKNIFTY: { message: "expiry service unavailable" } };
     const { container } = mount();
     await flush();
-    h.expiryReject = null;
+
+    click(symbolButton(container, "BANKNIFTY"));
+    await flush();
+    expect(api.getExpiries).toHaveBeenCalledWith("BANKNIFTY");
+    expect(container.textContent).toContain("expiry service unavailable");
+
+    h.expiryRejectBySymbol = {};
     const retry = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("Retry"));
-    retry.click();
+    click(retry);
     await flush();
-    expect(h.expiryCalls[h.expiryCalls.length - 1]).toBe("NIFTY");
+
+    expect(api.getExpiries.mock.calls.filter(([symbol]) => symbol === "BANKNIFTY")).toHaveLength(2);
+    expect(api.getExpiries.mock.calls[api.getExpiries.mock.calls.length - 1][0]).toBe("BANKNIFTY");
+    expect(expirySelectValue(container)).toBe("2027-01-28");
+    expect(h.chainFeedCalls).toContainEqual(["BANKNIFTY", "2027-01-28", true]);
   });
 });

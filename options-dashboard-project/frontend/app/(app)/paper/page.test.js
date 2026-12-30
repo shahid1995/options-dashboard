@@ -378,3 +378,144 @@ describe("Paper page — dirty-state protection", () => {
     expect(container.textContent).not.toContain("61,234");
   });
 });
+
+describe("Paper page — template and expiry precedence", () => {
+  it("keeps a same-symbol template expiry that is not the first listed expiry", async () => {
+    navState.template = "7";
+    api.getExpiries.mockResolvedValue({ expiries: ["2025-01-30", "2025-02-27"] });
+    api.getStrategyTemplates.mockResolvedValue([makeTemplate({ expiry: "2025-02-27" })]);
+    api.getChain.mockResolvedValue(chainResponse(12345));
+
+    const { harness, container } = mountPage();
+    await flushTimes(harness, 8);
+
+    expect(expirySelect(container).value).toBe("2025-02-27");
+    expect(container.textContent).toContain("61,234");
+    expect(api.getChain).toHaveBeenCalledWith("NIFTY", "2025-02-27");
+  });
+
+  it("does not let a late expiry-list response override a template that applied while it was loading", async () => {
+    navState.template = "7";
+    const expiries = deferred();
+    api.getExpiries.mockImplementation(() => expiries.promise);
+    api.getStrategyTemplates.mockResolvedValue([makeTemplate({ expiry: "2025-02-27" })]);
+    api.getChain.mockResolvedValue(chainResponse(12345));
+
+    const { harness, container } = mountPage();
+    await flushTimes(harness, 6);
+
+    expiries.resolve({ expiries: ["2025-01-30", "2025-02-27"] });
+    await flushTimes(harness, 6);
+
+    expect(expirySelect(container).value).toBe("2025-02-27");
+    expect(container.textContent).toContain("61,234");
+  });
+
+  it("applies a template with its exact expiry after the expiry list resolves first", async () => {
+    navState.template = "7";
+    const templates = deferred();
+    api.getExpiries.mockResolvedValue({ expiries: ["2025-01-30", "2025-02-27"] });
+    api.getStrategyTemplates.mockImplementationOnce(() => templates.promise).mockResolvedValue([]);
+    api.getChain.mockResolvedValue(chainResponse(12345));
+
+    const { harness, container } = mountPage();
+    await flushTimes(harness, 6);
+    expect(expirySelect(container).value).toBe("2025-01-30");
+
+    templates.resolve([makeTemplate({ expiry: "2025-02-27" })]);
+    await flushTimes(harness, 8);
+
+    expect(expirySelect(container).value).toBe("2025-02-27");
+    expect(container.textContent).toContain("61,234");
+    expect(api.getChain).toHaveBeenCalledWith("NIFTY", "2025-02-27");
+  });
+
+  it("shows an available expiry for a cross-symbol template with an unavailable saved expiry while preserving its legs", async () => {
+    navState.template = "7";
+    api.getStrategyTemplates.mockResolvedValue([
+      makeTemplate({ symbol: "BANKNIFTY", expiry: "2025-03-27", strike: 51234 }),
+    ]);
+    api.getExpiries.mockImplementation((symbol) =>
+      Promise.resolve({
+        expiries: symbol === "BANKNIFTY" ? ["2025-02-27", "2025-04-24"] : ["2025-01-30"],
+      })
+    );
+    api.getChain.mockResolvedValue(chainResponse(46000));
+
+    const { harness, container } = mountPage();
+    await flushTimes(harness, 10);
+
+    // The builder reaches an available expiry, while the template leg keeps
+    // its saved expiry so execution validation blocks the incompatible leg.
+    expect(expirySelect(container).value).toBe("2025-02-27");
+    expect(container.textContent).toContain("51,234");
+    expect(api.getChain).toHaveBeenCalledWith("BANKNIFTY", "2025-03-27");
+    expect(container.textContent).not.toContain("Loading chain…");
+  });
+
+  it("recovers a URL template after the template list fails and is retried", async () => {
+    navState.template = "7";
+    let calls = 0;
+    api.getStrategyTemplates.mockImplementation(() => {
+      calls += 1;
+      return calls === 1
+        ? Promise.reject(new Error("templates service down"))
+        : Promise.resolve([makeTemplate({ expiry: "2025-02-27" })]);
+    });
+    api.getExpiries.mockResolvedValue({ expiries: ["2025-01-30", "2025-02-27"] });
+    api.getChain.mockResolvedValue(chainResponse(12345));
+
+    const { harness, container } = mountPage();
+    await flushTimes(harness, 8);
+    expect(container.textContent).not.toContain("61,234");
+
+    click(findButton(container, "My Strategies"));
+    await flushTimes(harness, 2);
+    expect(container.textContent).toContain("templates service down");
+
+    const retry = findButton(container, "Retry");
+    expect(retry).toBeTruthy();
+    click(retry);
+    await flushTimes(harness, 8);
+
+    expect(api.getStrategyTemplates).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("61,234");
+    expect(expirySelect(container).value).toBe("2025-02-27");
+  });
+
+  it("does not apply an unknown template id after a genuinely successful list load", async () => {
+    navState.template = "999";
+    api.getExpiries.mockResolvedValue({ expiries: ["2025-01-30"] });
+    api.getStrategyTemplates.mockResolvedValue([]);
+
+    const { harness, container } = mountPage();
+    await flushTimes(harness, 8);
+
+    expect(api.getStrategyTemplates).toHaveBeenCalledTimes(1);
+    expect(container.textContent).not.toContain("61,234");
+    expect(container.textContent).not.toContain("templates service down");
+    expect(expirySelect(container).value).toBe("2025-01-30");
+  });
+
+  it("ignores a late template list response after the user switches symbol", async () => {
+    navState.template = "7";
+    const templates = deferred();
+    api.getStrategyTemplates.mockImplementationOnce(() => templates.promise).mockResolvedValue([]);
+    api.getExpiries.mockImplementation((symbol) =>
+      Promise.resolve({ expiries: symbol === "BANKNIFTY" ? ["2025-02-27"] : ["2025-01-30"] })
+    );
+    api.getChain.mockResolvedValue(chainResponse(20000));
+
+    const { harness, container } = mountPage();
+    await flushTimes(harness, 6);
+    click(findButton(container, "BANKNIFTY"));
+    await flushTimes(harness, 6);
+    expect(expirySelect(container).value).toBe("2025-02-27");
+
+    templates.resolve([makeTemplate({ name: "Late NIFTY Template", expiry: "2025-01-30", strike: 61234 })]);
+    await flushTimes(harness, 8);
+
+    expect(expirySelect(container).value).toBe("2025-02-27");
+    expect(container.textContent).not.toContain("61,234");
+  });
+});

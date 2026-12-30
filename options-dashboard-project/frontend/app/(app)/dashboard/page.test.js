@@ -19,6 +19,7 @@ const h = vi.hoisted(() => {
     regime: { regimes: [] },
     regimeReject: null,
     gexAnalytics: null,
+    latestSnapshot: null,
     marketStatus: "unknown",
     chain: null,
     lastUpdated: null,
@@ -72,7 +73,7 @@ vi.mock("@/lib/useChainFeed", () => ({
 }));
 
 vi.mock("@/lib/useGexCapture", () => ({
-  useGexCapture: () => ({ analytics: h.state.gexAnalytics, captureCount: 0, latestSnapshot: null }),
+  useGexCapture: () => ({ analytics: h.state.gexAnalytics, captureCount: 0, latestSnapshot: h.state.latestSnapshot }),
 }));
 
 import HomeCommandCentre from "./page";
@@ -107,6 +108,7 @@ function reset(overrides = {}) {
       regime: { regimes: [] },
       regimeReject: null,
       gexAnalytics: null,
+      latestSnapshot: null,
       marketStatus: "open",
       chain: null,
       lastUpdated: null,
@@ -121,6 +123,12 @@ function reset(overrides = {}) {
 }
 
 const { mount, flush, unmountAll } = createMounter(HomeCommandCentre);
+
+function tileContents(container, label) {
+  return [...container.querySelectorAll("div")]
+    .filter((el) => el.children.length === 0 && el.textContent.trim() === label)
+    .map((el) => el.parentElement?.textContent ?? "");
+}
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -239,5 +247,84 @@ describe("Home Command Centre (/dashboard)", () => {
     await flush();
     expect(container.textContent).toContain("capital unavailable");
     expect(container.textContent).toContain("Retry");
+  });
+
+  it("shows a fresh live snapshot's Net GEX and freshness label instead of a persisted history value", async () => {
+    reset({
+      latestSnapshot: { capturedAt: new Date().toISOString(), netGex: 123456 },
+      gexAnalytics: { current: { netGex: 987654 } },
+    });
+    const { container } = mount();
+    await flush();
+    const [tile] = tileContents(container, "Live chain Net GEX");
+    expect(tile).toContain("+₹1.23 L");
+    expect(tile).not.toContain("+₹9.88 L");
+    expect(tile).toContain("Calculated from the current option-chain payload");
+  });
+
+  it("keeps a fresh live value when historical analytics arrive after the capture", async () => {
+    reset({
+      latestSnapshot: { capturedAt: new Date().toISOString(), netGex: 123456 },
+      gexAnalytics: null,
+    });
+    const { container, root } = mount();
+    await flush();
+    expect(tileContents(container, "Live chain Net GEX")[0]).toContain("+₹1.23 L");
+
+    h.state.gexAnalytics = { current: { netGex: 987654 } };
+    await act(async () => {
+      root.render(<HomeCommandCentre />);
+      await Promise.resolve();
+    });
+    await flush();
+
+    const [tile] = tileContents(container, "Live chain Net GEX");
+    expect(tile).toContain("+₹1.23 L");
+    expect(tile).not.toContain("+₹9.88 L");
+    expect(tile).toContain("Calculated from the current option-chain payload");
+  });
+
+  it("shows no live Net GEX and a stale label for an expired capture", async () => {
+    reset({
+      latestSnapshot: {
+        capturedAt: new Date(Date.now() - 11 * 60 * 1000).toISOString(),
+        netGex: 123456,
+      },
+    });
+    const { container } = mount();
+    await flush();
+    const [tile] = tileContents(container, "Live chain Net GEX");
+    expect(tile).toContain("—");
+    expect(tile).not.toContain("+₹1.23 L");
+    expect(tile).toContain("Live GEX capture is stale");
+  });
+
+  it("fails safely for missing, invalid and future-dated capture timestamps", async () => {
+    const values = [undefined, "not-a-timestamp", new Date(Date.now() + 5 * 60 * 1000).toISOString()];
+    for (const capturedAt of values) {
+      reset({ latestSnapshot: { capturedAt, netGex: 123456 } });
+      const { container } = mount();
+      await flush();
+      const [tile] = tileContents(container, "Live chain Net GEX");
+      expect(tile).toContain("—");
+      expect(tile).not.toContain("+₹1.23 L");
+      expect(tile).toContain("Live GEX capture is stale");
+      unmountAll();
+    }
+  });
+
+  it("does not present a retained previous snapshot as current when the live feed fails", async () => {
+    reset({
+      latestSnapshot: { capturedAt: new Date().toISOString(), netGex: 123456 },
+      chainError: "feed down",
+      lastUpdated: new Date(),
+    });
+    const { container } = mount();
+    await flush();
+    const [tile] = tileContents(container, "Live chain Net GEX");
+    expect(tile).toContain("—");
+    expect(tile).not.toContain("+₹1.23 L");
+    expect(tile).toContain("Live GEX capture is stale");
+    expect(container.textContent).toContain("Market-data refresh failed");
   });
 });

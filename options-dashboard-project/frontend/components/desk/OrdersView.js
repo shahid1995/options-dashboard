@@ -137,7 +137,7 @@ export function OrderOptionBadge({ type }) {
 
 // ---- Tabs ----
 
-export function OrderTabs({ activeTab, onTabChange, counts }) {
+export function OrderTabs({ activeTab, onTabChange, counts, countsStatus = "ready" }) {
   return (
     <div
       style={{
@@ -156,7 +156,13 @@ export function OrderTabs({ activeTab, onTabChange, counts }) {
           : tab.key === "filled" ? counts.filled
           : tab.key === "rejected" ? counts.rejected
           : tab.key === "cancelled" ? counts.cancelled
-          : 0;
+          : null;
+        const displayCount =
+          count == null
+            ? countsStatus === "loading" || countsStatus === "retrying"
+              ? "…"
+              : "—"
+            : count;
         const isActive = activeTab === tab.key;
         return (
           <button
@@ -186,7 +192,7 @@ export function OrderTabs({ activeTab, onTabChange, counts }) {
                 color: isActive ? C.gold : C.faint,
               }}
             >
-              {count}
+              {displayCount}
             </span>
           </button>
         );
@@ -571,18 +577,38 @@ export default function OrdersPage() {
   }, [loggedIn, fetchOrders]);
 
   // Server-authoritative counts (not derived from a bounded order list).
+  // Counts have their own load state and retry path so an unavailable count
+  // is never rendered as a confirmed zero.
   const [statusCounts, setStatusCounts] = useState(null);
+  const [countsStatus, setCountsStatus] = useState("loading");
+  const [countsError, setCountsError] = useState(null);
   const countsRequestIdRef = useRef(0);
-  useEffect(() => {
-    if (!loggedIn) return;
+
+  const fetchCounts = useCallback((isRetry = false) => {
     const thisRequestId = ++countsRequestIdRef.current;
+    setCountsStatus(isRetry ? "retrying" : "loading");
+    setCountsError(null);
     getPaperOrderCounts()
       .then((data) => {
         if (thisRequestId !== countsRequestIdRef.current) return;
-        setStatusCounts(data || null);
+        setStatusCounts(data && typeof data === "object" ? data : {});
+        setCountsStatus("ready");
+        setCountsError(null);
       })
-      .catch(() => {});
-  }, [loggedIn]);
+      .catch((error) => {
+        if (thisRequestId !== countsRequestIdRef.current) return;
+        setCountsError(error?.message || "Order counts unavailable");
+        setCountsStatus("error");
+      });
+  }, []);
+
+  useEffect(() => {
+    if (!loggedIn) return;
+    fetchCounts();
+    return () => {
+      countsRequestIdRef.current += 1;
+    };
+  }, [loggedIn, fetchCounts]);
 
   const visibleOrders = useMemo(
     () => (Array.isArray(orders) ? orders : []).filter((order) => matchesOrderStatusTab(order.status, activeTab)),
@@ -590,7 +616,9 @@ export default function OrdersPage() {
   );
 
   const counts = useMemo(() => {
-    if (!statusCounts) return { total: 0, open: 0, filled: 0, rejected: 0, cancelled: 0 };
+    if (countsStatus !== "ready" || !statusCounts) {
+      return { total: null, open: null, filled: null, rejected: null, cancelled: null };
+    }
     const byStatus = statusCounts;
     const total = Object.values(byStatus).reduce((a, b) => a + (Number(b) || 0), 0);
     const open = (byStatus.PENDING || 0) + (byStatus.PARTIALLY_FILLED || 0);
@@ -598,7 +626,7 @@ export default function OrdersPage() {
     const rejected = (byStatus.REJECTED || 0) + (byStatus.FAILED || 0);
     const cancelled = (byStatus.CANCELLED || 0) + (byStatus.EXPIRED || 0);
     return { total, open, filled, rejected, cancelled };
-  }, [statusCounts]);
+  }, [countsStatus, statusCounts]);
 
   if (sessionExpired) return <SessionExpired />;
   if (loggedIn === null && error) return <ErrorState message={error} onRetry={checkSession} />;
@@ -624,7 +652,36 @@ export default function OrdersPage() {
       </div>
 
       {/* Tabs */}
-      <OrderTabs activeTab={activeTab} onTabChange={setActiveTab} counts={counts} />
+      <OrderTabs
+        activeTab={activeTab}
+        onTabChange={setActiveTab}
+        counts={counts}
+        countsStatus={countsStatus}
+      />
+      {countsStatus === "error" || countsStatus === "retrying" ? (
+        <div
+          data-testid={countsStatus === "error" ? "counts-unavailable" : "counts-retrying"}
+          role="status"
+          style={{
+            fontSize: 11.5,
+            color: countsStatus === "error" ? C.red : C.muted,
+            marginBottom: 12,
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            flexWrap: "wrap",
+          }}
+        >
+          {countsStatus === "retrying" ? "Retrying order counts…" : countsError || "Order counts unavailable."}
+          <button
+            type="button"
+            onClick={() => fetchCounts(true)}
+            style={{ fontSize: 11, color: C.gold, background: "none", border: `1px solid ${C.border}`, borderRadius: 4, padding: "2px 8px", cursor: "pointer" }}
+          >
+            Retry counts
+          </button>
+        </div>
+      ) : null}
 
       {/* Filters */}
       <OrderFilters filters={filters} onFilterChange={setFilters} isMobile={isMobile} />

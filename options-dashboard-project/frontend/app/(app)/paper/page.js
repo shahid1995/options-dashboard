@@ -272,13 +272,21 @@ function PaperTradingPageInner() {
       setExpiries(exps);
       if (exps.length) {
         const pending = pendingTemplateExpiryRef.current;
+        const explicitExpiry = explicitExpiryRef.current;
         if (pending && exps.includes(pending)) {
           setExpiry(pending);
           pendingTemplateExpiryRef.current = null;
-        } else if (!pending) {
-          setExpiry(exps[0]);
+          explicitExpiryRef.current = pending;
+        } else if (explicitExpiry && exps.includes(explicitExpiry)) {
+          setExpiry(explicitExpiry);
+          if (pending) pendingTemplateExpiryRef.current = null;
         } else {
+          // Pending or template expiry is not available for this symbol.
+          // Show an available expiry; template legs keep their saved expiry
+          // and remain blocked by execution validation.
           pendingTemplateExpiryRef.current = null;
+          explicitExpiryRef.current = null;
+          setExpiry(exps[0]);
         }
       }
     } catch (e) {
@@ -307,6 +315,7 @@ function PaperTradingPageInner() {
     // Snapshot the pending expiry owned by THIS request so an obsolete
     // completion handler can never clear/modify a newer request's state.
     const pendingExpiryAtStart = pendingTemplateExpiryRef.current;
+    explicitExpiryRef.current = null;
     setExpiry(null);
     setExpiries([]);
     setChainCache({});
@@ -322,15 +331,23 @@ function PaperTradingPageInner() {
         setExpiries(exps);
         if (exps.length) {
           const ownsPending = pendingTemplateExpiryRef.current === pendingExpiryAtStart;
+          const explicitExpiry = explicitExpiryRef.current;
           if (ownsPending && pendingExpiryAtStart && exps.includes(pendingExpiryAtStart)) {
             setExpiry(pendingExpiryAtStart);
             pendingTemplateExpiryRef.current = null;
-          } else if (!pendingTemplateExpiryRef.current) {
+            explicitExpiryRef.current = pendingExpiryAtStart;
+          } else if (explicitExpiry && exps.includes(explicitExpiry)) {
+            // A template (or explicit selection) set an exact expiry while
+            // this list was loading; do not replace it with exps[0].
+            setExpiry(explicitExpiry);
+            if (ownsPending) pendingTemplateExpiryRef.current = null;
+          } else {
+            // Pending or template expiry is not available for this symbol.
+            // Show an available expiry; template legs keep their saved expiry
+            // and remain blocked by execution validation.
+            if (ownsPending) pendingTemplateExpiryRef.current = null;
+            explicitExpiryRef.current = null;
             setExpiry(exps[0]);
-          } else if (ownsPending) {
-            // Pending expiry not available for this symbol; release it so the
-            // template can fall back to its own first expiry.
-            pendingTemplateExpiryRef.current = null;
           }
         } else if (pendingTemplateExpiryRef.current === pendingExpiryAtStart) {
           pendingTemplateExpiryRef.current = null;
@@ -428,11 +445,13 @@ function PaperTradingPageInner() {
     try {
       const data = await getStrategyTemplates();
       setMyTemplates(data);
+      // Mark the list as loaded only after a successful response so a failed
+      // request cannot permanently classify a URL template as unknown.
+      setMyTemplatesLoaded(true);
     } catch (e) {
       setMyTemplatesError(e.response?.data?.detail || e.message || "Failed to load templates");
     } finally {
       setMyTemplatesLoading(false);
-      setMyTemplatesLoaded(true);
     }
   }, []);
 
@@ -457,6 +476,9 @@ function PaperTradingPageInner() {
   const [pendingTemplate, setPendingTemplate] = useState(null);
   const pendingTemplateSourceRef = useRef(null);
   const pendingTemplateExpiryRef = useRef(null);
+  // Exact expiry chosen by a template or by the user. The expiry-list
+  // response must not replace it with the default exps[0].
+  const explicitExpiryRef = useRef(null);
   useEffect(() => {
     if (!loggedIn || !searchParams) return;
     const wanted = searchParams.get("template");
@@ -467,6 +489,9 @@ function PaperTradingPageInner() {
     if (myTemplatesLoading || !myTemplatesLoaded) return;
     const match = myTemplates.find((t) => String(t.id) === wanted);
     if (!match) {
+      // If the latest list request failed, the ID is not known to be unknown.
+      // Wait for a successful retry instead of permanently skipping it.
+      if (myTemplatesError) return;
       // Invalid / unknown template id: do not corrupt state; mark as skipped so
       // we do not keep retrying on every render.
       templateParamSkipped.current = wanted;
@@ -484,7 +509,7 @@ function PaperTradingPageInner() {
     }
     setPendingTemplate(match);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loggedIn, myTemplates, myTemplatesLoading, myTemplatesLoaded, searchParams, symbol]);
+  }, [loggedIn, myTemplates, myTemplatesLoading, myTemplatesLoaded, myTemplatesError, searchParams, symbol]);
 
   // Load the DB-backed paper journal (account, stats, trade log).
   const loadJournal = useCallback(() => {
@@ -1360,6 +1385,7 @@ function PaperTradingPageInner() {
     setShowAddLeg(false);
     if (sameSymbol) {
       setLegs(d.legs.map((l) => ({ ...l })));
+      explicitExpiryRef.current = d.expiry ?? null;
       setExpiry(d.expiry ?? null);
       if (d.expiry && !chainCache[d.expiry]) loadChain(d.expiry);
     } else {
@@ -1368,6 +1394,7 @@ function PaperTradingPageInner() {
       setSymbol(d.symbol ?? "NIFTY");
       setTimeout(() => {
         setLegs(d.legs.map((l) => ({ ...l })));
+        explicitExpiryRef.current = d.expiry ?? null;
         setExpiry(d.expiry ?? null);
         if (d.expiry && !chainCache[d.expiry]) loadChain(d.expiry);
         strategyDirtyRef.current = false;
@@ -1429,6 +1456,7 @@ function PaperTradingPageInner() {
     // resolves the new expiry asynchronously; only set it directly here when
     // no symbol transition is pending.
     const firstExpiry = tpl.legs?.[0]?.expiry;
+    explicitExpiryRef.current = firstExpiry ?? null;
     if (firstExpiry && !pendingTemplateExpiryRef.current) {
       setExpiry(firstExpiry);
       if (!chainCache[firstExpiry]) loadChain(firstExpiry);
@@ -1873,7 +1901,7 @@ function PaperTradingPageInner() {
               <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
                 <select
                   value={expiry ?? ""}
-                  onChange={(e) => { strategyDirtyRef.current = true; setExpiry(e.target.value); }}
+                  onChange={(e) => { strategyDirtyRef.current = true; explicitExpiryRef.current = e.target.value; setExpiry(e.target.value); }}
                   style={{ background: C.surface2, color: C.text, border: `1px solid ${C.border}`, borderRadius: 6, padding: "5px 8px", fontSize: 11.5, flex: 1, minWidth: 120 }}
                 >
                   {expiries.map((exp) => (

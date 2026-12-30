@@ -63,6 +63,27 @@ function RaceProbe() {
   );
 }
 
+function LoginRaceProbe() {
+  const auth = useAuth();
+  return React.createElement(
+    "div",
+    null,
+    React.createElement("span", null, stateText(auth)),
+    React.createElement(
+      "button",
+      { type: "button", onClick: () => auth.login("user@test.com", "password").catch(() => {}) },
+      "Email login"
+    ),
+    React.createElement(
+      "button",
+      { type: "button", onClick: () => auth.loginWithGoogle("google-id-token").catch(() => {}) },
+      "Google login"
+    ),
+    React.createElement("button", { type: "button", onClick: auth.refresh }, "Refresh"),
+    React.createElement("button", { type: "button", onClick: auth.logout }, "Sign out")
+  );
+}
+
 function stateOf(container) {
   return container.querySelector("span").textContent;
 }
@@ -669,5 +690,92 @@ describe("useAuth — cookie-only session", () => {
     await clickAndFlush(harness, container, "Sign out");
     expect(stateOf(container)).toBe("signed out");
     expect(session.clearSessionId).toHaveBeenCalled();
+  });
+});
+
+describe("useAuth — login and logout concurrency", () => {
+  it("keeps an email login that succeeds before an older status response returns logged_in:false", async () => {
+    const pendingStatus = deferred();
+    api.getStatus.mockImplementationOnce(() => pendingStatus.promise);
+    api.loginEmail.mockResolvedValue({
+      session_id: "sid-email",
+      user: { user_id: "email-user", email: "email@test.com" },
+    });
+    const harness = createMounter(LoginRaceProbe);
+    mounted.push(harness);
+    const { container } = harness.mount();
+
+    await harness.flush();
+    expect(stateOf(container)).toBe("loading");
+    click(findButton(container, "Email login"));
+    await harness.flush();
+
+    expect(stateOf(container)).toBe("signed in:email-user");
+    expect(session.setSessionId).toHaveBeenCalledWith("sid-email");
+
+    pendingStatus.resolve({ logged_in: false });
+    await harness.flush();
+
+    expect(stateOf(container)).toBe("signed in:email-user");
+    expect(session.clearSessionId).not.toHaveBeenCalled();
+    expect(api.getMe).not.toHaveBeenCalled();
+  });
+
+  it("keeps a Google login that succeeds before an older status response", async () => {
+    const pendingStatus = deferred();
+    api.getStatus.mockImplementationOnce(() => pendingStatus.promise);
+    api.loginGoogle.mockResolvedValue({
+      session_id: "sid-google",
+      user: { user_id: "google-user", email: "google@test.com" },
+    });
+    const harness = createMounter(LoginRaceProbe);
+    mounted.push(harness);
+    const { container } = harness.mount();
+
+    await harness.flush();
+    expect(stateOf(container)).toBe("loading");
+    click(findButton(container, "Google login"));
+    await harness.flush();
+
+    expect(stateOf(container)).toBe("signed in:google-user");
+    expect(session.setSessionId).toHaveBeenCalledWith("sid-google");
+
+    pendingStatus.resolve({ logged_in: false });
+    await harness.flush();
+
+    expect(stateOf(container)).toBe("signed in:google-user");
+    expect(session.clearSessionId).not.toHaveBeenCalled();
+    expect(api.getMe).not.toHaveBeenCalled();
+  });
+
+  it("settles loading and shows the logout error when logout fails during a pending status refresh", async () => {
+    api.getStatus.mockResolvedValueOnce({ logged_in: true });
+    api.getMe.mockResolvedValueOnce(USER_1);
+    const pendingRefresh = deferred();
+    api.getStatus.mockImplementationOnce(() => pendingRefresh.promise);
+    api.logoutUser.mockRejectedValueOnce(new Error("network down"));
+    const harness = createMounter(RaceProbe);
+    mounted.push(harness);
+    const { container } = harness.mount();
+
+    await harness.flush();
+    expect(stateOf(container)).toBe("signed in:user-1");
+
+    click(findButton(container, "Refresh"));
+    await harness.flush();
+    expect(stateOf(container)).toBe("loading");
+
+    click(findButton(container, "Sign out"));
+    await harness.flush();
+
+    // The failure path must clear loading and preserve authenticated state.
+    expect(stateOf(container)).toBe("signed in:user-1:logout-error:network down");
+    expect(session.clearSessionId).not.toHaveBeenCalled();
+
+    // An obsolete status refresh cannot overwrite the state after logout failed.
+    pendingRefresh.resolve({ logged_in: false });
+    await harness.flush();
+    expect(stateOf(container)).toBe("signed in:user-1:logout-error:network down");
+    expect(session.clearSessionId).not.toHaveBeenCalled();
   });
 });

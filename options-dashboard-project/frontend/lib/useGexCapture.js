@@ -82,9 +82,24 @@ export function useGexCapture(chain, options = {}) {
     let cancelled = false;
     (async () => {
       try {
-        const snapshots = await loadSnapshots(symbol, { limit: bufferSize });
-        if (!cancelled && snapshots.length > 0 && bufferRef.current && prevInstrumentRef.current === instrument) {
-          bufferRef.current.load(snapshots);
+        const snapshots = await loadSnapshots(symbol, { limit: bufferSize, expiry });
+        const selectedSymbol = String(symbol).toUpperCase();
+        const matching = Array.isArray(snapshots)
+          ? snapshots.filter((snapshot) => {
+              if (!snapshot || typeof snapshot !== "object") return false;
+              const snapshotSymbol = snapshot.symbol ?? snapshot.underlying ?? null;
+              if (snapshotSymbol == null || String(snapshotSymbol).toUpperCase() !== selectedSymbol) {
+                return false;
+              }
+              if (expiry != null) {
+                const snapshotExpiry = snapshot.expiry ?? snapshot.expiry_date ?? null;
+                if (snapshotExpiry !== expiry) return false;
+              }
+              return true;
+            })
+          : [];
+        if (!cancelled && matching.length > 0 && bufferRef.current && prevInstrumentRef.current === instrument) {
+          bufferRef.current.load(matching);
           setCaptureCount(bufferRef.current.size());
           // Compute analytics from loaded history
           const result = computeGexAnalytics(bufferRef.current, { valuationDate });
@@ -111,6 +126,13 @@ export function useGexCapture(chain, options = {}) {
 
     const spot = chain.underlying_spot_price;
     if (!spot || !Number.isFinite(spot) || spot <= 0) return;
+
+    // Reject a payload that belongs to a different instrument or expiry than
+    // the current selection. During a transition the previous chain can still
+    // be passed for one render, and it must never be captured or persisted
+    // under the new instrument.
+    if (symbol != null && chain.symbol !== symbol) return;
+    if (expiry != null && chain.expiry_date !== expiry) return;
 
     const effectiveSymbol = symbol ?? chain.symbol ?? "NIFTY";
     const now = new Date();

@@ -67,7 +67,6 @@ function StrategyCard({
                 value={renameValue}
                 onChange={(event) => onRenameValueChange(event.target.value)}
                 aria-label="Strategy name"
-                autoFocus
                 required
                 style={{ ...btn, flex: "1 1 150px", minWidth: 0, cursor: "text" }}
               />

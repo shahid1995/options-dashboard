@@ -253,8 +253,8 @@ function HomeCommandCentreInner() {
     sessionExpired: chainSessionExpired,
   } = useChainFeed(symbol, expiry, !!loggedIn && !!expiry);
 
-  // Existing GEX snapshot hook: analytics only, no extra polling loop beyond it.
-  const { analytics: gexAnalytics, latestSnapshot } = useGexCapture(chain, {
+  // Existing GEX snapshot hook: live snapshot only, no extra polling loop.
+  const { latestSnapshot } = useGexCapture(chain, {
     symbol,
     expiry,
     persistToBackend: false,
@@ -388,12 +388,17 @@ function HomeCommandCentreInner() {
   // A capture is fresh only when its timestamp is valid and younger than two
   // capture cycles (10 minutes); older or invalid captures are stale.
   const GEX_LIVE_FRESHNESS_MS = 10 * 60 * 1000;
-  const captureTime = latestSnapshot?.timestamp ? new Date(latestSnapshot.timestamp).getTime() : NaN;
+  const now = Date.now();
+  const captureTime =
+    latestSnapshot?.capturedAt != null ? new Date(latestSnapshot.capturedAt).getTime() : Number.NaN;
   const isFreshCapture =
+    latestSnapshot != null &&
+    !chainError &&
     Number.isFinite(captureTime) &&
-    captureTime <= Date.now() + 60 * 1000 &&
-    Date.now() - captureTime <= GEX_LIVE_FRESHNESS_MS;
-  const netGex = latestSnapshot && isFreshCapture ? (gexAnalytics?.current?.netGex ?? null) : null;
+    captureTime <= now &&
+    now - captureTime <= GEX_LIVE_FRESHNESS_MS &&
+    Number.isFinite(latestSnapshot.netGex);
+  const netGex = isFreshCapture ? latestSnapshot.netGex : null;
   const gexStatusHint =
     netGex != null
       ? "Calculated from the current option-chain payload"

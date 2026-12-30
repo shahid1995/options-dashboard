@@ -593,25 +593,39 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
   const [hasToken, setHasToken] = useState(null);
   const [tokenInput, setTokenInput] = useState("");
   const [loading, setLoading] = useState(false);
+  const [statusLoading, setStatusLoading] = useState(false);
+  const [statusError, setStatusError] = useState(null);
   const [message, setMessage] = useState(null);
   const [isError, setIsError] = useState(false);
 
   const requestIdRef = useRef(0);
-  const mountedRef = useRef(true);
+  const mountedRef = useRef(false);
 
   useEffect(() => {
+    // Set on every setup, not only the initial render. React Strict Mode
+    // replays setup -> cleanup -> setup in development, and the effect must
+    // be marked mounted again after the replay.
+    mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
 
   const checkStatus = useCallback(async () => {
     const requestId = ++requestIdRef.current;
+    setStatusLoading(true);
+    setStatusError(null);
     try {
       const result = await getAnalyticsTokenStatus();
       if (!mountedRef.current || requestId !== requestIdRef.current) return;
-      setHasToken(result.has_analytics_token);
-    } catch {
+      setHasToken(Boolean(result?.has_analytics_token));
+      setStatusError(null);
+    } catch (err) {
       if (!mountedRef.current || requestId !== requestIdRef.current) return;
-      setHasToken(null);
+      // Keep the last confirmed status; surface the refresh failure separately.
+      setStatusError(err?.response?.data?.detail || err?.message || "Could not check analytics token status");
+    } finally {
+      if (mountedRef.current && requestId === requestIdRef.current) {
+        setStatusLoading(false);
+      }
     }
   }, []);
 
@@ -619,49 +633,69 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
     checkStatus();
   }, [checkStatus]);
 
-  const handleStore = async (e) => {
-    e.preventDefault();
+  const invalidateStatusRead = () => {
     // Invalidate any in-flight status read so it cannot overwrite the mutation.
     requestIdRef.current += 1;
+    setStatusLoading(false);
+  };
+
+  const handleStore = async (e) => {
+    e.preventDefault();
+    invalidateStatusRead();
     setLoading(true);
     setMessage(null);
     setIsError(false);
     try {
       await connectAnalyticsToken(tokenInput);
+      // The mutation result is confirmed state. Keep mutation loading
+      // independent from the follow-up status refresh.
+      setHasToken(true);
       setMessage("Analytics Token stored successfully.");
       setTokenInput("");
-      // The token mutation is already confirmed. Do not keep its loading
-      // state hostage to a separate status read that may stall or time out.
       void checkStatus();
       onStatusChange?.();
     } catch (err) {
       setMessage(err?.response?.data?.detail || err.message || "Failed to store token");
       setIsError(true);
+      // A failed save can have invalidated an accurate initial read. Refresh
+      // again so an existing token is not left looking unknown.
+      void checkStatus();
     } finally {
       setLoading(false);
     }
   };
 
   const handleRemove = async () => {
-    // Invalidate any in-flight status read so it cannot overwrite the mutation.
-    requestIdRef.current += 1;
+    invalidateStatusRead();
     setLoading(true);
     setMessage(null);
     setIsError(false);
     try {
       await removeAnalyticsToken();
+      setHasToken(false);
       setMessage("Analytics Token removed.");
-      // The token mutation is already confirmed. Do not keep its loading
-      // state hostage to a separate status read that may stall or time out.
       void checkStatus();
       onStatusChange?.();
     } catch (err) {
       setMessage(err?.response?.data?.detail || err.message || "Failed to remove token");
       setIsError(true);
+      void checkStatus();
     } finally {
       setLoading(false);
     }
   };
+
+  const statusLabel = statusError
+    ? hasToken === null
+      ? "STATUS UNAVAILABLE"
+      : hasToken
+        ? "CONNECTED"
+        : "NOT CONNECTED"
+    : hasToken === null
+      ? "CHECKING…"
+      : hasToken
+        ? "CONNECTED"
+        : "NOT CONNECTED";
 
   return (
     <div style={card}>
@@ -677,15 +711,39 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
         <div style={sectionTitle}>Analytics Token</div>
         <StatusChip
           active={hasToken === true}
-          label={
-            hasToken === null
-              ? "CHECKING…"
-              : hasToken
-                ? "CONNECTED"
-                : "NOT CONNECTED"
-          }
+          label={statusLabel}
         />
       </div>
+
+      {statusError ? (
+        <div
+          role="alert"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            flexWrap: "wrap",
+            fontSize: 11.5,
+            color: C.red,
+            background: "rgba(228,90,90,0.08)",
+            border: "1px solid rgba(228,90,90,0.25)",
+            borderRadius: 8,
+            padding: "8px 10px",
+            marginBottom: 12,
+          }}
+        >
+          <span>{statusError}</span>
+          <button
+            type="button"
+            onClick={() => { void checkStatus(); }}
+            disabled={statusLoading}
+            style={{ ...btnOutline, padding: "3px 10px", fontSize: 11 }}
+          >
+            {statusLoading ? "Checking…" : "Retry"}
+          </button>
+        </div>
+      ) : null}
 
       {hasToken ? (
         <div>

@@ -115,10 +115,13 @@ function useAuthState(enabled = true) {
     setAuthError(null);
     try {
       const result = await loginEmail(email, password);
+      // Invalidate status checks that started before this login succeeded.
+      authRequestId.current += 1;
       if (result.session_id) {
         setSessionId(result.session_id);
       }
       setUser(result.user || null);
+      setLoading(false);
       setAccountInactive(false);
       setSessionError(null);
       return result;
@@ -145,10 +148,13 @@ function useAuthState(enabled = true) {
     setAuthError(null);
     try {
       const result = await loginGoogle(credential, state);
+      // Invalidate status checks that started before this login succeeded.
+      authRequestId.current += 1;
       if (result.session_id) {
         setSessionId(result.session_id);
       }
       setUser(result.user || null);
+      setLoading(false);
       setAccountInactive(false);
       setSessionError(null);
       return result;
@@ -211,6 +217,7 @@ function useAuthState(enabled = true) {
     } else {
       // Preserve the authenticated user and session transport; surface error.
       setLogoutError(errorMsg);
+      setLoading(false);
     }
     logoutInProgress.current = false;
   }, []);
