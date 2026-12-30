@@ -231,7 +231,7 @@ def _log_ingestion(
         expiry_date=expiry_date,
         session_date=session_date,
         started_at=now_str,
-        completed_at=now_str if status in ("SUCCESS", "FAILED", "PARTIAL") else None,
+        completed_at=now_str if status in ("SUCCESS", "FAILED", "PARTIAL", "CANCELLED") else None,
         status=status,
         api_calls=api_calls,
         rows_fetched=rows_fetched,
@@ -635,6 +635,9 @@ class BackfillOrchestrator:
                 except UpstoxClientError as e:
                     result.errors.append(f"Chunk {chunk_start}: {e.message}")
                 except Exception as e:  # pylint: disable=broad-exception-caught  # per-chunk isolation: one bad chunk must not abort the backfill
+                    # Roll back any rows flushed but not committed by this failed
+                    # chunk so they cannot be accidentally committed later.
+                    self.db.rollback()
                     result.errors.append(f"Chunk {chunk_start}: {e}")
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"

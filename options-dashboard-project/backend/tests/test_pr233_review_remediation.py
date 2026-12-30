@@ -29,7 +29,7 @@ class TestAuthCallbackOffload:
 
         source = inspect.getsource(auth.callback)
         assert "await asyncio.to_thread(" in source
-        assert "token_store.set_token" in source
+        assert "_persist_oauth_identity_sync" in source
 
     @pytest.mark.asyncio
     async def test_to_thread_runs_set_token_and_preserves_return(self):
@@ -64,6 +64,33 @@ class TestAuthCallbackOffload:
 
 
 # ---------------------------------------------------------------------------
+
+
+    @pytest.mark.asyncio
+    async def test_to_thread_returns_session_id(
+        self,
+    ):
+        """Verify that to_thread returns the session_id from set_token."""
+        import threading
+
+        loop_thread = threading.get_ident()
+        seen = {}
+
+        def fake_set_token(token, **kwargs):
+            seen["token"] = token
+            seen["connection_id"] = kwargs.get("connection_id")
+            seen["thread"] = threading.get_ident()
+            return "session-xyz"
+
+        result = await asyncio.to_thread(
+            fake_set_token, "access-token", connection_id="conn-1"
+        )
+
+        assert result == "session-xyz"
+        assert seen["token"] == "access-token"
+        assert seen["connection_id"] == "conn-1"
+        assert seen["thread"] != loop_thread
+
 # C: lifespan shutdown always runs rate_limiter.cleanup(), even on cancel
 # ---------------------------------------------------------------------------
 

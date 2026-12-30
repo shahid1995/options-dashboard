@@ -209,7 +209,7 @@ async def _await_worker_settled(work: "asyncio.Future"):
             await asyncio.shield(work)
         except asyncio.CancelledError:
             continue  # still pending: keep waiting so cleanup can be accurate
-        except Exception:
+        except Exception:  # pylint: disable=broad-exception-caught  # worker result retrieval boundary: any failure means no usable result
             return None
     if work.cancelled():
         return None
@@ -296,7 +296,7 @@ async def callback(
                 expires_at,
             )
         )
-    except Exception:  # pragma: no cover - scheduling failure
+    except Exception:  # pylint: disable=broad-exception-caught  # pragma: no cover - scheduling failure: any error means redirect with login error
         logger.exception("Failed to schedule OAuth identity persistence")
         return RedirectResponse(
             f"{settings.FRONTEND_ORIGIN}?login_error=account_setup_failed"
@@ -315,7 +315,11 @@ async def callback(
             try:
                 await asyncio.to_thread(_discard_cancelled_login_sync, committed_session_id)
             except asyncio.CancelledError:
-                _discard_cancelled_login_sync(committed_session_id)
+                # Repeated cancellation: run cleanup in a worker thread
+                # (never synchronously on the event loop).
+                await asyncio.to_thread(
+                    _discard_cancelled_login_sync, committed_session_id
+                )
                 raise
             except Exception:  # pylint: disable=broad-exception-caught  # pragma: no cover - defensive cleanup
                 logger.exception("Cleanup after cancelled OAuth callback failed")

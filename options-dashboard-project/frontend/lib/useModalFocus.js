@@ -36,7 +36,10 @@ export function getFocusable(container) {
 // or the hook itself records document.activeElement at open time.
 export function useModalFocus(active, containerRef, onClose) {
   const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  // Update the ref in an effect to avoid render-time mutation.
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
   const openerRef = useRef(null);
 
   useEffect(() => {
