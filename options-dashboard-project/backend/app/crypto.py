@@ -162,8 +162,8 @@ def _previous_keys() -> list[str]:
     if not stripped:
         return []
 
-    if raw.startswith(_PREV_JSON_PREFIX):
-        body = raw[len(_PREV_JSON_PREFIX):].strip()
+    if stripped.startswith(_PREV_JSON_PREFIX):
+        body = stripped[len(_PREV_JSON_PREFIX):].strip()
         try:
             parsed = json.loads(body)
         except json.JSONDecodeError as exc:
@@ -176,8 +176,8 @@ def _previous_keys() -> list[str]:
             )
         return _validate_previous_keys(parsed)
 
-    if raw.startswith(_PREV_STR_PREFIX):
-        return _parse_legacy_comma_list(raw[len(_PREV_STR_PREFIX):])
+    if stripped.startswith(_PREV_STR_PREFIX):
+        return _parse_legacy_comma_list(stripped[len(_PREV_STR_PREFIX):])
 
     # Bare value: only treat as JSON when it IS a valid JSON array of strings.
     if stripped.startswith("["):
@@ -190,7 +190,7 @@ def _previous_keys() -> list[str]:
         # Not a valid JSON array of strings -> fall through to the legacy parse
         # so a literal legacy key such as ``[old-key`` is preserved as one key.
 
-    return _parse_legacy_comma_list(raw)
+    return _parse_legacy_comma_list(stripped)
 
 
 def _parse_legacy_comma_list(text: str) -> list[str]:
@@ -270,7 +270,9 @@ def encrypt(plaintext: str) -> str:
     """
     key = _require_key()
     salt = secrets.token_bytes(_SALT_BYTES)
-    fernet = _cached_fernet(key, salt)
+    # Encrypt uses a one-off random salt, so the derived Fernet is never
+    # reused; derive directly to avoid polluting the decrypt LRU cache.
+    fernet = Fernet(_derive_key(key, salt))
     token = fernet.encrypt(plaintext.encode("utf-8")).decode("utf-8")
     salt_b64 = base64.urlsafe_b64encode(salt).decode("ascii")
     return f"{ENVELOPE_PREFIX}{salt_b64}:{token}"

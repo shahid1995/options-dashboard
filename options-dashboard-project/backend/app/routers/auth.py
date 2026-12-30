@@ -247,22 +247,32 @@ async def callback(
     # Resolve user's per-user credentials from the bound session.
     # Deterministic: we know exactly which session initiated this OAuth flow.
     user_credentials: dict = {}
-    user_id_for_connection: str | None = None
 
     if bound_session_id:
-        pre_db = SessionLocal()
-        try:
-            session = get_active_session(pre_db, bound_session_id)
-            if session is not None:
-                user_id_for_connection = session.user_id
+        def _resolve_credentials_sync() -> tuple[str | None, dict]:
+            """Run credential resolution (including PBKDF2 decryption) on a
+            worker thread so the async event loop is never blocked."""
+            db = SessionLocal()
+            try:
+                session = get_active_session(db, bound_session_id)
+                if session is None:
+                    return None, {}
+                uid = session.user_id
                 try:
-                    user_credentials = resolve_user_credentials(
-                        user_id_for_connection, broker_id, pre_db
-                    )
+                    creds = resolve_user_credentials(uid, broker_id, db)
                 except ValueError:
-                    pass  # No stored credentials — will use platform key fallback
-        finally:
-            pre_db.close()
+                    return uid, {}  # No stored credentials — platform key fallback
+                return uid, creds
+            finally:
+                db.close()
+
+        try:
+            _, user_credentials = await asyncio.to_thread(
+                _resolve_credentials_sync
+            )
+        except Exception:  # pylint: disable=broad-exception-caught  # pragma: no cover - defensive
+            logger.exception("Failed to resolve user credentials")
+            user_credentials = {}
 
     try:
         # Create adapter with USER's credentials — both exchange and profile
