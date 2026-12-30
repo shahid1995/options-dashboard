@@ -11,6 +11,7 @@ import {
   forgotPassword,
   verifyMfa,
 } from "@/lib/api";
+import { safeRedirectPath } from "@/lib/session";
 import { useRouter } from "next/navigation";
 
 const INPUT_STYLE = {
@@ -329,7 +330,7 @@ export default function AuthModal({ open, onClose, onAuth, mode = "signin", mfaC
     setTimeout(() => {
       onClose();
       const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "").replace(/\/$/, "");
-      const target = destination.startsWith("/") ? destination : `/${destination}`;
+      const target = safeRedirectPath(destination);
       if (appUrl) {
         window.location.assign(`${appUrl}${target}`);
       } else if (onAuth) {

@@ -11,6 +11,7 @@ import {
   consumeGoogleLinkIntent,
   setGoogleLinkResult,
   setPendingMfaChallenge,
+  safeRedirectPath,
   MFA_REQUIRED_EVENT,
 } from "@/lib/session";
 import { linkGoogle, loginGoogle } from "@/lib/api";
@@ -64,9 +65,9 @@ function GoogleRedirectHandler() {
         }
         const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "").replace(/\/$/, "");
         if (appUrl) {
-          window.location.assign(`${appUrl}${destination.startsWith("/") ? "" : "/"}${destination}`);
+          window.location.assign(`${appUrl}${safeRedirectPath(destination)}`);
         } else {
-          router.push(destination);
+          router.push(safeRedirectPath(destination));
         }
       })
       .catch((err) => {
