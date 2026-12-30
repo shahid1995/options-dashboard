@@ -38,6 +38,18 @@ ALLOWED_TEST_DATABASE_NAMES = frozenset({"strikenova_test"})
 #: Destructive test databases must live on this machine.
 ALLOWED_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
+#: libpq environment variables that can override the validated connection
+#: target. PGHOSTADDR supplies the network address even when the URL (or
+#: PGHOST) names localhost, and PGSERVICE/PGSERVICEFILE can inject connection
+#: defaults. Any non-empty routing override is refused (fail closed).
+LIBPQ_ROUTING_ENV_VARS = (
+    "PGHOSTADDR",
+    "PGHOST",
+    "PGPORT",
+    "PGSERVICE",
+    "PGSERVICEFILE",
+)
+
 
 class UnsafeTestDatabaseError(RuntimeError):
     """The configured PostgreSQL target is not an approved test database."""
@@ -83,6 +95,16 @@ def validate_destructive_test_database(
             f"explicit destructive-test opt-in missing "
             f"(set {TEST_POSTGRES_ALLOW_DESTRUCTIVE_ENV}=1)"
         )
+
+    # libpq reads PG* environment variables as connection defaults. They are
+    # checked even when an explicit URL is supplied, because libpq still
+    # consults them for parameters the URL does not set (notably hostaddr).
+    for env_name in LIBPQ_ROUTING_ENV_VARS:
+        if (os.getenv(env_name) or "").strip():
+            _reject(
+                f"{env_name} is set; libpq routing environment overrides are "
+                f"not allowed for destructive test databases"
+            )
 
     try:
         url = make_url(test_url.strip())

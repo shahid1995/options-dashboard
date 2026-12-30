@@ -11,6 +11,7 @@ import pytest
 
 from tests import test_postgres_integration as pg_mod
 from tests._postgres_test_db_guard import (
+    LIBPQ_ROUTING_ENV_VARS,
     TEST_POSTGRES_ALLOW_DESTRUCTIVE_ENV,
     TEST_POSTGRES_URL_ENV,
     UnsafeTestDatabaseError,
@@ -26,6 +27,10 @@ def _clean_guard_env(monkeypatch):
     monkeypatch.delenv(TEST_POSTGRES_URL_ENV, raising=False)
     monkeypatch.delenv(TEST_POSTGRES_ALLOW_DESTRUCTIVE_ENV, raising=False)
     monkeypatch.delenv("DATABASE_URL", raising=False)
+    # Keep guard tests hermetic on machines that export libpq connection
+    # defaults (the guard itself fails closed when these are set).
+    for env_name in LIBPQ_ROUTING_ENV_VARS:
+        monkeypatch.delenv(env_name, raising=False)
     # The integration module captures its default target at import time (for
     # collection/skip logic). The CI postgres job exports an approved target,
     # so reset that captured value too and let each test set it explicitly.
@@ -240,6 +245,28 @@ class TestGuardRejectsUnsafeTargets:
                 allow_destructive="1",
             ) == APPROVED_URL
 
+    @pytest.mark.parametrize("env_name", LIBPQ_ROUTING_ENV_VARS)
+    def test_libpq_routing_environment_override_is_rejected(self, monkeypatch, env_name):
+        # PGHOSTADDR redirects the network address libpq connects to even when
+        # the URL names localhost; PGSERVICE/PGSERVICEFILE can inject defaults.
+        monkeypatch.setenv(env_name, "203.0.113.10")
+        with pytest.raises(UnsafeTestDatabaseError) as exc_info:
+            validate_destructive_test_database(
+                APPROVED_URL, app_database_url="", allow_destructive="1"
+            )
+        message = str(exc_info.value)
+        assert env_name in message
+        assert APPROVED_URL not in message
+        assert SECRET_PASSWORD not in message
+        assert "test:test@" not in message
+
+    def test_empty_libpq_routing_environment_variables_are_ignored(self, monkeypatch):
+        for env_name in LIBPQ_ROUTING_ENV_VARS:
+            monkeypatch.setenv(env_name, "")
+        assert validate_destructive_test_database(
+            APPROVED_URL, app_database_url="", allow_destructive="1"
+        ) == APPROVED_URL
+
     def test_rejection_message_never_leaks_credentials(self):
         url = f"postgresql+psycopg://app:{SECRET_PASSWORD}@db.example.com:5432/strikenova"
         with pytest.raises(UnsafeTestDatabaseError) as exc_info:
@@ -319,6 +346,29 @@ class TestUnapprovedTargetCannotReachDestructiveSql:
             def begin(self):
                 events.append("begin")
                 raise AssertionError("opt-in missing: SQL must not run")
+
+        monkeypatch.setattr(pg_mod.sqlalchemy, "create_engine", exploding_create_engine)
+        with pytest.raises(UnsafeTestDatabaseError):
+            pg_mod._create_pg_engine()
+        with pytest.raises(UnsafeTestDatabaseError):
+            pg_mod._truncate_ingestion_tables(FakeEngine())
+        assert events == []
+
+    def test_libpq_routing_override_blocks_engine_and_truncate(self, monkeypatch):
+        # An otherwise approved target is still refused when libpq env routing
+        # overrides (e.g. PGHOSTADDR pointing off-host) are exported.
+        _set_env(monkeypatch, url=APPROVED_URL, allow="1")
+        monkeypatch.setenv("PGHOSTADDR", "203.0.113.10")
+        events = []
+
+        def exploding_create_engine(*args, **kwargs):
+            events.append("create_engine")
+            raise AssertionError("routing override: create_engine must not run")
+
+        class FakeEngine:
+            def begin(self):
+                events.append("begin")
+                raise AssertionError("routing override: SQL must not run")
 
         monkeypatch.setattr(pg_mod.sqlalchemy, "create_engine", exploding_create_engine)
         with pytest.raises(UnsafeTestDatabaseError):
