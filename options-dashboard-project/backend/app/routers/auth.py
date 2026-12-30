@@ -278,7 +278,10 @@ def login(
             )
             if is_broker_bound:
                 try:
-                    token = token_store.get_token(session_id)
+                    # A broker-bound session must present a real broker token;
+                    # a cached platform identity marker (email:/google:) is
+                    # not a broker credential.
+                    token = token_store.get_broker_token(session_id)
                 except Exception:  # pylint: disable=broad-exception-caught  # fail closed on token-store/DB errors
                     logger.error(
                         "Login rejected: session token lookup failed",

@@ -484,12 +484,15 @@ class TestMalformedResponses:
 
     @pytest.mark.asyncio
     async def test_upstox_error_envelope(self, client):
-        """Upstox error envelope is parsed correctly."""
+        """Upstox error envelope is classified with a vetted static message."""
         mock_resp = _mock_response(400, _upstox_error([{"message": "Invalid instrument"}]))
         with patch.object(httpx.AsyncClient, "request", new_callable=AsyncMock, return_value=mock_resp):
             with pytest.raises(UpstoxValidationError) as exc_info:
                 await client.get_expiries("INVALID_KEY")
-            assert "Invalid instrument" in str(exc_info.value)
+            assert exc_info.value.category == ErrorCategory.BAD_REQUEST
+            assert exc_info.value.status_code == 400
+            assert "HTTP 400" in str(exc_info.value)
+            assert "Invalid instrument" not in str(exc_info.value)
 
     @pytest.mark.asyncio
     async def test_empty_list_response(self, client):

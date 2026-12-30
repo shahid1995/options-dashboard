@@ -44,7 +44,9 @@ def _require_token(session_id: str | None) -> str:
     Raises 401 if session is invalid/expired (not logged in).
     Raises 403 if session is valid but no broker token is available.
     """
-    token = token_store.get_token(session_id) if session_id else None
+    # get_broker_token() rejects platform identity markers (email:/google:)
+    # so a platform-only session can never be handed to a broker adapter.
+    token = token_store.get_broker_token(session_id) if session_id else None
     if token:
         return token
 
@@ -61,9 +63,9 @@ async def _require_token_async(session_id: str | None) -> str:
     """Async variant of _require_token for event-loop callers.
 
     Warm cache hits resolve inline; a cold cache miss offloads the durable
-    session + decrypt work to a worker thread (token_store.get_token_async).
+    session + decrypt work to a worker thread (token_store.get_broker_token_async).
     """
-    token = await token_store.get_token_async(session_id) if session_id else None
+    token = await token_store.get_broker_token_async(session_id) if session_id else None
     if token:
         return token
 

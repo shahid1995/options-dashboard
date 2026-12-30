@@ -163,6 +163,61 @@ class TestGuardRejectsUnsafeTargets:
                 APPROVED_URL, app_database_url=app_url, allow_destructive="1"
             )
 
+    @pytest.mark.parametrize(
+        "app_url",
+        [
+            # Hostless PostgreSQL URLs default to a local socket/loopback
+            # target, so they may point at the destructive test database.
+            "postgresql+psycopg:///strikenova_test",
+            "postgresql:///strikenova_test",
+            # Even a different database name is ambiguous without an explicit
+            # host: fail closed whenever the application host is unknown.
+            "postgresql+psycopg:///strikenova",
+            f"postgresql+psycopg://app:{SECRET_PASSWORD}@/strikenova_test",
+        ],
+    )
+    def test_hostless_application_postgresql_url_fails_closed(self, app_url):
+        with pytest.raises(UnsafeTestDatabaseError) as exc_info:
+            validate_destructive_test_database(
+                APPROVED_URL, app_database_url=app_url, allow_destructive="1"
+            )
+        message = str(exc_info.value)
+        assert SECRET_PASSWORD not in message
+        assert app_url not in message
+
+    @pytest.mark.parametrize(
+        "app_url",
+        [
+            "not-a-url",
+            "://missing-scheme",
+            "   ",
+            f"postgresql+psycopg://app:{SECRET_PASSWORD}@localhost:notaport/strikenova_test",
+            "postgresql+psycopg://[::1/strikenova_test",
+            # PostgreSQL URL without a database name cannot be compared.
+            "postgresql+psycopg://app:app@localhost:5432/",
+            "postgresql+psycopg:///",
+        ],
+    )
+    def test_malformed_application_database_url_fails_closed(self, app_url):
+        with pytest.raises(UnsafeTestDatabaseError) as exc_info:
+            validate_destructive_test_database(
+                APPROVED_URL, app_database_url=app_url, allow_destructive="1"
+            )
+        message = str(exc_info.value)
+        assert SECRET_PASSWORD not in message
+        assert app_url not in message
+
+    def test_malformed_or_hostless_application_env_fails_closed(self, monkeypatch):
+        monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg:///strikenova_test")
+        monkeypatch.setenv(TEST_POSTGRES_URL_ENV, APPROVED_URL)
+        monkeypatch.setenv(TEST_POSTGRES_ALLOW_DESTRUCTIVE_ENV, "1")
+        with pytest.raises(UnsafeTestDatabaseError):
+            validate_destructive_test_database()
+
+        monkeypatch.setenv("DATABASE_URL", "not-a-url")
+        with pytest.raises(UnsafeTestDatabaseError):
+            validate_destructive_test_database()
+
     def test_application_database_on_a_different_database_is_allowed(self):
         assert validate_destructive_test_database(
             APPROVED_URL,
@@ -171,9 +226,19 @@ class TestGuardRejectsUnsafeTargets:
         ) == APPROVED_URL
         assert validate_destructive_test_database(
             APPROVED_URL,
-            app_database_url="sqlite:///./paper_journal.db",
+            app_database_url="postgresql+psycopg://app:app@db.example.com:5432/strikenova",
             allow_destructive="1",
         ) == APPROVED_URL
+        for sqlite_url in (
+            "sqlite:///./paper_journal.db",
+            "sqlite+pysqlite:///:memory:",
+            "sqlite://",
+        ):
+            assert validate_destructive_test_database(
+                APPROVED_URL,
+                app_database_url=sqlite_url,
+                allow_destructive="1",
+            ) == APPROVED_URL
 
     def test_rejection_message_never_leaks_credentials(self):
         url = f"postgresql+psycopg://app:{SECRET_PASSWORD}@db.example.com:5432/strikenova"

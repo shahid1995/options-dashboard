@@ -117,18 +117,35 @@ def validate_destructive_test_database(
     # Never allow the destructive test target to be the application database.
     # Compare by target (database + loopback host) rather than string identity
     # so 'localhost' vs '127.0.0.1' and query-string differences cannot bypass it.
+    # Fail closed when DATABASE_URL is set but cannot be understood: an
+    # unparseable application URL, or a PostgreSQL URL with no explicit host
+    # (libpq would default to a local socket/loopback target), cannot be
+    # proven distinct from the destructive test database.
     if app_database_url:
         try:
             app_url = make_url(app_database_url)
         except (ArgumentError, TypeError, ValueError):
-            app_url = None
-        if app_url is not None:
-            app_backend = app_url.get_backend_name()
+            _reject(
+                f"{APP_DATABASE_URL_ENV} is not a valid database URL; "
+                f"cannot verify {TEST_POSTGRES_URL_ENV} is a distinct database"
+            )
+        app_backend = app_url.get_backend_name()
+        if app_backend == "postgresql":
+            app_host = (app_url.host or "").strip()
+            if not app_host:
+                _reject(
+                    f"{APP_DATABASE_URL_ENV} PostgreSQL URL has no explicit host; "
+                    f"cannot verify {TEST_POSTGRES_URL_ENV} is a distinct database"
+                )
             app_db = (app_url.database or "").strip()
+            if not app_db:
+                _reject(
+                    f"{APP_DATABASE_URL_ENV} PostgreSQL URL has no database name; "
+                    f"cannot verify {TEST_POSTGRES_URL_ENV} is a distinct database"
+                )
             if (
-                app_backend == "postgresql"
-                and app_db == database
-                and _loopback_canonical(app_url.host)
+                app_db == database
+                and _loopback_canonical(app_host)
                 == _loopback_canonical(url.host)
             ):
                 _reject(

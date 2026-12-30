@@ -87,13 +87,18 @@ class UpstoxError(Exception):
 
 
 async def _request(method: str, path: str, base_url: str = BASE_URL, **kwargs) -> dict:
+    resp: httpx.Response | None = None
+    network_error = False
     try:
         async with httpx.AsyncClient() as client:
             resp = await client.request(method, f"{base_url}{path}", **kwargs)
     except httpx.RequestError:
-        # Fixed message + stable event only. The transport exception text is
-        # deliberately suppressed (from None) so it cannot surface through a
-        # chained traceback either.
+        # The transport exception must not remain attached to the raised error
+        # (not even as __context__): raising happens OUTSIDE the except block
+        # so no implicit exception context is created.
+        network_error = True
+
+    if network_error:
         logger.error(
             "Could not reach Upstox",
             extra={
@@ -104,7 +109,9 @@ async def _request(method: str, path: str, base_url: str = BASE_URL, **kwargs) -
                 "error_code": "NETWORK_ERROR",
             },
         )
-        raise UpstoxError(502, UPSTOX_NETWORK_ERROR_MESSAGE, network_error=True) from None
+        raise UpstoxError(502, UPSTOX_NETWORK_ERROR_MESSAGE, network_error=True)
+
+    assert resp is not None
 
     if resp.status_code >= 400:
         # Never log or propagate the provider response body.
@@ -122,9 +129,16 @@ async def _request(method: str, path: str, base_url: str = BASE_URL, **kwargs) -
             resp.status_code, error_message_for_status(resp.status_code)
         )
 
+    unreadable = False
+    data: dict = {}
     try:
-        return resp.json()
+        data = resp.json()
     except ValueError:
+        # JSONDecodeError.doc contains the raw provider body. Leave the except
+        # block before raising so that exception cannot become __context__.
+        unreadable = True
+
+    if unreadable:
         logger.error(
             "Upstox returned a non-JSON response",
             extra={
@@ -135,7 +149,9 @@ async def _request(method: str, path: str, base_url: str = BASE_URL, **kwargs) -
                 "error_code": "UNREADABLE_RESPONSE",
             },
         )
-        raise UpstoxError(502, UPSTOX_UNREADABLE_RESPONSE_MESSAGE) from None
+        raise UpstoxError(502, UPSTOX_UNREADABLE_RESPONSE_MESSAGE)
+
+    return data
 
 
 def get_login_url(

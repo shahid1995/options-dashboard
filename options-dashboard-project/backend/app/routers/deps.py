@@ -85,8 +85,10 @@ def _resolve_user(db: Session, sid: str) -> AuthenticatedUser:
     from app.identity import get_active_session, User
     from app.services import token_store
 
-    # Broker token: None for platform-only sessions, real token for broker sessions
-    broker_token = token_store.get_token(sid)
+    # Broker token: None for platform-only sessions, real token for broker
+    # sessions. get_broker_token() rejects cached platform identity markers
+    # (email:/google:) so they are never surfaced as an access token.
+    broker_token = token_store.get_broker_token(sid)
 
     # Platform session validity: must exist and be active
     session = get_active_session(db, sid)

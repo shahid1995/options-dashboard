@@ -42,6 +42,29 @@ _sessions: dict[str, dict] = {}
 # Session TTL (24 hours) — matches the cookie max_age set in auth.py
 _SESSION_TTL_SECONDS = 60 * 60 * 24
 
+# Platform identity sessions (email/password and Google) are stored in the
+# same warm cache as broker tokens using a marker of the form
+# "email:<user_id>:..." / "google:<user_id>:...". A marker proves platform
+# identity only; it is NEVER a broker access token and must never be sent to
+# a broker adapter or API.
+PLATFORM_SESSION_MARKER_PREFIXES = ("email:", "google:")
+
+
+def is_platform_session_marker(token: str | None) -> bool:
+    """True when a cached value is a platform session identity marker."""
+    return isinstance(token, str) and token.startswith(
+        PLATFORM_SESSION_MARKER_PREFIXES
+    )
+
+
+def is_broker_token(token: str | None) -> bool:
+    """True only for a non-empty string that is not a platform marker."""
+    return (
+        isinstance(token, str)
+        and bool(token)
+        and not is_platform_session_marker(token)
+    )
+
 # ---------------------------------------------------------------------------
 # OAuth state management — signed with HMAC
 # ---------------------------------------------------------------------------
@@ -214,6 +237,24 @@ async def get_token_async(session_id: str | None) -> str | None:
         return None
 
     return await asyncio.to_thread(get_token, session_id)
+
+
+def get_broker_token(session_id: str | None) -> str | None:
+    """Return a cached/durable BROKER token, rejecting platform markers.
+
+    Use this instead of raw `get_token()` anywhere the value is passed to a
+    broker adapter/API or returned as a broker access token. Platform-only
+    sessions return None so callers can apply the 401 (invalid session) vs
+    403 (valid platform session, no broker connected) policy.
+    """
+    token = get_token(session_id)
+    return token if is_broker_token(token) else None
+
+
+async def get_broker_token_async(session_id: str | None) -> str | None:
+    """Async variant of `get_broker_token()` (cold lookups offloaded)."""
+    token = await get_token_async(session_id)
+    return token if is_broker_token(token) else None
 
 
 def clear_token(session_id: str | None = None) -> None:

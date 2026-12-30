@@ -100,6 +100,28 @@ def _assert_no_sentinels_in_logs(caplog, *, extra=()) -> None:
             assert record.exc_text is None
 
 
+def _assert_exception_graph_clean(exc: BaseException, *, extra=()) -> None:
+    """Walk cause/context and string payloads of an exception graph."""
+    seen: set[int] = set()
+    stack: list[BaseException | None] = [exc]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        _assert_sentinels_absent(type(current).__name__, extra=extra)
+        _assert_sentinels_absent(str(current), extra=extra)
+        _assert_sentinels_absent(repr(current.args), extra=extra)
+        for attr in ("doc", "message", "detail"):
+            value = getattr(current, attr, None)
+            if isinstance(value, str):
+                _assert_sentinels_absent(value, extra=extra)
+        stack.extend([current.__cause__, current.__context__])
+    _assert_sentinels_absent(
+        "".join(traceback.format_exception(exc)), extra=extra
+    )
+
+
 def _upstox_records(caplog):
     return [r for r in caplog.records if r.name == "app.services.upstox"]
 
@@ -182,8 +204,10 @@ async def test_request_network_error_text_is_never_stored_logged_or_chained(capl
     assert exc.message == upstox.UPSTOX_NETWORK_ERROR_MESSAGE
     assert exc.is_network_error is True
     assert exc.__cause__ is None
-    # Raised with `from None`: formatted traceback suppresses the context.
-    assert exc.__suppress_context__ is True
+    # Raised outside the except block: no raw transport exception is attached
+    # even as __context__, so nothing can resurface through exception graphs.
+    assert exc.__context__ is None
+    _assert_exception_graph_clean(exc)
     formatted = "".join(traceback.format_exception(exc))
     _assert_sentinels_absent(formatted)
     _assert_sentinels_absent(str(exc))
@@ -212,7 +236,10 @@ async def test_request_non_json_success_body_is_never_stored_or_logged(caplog):
     assert exc.status_code == 502
     assert exc.message == upstox.UPSTOX_UNREADABLE_RESPONSE_MESSAGE
     assert exc.__cause__ is None
-    assert exc.__suppress_context__ is True
+    # JSONDecodeError.doc would otherwise carry the provider body via
+    # __context__ even when raised with `from None`.
+    assert exc.__context__ is None
+    _assert_exception_graph_clean(exc)
     _assert_sentinels_absent("".join(traceback.format_exception(exc)))
     records = _upstox_records(caplog)
     assert [r.event for r in records] == ["upstox.request.unreadable_response"]
@@ -608,3 +635,470 @@ async def test_paper_price_resolvers_never_reflect_raw_broker_error_message(
             f"Could not load market data: {user_message_for(code)}"
         )
         _assert_sentinels_absent(str(bulk_exc.value.message))
+
+# ---------------------------------------------------------------------------
+# Complete exception graph: upstox.py HTTP errors also carry no context
+# ---------------------------------------------------------------------------
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_request_http_error_exception_graph_is_clean(caplog):
+    respx.get(PROFILE_URL).mock(return_value=httpx.Response(400, json=_error_body()))
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(upstox.UpstoxError) as exc_info:
+            await upstox.get_broker_profile("tok")
+    exc = exc_info.value
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    _assert_exception_graph_clean(exc)
+    _assert_no_sentinels_in_logs(caplog)
+
+
+# ---------------------------------------------------------------------------
+# Legacy UpstoxClient (ingestion/backfill pipeline client)
+# ---------------------------------------------------------------------------
+
+LEGACY_EXPIRIES_URL = "https://api.upstox.com/v2/expired-instruments/expiries"
+TRANSPORT_SENTINEL = "UPSTOX_TRANSPORT_TEXT_SENTINEL"
+
+
+class _LegacyStaticTokenProvider:
+    def __init__(self, token: str = "UPSTOX_ACCESS_TOKEN_SENTINEL"):
+        self._token = token
+
+    def get_token(self) -> str | None:
+        return self._token
+
+
+def _legacy_client():
+    from app.services.upstox_client import RetryPolicy, UpstoxClient
+
+    return UpstoxClient(
+        token_provider=_LegacyStaticTokenProvider(),
+        retry_policy=RetryPolicy(
+            max_attempts=1, base_delay=0.01, max_delay=0.01, jitter=0.0
+        ),
+    )
+
+
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status, exc_type, category_name",
+    [
+        (400, "UpstoxValidationError", "BAD_REQUEST"),
+        (401, "UpstoxAuthenticationError", "AUTH_EXPIRED"),
+        (403, "UpstoxClientError", "FORBIDDEN"),
+        (404, "UpstoxNotFoundError", "NOT_FOUND"),
+        (422, "UpstoxClientError", "UNKNOWN"),
+        (429, "UpstoxRateLimitError", "RATE_LIMIT"),
+        (500, "UpstoxServerError", "SERVER_ERROR"),
+        (503, "UpstoxServerError", "SERVER_ERROR"),
+    ],
+)
+async def test_legacy_client_http_errors_never_expose_provider_text_or_context(
+    status, exc_type, category_name, caplog
+):
+    from app.services import upstox_client as legacy
+
+    respx.get(LEGACY_EXPIRIES_URL).mock(
+        return_value=httpx.Response(status, json=_error_body())
+    )
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(getattr(legacy, exc_type)) as exc_info:
+            await _legacy_client().get_expiries("NSE_INDEX|Nifty 50")
+
+    exc = exc_info.value
+    assert exc.category.value == category_name
+    if status != 429:
+        assert exc.status_code == status
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    _assert_exception_graph_clean(exc, extra=(TRANSPORT_SENTINEL,))
+    _assert_sentinels_absent(str(exc), extra=(TRANSPORT_SENTINEL,))
+    _assert_sentinels_absent(caplog.text, extra=(TRANSPORT_SENTINEL,))
+    for record in caplog.records:
+        _assert_sentinels_absent(repr(record.__dict__), extra=(TRANSPORT_SENTINEL,))
+        assert record.exc_info is None
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_legacy_client_preserves_udapi1149_entitlement_classification(caplog):
+    from app.services import upstox_client as legacy
+
+    body = {
+        "status": "error",
+        "errors": [
+            {
+                "errorCode": "UDAPI1149",
+                "message": PROVIDER_TEXT,
+                "data": {"echo": PROVIDER_TEXT},
+            }
+        ],
+    }
+    respx.get(LEGACY_EXPIRIES_URL).mock(
+        return_value=httpx.Response(403, json=body)
+    )
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(legacy.UpstoxEntitlementError) as exc_info:
+            await _legacy_client().get_expiries("NSE_INDEX|Nifty 50")
+
+    exc = exc_info.value
+    assert exc.category == legacy.ErrorCategory.ENTITLEMENT_REQUIRED
+    assert exc.error_code == "UDAPI1149"
+    assert exc.status_code == 403
+    assert exc.__context__ is None
+    _assert_exception_graph_clean(exc, extra=(TRANSPORT_SENTINEL,))
+    _assert_sentinels_absent(caplog.text, extra=(TRANSPORT_SENTINEL,))
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_legacy_client_entitlement_heuristic_never_stores_provider_text(caplog):
+    from app.services import upstox_client as legacy
+
+    body = {
+        "status": "error",
+        "errors": [
+            {
+                "errorCode": "UDAPI9999",
+                "message": f"Upstox Plus subscription required. {PROVIDER_TEXT}",
+            }
+        ],
+    }
+    respx.get(LEGACY_EXPIRIES_URL).mock(return_value=httpx.Response(400, json=body))
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(legacy.UpstoxEntitlementError) as exc_info:
+            await _legacy_client().get_expiries("NSE_INDEX|Nifty 50")
+
+    exc = exc_info.value
+    assert exc.error_code is None  # unvetted provider code is not retained
+    assert exc.__context__ is None
+    _assert_exception_graph_clean(exc, extra=(TRANSPORT_SENTINEL,))
+    _assert_sentinels_absent(caplog.text, extra=(TRANSPORT_SENTINEL,))
+
+
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "transport_error, expected_message",
+    [
+        (
+            httpx.ConnectError(f"dial failed {PROVIDER_TEXT} {TRANSPORT_SENTINEL}"),
+            "Could not reach Upstox.",
+        ),
+        (
+            httpx.ReadTimeout(f"timeout {PROVIDER_TEXT} {TRANSPORT_SENTINEL}"),
+            "Upstox request timed out.",
+        ),
+    ],
+)
+async def test_legacy_client_transport_errors_never_expose_transport_text(
+    transport_error, expected_message, caplog
+):
+    from app.services import upstox_client as legacy
+
+    respx.get(LEGACY_EXPIRIES_URL).mock(side_effect=transport_error)
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(legacy.UpstoxNetworkError) as exc_info:
+            await _legacy_client().get_expiries("NSE_INDEX|Nifty 50")
+
+    exc = exc_info.value
+    assert exc.category == legacy.ErrorCategory.NETWORK
+    assert exc.message == expected_message
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    _assert_exception_graph_clean(exc, extra=(TRANSPORT_SENTINEL,))
+    _assert_sentinels_absent(str(exc), extra=(TRANSPORT_SENTINEL,))
+    _assert_sentinels_absent(caplog.text, extra=(TRANSPORT_SENTINEL,))
+    for record in caplog.records:
+        assert record.exc_info is None
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_legacy_client_invalid_json_and_error_envelope_never_leak_body(caplog):
+    from app.services import upstox_client as legacy
+
+    respx.get(LEGACY_EXPIRIES_URL).mock(
+        return_value=httpx.Response(200, text=f"<html>{PROVIDER_TEXT}</html>")
+    )
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(legacy.UpstoxResponseError) as exc_info:
+            await _legacy_client().get_expiries("NSE_INDEX|Nifty 50")
+    exc = exc_info.value
+    assert exc.category == legacy.ErrorCategory.MALFORMED_RESPONSE
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    _assert_exception_graph_clean(exc, extra=(TRANSPORT_SENTINEL,))
+    _assert_sentinels_absent(caplog.text, extra=(TRANSPORT_SENTINEL,))
+
+    respx.get(LEGACY_EXPIRIES_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={"status": "error", "errors": [{"message": PROVIDER_TEXT}]},
+        )
+    )
+    with pytest.raises(legacy.UpstoxResponseError) as env_exc:
+        await _legacy_client().get_expiries("NSE_INDEX|Nifty 50")
+    assert env_exc.value.__context__ is None
+    _assert_exception_graph_clean(env_exc.value, extra=(TRANSPORT_SENTINEL,))
+
+
+# ---------------------------------------------------------------------------
+# Downstream propagation: ScenarioMatrixService, BackfillOrchestrator,
+# DailyIngestionPipeline results and persisted diagnostics
+# ---------------------------------------------------------------------------
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_scenario_matrix_service_legacy_error_is_static_and_sanitized():
+    from app.services.scenario_matrix_service import ScenarioMatrixService
+    from app.services.upstox_client import RetryPolicy, UpstoxClient
+
+    service = ScenarioMatrixService(
+        client_factory=lambda token: UpstoxClient(
+            token_provider=_LegacyStaticTokenProvider(token),
+            retry_policy=RetryPolicy(
+                max_attempts=1, base_delay=0.01, max_delay=0.01, jitter=0.0
+            ),
+        )
+    )
+
+    respx.get("https://api.upstox.com/v2/option/contract").mock(
+        return_value=httpx.Response(400, json=_error_body())
+    )
+    payload = await service.get_matrix(
+        "UPSTOX_ACCESS_TOKEN_SENTINEL", "NIFTY", "2026-12-30"
+    )
+    assert payload["status"] == "unavailable"
+    assert payload["reason"] == "upstream_error"
+    _assert_sentinels_absent(repr(payload), extra=(TRANSPORT_SENTINEL,))
+
+    entitlement_body = {
+        "status": "error",
+        "errors": [{"errorCode": "UDAPI1149", "message": PROVIDER_TEXT}],
+    }
+    respx.get("https://api.upstox.com/v2/option/contract").mock(
+        return_value=httpx.Response(400, json=entitlement_body)
+    )
+    payload = await service.get_matrix(
+        "UPSTOX_ACCESS_TOKEN_SENTINEL", "NIFTY", "2026-12-30"
+    )
+    assert payload["reason"] == "entitlement_required"
+    _assert_sentinels_absent(repr(payload), extra=(TRANSPORT_SENTINEL,))
+
+
+def _sqlite_session():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db import Base
+
+    engine = create_engine(
+        "sqlite:///:memory:", connect_args={"check_same_thread": False}
+    )
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    return Session()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_backfill_orchestrator_result_and_ingestion_log_never_store_provider_text(
+    caplog,
+):
+    from sqlalchemy import select
+
+    from app.models import IngestionLog
+    from app.services.backfill_orchestrator import BackfillOrchestrator
+
+    respx.get(LEGACY_EXPIRIES_URL).mock(
+        return_value=httpx.Response(400, json=_error_body())
+    )
+    db = _sqlite_session()
+    try:
+        with caplog.at_level(logging.DEBUG):
+            result = await BackfillOrchestrator(db, _legacy_client()).run_contracts()
+        assert result.status == "FAILED"
+        assert result.errors
+        _assert_sentinels_absent(" ".join(result.errors), extra=(TRANSPORT_SENTINEL,))
+        logs = db.execute(select(IngestionLog)).scalars().all()
+        assert logs
+        for log in logs:
+            _assert_sentinels_absent(
+                (log.error_message or "") + (log.metadata_json or ""),
+                extra=(TRANSPORT_SENTINEL,),
+            )
+        _assert_sentinels_absent(caplog.text, extra=(TRANSPORT_SENTINEL,))
+    finally:
+        db.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_daily_ingestion_result_and_ingestion_log_never_store_provider_text(
+    caplog,
+):
+    from datetime import date
+
+    from sqlalchemy import select
+
+    from app.models import IngestionLog
+    from app.services.daily_ingestion import DailyIngestionPipeline
+
+    respx.route(method="GET", host="api.upstox.com").mock(
+        return_value=httpx.Response(400, json=_error_body())
+    )
+    db = _sqlite_session()
+    try:
+        pipeline = DailyIngestionPipeline(
+            db,
+            _legacy_client(),
+            target_date=date(2026, 8, 24),
+            skip_greeks=True,
+            skip_gex=True,
+        )
+        with caplog.at_level(logging.DEBUG):
+            result = await pipeline.run()
+        assert result.errors
+        _assert_sentinels_absent(" ".join(result.errors), extra=(TRANSPORT_SENTINEL,))
+        logs = db.execute(select(IngestionLog)).scalars().all()
+        assert logs
+        for log in logs:
+            _assert_sentinels_absent(
+                (log.error_message or "") + (log.metadata_json or ""),
+                extra=(TRANSPORT_SENTINEL,),
+            )
+        _assert_sentinels_absent(caplog.text, extra=(TRANSPORT_SENTINEL,))
+    finally:
+        db.close()
+
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_backfill_orchestrator_run_options_checkpoint_and_metadata_never_store_provider_text(
+    caplog,
+):
+    """Real legacy client + real orchestrator: entitlement failure on the
+    expired-candles path must not persist raw provider text in the checkpoint,
+    IngestionLog, result metadata/errors, or logs."""
+    from datetime import datetime, timezone
+
+    from sqlalchemy import select
+
+    from app.models import (
+        ContractSpec,
+        IngestionCheckpoint,
+        IngestionLog,
+    )
+    from app.services.backfill_orchestrator import (
+        PIPELINE_OPTIONS,
+        BackfillOrchestrator,
+    )
+    from app.services.rate_limiter import GlobalRateLimiter, RateLimiterConfig
+
+    ik = "NSE_FO|1|03-10-2024"
+    db = _sqlite_session()
+    db.add(
+        ContractSpec(
+            instrument_key=ik,
+            underlying="NIFTY",
+            underlying_key="NSE_INDEX|Nifty 50",
+            expiry="2024-10-03",
+            strike_price=25000,
+            instrument_type="CE",
+            lot_size=75,
+            minimum_lot=75,
+            trading_symbol="NIFTY25000CE",
+            segment="NSE_FO",
+            exchange="NSE",
+            source="TEST",
+            source_reference="test",
+            fetched_at=datetime.now(timezone.utc),
+        )
+    )
+    db.commit()
+
+    entitlement_body = {
+        "status": "error",
+        "errors": [
+            {
+                "errorCode": "UDAPI1149",
+                "message": PROVIDER_TEXT,
+                "data": {"echo": PROVIDER_TEXT},
+            }
+        ],
+    }
+    respx.route(
+        method="GET",
+        url__regex=r"https://api\.upstox\.com/v2/expired-instruments/historical-candle/.*",
+    ).mock(return_value=httpx.Response(403, json=entitlement_body))
+
+    limiter = GlobalRateLimiter(
+        config=RateLimiterConfig(
+            initial_concurrency=1,
+            min_concurrency=1,
+            max_concurrency=1,
+            initial_interval=0.0,
+            min_interval=0.0,
+            max_interval=0.0,
+            cooldown_base=0.0,
+            cooldown_max=0.0,
+            cooldown_multiplier=1.0,
+            recovery_step=0.0,
+            recovery_success_threshold=10,
+        )
+    )
+    try:
+        with caplog.at_level(logging.DEBUG):
+            result = await BackfillOrchestrator(
+                db, _legacy_client(), rate_limiter=limiter
+            ).run_options(concurrency=1)
+
+        assert result.status == "BLOCKED"
+        assert result.metadata["entitlement_required"] is True
+        assert result.metadata["entitlement_error_code"] == "UDAPI1149"
+        assert result.metadata["entitlement_error"] == (
+            "[ENTITLEMENT_REQUIRED] Upstox plan entitlement required for this data"
+        )
+        assert result.errors == [f"{ik}: entitlement required (UDAPI1149)"]
+        _assert_sentinels_absent(
+            repr(result.metadata) + " ".join(result.errors),
+            extra=(TRANSPORT_SENTINEL,),
+        )
+
+        checkpoints = db.execute(
+            select(IngestionCheckpoint).where(
+                IngestionCheckpoint.pipeline == PIPELINE_OPTIONS
+            )
+        ).scalars().all()
+        assert checkpoints
+        assert any(cp.status == "ENTITLEMENT_REQUIRED" for cp in checkpoints)
+        for cp in checkpoints:
+            assert cp.error_message == (
+                "[ENTITLEMENT_REQUIRED] Upstox plan entitlement required for this data"
+            )
+            _assert_sentinels_absent(
+                cp.error_message or "", extra=(TRANSPORT_SENTINEL,)
+            )
+
+        logs = db.execute(select(IngestionLog)).scalars().all()
+        assert logs
+        for log in logs:
+            _assert_sentinels_absent(
+                (log.error_message or "") + (log.metadata_json or ""),
+                extra=(TRANSPORT_SENTINEL,),
+            )
+
+        _assert_sentinels_absent(caplog.text, extra=(TRANSPORT_SENTINEL,))
+        for record in caplog.records:
+            _assert_sentinels_absent(
+                repr(record.__dict__), extra=(TRANSPORT_SENTINEL,)
+            )
+    finally:
+        db.close()
