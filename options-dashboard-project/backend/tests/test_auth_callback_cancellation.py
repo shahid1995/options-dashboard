@@ -247,7 +247,8 @@ class TestCallbackCancellation:
         persist_gate.open()
         await wait_for_thread_event(cleanup_gate.entered)
         assert len(cleanup_calls) == 1  # persistence committed; cleanup started
-        assert len(settle_calls) == 1  # persisted worker already settled
+        # Two settle waits: the persisted worker, then the single cleanup worker.
+        assert len(settle_calls) == 2
         assert settle_started.is_set()
         assert not task.done()
 
@@ -259,6 +260,7 @@ class TestCallbackCancellation:
         # Still exactly ONE cleanup worker; the callback keeps waiting on it.
         assert cleanup_calls == cleanup_calls[:1]
         assert len(cleanup_calls) == 1
+        assert len(settle_calls) == 2  # repeated cancellation did not restart the wait
         assert not task.done()
         assert not cleanup_gate.release.is_set()
 

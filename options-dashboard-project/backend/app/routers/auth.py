@@ -298,7 +298,7 @@ async def _await_worker_settled(work: "asyncio.Future"):
     while not work.done():
         try:
             await asyncio.shield(work)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError:  # NOSONAR python:S7497 -- only called from inside an active cancellation handler; absorbs *repeated* cancellation while the shielded worker settles, and the callback always re-raises the original CancelledError
             continue  # still pending: keep waiting so cleanup can be accurate
         except Exception:  # pylint: disable=broad-exception-caught,try-except-raise  # worker result retrieval boundary
             # Re-raise so the caller observes the failure.
@@ -454,14 +454,11 @@ async def callback(
                 asyncio.to_thread(_discard_cancelled_login_sync, committed_session_id)
             )
             try:
-                await asyncio.shield(cleanup_work)
-            except asyncio.CancelledError:
-                # Repeated cancellation: keep shielding the same cleanup worker
-                # until it finishes; never start a second one.
-                try:
-                    await _await_worker_settled(cleanup_work)
-                except Exception:  # pylint: disable=broad-exception-caught  # defensive cleanup: log; cancellation still propagates
-                    logger.exception("Cleanup after cancelled OAuth callback failed")
+                # _await_worker_settled keeps shielding this same cleanup worker
+                # through any repeated cancellation until it finishes, so a
+                # second cleanup thread is never started. Worker failures are
+                # logged; the original CancelledError still propagates below.
+                await _await_worker_settled(cleanup_work)
             except Exception:  # pylint: disable=broad-exception-caught  # defensive cleanup: log; cancellation still propagates
                 logger.exception("Cleanup after cancelled OAuth callback failed")
         raise
