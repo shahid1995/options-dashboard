@@ -9,15 +9,14 @@
  */
 import { useEffect, useMemo, useState, useCallback } from "react";
 import {
-  getStatus,
   getStrategyTemplates,
   updateStrategyTemplate,
   duplicateStrategyTemplate,
   deleteStrategyTemplate,
   isAuthError,
 } from "@/lib/api";
-import { captureSessionFromUrl } from "@/lib/session";
 import { C, useIsMobile, SessionExpired } from "@/lib/ui";
+import { useSessionStatus } from "@/lib/useSessionStatus";
 import PageHeader from "@/components/app/PageHeader";
 import Icon from "@/components/app/NavIcons";
 import { LoadingState, EmptyState, ErrorState, Notice } from "@/components/app/DataState";
@@ -156,8 +155,7 @@ const btn = {
 
 export default function MyStrategiesPage() {
   const isMobile = useIsMobile();
-  const [loggedIn, setLoggedIn] = useState(null);
-  const [sessionExpired, setSessionExpired] = useState(false);
+  const { loggedIn, setLoggedIn, sessionExpired, setSessionExpired, statusError, setStatusError, statusRetry, setStatusRetry } = useSessionStatus();
 
   const [templates, setTemplates] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -165,8 +163,6 @@ export default function MyStrategiesPage() {
   const [query, setQuery] = useState("");
   const [busyId, setBusyId] = useState(null);
   const [notice, setNotice] = useState(null);
-  const [statusError, setStatusError] = useState(null);
-  const [statusRetry, setStatusRetry] = useState(0);
   const [renamingId, setRenamingId] = useState(null);
   const [renameValue, setRenameValue] = useState("");
   const [deleteTargetId, setDeleteTargetId] = useState(null);
@@ -188,28 +184,6 @@ export default function MyStrategiesPage() {
       setLoading(false);
     }
   }, []);
-
-  useEffect(() => {
-    captureSessionFromUrl();
-    let cancelled = false;
-    getStatus()
-      .then((s) => {
-        if (cancelled) return;
-        setStatusError(null);
-        setLoggedIn(!!s.logged_in);
-        if (!s.logged_in) setSessionExpired(true);
-      })
-      .catch((e) => {
-        if (cancelled) return;
-        if (isAuthError(e)) {
-          setSessionExpired(true);
-          setLoggedIn(false);
-        } else {
-          setStatusError(e.message || "Could not verify your session");
-        }
-      });
-    return () => { cancelled = true; };
-  }, [statusRetry]);
 
   useEffect(() => {
     if (loggedIn) load();

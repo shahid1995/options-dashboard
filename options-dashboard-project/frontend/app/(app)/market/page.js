@@ -13,9 +13,9 @@
  */
 import { Suspense, useEffect, useMemo, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { getStatus, getExpiries, isAuthError, getPaperCapital } from "@/lib/api";
-import { captureSessionFromUrl } from "@/lib/session";
+import { getExpiries, isAuthError, getPaperCapital } from "@/lib/api";
 import { C, SYMBOLS, fmtIN, useIsMobile, SessionExpired } from "@/lib/ui";
+import { useSessionStatus } from "@/lib/useSessionStatus";
 import { useMarketStatus } from "@/components/MarketStatusProvider";
 import { useChainFeed } from "@/lib/useChainFeed";
 import { priceModeLabel } from "@/lib/marketStatus";
@@ -222,10 +222,7 @@ function MarketExplorerPageInner() {
     router.replace(query ? `/market?${query}` : "/market", { scroll: false });
   };
 
-  const [loggedIn, setLoggedIn] = useState(null);
-  const [statusError, setStatusError] = useState(null);
-  const [statusRetry, setStatusRetry] = useState(0);
-  const [sessionExpired, setSessionExpired] = useState(false);
+  const { loggedIn, setLoggedIn, sessionExpired, setSessionExpired, statusError, setStatusError, statusRetry, setStatusRetry } = useSessionStatus();
   const [symbol, setSymbol] = useState("NIFTY");
   const [expiries, setExpiries] = useState([]);
   const [expiry, setExpiry] = useState(null);
@@ -234,27 +231,6 @@ function MarketExplorerPageInner() {
   const [expiryRetry, setExpiryRetry] = useState(0);
   const [noBrokerToken, setNoBrokerToken] = useState(false);
 
-  useEffect(() => {
-    captureSessionFromUrl();
-    let cancelled = false;
-    getStatus()
-      .then((s) => {
-        if (cancelled) return;
-        setStatusError(null);
-        setLoggedIn(!!s.logged_in);
-        if (!s.logged_in) setSessionExpired(true);
-      })
-      .catch((e) => {
-        if (cancelled) return;
-        if (isAuthError(e)) {
-          setSessionExpired(true);
-          setLoggedIn(false);
-        } else {
-          setStatusError(e.message || "Could not verify your session");
-        }
-      });
-    return () => { cancelled = true; };
-  }, [statusRetry]);
 
   // Expiries are fetched only for the Overview snapshot. The chain surface owns
   // its own symbol/expiry selection and the single chain feed, so this page

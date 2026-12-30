@@ -1416,8 +1416,6 @@ def get_order_counts(user_id: str, db: Session) -> dict[str, int]:
     Counts are computed with SQL aggregation, so they are not affected by
     result-set limits or pagination.
     """
-    from sqlalchemy import func
-
     rows = db.execute(
         select(PaperOrder.status, func.count())
         .where(PaperOrder.user_id == user_id)

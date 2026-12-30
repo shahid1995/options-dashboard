@@ -13,7 +13,6 @@
 import { Suspense, useEffect, useState, useCallback } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
-  getStatus,
   getMe,
   getExpiries,
   getPaperCapital,
@@ -23,8 +22,8 @@ import {
   getGexRegime,
   isAuthError,
 } from "@/lib/api";
-import { captureSessionFromUrl } from "@/lib/session";
 import { C, fmtIN, useIsMobile } from "@/lib/ui";
+import { useSessionStatus } from "@/lib/useSessionStatus";
 import { useMarketStatus } from "@/components/MarketStatusProvider";
 import { useChainFeed } from "@/lib/useChainFeed";
 import { useGexCapture } from "@/lib/useGexCapture";
@@ -203,10 +202,7 @@ function HomeCommandCentreInner() {
     if (viewParam === "chain") router.replace("/market?tab=chain");
   }, [viewParam, router]);
 
-  const [loggedIn, setLoggedIn] = useState(null);
-  const [sessionExpired, setSessionExpired] = useState(false);
-  const [statusError, setStatusError] = useState(null);
-  const [statusRetry, setStatusRetry] = useState(0);
+  const { loggedIn, setLoggedIn, sessionExpired, setSessionExpired, statusError, setStatusError, statusRetry, setStatusRetry } = useSessionStatus();
 
   const [user, setUser] = useState(null);
   const [capital, setCapital] = useState(null);
@@ -225,28 +221,6 @@ function HomeCommandCentreInner() {
   const [symbol] = useState("NIFTY");
   const [expiries, setExpiries] = useState([]);
   const [expiry, setExpiry] = useState(null);
-
-  useEffect(() => {
-    captureSessionFromUrl();
-    let cancelled = false;
-    getStatus()
-      .then((s) => {
-        if (cancelled) return;
-        setStatusError(null);
-        setLoggedIn(!!s.logged_in);
-        if (!s.logged_in) setSessionExpired(true);
-      })
-      .catch((e) => {
-        if (cancelled) return;
-        if (isAuthError(e)) {
-          setSessionExpired(true);
-          setLoggedIn(false);
-        } else {
-          setStatusError(e.message || "Could not verify your session");
-        }
-      });
-    return () => { cancelled = true; };
-  }, [statusRetry]);
 
   useEffect(() => {
     if (!loggedIn) return;

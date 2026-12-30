@@ -1,8 +1,9 @@
 "use client";
 import { useEffect, useState, useMemo, useCallback, useRef } from "react";
-import { getPaperOrdersFiltered, getPaperOrderCounts, getStatus, isAuthError } from "@/lib/api";
+import { getPaperOrdersFiltered, getPaperOrderCounts, isAuthError } from "@/lib/api";
 import { C, fmtIN, SessionExpired, useIsMobile } from "@/lib/ui";
 import { captureSessionFromUrl } from "@/lib/session";
+import { runSessionCheck } from "@/lib/sessionVerify";
 import { FilterRow, filterSelectStyle, DetailSection, DetailItem } from "./FilterControls";
 
 // ---- Constants ----
@@ -556,21 +557,7 @@ export default function OrdersPage() {
   }, [activeTab, filters]);
 
   const checkSession = useCallback(() => {
-    setError(null);
-    setLoggedIn(null);
-    getStatus()
-      .then((s) => {
-        setLoggedIn(!!s.logged_in);
-        if (!s.logged_in) setSessionExpired(true);
-      })
-      .catch((e) => {
-        if (isAuthError(e)) {
-          setSessionExpired(true);
-          setLoggedIn(false);
-        } else {
-          setError(e.message || "Could not verify your session");
-        }
-      });
+    runSessionCheck({ setLoggedIn, setSessionExpired, setError });
   }, []);
 
   useEffect(() => {
