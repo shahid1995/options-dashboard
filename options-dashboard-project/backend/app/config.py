@@ -70,8 +70,11 @@ class Settings(BaseSettings):
     # whitespace, so it cannot represent a key containing a comma or meaningful
     # surrounding whitespace — use the json: form for such keys.
     # Decryption tries TOKEN_ENCRYPTION_KEY first, then each previous key in
-    # order. Malformed configuration fails closed (ValueError) rather than
-    # silently skipping entries. Empty by default.
+    # order. Explicitly selected malformed configuration (an invalid/non-array
+    # json: value, non-string or empty entries) fails closed with
+    # CryptoConfigurationError (a ValueError subclass) rather than silently
+    # skipping entries; a bare value that is not a valid JSON array of strings
+    # falls back to form 3 (legacy comma-separated). Empty by default.
     TOKEN_ENCRYPTION_PREVIOUS_KEYS: str = ""
 
     # Phase A: Google OAuth

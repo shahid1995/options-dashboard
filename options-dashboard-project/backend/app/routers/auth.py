@@ -56,6 +56,18 @@ SESSION_COOKIE = "session_id"
 # GET /auth/login — Phase 10.2B-2: BYOB-aware login
 # ---------------------------------------------------------------------------
 
+def _login_rejected(error_code: str) -> RedirectResponse:
+    """Consistent, non-leaking rejection for a login that must not proceed.
+
+    Only a fixed, generic error code is placed in the redirect. Tokens,
+    credentials, ciphertext, key material and internal exception text never
+    appear in the response.
+    """
+    return RedirectResponse(
+        f"{settings.FRONTEND_ORIGIN}?login_error={quote(error_code)}"
+    )
+
+
 @router.get("/login")
 def login(
     broker: str = Query(default="UPSTOX"),
@@ -63,53 +75,119 @@ def login(
 ):
     """Redirect the browser to the broker's OAuth login page.
 
-    BYOB path: if the user is authenticated and has stored credentials
-    for this broker, use their per-user API key for the OAuth URL.
-    Fallback: use platform-level settings.UPSTOX_API_KEY (backward compat).
+    Session policy (fail closed):
 
-    The user MUST be authenticated (have a valid session) to initiate
-    BYOB OAuth.  This avoids the OAuth-state-to-user-identity problem
-    entirely (authenticated-first flow).
+    - No session identifier supplied: genuinely anonymous request. The
+      documented backward-compatible platform-credential OAuth flow is used
+      and the OAuth state is unbound.
+    - Session identifier supplied: it must resolve to a live token AND an
+      active (existing, non-expired, non-revoked) database session. Invalid,
+      expired or revoked sessions are rejected — they never downgrade to a
+      platform-credential or unbound OAuth flow.
+    - Active session with genuinely absent broker credentials: platform
+      fallback is permitted (BYOB credentials are optional per user).
+    - Active session with stored credentials: they are decrypted and
+      validated for THIS user; any database, decryption, configuration or
+      validation error rejects the request.
+
+    ``gateway.create()`` is only reached after the session (when supplied)
+    has been validated, so an invalid session can never create a broker
+    adapter or receive platform credentials.
     """
     broker_id = broker.upper()
 
-    # Try to resolve user's per-user credentials (BYOB path)
+    # Resolve per-user credentials (BYOB path).
     user_credentials: dict = {}
-    if session_id:
-        token = token_store.get_token(session_id)
-        if token is not None:
-            # User is authenticated — try to find their broker credentials
+    if session_id is not None:
+        # A supplied session identifier must be honoured or rejected; it must
+        # never silently become an anonymous/platform-credential request.
+        try:
+            token = token_store.get_token(session_id)
+        except Exception:  # pylint: disable=broad-exception-caught  # fail closed on token-store/DB errors
+            logger.error(
+                "Login rejected: session token lookup failed",
+                extra={"event": "auth.login.token_lookup_failed"},
+            )
+            return _login_rejected("session_invalid")
+        if token is None:
+            # Expired/unknown in-memory token, or no durable token either.
+            logger.warning(
+                "Login rejected: supplied session has no active token",
+                extra={"event": "auth.login.session_invalid"},
+            )
+            return _login_rejected("session_invalid")
+
+        try:
             db = SessionLocal()
+        except Exception:  # pylint: disable=broad-exception-caught  # fail closed on DB errors
+            logger.error(
+                "Login rejected: session lookup failed",
+                extra={"event": "auth.login.session_lookup_failed"},
+            )
+            return _login_rejected("session_invalid")
+
+        try:
             try:
                 session = get_active_session(db, session_id)
-                if session is not None:
-                    # Check for genuinely absent credentials first.
-                    conn = (
-                        db.query(BrokerConnection)
-                        .filter(
-                            BrokerConnection.user_id == session.user_id,
-                            BrokerConnection.broker == broker_id,
-                            BrokerConnection.broker_api_key_encrypted.isnot(None),
-                        )
-                        .first()
-                    )
-                    if conn is None:
-                        pass  # Genuinely absent — platform fallback
-                    else:
-                        # Decrypt and validate; failures propagate (fail closed).
-                        user_credentials = resolve_user_credentials(
-                            session.user_id, broker_id, db
-                        )
-            finally:
-                db.close()
+            except Exception:  # pylint: disable=broad-exception-caught  # fail closed on DB errors
+                logger.error(
+                    "Login rejected: session lookup failed",
+                    extra={"event": "auth.login.session_lookup_failed"},
+                )
+                return _login_rejected("session_invalid")
+            if session is None:
+                # In-memory token exists but the durable session is
+                # inactive, expired, revoked or missing: reject.
+                logger.warning(
+                    "Login rejected: bound session is not active",
+                    extra={"event": "auth.login.session_inactive"},
+                )
+                return _login_rejected("session_invalid")
 
-    # Phase 10.2B-3: Embed session_id in signed OAuth state for callback binding.
-    # This eliminates the race condition where the callback couldn't identify
-    # which user initiated the OAuth flow.
-    if session_id and token_store.get_token(session_id):
-        state = token_store.create_oauth_state(session_id=session_id, broker=broker_id)
-    else:
-        state = token_store.create_oauth_state()  # fallback: no session binding
+            try:
+                # Check for genuinely absent credentials first.
+                conn = (
+                    db.query(BrokerConnection)
+                    .filter(
+                        BrokerConnection.user_id == session.user_id,
+                        BrokerConnection.broker == broker_id,
+                        BrokerConnection.broker_api_key_encrypted.isnot(None),
+                    )
+                    .first()
+                )
+                if conn is not None:
+                    # Stored credentials exist: decrypt and validate. Any
+                    # crypto/config/ciphertext/empty-key failure raises.
+                    user_credentials = resolve_user_credentials(
+                        session.user_id, broker_id, db
+                    )
+                # conn is None: genuinely absent — platform fallback permitted.
+            except Exception:  # pylint: disable=broad-exception-caught  # fail closed on DB/crypto/credential errors
+                # Log the event only: exception text can carry
+                # credential-adjacent detail and must not reach logs or the
+                # response.
+                logger.error(
+                    "Login rejected: credential resolution failed",
+                    extra={"event": "auth.login.credential_resolution_failed"},
+                )
+                return _login_rejected("credential_resolution_failed")
+        finally:
+            db.close()
+
+    # Phase 10.2B-3: Embed session_id in signed OAuth state for callback
+    # binding (authenticated-first flow). Only a validated session reaches
+    # this point; an anonymous request gets an unbound CSRF-only state.
+    try:
+        if session_id is not None:
+            state = token_store.create_oauth_state(session_id=session_id, broker=broker_id)
+        else:
+            state = token_store.create_oauth_state()  # genuinely anonymous
+    except Exception:  # pylint: disable=broad-exception-caught  # fail closed: no adapter without a valid state
+        logger.error(
+            "Login rejected: could not create OAuth state",
+            extra={"event": "auth.login.state_creation_failed"},
+        )
+        return _login_rejected("login_unavailable")
 
     adapter = gateway.create(broker_id, **user_credentials)
     return RedirectResponse(adapter.get_authorization_url(state))
@@ -358,11 +436,14 @@ async def callback(
         # keeps running (a thread cannot be cancelled); wait for it to settle
         # so we know whether it committed a session, then clean that up before
         # re-raising. Nothing is left as a live session or cached token.
+        # The original CancelledError is always re-raised below, even when the
+        # worker or the cleanup itself fails: the task stays cancelled and the
+        # failure is only logged.
+        result = None
         try:
             result = await _await_worker_settled(work)
-        except Exception:  # pylint: disable=broad-exception-caught,raise-missing-from  # worker failure boundary: log then re-raise
+        except Exception:  # pylint: disable=broad-exception-caught  # worker failure boundary: log; cancellation still propagates
             logger.exception("OAuth persistence worker failed during cancellation")
-            raise  # pylint: disable=try-except-raise
         if result is not None:
             committed_session_id = result[0]
             # Run cleanup in a single shielded worker so repeated cancellation
@@ -379,10 +460,9 @@ async def callback(
                 # until it finishes; never start a second one.
                 try:
                     await _await_worker_settled(cleanup_work)
-                except Exception:  # pylint: disable=broad-exception-caught  # pragma: no cover - defensive cleanup
+                except Exception:  # pylint: disable=broad-exception-caught  # defensive cleanup: log; cancellation still propagates
                     logger.exception("Cleanup after cancelled OAuth callback failed")
-                raise
-            except Exception:  # pylint: disable=broad-exception-caught  # pragma: no cover - defensive cleanup
+            except Exception:  # pylint: disable=broad-exception-caught  # defensive cleanup: log; cancellation still propagates
                 logger.exception("Cleanup after cancelled OAuth callback failed")
         raise
     except HTTPException:

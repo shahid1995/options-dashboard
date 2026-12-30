@@ -389,3 +389,192 @@ class TestPreviousKeyRepresentation:
                 assert crypto_mod._previous_keys() == []
         finally:
             config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = orig_prev
+
+
+class TestFernetCacheIsolation:
+    """Decrypt LRU cache isolation (PR #233 review).
+
+    encrypt() derives a one-off Fernet from a fresh random salt, so it must NOT
+    insert into the bounded decrypt cache (otherwise bulk encryption would
+    evict hot decryption entries and make reads pay PBKDF2 again). Decrypt
+    entries are keyed by (key, salt), so independent per-message salts and
+    rotation keys never collide. Behaviour (envelope format, PBKDF2 cost,
+    salts) is unchanged; these tests only observe _cached_fernet.cache_info().
+    """
+
+    @staticmethod
+    def _salt_b64(envelope):
+        import app.crypto as crypto_mod
+
+        assert envelope.startswith(crypto_mod.ENVELOPE_PREFIX)
+        return envelope[len(crypto_mod.ENVELOPE_PREFIX):].split(":", 1)[0]
+
+    def test_encrypt_never_touches_the_decrypt_cache(self, monkeypatch):
+        import app.crypto as crypto_mod
+
+        crypto_mod._cached_fernet.cache_clear()
+        real_cached = crypto_mod._cached_fernet
+        calls = []
+
+        def spy(key, salt):
+            calls.append((key, salt))
+            return real_cached(key, salt)
+
+        monkeypatch.setattr(crypto_mod, "_cached_fernet", spy)
+        try:
+            first = encrypt("secret-one")
+            second = encrypt("secret-two")
+            assert calls == []
+            info = real_cached.cache_info()
+            assert info.misses == 0 and info.currsize == 0
+            assert first != second
+        finally:
+            real_cached.cache_clear()
+
+    def test_burst_of_encryptions_does_not_evict_hot_decrypt_entries(
+        self, monkeypatch
+    ):
+        import base64
+
+        import app.crypto as crypto_mod
+        import app.config as config_mod
+
+        # Speed up PBKDF2 so a real >maxsize burst is fast. The cache key is
+        # (key, salt), so the iteration count does not change cache behaviour.
+        monkeypatch.setattr(crypto_mod, "_PBKDF2_ITERATIONS", 1_000)
+        key = config_mod.settings.TOKEN_ENCRYPTION_KEY
+        crypto_mod._cached_fernet.cache_clear()
+        try:
+            hot_envelope = encrypt("hot-secret")
+            assert decrypt(hot_envelope) == "hot-secret"  # populates the cache
+            before = crypto_mod._cached_fernet.cache_info()
+            assert (before.currsize, before.misses) == (1, 1)
+            salt = base64.urlsafe_b64decode(self._salt_b64(hot_envelope))
+            hot_fernet = crypto_mod._cached_fernet(key, salt)
+
+            # Burst far larger than the cache's maxsize (64).
+            for i in range(150):
+                burst = encrypt(f"bulk-secret-{i}")
+                assert burst.startswith(crypto_mod.ENVELOPE_PREFIX)
+
+            after = crypto_mod._cached_fernet.cache_info()
+            # No inserts from encrypt(), so nothing was evicted and no new
+            # derivation was paid for by the read path.
+            assert after.maxsize == 64
+            assert after.currsize == before.currsize == 1
+            assert after.misses == before.misses
+            assert crypto_mod._cached_fernet(key, salt) is hot_fernet
+            assert decrypt(hot_envelope) == "hot-secret"
+        finally:
+            crypto_mod._cached_fernet.cache_clear()
+
+    def test_independent_salts_create_independent_cache_entries(self, monkeypatch):
+        import base64
+
+        import app.crypto as crypto_mod
+        import app.config as config_mod
+
+        monkeypatch.setattr(crypto_mod, "_PBKDF2_ITERATIONS", 1_000)
+        key = config_mod.settings.TOKEN_ENCRYPTION_KEY
+        crypto_mod._cached_fernet.cache_clear()
+        try:
+            a = encrypt("same-plaintext")
+            b = encrypt("same-plaintext")
+            salt_a_b64, salt_b_b64 = self._salt_b64(a), self._salt_b64(b)
+            assert salt_a_b64 != salt_b_b64  # fresh salt per message
+
+            assert decrypt(a) == "same-plaintext"
+            assert decrypt(b) == "same-plaintext"
+            info = crypto_mod._cached_fernet.cache_info()
+            assert (info.misses, info.currsize) == (2, 2)
+
+            # Same salt under two different keys are distinct cache entries.
+            salt_a = base64.urlsafe_b64decode(salt_a_b64)
+            f_current = crypto_mod._cached_fernet(key, salt_a)
+            f_other = crypto_mod._cached_fernet("another-key", salt_a)
+            assert f_current is not f_other
+            assert crypto_mod._cached_fernet.cache_info().currsize == 3
+
+            # Repeated decryptions are cache hits (no new derivation).
+            misses_before = crypto_mod._cached_fernet.cache_info().misses
+            hits_before = crypto_mod._cached_fernet.cache_info().hits
+            assert decrypt(a) == "same-plaintext"
+            assert decrypt(b) == "same-plaintext"
+            after = crypto_mod._cached_fernet.cache_info()
+            assert after.misses == misses_before
+            assert after.hits == hits_before + 2
+        finally:
+            crypto_mod._cached_fernet.cache_clear()
+
+    def test_legacy_token_decrypt_uses_fixed_salt_cache_entry(self, monkeypatch):
+        import app.crypto as crypto_mod
+        import app.config as config_mod
+
+        monkeypatch.setattr(crypto_mod, "_PBKDF2_ITERATIONS", 1_000)
+        key = config_mod.settings.TOKEN_ENCRYPTION_KEY
+        crypto_mod._cached_fernet.cache_clear()
+        try:
+            legacy = (
+                crypto_mod._cached_fernet(key, crypto_mod._FIXED_SALT)
+                .encrypt(b"legacy-secret")
+                .decode("utf-8")
+            )
+            assert not legacy.startswith(crypto_mod.ENVELOPE_PREFIX)
+            info = crypto_mod._cached_fernet.cache_info()
+            assert (info.misses, info.currsize) == (1, 1)
+
+            # decrypt() of the legacy token hits the same fixed-salt entry.
+            assert decrypt(legacy) == "legacy-secret"
+            assert crypto_mod._cached_fernet.cache_info().misses == 1
+            assert crypto_mod._cached_fernet.cache_info().currsize == 1
+        finally:
+            crypto_mod._cached_fernet.cache_clear()
+
+    def test_rotation_tries_current_then_previous_key_and_caches_each(
+        self, monkeypatch
+    ):
+        import base64
+
+        import app.crypto as crypto_mod
+        import app.config as config_mod
+
+        monkeypatch.setattr(crypto_mod, "_PBKDF2_ITERATIONS", 1_000)
+        orig_key = config_mod.settings.TOKEN_ENCRYPTION_KEY
+        orig_prev = getattr(config_mod.settings, "TOKEN_ENCRYPTION_PREVIOUS_KEYS", "")
+        crypto_mod._cached_fernet.cache_clear()
+        try:
+            config_mod.settings.TOKEN_ENCRYPTION_KEY = "old-rotation-key"
+            config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = ""
+            under_old = encrypt("rotate-me")
+
+            config_mod.settings.TOKEN_ENCRYPTION_KEY = "new-rotation-key"
+            config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = "old-rotation-key"
+
+            assert decrypt(under_old) == "rotate-me"
+            # Current key (miss) and previous key (miss) are cached separately
+            # under the envelope's own salt.
+            info = crypto_mod._cached_fernet.cache_info()
+            assert (info.misses, info.currsize) == (2, 2)
+            salt = base64.urlsafe_b64decode(self._salt_b64(under_old))
+            assert (
+                crypto_mod._cached_fernet("new-rotation-key", salt)
+                is not crypto_mod._cached_fernet("old-rotation-key", salt)
+            )
+
+            # Second read: current key is a cached failure, previous key is a
+            # cached success -> no new derivation.
+            hits_before = crypto_mod._cached_fernet.cache_info().hits
+            assert decrypt(under_old) == "rotate-me"
+            after = crypto_mod._cached_fernet.cache_info()
+            assert after.misses == info.misses
+            assert after.hits == hits_before + 2
+            assert after.currsize == 2
+
+            # New writes use the new key only.
+            fresh = encrypt("after-rotation")
+            config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = ""
+            assert decrypt(fresh) == "after-rotation"
+        finally:
+            config_mod.settings.TOKEN_ENCRYPTION_KEY = orig_key
+            config_mod.settings.TOKEN_ENCRYPTION_PREVIOUS_KEYS = orig_prev
+            crypto_mod._cached_fernet.cache_clear()
