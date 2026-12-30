@@ -57,15 +57,18 @@ class Settings(BaseSettings):
     TOKEN_ENCRYPTION_KEY: str = ""
 
     # Retired encryption keys used only for decryption during a rotation.
-    # Preferred form is a JSON array of exact key strings, e.g.
-    #   '["old,key", " old-key "]'
-    # JSON array elements are used verbatim (no trimming or splitting), so a
-    # retired key containing commas or meaningful surrounding whitespace stays
-    # exactly as it encrypted the ciphertext.
-    # The legacy comma-separated form ('old-key,older-key') is still accepted
-    # for backward compatibility, but it splits on every comma and trims
+    # Three forms are supported (leading whitespace around the prefix is
+    # tolerated):
+    #   1. json:[...]  — explicit JSON array of exact key strings, e.g.
+    #        'json:["old,key", " old-key "]'
+    #      Elements are used verbatim (no trimming or splitting).
+    #   2. str:...     — force the legacy comma-separated parse of the
+    #      remainder, e.g. 'str:old-key,older-key'.
+    #   3. Bare value  — if it is a valid JSON array of strings it is parsed
+    #      as form 1; otherwise it is treated as legacy comma-separated (form 2).
+    # The legacy comma-separated form splits on every comma and trims
     # whitespace, so it cannot represent a key containing a comma or meaningful
-    # surrounding whitespace — use the JSON array form for such keys.
+    # surrounding whitespace — use the json: form for such keys.
     # Decryption tries TOKEN_ENCRYPTION_KEY first, then each previous key in
     # order. Malformed configuration fails closed (ValueError) rather than
     # silently skipping entries. Empty by default.

@@ -83,12 +83,23 @@ def login(
             try:
                 session = get_active_session(db, session_id)
                 if session is not None:
-                    try:
+                    # Check for genuinely absent credentials first.
+                    conn = (
+                        db.query(BrokerConnection)
+                        .filter(
+                            BrokerConnection.user_id == session.user_id,
+                            BrokerConnection.broker == broker_id,
+                            BrokerConnection.broker_api_key_encrypted.isnot(None),
+                        )
+                        .first()
+                    )
+                    if conn is None:
+                        pass  # Genuinely absent — platform fallback
+                    else:
+                        # Decrypt and validate; failures propagate (fail closed).
                         user_credentials = resolve_user_credentials(
                             session.user_id, broker_id, db
                         )
-                    except ValueError:
-                        pass  # No stored credentials — fall back to platform key
             finally:
                 db.close()
 
@@ -203,19 +214,22 @@ def _discard_cancelled_login_sync(session_id: str) -> None:
 
 async def _await_worker_settled(work: "asyncio.Future"):
     """Wait for a shielded worker future to finish, absorbing repeated
-    cancellation. Returns its result, or None if it raised/was cancelled."""
+    cancellation. Returns its result on success; re-raises on failure so
+    the caller can observe worker exceptions instead of silently treating
+    them as ``None``."""
     while not work.done():
         try:
             await asyncio.shield(work)
         except asyncio.CancelledError:
             continue  # still pending: keep waiting so cleanup can be accurate
-        except Exception:  # pylint: disable=broad-exception-caught  # worker result retrieval boundary: any failure means no usable result
-            return None
+        except Exception:  # pylint: disable=broad-exception-caught,try-except-raise  # worker result retrieval boundary
+            # Re-raise so the caller observes the failure.
+            raise
     if work.cancelled():
-        return None
+        raise asyncio.CancelledError()
     exc = work.exception()
     if exc is not None:
-        return None
+        raise exc
     return work.result()
 
 
@@ -249,30 +263,55 @@ async def callback(
     user_credentials: dict = {}
 
     if bound_session_id:
-        def _resolve_credentials_sync() -> tuple[str | None, dict]:
+        def _resolve_credentials_sync() -> tuple[str | None, dict | None]:
             """Run credential resolution (including PBKDF2 decryption) on a
-            worker thread so the async event loop is never blocked."""
+            worker thread so the async event loop is never blocked.
+
+            Returns (user_id, credentials) on success, (user_id, None) when
+            credentials are genuinely absent (platform fallback allowed), or
+            raises on any database/crypto/decryption failure (fail closed)."""
             db = SessionLocal()
             try:
                 session = get_active_session(db, bound_session_id)
                 if session is None:
-                    return None, {}
+                    # Invalid/expired/revoked/missing session: fail closed.
+                    raise ValueError("bound session is not active")
                 uid = session.user_id
-                try:
-                    creds = resolve_user_credentials(uid, broker_id, db)
-                except ValueError:
-                    return uid, {}  # No stored credentials — platform key fallback
+                # Check for genuinely absent credentials WITHOUT decrypting.
+                conn = (
+                    db.query(BrokerConnection)
+                    .filter(
+                        BrokerConnection.user_id == uid,
+                        BrokerConnection.broker == broker_id,
+                        BrokerConnection.broker_api_key_encrypted.isnot(None),
+                    )
+                    .first()
+                )
+                if conn is None:
+                    # Genuinely absent — platform fallback permitted.
+                    return uid, None
+                # Credentials exist; decrypt and validate. Any failure here
+                # (CryptoConfigurationError, InvalidToken, empty key, DB error)
+                # propagates and fails closed.
+                creds = resolve_user_credentials(uid, broker_id, db)
                 return uid, creds
             finally:
                 db.close()
 
         try:
-            _, user_credentials = await asyncio.to_thread(
+            _uid, resolved = await asyncio.to_thread(
                 _resolve_credentials_sync
             )
-        except Exception:  # pylint: disable=broad-exception-caught  # pragma: no cover - defensive
-            logger.exception("Failed to resolve user credentials")
+        except Exception:  # pylint: disable=broad-exception-caught  # fail closed
+            logger.exception("Credential resolution failed for bound session")
+            return RedirectResponse(
+                f"{settings.FRONTEND_ORIGIN}?login_error=credential_resolution_failed"
+            )
+        if resolved is None:
+            # Genuinely absent — use platform fallback (backward compat).
             user_credentials = {}
+        else:
+            user_credentials = resolved
 
     try:
         # Create adapter with USER's credentials — both exchange and profile
@@ -319,7 +358,11 @@ async def callback(
         # keeps running (a thread cannot be cancelled); wait for it to settle
         # so we know whether it committed a session, then clean that up before
         # re-raising. Nothing is left as a live session or cached token.
-        result = await _await_worker_settled(work)
+        try:
+            result = await _await_worker_settled(work)
+        except Exception:  # pylint: disable=broad-exception-caught,raise-missing-from  # worker failure boundary: log then re-raise
+            logger.exception("OAuth persistence worker failed during cancellation")
+            raise  # pylint: disable=try-except-raise
         if result is not None:
             committed_session_id = result[0]
             # Run cleanup in a single shielded worker so repeated cancellation
@@ -334,7 +377,10 @@ async def callback(
             except asyncio.CancelledError:
                 # Repeated cancellation: keep shielding the same cleanup worker
                 # until it finishes; never start a second one.
-                await _await_worker_settled(cleanup_work)
+                try:
+                    await _await_worker_settled(cleanup_work)
+                except Exception:  # pylint: disable=broad-exception-caught  # pragma: no cover - defensive cleanup
+                    logger.exception("Cleanup after cancelled OAuth callback failed")
                 raise
             except Exception:  # pylint: disable=broad-exception-caught  # pragma: no cover - defensive cleanup
                 logger.exception("Cleanup after cancelled OAuth callback failed")
