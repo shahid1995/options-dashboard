@@ -76,13 +76,36 @@ export const captureGoogleIdTokenFromUrl = () => {
   const idToken = params.get("id_token");
   if (!idToken) return null;
 
-  // Extract redirect path from state parameter
+  // Extract redirect path from state parameter.  The backend state is an
+  // HMAC-signed "base64.signature" blob whose payload is JSON; older
+  // callers may also pass a raw JSON state object.  Decode both forms and
+  // validate the resulting path so an attacker cannot inject an open
+  // redirect through the state value.
   let redirectPath = "/dashboard";
   try {
     const stateStr = params.get("state");
     if (stateStr) {
-      const state = JSON.parse(decodeURIComponent(stateStr));
-      if (state.redirect) redirectPath = sanitizeNextPath(state.redirect);
+      let payload = null;
+      // Raw JSON state (legacy / test form).
+      try {
+        payload = JSON.parse(decodeURIComponent(stateStr));
+      } catch {
+        // Signed "base64.signature" state: decode the (URL-safe) base64
+        // payload.  The signature is validated server-side; the frontend
+        // only sanitises the embedded return path.
+        const dotIndex = stateStr.indexOf(".");
+        const b64 = dotIndex === -1 ? stateStr : stateStr.slice(0, dotIndex);
+        try {
+          const normalized = b64.replace(/-/g, "+").replace(/_/g, "/");
+          const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+          payload = JSON.parse(atob(padded));
+        } catch {
+          payload = null;
+        }
+      }
+      if (payload && typeof payload.redirect === "string") {
+        redirectPath = sanitizeNextPath(payload.redirect);
+      }
     }
   } catch {
     // Ignore malformed state — default to /dashboard

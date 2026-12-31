@@ -397,22 +397,83 @@ def peek_google_oauth_nonce(state: str) -> str | None:
         return None
 
 
-def create_google_oauth_state(nonce: str | None = None) -> str:
+def _is_safe_redirect_path(value) -> bool:
+    """Defense-in-depth validation for the optional OAuth return path.
+
+    Mirrors the frontend's safe-path rules closely enough to reject open
+    redirects and protocol-relative URLs.  The frontend remains the final
+    authority and re-sanitises the value before navigation.
+    """
+    import urllib.parse
+
+    if not isinstance(value, str) or not value:
+        return False
+    if len(value) > 2048:
+        return False
+    if value != value.strip():
+        return False
+    if not value.startswith("/") or value.startswith("//"):
+        return False
+    if "\\" in value:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return False
+
+    # Iteratively decode to catch encoded bypass variants.
+    current = value
+    for _ in range(3):
+        path_only = current.split("?")[0].split("#")[0]
+        if path_only.split("/").count(".") or path_only.split("/").count(".."):
+            # reject dot segments
+            if any(seg in (".", "..") for seg in path_only.split("/")):
+                return False
+        try:
+            decoded = urllib.parse.unquote(current)
+        except (ValueError, UnicodeError):
+            return False
+        if decoded == current:
+            break
+        current = decoded
+        if not current.startswith("/") or current.startswith("//"):
+            return False
+        if "\\" in current:
+            return False
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in current):
+            return False
+
+    path_only = current.split("?")[0].split("#")[0]
+    if any(seg in (".", "..") for seg in path_only.split("/")):
+        return False
+    if path_only == "/login" or path_only.startswith("/login/"):
+        return False
+    return True
+
+
+def create_google_oauth_state(nonce: str | None = None, redirect: str | None = None) -> str:
     """Create an HMAC-signed state for Google OAuth nonce binding.
 
     Generates a random nonce if not provided.  The state carries
-    {nonce, ts} and is HMAC-signed with the same key as broker OAuth state.
+    {nonce, ts, redirect} and is HMAC-signed with the same key as broker
+    OAuth state.  The optional redirect is embedded so the frontend can
+    recover the validated return path after the Google callback.
 
     Returns the signed state string (base64.signature format).
     """
     now = time.time()
     if nonce is None:
         nonce = secrets.token_urlsafe(32)
-    payload = json.dumps(
-        {"nonce": nonce, "ts": int(now)},
+    payload = {"nonce": nonce, "ts": int(now)}
+    # Defense-in-depth: only embed redirect values that look like safe,
+    # same-origin relative paths.  The frontend re-validates (and sanitises)
+    # the value before navigation, but we must not sign obviously unsafe
+    # payloads (open redirects, protocol-relative URLs, etc.).
+    if redirect and _is_safe_redirect_path(redirect):
+        payload["redirect"] = redirect
+    payload_json = json.dumps(
+        payload,
         separators=(",", ":"),
     )
-    b64 = base64.urlsafe_b64encode(payload.encode()).decode()
+    b64 = base64.urlsafe_b64encode(payload_json.encode()).decode()
     sig = hmac.new(_get_state_hmac_key(), b64.encode(), hashlib.sha256).hexdigest()[:32]
     state = f"{b64}.{sig}"
     _pending_states[state] = now

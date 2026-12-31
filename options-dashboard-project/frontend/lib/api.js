@@ -65,8 +65,8 @@ export const logoutUser = (config) => {
 // The frontend calls this before redirecting to Google, then includes
 // the returned state in the Google OAuth URL.  On callback, the state
 // is sent alongside the id_token so the backend can validate the nonce.
-export const getGoogleState = () =>
-  api.post("/auth/google/state").then((r) => r.data);
+export const getGoogleState = (redirect) =>
+  api.post("/auth/google/state", redirect ? { redirect } : {}).then((r) => r.data);
 
 // Phase A security: state parameter binds the nonce to the auth attempt.
 export const loginGoogle = (credential, state) =>

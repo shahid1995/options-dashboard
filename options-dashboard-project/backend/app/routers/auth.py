@@ -411,7 +411,7 @@ def login_email(
 # ---------------------------------------------------------------------------
 
 @router.post("/google/state")
-def google_oauth_state():
+def google_oauth_state(redirect: str | None = Body(default=None, embed=True)):
     """Generate an HMAC-signed state value for Google OAuth nonce binding.
 
     The frontend calls this before redirecting to Google.  It stores a
@@ -419,8 +419,11 @@ def google_oauth_state():
     The frontend includes this state in the Google OAuth URL.
     When Google redirects back, the frontend sends the state alongside
     the id_token to POST /auth/google.
+
+    An optional ``redirect`` value is embedded (signed) in the state so
+    the frontend can recover a validated return path after the callback.
     """
-    state = token_store.create_google_oauth_state()
+    state = token_store.create_google_oauth_state(redirect=redirect)
     # Return both state and nonce.  The frontend must use the nonce value
     # (not generate its own) as the Google OAuth nonce parameter, so the
     # backend can later compare it against the JWT nonce claim.
