@@ -38,11 +38,13 @@ Architecture::
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
+from functools import partial
 from typing import Any
 
 from sqlalchemy import func, select
@@ -70,6 +72,7 @@ from app.services.backfill_diagnostics import (
     entitlement_error_code,
     entitlement_error_text,
     log_failure,
+    malformed_candle_data_diagnostic,
 )
 from app.services.candle_range import build_contract_candle_plan
 from app.services.rate_limiter import GlobalRateLimiter
@@ -120,6 +123,7 @@ class BackfillResult:
     rows_fetched: int = 0
     rows_inserted: int = 0
     rows_skipped: int = 0
+    rows_rejected: int = 0
     duplicates: int = 0
     errors: list[str] = field(default_factory=list)
     elapsed_seconds: float = 0.0
@@ -402,6 +406,7 @@ class BackfillOrchestrator:
                 result.api_calls += contract_result.api_calls
                 result.rows_fetched += contract_result.rows_fetched
                 result.rows_inserted += contract_result.rows_inserted
+                result.rows_rejected += contract_result.rows_rejected
                 result.errors.extend(contract_result.errors)
 
             if "nifty" in stages:
@@ -409,6 +414,7 @@ class BackfillOrchestrator:
                 result.api_calls += nifty_result.api_calls
                 result.rows_fetched += nifty_result.rows_fetched
                 result.rows_inserted += nifty_result.rows_inserted
+                result.rows_rejected += nifty_result.rows_rejected
                 result.errors.extend(nifty_result.errors)
 
             if "options" in stages:
@@ -417,6 +423,7 @@ class BackfillOrchestrator:
                 result.rows_fetched += options_result.rows_fetched
                 result.rows_inserted += options_result.rows_inserted
                 result.rows_skipped += options_result.rows_skipped
+                result.rows_rejected += options_result.rows_rejected
                 result.errors.extend(options_result.errors)
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
@@ -673,14 +680,25 @@ class BackfillOrchestrator:
                     result.rows_fetched += len(candles)
 
                     if candles:
-                        from app.services.candle_ingestion import normalize_candles
+                        from app.services.candle_ingestion import normalize_candle
                         from app.services.nifty_candles import record_candles
-                        from app.services.candle_validation import validate_candle
+                        from app.services.candle_validation import prepare_candle_batch
 
-                        normalized = normalize_candles(candles, symbol=NIFTY_SYMBOL)
-                        valid = [c for c in normalized if validate_candle(c, 0).is_valid]
-                        inserted = record_candles(self.db, valid)
+                        batch = prepare_candle_batch(
+                            candles,
+                            partial(normalize_candle, symbol=NIFTY_SYMBOL),
+                        )
+                        inserted = record_candles(self.db, batch.candles)
                         result.rows_inserted += inserted
+                        if batch.rows_rejected:
+                            result.rows_rejected += batch.rows_rejected
+                            diag = malformed_candle_data_diagnostic("NIFTY candles")
+                            if diag.text not in result.errors:
+                                result.errors.append(diag.text)
+                            log_failure(
+                                logger, event="backfill.nifty.malformed_candles",
+                                stage="NIFTY candles", diagnostic=diag,
+                            )
 
                     # Non-blocking delay so other async work keeps running.
                     await _async_sleep(REQUEST_DELAY_SECONDS)
@@ -725,6 +743,10 @@ class BackfillOrchestrator:
                 rows_inserted=result.rows_inserted,
                 rows_skipped=result.rows_skipped,
                 error_message="Cancelled during stage",
+                metadata_json=(
+                    json.dumps({"rows_rejected": result.rows_rejected})
+                    if result.rows_rejected else None
+                ),
             )
             self.db.commit()
             raise
@@ -755,6 +777,10 @@ class BackfillOrchestrator:
             rows_skipped=result.rows_skipped,
             error_category=_category_for_errors(result.errors),
             error_message=result.errors[0] if result.errors else None,
+            metadata_json=(
+                json.dumps({"rows_rejected": result.rows_rejected})
+                if result.rows_rejected else None
+            ),
         )
         self.db.commit()
         result.completed_at = datetime.now(timezone.utc).isoformat()
@@ -895,6 +921,10 @@ class BackfillOrchestrator:
             rows_skipped=result.rows_skipped,
             error_category=_category_for_errors(result.errors),
             error_message=result.errors[0] if result.errors else None,
+            metadata_json=(
+                json.dumps({"rows_rejected": result.rows_rejected})
+                if result.rows_rejected else None
+            ),
         )
         self.db.commit()
         result.completed_at = datetime.now(timezone.utc).isoformat()
@@ -1066,6 +1096,7 @@ class BackfillOrchestrator:
         async def process_one(spec: ContractSpec) -> None:
             ik = spec.instrument_key
             stopped = False
+            has_rejected_rows = False
             try:
                 # Log progress
                 progress[0] += 1
@@ -1140,26 +1171,44 @@ class BackfillOrchestrator:
                 # Normalize and persist
                 if candles:
                     from app.services.option_candles import (
-                        normalize_option_candles,
+                        normalize_option_candle,
                         record_option_candles,
                     )
-                    from app.services.candle_validation import validate_candle
+                    from app.services.candle_validation import prepare_candle_batch
 
-                    normalized = normalize_option_candles(
-                        candles, instrument_key=ik,
+                    batch = prepare_candle_batch(
+                        candles,
+                        partial(normalize_option_candle, instrument_key=ik),
                     )
-                    valid = [c for c in normalized if validate_candle(c, 0).is_valid]
-                    inserted = record_option_candles(self.db, valid)
-
+                    inserted = record_option_candles(self.db, batch.candles)
                     async with lock:
                         result.rows_inserted += inserted
 
-                    _upsert_checkpoint(
-                        self.db, PIPELINE_OPTIONS, ik,
-                        status="COMPLETED", run_id=self.run_id,
-                        items_processed=inserted,
-                        items_total=len(candles),
-                    )
+                    if batch.rows_rejected:
+                        has_rejected_rows = True
+                        diag = malformed_candle_data_diagnostic("option candles")
+                        async with lock:
+                            result.rows_rejected += batch.rows_rejected
+                            if diag.text not in result.errors:
+                                result.errors.append(diag.text)
+                        log_failure(
+                            logger, event="backfill.options.malformed_candles",
+                            stage="option candles", diagnostic=diag,
+                        )
+                        _upsert_checkpoint(
+                            self.db, PIPELINE_OPTIONS, ik,
+                            status="FAILED", run_id=self.run_id,
+                            items_processed=inserted,
+                            items_total=batch.rows_fetched,
+                            error_message=diag.text,
+                        )
+                    else:
+                        _upsert_checkpoint(
+                            self.db, PIPELINE_OPTIONS, ik,
+                            status="COMPLETED", run_id=self.run_id,
+                            items_processed=inserted,
+                            items_total=batch.rows_fetched,
+                        )
                 else:
                     _upsert_checkpoint(
                         self.db, PIPELINE_OPTIONS, ik,
@@ -1169,7 +1218,8 @@ class BackfillOrchestrator:
                     )
 
                 self.db.commit()
-                await limiter.mark_instrument_done()
+                if not has_rejected_rows:
+                    await limiter.mark_instrument_done()
 
             except UpstoxAuthenticationError as exc:
                 # 401 is never retried; instrument stays FAILED and the

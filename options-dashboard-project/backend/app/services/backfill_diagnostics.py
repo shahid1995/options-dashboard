@@ -246,6 +246,15 @@ def diagnose_exception(
     )
 
 
+def malformed_candle_data_diagnostic(stage: str) -> SafeDiagnostic:
+    """Return the fixed diagnostic for rejected provider candle rows."""
+    return SafeDiagnostic(
+        category=PROVIDER_DATA_INVALID,
+        message=fixed_message(PROVIDER_DATA_INVALID),
+        text=safe_error_text(PROVIDER_DATA_INVALID, stage=stage),
+    )
+
+
 def entitlement_error_code(exc: BaseException) -> str:
     """Return the vetted entitlement code (``UDAPI1149``) or generic label."""
     if isinstance(exc, UpstoxEntitlementError):

@@ -40,6 +40,7 @@ import asyncio
 import logging
 import sys
 import time
+from functools import partial
 from typing import Any
 
 from sqlalchemy import create_engine, func, select
@@ -49,9 +50,9 @@ from app.config import settings
 from app.db import Base, _DEFAULT_DB_PATH
 from app.models import ContractSpec, OptionCandle
 from app.services.candle_retry import fetch_with_retry
-from app.services.candle_validation import validate_candle
+from app.services.candle_validation import prepare_candle_batch
 from app.services.option_candles import (
-    normalize_option_candles,
+    normalize_option_candle,
     record_option_candles,
 )
 from app.services.upstox import (
@@ -59,7 +60,11 @@ from app.services.upstox import (
     UpstoxError,
 )
 
-from app.services.backfill_diagnostics import diagnose_exception
+from app.services.backfill_diagnostics import (
+    diagnose_exception,
+    log_failure,
+    malformed_candle_data_diagnostic,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +176,7 @@ async def backfill_contract(
         "status": "pending",
         "candles_fetched": 0,
         "candles_persisted": 0,
+        "candles_rejected": 0,
         "error": None,
     }
 
@@ -199,21 +205,29 @@ async def backfill_contract(
             result["status"] = "empty"
             return result
 
-        # Normalize
-        normalized = normalize_option_candles(
-            raw_candles, instrument_key=ik, interval=backfill_interval,
+        # Normalize and validate, counting provider rows that are dropped
+        batch = prepare_candle_batch(
+            raw_candles,
+            partial(
+                normalize_option_candle,
+                instrument_key=ik, interval=backfill_interval,
+            ),
         )
 
-        # Validate (filter invalid)
-        valid = [
-            c for c in normalized
-            if validate_candle(c, 0).is_valid
-        ]
-
-        # Persist
-        saved = record_option_candles(db, valid) if valid else 0
+        # Persist valid rows; malformed rows never suppress valid persistence.
+        saved = record_option_candles(db, batch.candles) if batch.candles else 0
         result["candles_persisted"] = saved
-        result["status"] = "ok"
+        result["candles_rejected"] = batch.rows_rejected
+        if batch.rows_rejected:
+            diag = malformed_candle_data_diagnostic("option candles")
+            log_failure(
+                logger, event="option_candle_backfill.malformed_candles",
+                stage="option candles", diagnostic=diag,
+            )
+            result["error"] = diag.text
+            result["status"] = "partial" if batch.candles else "error"
+        else:
+            result["status"] = "ok"
 
     except UpstoxError as exc:
         db.rollback()
@@ -273,8 +287,10 @@ async def run_backfill(
         "contracts_skipped": 0,
         "contracts_fetched": 0,
         "contracts_empty": 0,
+        "contracts_partial": 0,
         "contracts_error": 0,
         "total_candles_persisted": 0,
+        "total_candles_rejected": 0,
         "elapsed_seconds": 0,
         "errors": [],
     }
@@ -332,11 +348,23 @@ async def run_backfill(
                     "  -> %d candles fetched, %d persisted",
                     result["candles_fetched"], result["candles_persisted"],
                 )
+            elif result["status"] == "partial":
+                stats["contracts_partial"] += 1
+                stats["total_candles_persisted"] += result["candles_persisted"]
+                stats["total_candles_rejected"] += result["candles_rejected"]
+                stats["errors"].append(result["error"])
+                logger.warning(
+                    "  -> PARTIAL: %d candles fetched, %d persisted, "
+                    "%d rejected; %s",
+                    result["candles_fetched"], result["candles_persisted"],
+                    result["candles_rejected"], result["error"],
+                )
             elif result["status"] == "empty":
                 stats["contracts_empty"] += 1
                 logger.info("  -> no candle data available")
             elif result["status"] == "error":
                 stats["contracts_error"] += 1
+                stats["total_candles_rejected"] += result["candles_rejected"]
                 stats["errors"].append(result["error"])
                 logger.warning("  -> ERROR: %s", result["error"])
 
@@ -461,9 +489,11 @@ def main():
     print(f"  Contracts discovered: {stats['contracts_discovered']}")
     print(f"  Contracts skipped:    {stats['contracts_skipped']}")
     print(f"  Contracts fetched:    {stats['contracts_fetched']}")
+    print(f"  Contracts partial:    {stats['contracts_partial']}")
     print(f"  Contracts empty:      {stats['contracts_empty']}")
     print(f"  Contracts error:      {stats['contracts_error']}")
     print(f"  Candles persisted:    {stats['total_candles_persisted']}")
+    print(f"  Candles rejected:     {stats['total_candles_rejected']}")
     print(f"  Elapsed:              {stats['elapsed_seconds']}s")
     if stats.get("error"):
         print(f"  Error: {stats['error']}")

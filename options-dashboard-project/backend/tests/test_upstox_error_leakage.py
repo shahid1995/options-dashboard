@@ -1438,6 +1438,12 @@ async def test_backfill_orchestrator_run_options_checkpoint_and_metadata_never_s
 
 MALFORMED_SENTINEL = "PROVIDER_STRIKE_SENTINEL_7e19"
 LEGACY_CONTRACT_URL = "https://api.upstox.com/v2/expired-instruments/option/contract"
+MALFORMED_NIFTY_DIAGNOSTIC = (
+    "NIFTY candles: [PROVIDER_DATA_INVALID] Upstox returned malformed data"
+)
+MALFORMED_OPTION_DIAGNOSTIC = (
+    "option candles: [PROVIDER_DATA_INVALID] Upstox returned malformed data"
+)
 
 
 def _contract_payload(**overrides) -> dict:
@@ -1789,8 +1795,9 @@ async def test_run_options_per_instrument_unexpected_exception_is_sanitized(
 @respx.mock
 @pytest.mark.asyncio
 async def test_run_options_malformed_candle_success_payload_never_leaks(caplog):
-    """C3: malformed candle fields from a 200 response are dropped and never
-    enter result diagnostics, checkpoints, ingestion logs, or app logs."""
+    """C3: malformed candle fields from a 200 response are rejected and
+    reported without ever leaking provider values into result diagnostics,
+    checkpoints, ingestion logs, or application logs."""
     from unittest.mock import patch
 
     from sqlalchemy import select
@@ -1841,11 +1848,13 @@ async def test_run_options_malformed_candle_success_payload_never_leaks(caplog):
                 db, _legacy_client(), rate_limiter=_option_limiter()
             ).run_options(expiry="2024-10-03", concurrency=1)
 
-        assert result.status == "SUCCESS"
-        assert result.errors == []
+        assert result.status == "PARTIAL"
+        assert result.errors == [MALFORMED_OPTION_DIAGNOSTIC]
+        assert result.rows_fetched == 4
         assert result.rows_inserted == 0
+        assert result.rows_rejected == 4
         _assert_sentinels_absent(
-            repr(result.metadata) + " ".join(result.errors),
+            repr(result) + " ".join(result.errors),
             extra=(MALFORMED_SENTINEL,),
         )
         checkpoints = db.execute(
@@ -1853,16 +1862,20 @@ async def test_run_options_malformed_candle_success_payload_never_leaks(caplog):
                 IngestionCheckpoint.pipeline == PIPELINE_OPTIONS
             )
         ).scalars().all()
-        assert checkpoints
-        assert all(cp.status == "COMPLETED" for cp in checkpoints)
-        assert checkpoints[-1].instrument_key == ik
+        assert len(checkpoints) == 1
+        assert checkpoints[0].status == "FAILED"
+        assert checkpoints[0].instrument_key == ik
+        assert checkpoints[0].error_message == MALFORMED_OPTION_DIAGNOSTIC
         for cp in checkpoints:
             _assert_sentinels_absent(
-                cp.error_message or "", extra=(MALFORMED_SENTINEL,)
+                repr(cp.__dict__), extra=(MALFORMED_SENTINEL,)
             )
         logs = db.execute(select(IngestionLog)).scalars().all()
         assert len(logs) == 1
-        assert logs[0].status == "SUCCESS"
+        assert logs[0].status == "PARTIAL"
+        assert logs[0].error_category == "PROVIDER_DATA_INVALID"
+        assert logs[0].error_message == MALFORMED_OPTION_DIAGNOSTIC
+        assert '"rows_rejected": 4' in (logs[0].metadata_json or "")
         _assert_no_sentinels_in_all_log_records(
             caplog, extra=(MALFORMED_SENTINEL,), forbid_exc_info=True
         )
@@ -1873,14 +1886,15 @@ async def test_run_options_malformed_candle_success_payload_never_leaks(caplog):
 @respx.mock
 @pytest.mark.asyncio
 async def test_run_nifty_malformed_candle_success_payload_never_leaks(caplog):
-    """C3: malformed index-candle fields from a 200 response are dropped and
-    never enter result diagnostics, ingestion logs, or application logs."""
+    """C3: malformed index-candle fields from a 200 response are rejected and
+    reported without ever leaking provider values into result diagnostics,
+    ingestion logs, or application logs."""
     from datetime import date
     from unittest.mock import patch
 
     from sqlalchemy import select
 
-    from app.models import IngestionLog
+    from app.models import IngestionLog, NiftyCandle
     from app.services.backfill_orchestrator import BackfillOrchestrator
 
     async def _no_sleep(_delay):
@@ -1920,16 +1934,25 @@ async def test_run_nifty_malformed_candle_success_payload_never_leaks(caplog):
                 start_date=date(2025, 1, 1), end_date=date(2025, 1, 2)
             )
 
-        assert result.status == "SUCCESS"
-        assert result.errors == []
+        assert result.status == "PARTIAL"
+        assert result.errors == [MALFORMED_NIFTY_DIAGNOSTIC]
+        assert result.rows_fetched == 1
         assert result.rows_inserted == 0
+        assert result.rows_rejected == 1
         _assert_sentinels_absent(
-            repr(result.metadata) + " ".join(result.errors),
+            repr(result) + " ".join(result.errors),
             extra=(MALFORMED_SENTINEL,),
         )
+        assert db.query(NiftyCandle).count() == 0
         logs = db.execute(select(IngestionLog)).scalars().all()
         assert len(logs) == 1
-        assert logs[0].status == "SUCCESS"
+        assert logs[0].status == "PARTIAL"
+        assert logs[0].error_category == "PROVIDER_DATA_INVALID"
+        assert logs[0].error_message == MALFORMED_NIFTY_DIAGNOSTIC
+        assert '"rows_rejected": 1' in (logs[0].metadata_json or "")
+        _assert_sentinels_absent(
+            repr(logs[0].__dict__), extra=(MALFORMED_SENTINEL,),
+        )
         _assert_no_sentinels_in_all_log_records(
             caplog, extra=(MALFORMED_SENTINEL,), forbid_exc_info=True
         )

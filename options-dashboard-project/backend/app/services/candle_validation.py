@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any, Callable
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -52,6 +53,15 @@ class GapInfo:
     expected_candles: int
     missing_count: int
     is_market_session: bool  # True if gap is during market hours
+
+
+@dataclass(frozen=True)
+class PreparedCandleBatch:
+    """Provider rows accepted for persistence, with rejection accounting."""
+
+    candles: list[dict]
+    rows_fetched: int
+    rows_rejected: int
 
 
 # ---------------------------------------------------------------------------
@@ -226,6 +236,33 @@ def validate_candle_batch(
         "duplicates": duplicates,
         "statistics": statistics,
     }
+
+
+def prepare_candle_batch(
+    raw_candles: list[Any],
+    normalize: Callable[[Any], dict | None],
+) -> PreparedCandleBatch:
+    """Normalize and validate provider rows while reporting rejected rows.
+
+    ``rows_rejected`` counts each raw provider row dropped by either the
+    supplied normalizer or candle validation exactly once.  It does not count
+    duplicates, resume skips, or persistence failures.  The existing
+    ``normalize_candles`` helpers keep their silent-drop return contract for
+    other callers.
+    """
+    rows = raw_candles if isinstance(raw_candles, list) else []
+    accepted: list[dict] = []
+    for index, raw in enumerate(rows):
+        normalized = normalize(raw)
+        if normalized is None:
+            continue
+        if validate_candle(normalized, index).is_valid:
+            accepted.append(normalized)
+    return PreparedCandleBatch(
+        candles=accepted,
+        rows_fetched=len(rows),
+        rows_rejected=len(rows) - len(accepted),
+    )
 
 
 # ---------------------------------------------------------------------------
