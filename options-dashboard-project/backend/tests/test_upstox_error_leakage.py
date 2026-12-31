@@ -105,6 +105,22 @@ def _assert_no_sentinels_in_logs(caplog, *, extra=()) -> None:
             assert record.exc_text is None
 
 
+def _assert_no_sentinels_in_all_log_records(
+    caplog, *, extra=(), forbid_exc_info: bool = False
+) -> None:
+    """Check rendered text, every record field, and any attached traceback."""
+    _assert_sentinels_absent(caplog.text, extra=extra)
+    for record in caplog.records:
+        _assert_sentinels_absent(repr(record.__dict__), extra=extra)
+        _assert_sentinels_absent(record.getMessage(), extra=extra)
+        if record.exc_info:
+            rendered = "".join(traceback.format_exception(*record.exc_info))
+            _assert_sentinels_absent(rendered, extra=extra)
+        if forbid_exc_info:
+            assert record.exc_info is None
+            assert record.exc_text is None
+
+
 def _assert_exception_graph_clean(exc: BaseException, *, extra=()) -> None:
     """Walk the complete exception graph and every payload it can expose.
 
@@ -1375,7 +1391,10 @@ async def test_backfill_orchestrator_run_options_checkpoint_and_metadata_never_s
         assert result.metadata["entitlement_error"] == (
             "[ENTITLEMENT_REQUIRED] Upstox plan entitlement required for this data"
         )
-        assert result.errors == [f"{ik}: entitlement required (UDAPI1149)"]
+        assert result.errors == [
+            "[ENTITLEMENT_REQUIRED] Upstox plan entitlement required for this data (UDAPI1149)"
+        ]
+        assert ik not in result.errors[0]
         _assert_sentinels_absent(
             repr(result.metadata) + " ".join(result.errors),
             extra=(TRANSPORT_SENTINEL,),
@@ -1411,3 +1430,538 @@ async def test_backfill_orchestrator_run_options_checkpoint_and_metadata_never_s
             )
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# Malformed-but-HTTP-200 provider payloads (backfill diagnostics boundary)
+# ---------------------------------------------------------------------------
+
+MALFORMED_SENTINEL = "PROVIDER_STRIKE_SENTINEL_7e19"
+LEGACY_CONTRACT_URL = "https://api.upstox.com/v2/expired-instruments/option/contract"
+
+
+def _contract_payload(**overrides) -> dict:
+    payload = {
+        "instrument_key": "NSE_FO|43210|17-04-2025",
+        "underlying_symbol": "NIFTY",
+        "underlying_key": "NSE_INDEX|Nifty 50",
+        "expiry": "2025-04-17",
+        "strike_price": 25000.0,
+        "instrument_type": "CE",
+        "lot_size": 75,
+        "minimum_lot": 75,
+        "freeze_quantity": 1800,
+        "tick_size": 5.0,
+        "trading_symbol": "NIFTY 25000 CE 17 APR 25",
+        "segment": "NSE_FO",
+        "exchange": "NSE",
+        "weekly": False,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _option_limiter():
+    from app.services.rate_limiter import GlobalRateLimiter, RateLimiterConfig
+
+    return GlobalRateLimiter(
+        config=RateLimiterConfig(
+            initial_concurrency=1,
+            min_concurrency=1,
+            max_concurrency=1,
+            initial_interval=0.0,
+            min_interval=0.0,
+            max_interval=0.0,
+            cooldown_base=0.0,
+            cooldown_max=0.0,
+            cooldown_multiplier=1.0,
+            recovery_step=0.0,
+            recovery_success_threshold=10,
+        )
+    )
+
+
+def _add_option_spec(db) -> str:
+    from datetime import datetime, timezone
+
+    from app.models import ContractSpec
+
+    ik = "NSE_FO|1|03-10-2024"
+    db.add(
+        ContractSpec(
+            instrument_key=ik,
+            underlying="NIFTY",
+            underlying_key="NSE_INDEX|Nifty 50",
+            expiry="2024-10-03",
+            strike_price=25000,
+            instrument_type="CE",
+            lot_size=75,
+            minimum_lot=75,
+            trading_symbol="NIFTY25000CE",
+            segment="NSE_FO",
+            exchange="NSE",
+            source="TEST",
+            source_reference="test",
+            fetched_at=datetime.now(timezone.utc),
+        )
+    )
+    db.commit()
+    return ik
+
+
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "malformed_field",
+    ("strike_price", "tick_size", "lot_size", "minimum_lot", "freeze_quantity"),
+)
+async def test_run_contracts_malformed_numeric_success_field_never_leaks(
+    malformed_field, caplog,
+):
+    """C1/C2: a 200 contract payload with a malformed numeric field must fail
+    closed through the REAL UpstoxClient + BackfillOrchestrator path."""
+    from dataclasses import asdict
+
+    from sqlalchemy import select
+
+    from app.models import ContractSpec, IngestionLog
+    from app.services.backfill_orchestrator import BackfillOrchestrator
+
+    expiry = "2025-04-17"
+    contract = _contract_payload(**{malformed_field: MALFORMED_SENTINEL})
+    respx.get(LEGACY_EXPIRIES_URL).mock(
+        return_value=httpx.Response(
+            200, json={"status": "success", "data": [expiry]}
+        )
+    )
+    respx.get(LEGACY_CONTRACT_URL).mock(
+        return_value=httpx.Response(
+            200, json={"status": "success", "data": [contract]}
+        )
+    )
+
+    expected_error = (
+        "contract metadata: [PROVIDER_DATA_INVALID] "
+        "Upstox returned malformed data "
+        f"(field: {malformed_field})"
+    )
+    db = _sqlite_session()
+    try:
+        with caplog.at_level(logging.DEBUG):
+            result = await BackfillOrchestrator(
+                db, _legacy_client()
+            ).run_contracts(expiry=expiry)
+
+        assert result.status == "PARTIAL"
+        assert result.errors == [expected_error]
+        assert result.rows_fetched == 1
+        assert result.rows_inserted == 0
+        _assert_sentinels_absent(
+            repr(asdict(result)), extra=(MALFORMED_SENTINEL,)
+        )
+
+        assert db.execute(select(ContractSpec)).scalars().all() == []
+        logs = db.execute(select(IngestionLog)).scalars().all()
+        assert len(logs) == 1
+        assert logs[0].status == "PARTIAL"
+        assert logs[0].error_category == "PROVIDER_DATA_INVALID"
+        assert logs[0].error_message == expected_error
+        _assert_sentinels_absent(
+            (logs[0].error_message or "") + (logs[0].metadata_json or ""),
+            extra=(MALFORMED_SENTINEL,),
+        )
+        _assert_no_sentinels_in_all_log_records(
+            caplog, extra=(MALFORMED_SENTINEL,), forbid_exc_info=True
+        )
+    finally:
+        db.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_run_contracts_valid_success_payload_still_ingests(caplog):
+    """C7: validation must not reject legitimate numeric provider values."""
+    from unittest.mock import patch
+
+    from sqlalchemy import select
+
+    from app.models import ContractSpec, IngestionLog
+    from app.services.backfill_orchestrator import BackfillOrchestrator
+
+    async def _no_sleep(_delay):
+        return None
+
+    expiry = "2025-04-17"
+    respx.get(LEGACY_EXPIRIES_URL).mock(
+        return_value=httpx.Response(
+            200, json={"status": "success", "data": [expiry]}
+        )
+    )
+    respx.get(LEGACY_CONTRACT_URL).mock(
+        return_value=httpx.Response(
+            200, json={"status": "success", "data": [_contract_payload()]}
+        )
+    )
+    db = _sqlite_session()
+    try:
+        with caplog.at_level(logging.DEBUG), patch(
+            "app.services.backfill_orchestrator._async_sleep", _no_sleep
+        ):
+            result = await BackfillOrchestrator(
+                db, _legacy_client()
+            ).run_contracts(expiry=expiry)
+
+        assert result.status == "SUCCESS"
+        assert result.errors == []
+        assert result.rows_fetched == 1
+        assert result.rows_inserted == 1
+        spec = db.execute(select(ContractSpec)).scalar_one()
+        assert spec.strike_price == 25000.0
+        assert spec.tick_size == 5.0
+        assert spec.lot_size == 75
+        assert spec.minimum_lot == 75
+        assert spec.freeze_quantity == 1800
+        logs = db.execute(select(IngestionLog)).scalars().all()
+        assert len(logs) == 1
+        assert logs[0].status == "SUCCESS"
+        assert logs[0].error_message is None
+        _assert_no_sentinels_in_all_log_records(caplog)
+    finally:
+        db.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_run_contracts_unexpected_stage_exception_is_sanitized(caplog):
+    """C4 top-level: arbitrary exception text at stage discovery is discarded."""
+    from dataclasses import asdict
+
+    from sqlalchemy import select
+
+    from app.models import IngestionLog
+    from app.services.backfill_orchestrator import BackfillOrchestrator
+
+    class _FailingClient:
+        async def get_expiries(self, _instrument_key):
+            raise RuntimeError(f"discovery failed: {MALFORMED_SENTINEL}")
+
+    db = _sqlite_session()
+    try:
+        with caplog.at_level(logging.DEBUG):
+            result = await BackfillOrchestrator(
+                db, _FailingClient()
+            ).run_contracts()
+
+        expected = (
+            "contract metadata: [UNEXPECTED_BACKFILL_ERROR] "
+            "Unexpected backfill error"
+        )
+        assert result.status == "FAILED"
+        assert result.errors == [expected]
+        _assert_sentinels_absent(
+            repr(asdict(result)), extra=(MALFORMED_SENTINEL,)
+        )
+        logs = db.execute(select(IngestionLog)).scalars().all()
+        assert len(logs) == 1
+        assert logs[0].status == "FAILED"
+        assert logs[0].error_category == "UNEXPECTED_BACKFILL_ERROR"
+        assert logs[0].error_message == expected
+        _assert_no_sentinels_in_all_log_records(
+            caplog, extra=(MALFORMED_SENTINEL,), forbid_exc_info=True
+        )
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_run_nifty_per_chunk_unexpected_exception_is_sanitized(caplog):
+    """C4 per-chunk: one bad NIFTY chunk is isolated and sanitized."""
+    from datetime import date
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from sqlalchemy import select
+
+    from app.models import IngestionLog
+    from app.services.backfill_orchestrator import BackfillOrchestrator
+
+    async def _no_sleep(_delay):
+        return None
+
+    calls = 0
+
+    async def _get_chunk(_instrument_key, _to_date, _from_date):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError(f"chunk failed: {MALFORMED_SENTINEL}")
+        return []
+
+    client = MagicMock()
+    client.get_historical_candles = AsyncMock(side_effect=_get_chunk)
+    db = _sqlite_session()
+    try:
+        orch = BackfillOrchestrator(db, client)
+        orch.force = True
+        with caplog.at_level(logging.DEBUG), patch(
+            "app.services.backfill_orchestrator._async_sleep", _no_sleep
+        ):
+            result = await orch.run_nifty(
+                start_date=date(2025, 1, 1), end_date=date(2025, 3, 1)
+            )
+
+        expected = (
+            "NIFTY candles: [UNEXPECTED_BACKFILL_ERROR] "
+            "Unexpected backfill error"
+        )
+        assert result.status == "PARTIAL"
+        assert result.errors == [expected]
+        assert result.metadata["total_chunks"] == 3
+        logs = db.execute(select(IngestionLog)).scalars().all()
+        assert len(logs) == 1
+        assert logs[0].status == "PARTIAL"
+        assert logs[0].error_category == "UNEXPECTED_BACKFILL_ERROR"
+        assert logs[0].error_message == expected
+        _assert_no_sentinels_in_all_log_records(
+            caplog, extra=(MALFORMED_SENTINEL,), forbid_exc_info=True
+        )
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_run_options_per_instrument_unexpected_exception_is_sanitized(
+    caplog,
+):
+    """C4 per-instrument: arbitrary text on one instrument cannot reach
+    result errors, checkpoints, ingestion logs, or application logs."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from sqlalchemy import select
+
+    from app.models import IngestionCheckpoint, IngestionLog
+    from app.services.backfill_orchestrator import (
+        PIPELINE_OPTIONS,
+        BackfillOrchestrator,
+    )
+
+    client = MagicMock()
+    client.get_expired_historical_candles = AsyncMock(
+        side_effect=RuntimeError(f"instrument failed: {MALFORMED_SENTINEL}")
+    )
+    db = _sqlite_session()
+    try:
+        ik = _add_option_spec(db)
+        with caplog.at_level(logging.DEBUG):
+            result = await BackfillOrchestrator(
+                db, client, rate_limiter=_option_limiter()
+            ).run_options(expiry="2024-10-03", concurrency=1)
+
+        expected = (
+            "option candles: [UNEXPECTED_BACKFILL_ERROR] "
+            "Unexpected backfill error"
+        )
+        assert result.status == "PARTIAL"
+        assert result.errors == [expected]
+        checkpoints = db.execute(
+            select(IngestionCheckpoint).where(
+                IngestionCheckpoint.pipeline == PIPELINE_OPTIONS
+            )
+        ).scalars().all()
+        assert checkpoints
+        failed = [cp for cp in checkpoints if cp.status == "FAILED"]
+        assert len(failed) == 1
+        assert failed[0].instrument_key == ik
+        assert failed[0].error_message == expected
+        _assert_sentinels_absent(
+            failed[0].error_message or "", extra=(MALFORMED_SENTINEL,)
+        )
+        logs = db.execute(select(IngestionLog)).scalars().all()
+        assert len(logs) == 1
+        assert logs[0].status == "PARTIAL"
+        assert logs[0].error_message == expected
+        _assert_no_sentinels_in_all_log_records(
+            caplog, extra=(MALFORMED_SENTINEL,), forbid_exc_info=True
+        )
+    finally:
+        db.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_run_options_malformed_candle_success_payload_never_leaks(caplog):
+    """C3: malformed candle fields from a 200 response are dropped and never
+    enter result diagnostics, checkpoints, ingestion logs, or app logs."""
+    from unittest.mock import patch
+
+    from sqlalchemy import select
+
+    from app.models import IngestionCheckpoint, IngestionLog
+    from app.services.backfill_orchestrator import (
+        PIPELINE_OPTIONS,
+        BackfillOrchestrator,
+    )
+
+    async def _no_sleep(_delay):
+        return None
+
+    respx.route(
+        method="GET",
+        url__regex=(
+            r"https://api\.upstox\.com/v2/expired-instruments/"
+            r"historical-candle/.*"
+        ),
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "status": "success",
+                "data": {
+                    "candles": [
+                        [
+                            MALFORMED_SENTINEL,
+                            MALFORMED_SENTINEL,
+                            100.0,
+                            90.0,
+                            95.0,
+                            10.0,
+                            1000.0,
+                        ]
+                    ]
+                },
+            },
+        )
+    )
+    db = _sqlite_session()
+    try:
+        ik = _add_option_spec(db)
+        with caplog.at_level(logging.DEBUG), patch(
+            "app.services.backfill_orchestrator._async_sleep", _no_sleep
+        ):
+            result = await BackfillOrchestrator(
+                db, _legacy_client(), rate_limiter=_option_limiter()
+            ).run_options(expiry="2024-10-03", concurrency=1)
+
+        assert result.status == "SUCCESS"
+        assert result.errors == []
+        assert result.rows_inserted == 0
+        _assert_sentinels_absent(
+            repr(result.metadata) + " ".join(result.errors),
+            extra=(MALFORMED_SENTINEL,),
+        )
+        checkpoints = db.execute(
+            select(IngestionCheckpoint).where(
+                IngestionCheckpoint.pipeline == PIPELINE_OPTIONS
+            )
+        ).scalars().all()
+        assert checkpoints
+        assert all(cp.status == "COMPLETED" for cp in checkpoints)
+        assert checkpoints[-1].instrument_key == ik
+        for cp in checkpoints:
+            _assert_sentinels_absent(
+                cp.error_message or "", extra=(MALFORMED_SENTINEL,)
+            )
+        logs = db.execute(select(IngestionLog)).scalars().all()
+        assert len(logs) == 1
+        assert logs[0].status == "SUCCESS"
+        _assert_no_sentinels_in_all_log_records(
+            caplog, extra=(MALFORMED_SENTINEL,), forbid_exc_info=True
+        )
+    finally:
+        db.close()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_run_nifty_malformed_candle_success_payload_never_leaks(caplog):
+    """C3: malformed index-candle fields from a 200 response are dropped and
+    never enter result diagnostics, ingestion logs, or application logs."""
+    from datetime import date
+    from unittest.mock import patch
+
+    from sqlalchemy import select
+
+    from app.models import IngestionLog
+    from app.services.backfill_orchestrator import BackfillOrchestrator
+
+    async def _no_sleep(_delay):
+        return None
+
+    respx.route(
+        method="GET",
+        url__regex=r"https://api\.upstox\.com/v3/historical-candle/.*",
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "status": "success",
+                "data": {
+                    "candles": [
+                        [
+                            MALFORMED_SENTINEL,
+                            MALFORMED_SENTINEL,
+                            100.0,
+                            90.0,
+                            95.0,
+                            10.0,
+                        ]
+                    ]
+                },
+            },
+        )
+    )
+    db = _sqlite_session()
+    try:
+        orch = BackfillOrchestrator(db, _legacy_client())
+        orch.force = True
+        with caplog.at_level(logging.DEBUG), patch(
+            "app.services.backfill_orchestrator._async_sleep", _no_sleep
+        ):
+            result = await orch.run_nifty(
+                start_date=date(2025, 1, 1), end_date=date(2025, 1, 2)
+            )
+
+        assert result.status == "SUCCESS"
+        assert result.errors == []
+        assert result.rows_inserted == 0
+        _assert_sentinels_absent(
+            repr(result.metadata) + " ".join(result.errors),
+            extra=(MALFORMED_SENTINEL,),
+        )
+        logs = db.execute(select(IngestionLog)).scalars().all()
+        assert len(logs) == 1
+        assert logs[0].status == "SUCCESS"
+        _assert_no_sentinels_in_all_log_records(
+            caplog, extra=(MALFORMED_SENTINEL,), forbid_exc_info=True
+        )
+    finally:
+        db.close()
+
+
+def test_diagnostic_classification_never_reads_exception_messages():
+    """C6: classification is type/attribute based; raw exception text,
+    including JSONDecodeError.doc, never enters the diagnostic."""
+    import json
+
+    from app.services.backfill_diagnostics import diagnose_exception
+
+    cases = [
+        (ValueError(MALFORMED_SENTINEL), "PROVIDER_DATA_INVALID", "backfill"),
+        (
+            RuntimeError(MALFORMED_SENTINEL),
+            "UNEXPECTED_BACKFILL_ERROR",
+            "candle fetch",
+        ),
+        (
+            json.JSONDecodeError(MALFORMED_SENTINEL, MALFORMED_SENTINEL, 0),
+            "MALFORMED_RESPONSE",
+            "backfill",
+        ),
+    ]
+    for exc, expected_category, stage in cases:
+        diag = diagnose_exception(exc, stage=stage)
+        assert diag.category == expected_category
+        assert diag.message != ""
+        _assert_sentinels_absent(
+            diag.text + diag.message + repr(diag),
+            extra=(MALFORMED_SENTINEL,),
+        )

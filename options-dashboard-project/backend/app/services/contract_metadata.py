@@ -25,6 +25,7 @@ Source:
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -32,8 +33,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import ContractSpec
+from app.services.backfill_diagnostics import ProviderDataError
 
 logger = logging.getLogger(__name__)
+
+_MISSING = object()
 
 # Source identifier stored in every row
 SOURCE_UPSTOX_EXPIRED = "UPSTOX_EXPIRED_INSTRUMENTS"
@@ -93,6 +97,48 @@ class UpsertResult:
     message: str = ""
 
 
+def _parse_float_field(
+    contract: dict,
+    key: str,
+    *,
+    nullable: bool,
+    default: float | None = None,
+) -> float | None:
+    """Parse a provider numeric field without embedding its value in errors.
+
+    ``float()`` on an untrusted string raises ``ValueError`` whose message
+    contains the string.  Validate the type first and raise a static
+    :class:`ProviderDataError` instead so the raw value can never reach a
+    diagnostic boundary.
+    """
+    value = contract.get(key, _MISSING)
+    if value is _MISSING:
+        return default
+    if value is None:
+        if nullable:
+            return None
+        raise ProviderDataError(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ProviderDataError(key)
+    if not math.isfinite(value):
+        raise ProviderDataError(key)
+    return float(value)
+
+
+def _parse_int_field(contract: dict, key: str) -> int | None:
+    """Parse a nullable provider integer field with a static error."""
+    value = contract.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ProviderDataError(key)
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ProviderDataError(key)
+        return int(value)
+    return value
+
+
 def upsert_contract_spec(
     db: Session,
     contract: dict,
@@ -134,15 +180,22 @@ def upsert_contract_spec(
       value.
     """
     instrument_key = contract.get("instrument_key", "")
-    if not instrument_key:
+    if not isinstance(instrument_key, str) or not instrument_key:
         return UpsertResult(
             instrument_key="<missing>",
             action="error",
             message="contract dict has no instrument_key",
         )
 
-    api_lot_size = contract.get("lot_size")
-    api_minimum_lot = contract.get("minimum_lot")
+    # Validate provider-supplied numeric fields before any conversion or DB
+    # work so malformed values fail closed with a static diagnostic.
+    strike_price = _parse_float_field(
+        contract, "strike_price", nullable=False, default=0.0,
+    )
+    tick_size = _parse_float_field(contract, "tick_size", nullable=True)
+    api_lot_size = _parse_int_field(contract, "lot_size")
+    api_minimum_lot = _parse_int_field(contract, "minimum_lot")
+    freeze_quantity = _parse_int_field(contract, "freeze_quantity")
 
     existing = db.execute(
         select(ContractSpec).where(ContractSpec.instrument_key == instrument_key)
@@ -157,12 +210,12 @@ def upsert_contract_spec(
             underlying=contract.get("underlying_symbol", contract.get("name", "")),
             underlying_key=contract.get("underlying_key", ""),
             expiry=contract.get("expiry", ""),
-            strike_price=float(contract.get("strike_price", 0)),
+            strike_price=strike_price if strike_price is not None else 0.0,
             instrument_type=contract.get("instrument_type", ""),
             lot_size=api_lot_size,
             minimum_lot=api_minimum_lot,
-            freeze_quantity=contract.get("freeze_quantity"),
-            tick_size=float(contract["tick_size"]) if contract.get("tick_size") is not None else None,
+            freeze_quantity=freeze_quantity,
+            tick_size=tick_size,
             trading_symbol=contract.get("trading_symbol", ""),
             segment=contract.get("segment", ""),
             exchange=contract.get("exchange", ""),
@@ -195,7 +248,7 @@ def upsert_contract_spec(
             instrument_key=instrument_key,
             action="filled_lot_size",
             lot_size=api_lot_size,
-            message=f"Filled NULL lot_size with {api_lot_size}",
+            message="Filled NULL lot_size from provider data",
         )
 
     # Case 2: existing lot_size is the same → idempotent no-op
@@ -210,16 +263,20 @@ def upsert_contract_spec(
     # DO NOT overwrite.  Preserve the existing authoritative value.
     if existing_lot_size is not None and api_lot_size is not None and existing_lot_size != api_lot_size:
         logger.warning(
-            "CONFLICT lot_size for %s: existing=%d, api=%d — preserving existing",
-            instrument_key, existing_lot_size, api_lot_size,
+            "Contract metadata conflict: existing lot_size differs from "
+            "provider lot_size; preserving existing",
+            extra={
+                "event": "contract_metadata.conflict",
+                "error_category": "CONTRACT_METADATA_CONFLICT",
+            },
         )
         return UpsertResult(
             instrument_key=instrument_key,
             action="conflict",
             lot_size=existing_lot_size,
             message=(
-                f"CONFLICT: existing lot_size={existing_lot_size} "
-                f"differs from API lot_size={api_lot_size} — preserving existing"
+                "CONFLICT: existing lot_size differs from provider lot_size "
+                "- preserving existing"
             ),
         )
 

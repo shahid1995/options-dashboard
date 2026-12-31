@@ -41,6 +41,7 @@ from sqlalchemy.orm import sessionmaker
 from app.config import settings
 from app.db import Base, _DEFAULT_DB_PATH
 from app.models import ContractSpec
+from app.services.backfill_diagnostics import diagnose_exception
 from app.services.contract_metadata import SOURCE_UPSTOX_EXPIRED
 from app.services.token_store import get_token
 from app.services.upstox import get_expired_expiries, get_expired_option_contracts
@@ -217,7 +218,7 @@ async def run_backfill(
                         stats["contracts_idempotent"] += 1
                     elif r.action == "conflict":
                         stats["contracts_conflict"] += 1
-                        print(f"  CONFLICT {r.instrument_key}: {r.message}")
+                        print("  CONFLICT: existing lot_size preserved.")
                     elif r.action == "filled_lot_size":
                         stats["contracts_filled"] += 1
 
@@ -226,19 +227,17 @@ async def run_backfill(
                 idempotent = sum(1 for r in results if r.action == "idempotent")
                 print(f"  Stored: {inserted} new, {idempotent} idempotent.")
 
-            except Exception as e:  # pylint: disable=broad-exception-caught  # per-expiry isolation: one bad expiry must not abort the backfill
-                error_msg = str(e)
+            except Exception as exc:  # pylint: disable=broad-exception-caught  # per-expiry isolation: one bad expiry must not abort the backfill
+                session.rollback()
                 stats["expiries_failed"] += 1
+                diag = diagnose_exception(exc, stage="contract metadata")
+                print(f"  ERROR: {diag.text}")
 
-                # Detect Upstox plan/permission errors
-                if "401" in error_msg or "403" in error_msg:
-                    print("  SKIP: API access denied (401/403) — likely Upstox Plus plan required.")
-                    print(f"  Error: {error_msg}")
-                elif "429" in error_msg:
-                    print(f"  RATE LIMITED: {error_msg}")
-                    print("  Waiting 5s before retrying...")
+                # Rate limits get one bounded retry; classification uses the
+                # exception type/status only, never provider text.
+                if diag.category == "RATE_LIMIT":
+                    print("  Rate limited: waiting 5s before retrying...")
                     await asyncio.sleep(5)
-                    # Retry once
                     try:
                         raw_contracts = await get_expired_option_contracts(
                             token,
@@ -259,13 +258,16 @@ async def run_backfill(
                                     stats["contracts_inserted"] += 1
                                 elif r.action == "idempotent":
                                     stats["contracts_idempotent"] += 1
+                                elif r.action == "conflict":
+                                    stats["contracts_conflict"] += 1
+                                    print("  CONFLICT: existing lot_size preserved.")
                             stats["expiries_fetched"] += 1
                             stats["expiries_failed"] -= 1  # undo the failure count
                             print(f"  Retry succeeded: {len(raw_contracts)} contracts.")
-                    except Exception as retry_err:  # pylint: disable=broad-exception-caught  # best-effort retry: report and continue
-                        print(f"  Retry also failed: {retry_err}")
-                else:
-                    print(f"  ERROR: {error_msg}")
+                    except Exception as retry_exc:  # pylint: disable=broad-exception-caught  # best-effort retry: report and continue
+                        session.rollback()
+                        retry_diag = diagnose_exception(retry_exc, stage="contract metadata")
+                        print(f"  Retry also failed: {retry_diag.text}")
 
         # 4. Final summary
         print(f"\n{'='*60}")
@@ -279,6 +281,13 @@ async def run_backfill(
         print(f"  Contracts filled:     {stats['contracts_filled']}")
         print(f"{'='*60}")
 
+        return stats
+
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # top-level boundary: fail closed with a sanitized diagnostic
+        session.rollback()
+        diag = diagnose_exception(exc, stage="contract metadata")
+        print(f"ERROR: {diag.text}")
+        stats["error"] = diag.text
         return stats
 
     finally:

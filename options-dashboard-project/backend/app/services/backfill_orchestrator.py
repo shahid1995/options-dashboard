@@ -62,6 +62,15 @@ from app.services.upstox_client import (
     UpstoxEntitlementError,
     UpstoxRateLimitError,
 )
+from app.services.backfill_diagnostics import (
+    ENTITLEMENT_REQUIRED,
+    SafeDiagnostic,
+    category_from_diagnostic,
+    diagnose_exception,
+    entitlement_error_code,
+    entitlement_error_text,
+    log_failure,
+)
 from app.services.candle_range import build_contract_candle_plan
 from app.services.rate_limiter import GlobalRateLimiter
 
@@ -246,6 +255,15 @@ def _log_ingestion(
     db.flush()
 
 
+def _category_for_errors(errors: list[str]) -> str | None:
+    """Return the stable category from our own already-sanitized diagnostics."""
+    for message in errors:
+        category = category_from_diagnostic(message)
+        if category:
+            return category
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Backfill orchestrator
 # ---------------------------------------------------------------------------
@@ -402,22 +420,34 @@ class BackfillOrchestrator:
                 result.errors.extend(options_result.errors)
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
-        except UpstoxAuthenticationError:
+        except UpstoxAuthenticationError as exc:
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="backfill")
             result.status = "FAILED"
-            result.errors.append("Authentication failed. Please re-authenticate.")
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="backfill.run_auth_failed",
+                stage="backfill", diagnostic=diag,
+            )
             _log_ingestion(
                 self.db, self.run_id, result.operation, "FAILED",
-                error_category="AUTH_EXPIRED",
-                error_message="Access token expired or invalid",
+                error_category=diag.category,
+                error_message=diag.text,
             )
             self.db.commit()
-        except Exception as e:  # pylint: disable=broad-exception-caught  # pipeline boundary: fail closed and persist the run log
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # pipeline boundary: fail closed and persist the run log
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="backfill")
             result.status = "FAILED"
-            result.errors.append(f"Unexpected error: {e}")
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="backfill.run_failed",
+                stage="backfill", diagnostic=diag,
+            )
             _log_ingestion(
                 self.db, self.run_id, result.operation, "FAILED",
-                error_category="UNKNOWN",
-                error_message=str(e)[:500],
+                error_category=diag.category,
+                error_message=diag.text,
             )
             self.db.commit()
 
@@ -483,14 +513,26 @@ class BackfillOrchestrator:
 
                 except UpstoxAuthenticationError:
                     raise
-                except UpstoxClientError as e:
-                    result.errors.append(f"Expiry {exp_date}: {e.message}")
-                    logger.warning("Contract fetch failed for %s: %s", exp_date, e.message)
-                except Exception as e:  # pylint: disable=broad-exception-caught  # per-expiry isolation: one bad expiry must not abort the refresh
+                except UpstoxClientError as exc:
+                    # Roll back any rows flushed but not committed by this
+                    # failed batch before recording the sanitized diagnostic.
+                    self.db.rollback()
+                    diag = diagnose_exception(exc, stage="contract metadata")
+                    result.errors.append(diag.text)
+                    log_failure(
+                        logger, event="backfill.contracts.expiry_failed",
+                        stage="contract metadata", diagnostic=diag,
+                    )
+                except Exception as exc:  # pylint: disable=broad-exception-caught  # per-expiry isolation: one bad expiry must not abort the refresh
                     # Roll back any rows flushed but not committed by this failed
                     # batch so they cannot be accidentally committed later.
                     self.db.rollback()
-                    result.errors.append(f"Expiry {exp_date}: {e}")
+                    diag = diagnose_exception(exc, stage="contract metadata")
+                    result.errors.append(diag.text)
+                    log_failure(
+                        logger, event="backfill.contracts.expiry_failed",
+                        stage="contract metadata", diagnostic=diag,
+                    )
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
@@ -513,12 +555,24 @@ class BackfillOrchestrator:
             )
             self.db.commit()
             raise
-        except UpstoxAuthenticationError as e:
+        except UpstoxAuthenticationError as exc:
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="contract metadata")
             result.status = "FAILED"
-            result.errors.append(f"Authentication failed: {e.message}")
-        except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the run
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="backfill.contracts.stage_failed",
+                stage="contract metadata", diagnostic=diag,
+            )
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the run
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="contract metadata")
             result.status = "FAILED"
-            result.errors.append(str(e))
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="backfill.contracts.stage_failed",
+                stage="contract metadata", diagnostic=diag,
+            )
 
         _log_ingestion(
             self.db, self.run_id, "contract_metadata", result.status,
@@ -526,6 +580,7 @@ class BackfillOrchestrator:
             rows_fetched=result.rows_fetched,
             rows_inserted=result.rows_inserted,
             rows_skipped=result.rows_skipped,
+            error_category=_category_for_errors(result.errors),
             error_message=result.errors[0] if result.errors else None,
         )
         self.db.commit()
@@ -632,13 +687,26 @@ class BackfillOrchestrator:
 
                 except UpstoxAuthenticationError:
                     raise
-                except UpstoxClientError as e:
-                    result.errors.append(f"Chunk {chunk_start}: {e.message}")
-                except Exception as e:  # pylint: disable=broad-exception-caught  # per-chunk isolation: one bad chunk must not abort the backfill
+                except UpstoxClientError as exc:
+                    # Roll back any rows flushed but not committed by this
+                    # failed chunk before recording the sanitized diagnostic.
+                    self.db.rollback()
+                    diag = diagnose_exception(exc, stage="NIFTY candles")
+                    result.errors.append(diag.text)
+                    log_failure(
+                        logger, event="backfill.nifty.chunk_failed",
+                        stage="NIFTY candles", diagnostic=diag,
+                    )
+                except Exception as exc:  # pylint: disable=broad-exception-caught  # per-chunk isolation: one bad chunk must not abort the backfill
                     # Roll back any rows flushed but not committed by this failed
                     # chunk so they cannot be accidentally committed later.
                     self.db.rollback()
-                    result.errors.append(f"Chunk {chunk_start}: {e}")
+                    diag = diagnose_exception(exc, stage="NIFTY candles")
+                    result.errors.append(diag.text)
+                    log_failure(
+                        logger, event="backfill.nifty.chunk_failed",
+                        stage="NIFTY candles", diagnostic=diag,
+                    )
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
@@ -660,12 +728,24 @@ class BackfillOrchestrator:
             )
             self.db.commit()
             raise
-        except UpstoxAuthenticationError as e:
+        except UpstoxAuthenticationError as exc:
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="NIFTY candles")
             result.status = "FAILED"
-            result.errors.append(f"Authentication failed: {e.message}")
-        except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the run
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="backfill.nifty.stage_failed",
+                stage="NIFTY candles", diagnostic=diag,
+            )
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the run
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="NIFTY candles")
             result.status = "FAILED"
-            result.errors.append(str(e))
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="backfill.nifty.stage_failed",
+                stage="NIFTY candles", diagnostic=diag,
+            )
 
         _log_ingestion(
             self.db, self.run_id, "nifty_candles", result.status,
@@ -673,6 +753,7 @@ class BackfillOrchestrator:
             rows_fetched=result.rows_fetched,
             rows_inserted=result.rows_inserted,
             rows_skipped=result.rows_skipped,
+            error_category=_category_for_errors(result.errors),
             error_message=result.errors[0] if result.errors else None,
         )
         self.db.commit()
@@ -787,12 +868,24 @@ class BackfillOrchestrator:
             else:
                 result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
-        except UpstoxAuthenticationError as e:
+        except UpstoxAuthenticationError as exc:
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="option candles")
             result.status = "FAILED"
-            result.errors.append(f"Authentication failed: {e.message}")
-        except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the run
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="backfill.options.stage_failed",
+                stage="option candles", diagnostic=diag,
+            )
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the run
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="option candles")
             result.status = "FAILED"
-            result.errors.append(str(e))
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="backfill.options.stage_failed",
+                stage="option candles", diagnostic=diag,
+            )
 
         _log_ingestion(
             self.db, self.run_id, "option_candles", result.status,
@@ -800,6 +893,7 @@ class BackfillOrchestrator:
             rows_fetched=result.rows_fetched,
             rows_inserted=result.rows_inserted,
             rows_skipped=result.rows_skipped,
+            error_category=_category_for_errors(result.errors),
             error_message=result.errors[0] if result.errors else None,
         )
         self.db.commit()
@@ -1077,75 +1171,98 @@ class BackfillOrchestrator:
                 self.db.commit()
                 await limiter.mark_instrument_done()
 
-            except UpstoxAuthenticationError:
-                # 401 is never retried; instrument stays FAILED
+            except UpstoxAuthenticationError as exc:
+                # 401 is never retried; instrument stays FAILED and the
+                # exception propagates so the run fails closed.
+                self.db.rollback()
+                diag = diagnose_exception(exc, stage="option candles")
                 _upsert_checkpoint(
                     self.db, PIPELINE_OPTIONS, ik,
                     status="FAILED", run_id=self.run_id,
-                    error_message="Authentication expired",
+                    error_message=diag.text,
                 )
                 self.db.commit()
+                log_failure(
+                    logger, event="backfill.options.auth_failed",
+                    stage="option candles", diagnostic=diag,
+                )
                 raise
 
-            except UpstoxEntitlementError as e:
+            except UpstoxEntitlementError as exc:
                 # Missing plan entitlement (e.g. UDAPI1149 — Upstox Plus is
                 # required for expired-instrument candles).  Fail closed:
                 # mark this instrument, stop the run, never retry or write
                 # partial observations.
+                self.db.rollback()
                 stop_event.set()
+                code = entitlement_error_code(exc)
+                canonical = entitlement_error_text(exc, include_code=False)
+                error_text = entitlement_error_text(exc, include_code=True)
+                diag = SafeDiagnostic(
+                    category=ENTITLEMENT_REQUIRED,
+                    message=canonical,
+                    text=error_text,
+                )
                 async with lock:
-                    result.errors.append(
-                        f"{ik}: entitlement required "
-                        f"({e.error_code or 'ENTITLEMENT_REQUIRED'})"
-                    )
+                    result.errors.append(error_text)
                     result.metadata["entitlement_required"] = True
-                    result.metadata["entitlement_error_code"] = (
-                        e.error_code or "ENTITLEMENT_REQUIRED"
-                    )
-                    result.metadata["entitlement_error"] = str(e)[:300]
+                    result.metadata["entitlement_error_code"] = code
+                    result.metadata["entitlement_error"] = canonical
                 _upsert_checkpoint(
                     self.db, PIPELINE_OPTIONS, ik,
                     status="ENTITLEMENT_REQUIRED", run_id=self.run_id,
-                    error_message=str(e)[:500],
+                    error_message=canonical,
                 )
                 self.db.commit()
-                logger.warning(
-                    "Instrument %s blocked: Upstox entitlement required (%s)",
-                    ik, e.error_code or "ENTITLEMENT_REQUIRED",
+                log_failure(
+                    logger, event="backfill.options.entitlement_required",
+                    stage="option candles", diagnostic=diag,
                 )
 
-            except UpstoxRateLimitError as e:
+            except UpstoxRateLimitError as exc:
                 # Phase 7.24.8C: 429 goes through the global rate limiter,
                 # NOT the instrument failure path.  The instrument remains
                 # PENDING for retry on the next run.  The per-chunk slot was
                 # already released before this handler runs.
-                await limiter.on_429(retry_after=e.retry_after)
+                await limiter.on_429(retry_after=exc.retry_after)
+                self.db.rollback()
+                diag = diagnose_exception(exc, stage="option candles")
 
                 async with lock:
-                    result.errors.append(f"{ik}: 429 rate limit")
+                    result.errors.append(diag.text)
 
                 # Mark as PENDING (not FAILED) so checkpoint/resume retries it
                 _upsert_checkpoint(
                     self.db, PIPELINE_OPTIONS, ik,
                     status="PENDING", run_id=self.run_id,
-                    error_message=f"Rate limited (will retry): {e.message}",
+                    error_message=f"{diag.text} (will retry)",
                 )
                 self.db.commit()
-                logger.warning("Instrument %s rate-limited (will retry)", ik)
+                log_failure(
+                    logger, event="backfill.options.rate_limited",
+                    stage="option candles", diagnostic=diag,
+                )
 
-            except Exception as e:  # pylint: disable=broad-exception-caught  # per-instrument isolation: one bad instrument must not abort the run
+            except Exception as exc:  # pylint: disable=broad-exception-caught  # per-instrument isolation: one bad instrument must not abort the run
                 await limiter.on_error()
+                # Roll back any partial candle rows/checkpoint work from this
+                # instrument before persisting its sanitized failure state.
+                self.db.rollback()
+                diag = diagnose_exception(exc, stage="option candles")
 
                 async with lock:
-                    result.errors.append(f"{ik}: {e}")
+                    result.errors.append(diag.text)
 
                 _upsert_checkpoint(
                     self.db, PIPELINE_OPTIONS, ik,
                     status="FAILED", run_id=self.run_id,
-                    error_message=str(e)[:500],
+                    error_message=diag.text,
                 )
                 self.db.commit()
-                logger.warning("Instrument %s failed: %s", ik, e)
+                log_failure(
+                    logger, event="backfill.options.instrument_failed",
+                    stage="option candles", diagnostic=diag,
+                )
 
         # Launch all tasks — rate limiter gates concurrency and pacing
         tasks = [process_one(spec) for spec in remaining]

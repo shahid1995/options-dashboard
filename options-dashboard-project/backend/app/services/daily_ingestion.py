@@ -57,6 +57,12 @@ from app.services.upstox_client import (
     UpstoxClientError,
     UpstoxEntitlementError,
 )
+from app.services.backfill_diagnostics import (
+    category_from_errors,
+    diagnose_exception,
+    entitlement_error_text,
+    log_failure,
+)
 from app.services.candle_range import build_contract_candle_plan
 from app.utils.market_time import IST
 
@@ -207,13 +213,25 @@ async def _ingest_nifty_day(  # pylint: disable=unused-argument  # run_id is par
         logger.info("NIFTY %s: %d candles fetched, %d inserted", date_str, len(candles), inserted)
         return inserted, []
 
-    except UpstoxAuthenticationError as e:
-        errors.append(f"NIFTY auth failed: {e.message}")
+    except UpstoxAuthenticationError:
+        db.rollback()
         raise
-    except UpstoxClientError as e:
-        errors.append(f"NIFTY API error for {date_str}: {e.message}")
-    except Exception as e:  # pylint: disable=broad-exception-caught  # per-day isolation: one bad day must not abort the backfill
-        errors.append(f"NIFTY error for {date_str}: {e}")
+    except UpstoxClientError as exc:
+        db.rollback()
+        diag = diagnose_exception(exc, stage="NIFTY candles")
+        errors.append(diag.text)
+        log_failure(
+            logger, event="daily.nifty.failed",
+            stage="NIFTY candles", diagnostic=diag,
+        )
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # per-day isolation: one bad day must not abort the backfill
+        db.rollback()
+        diag = diagnose_exception(exc, stage="NIFTY candles")
+        errors.append(diag.text)
+        log_failure(
+            logger, event="daily.nifty.failed",
+            stage="NIFTY candles", diagnostic=diag,
+        )
 
     return inserted, errors
 
@@ -286,17 +304,36 @@ async def _refresh_contracts(  # pylint: disable=unused-argument  # run_id is pa
                 inserted += new_count
 
             except UpstoxAuthenticationError:
+                db.rollback()
                 raise
-            except UpstoxClientError as e:
-                errors.append(f"Contracts for {exp_date}: {e.message}")
-            except Exception as e:  # pylint: disable=broad-exception-caught  # per-expiry isolation: one bad expiry must not abort the refresh
-                errors.append(f"Contracts for {exp_date}: {e}")
+            except UpstoxClientError as exc:
+                db.rollback()
+                diag = diagnose_exception(exc, stage="contract metadata")
+                errors.append(diag.text)
+                log_failure(
+                    logger, event="daily.contracts.expiry_failed",
+                    stage="contract metadata", diagnostic=diag,
+                )
+            except Exception as exc:  # pylint: disable=broad-exception-caught  # per-expiry isolation: one bad expiry must not abort the refresh
+                db.rollback()
+                diag = diagnose_exception(exc, stage="contract metadata")
+                errors.append(diag.text)
+                log_failure(
+                    logger, event="daily.contracts.expiry_failed",
+                    stage="contract metadata", diagnostic=diag,
+                )
 
-    except UpstoxAuthenticationError as e:
-        errors.append(f"Contract refresh auth failed: {e.message}")
+    except UpstoxAuthenticationError:
+        db.rollback()
         raise
-    except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the pipeline
-        errors.append(f"Contract refresh error: {e}")
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the pipeline
+        db.rollback()
+        diag = diagnose_exception(exc, stage="contract metadata")
+        errors.append(diag.text)
+        log_failure(
+            logger, event="daily.contracts.stage_failed",
+            stage="contract metadata", diagnostic=diag,
+        )
 
     return inserted, errors
 
@@ -405,20 +442,36 @@ async def _ingest_option_candles(  # pylint: disable=unused-argument  # run_id i
                 saved = record_option_candles(db, valid)
                 inserted += saved
 
-        except UpstoxEntitlementError as e:
+        except UpstoxEntitlementError as exc:
             # Fail closed: missing plan entitlement (e.g. UDAPI1149) is not
             # a transient error and must not trigger further requests.
-            errors.append(
-                f"Option {ik}: entitlement required "
-                f"({e.error_code or 'ENTITLEMENT_REQUIRED'})"
+            db.rollback()
+            errors.append(entitlement_error_text(exc, include_code=True))
+            diag = diagnose_exception(exc, stage="option candles")
+            log_failure(
+                logger, event="daily.options.entitlement_required",
+                stage="option candles", diagnostic=diag,
             )
             break
         except UpstoxAuthenticationError:
+            db.rollback()
             raise
-        except UpstoxClientError as e:
-            errors.append(f"Option {ik}: {e.message}")
-        except Exception as e:  # pylint: disable=broad-exception-caught  # per-instrument isolation: one bad instrument must not abort the stage
-            errors.append(f"Option {ik}: {e}")
+        except UpstoxClientError as exc:
+            db.rollback()
+            diag = diagnose_exception(exc, stage="option candles")
+            errors.append(diag.text)
+            log_failure(
+                logger, event="daily.options.instrument_failed",
+                stage="option candles", diagnostic=diag,
+            )
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # per-instrument isolation: one bad instrument must not abort the stage
+            db.rollback()
+            diag = diagnose_exception(exc, stage="option candles")
+            errors.append(diag.text)
+            log_failure(
+                logger, event="daily.options.instrument_failed",
+                stage="option candles", diagnostic=diag,
+            )
 
     return processed, inserted, errors
 
@@ -457,9 +510,15 @@ def _calculate_greeks(  # pylint: disable=unused-argument  # run_id is part of t
         )
         return instruments, calculated, skipped, errors
 
-    except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the pipeline
-        errors.append(f"Greek calculation error: {e}")
-        logger.error("Greek calculation failed: %s", e, exc_info=True)
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the pipeline
+        db.rollback()
+        diag = diagnose_exception(exc, stage="historical greeks")
+        errors.append(diag.text)
+        log_failure(
+            logger, event="daily.greeks.failed",
+            stage="historical greeks", diagnostic=diag,
+            level=logging.ERROR,
+        )
         return 0, 0, 0, errors
 
 
@@ -496,9 +555,15 @@ def _calculate_gex(  # pylint: disable=unused-argument  # run_id is part of the 
         )
         return instruments, calculated, skipped, errors
 
-    except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the pipeline
-        errors.append(f"GEX calculation error: {e}")
-        logger.error("GEX calculation failed: %s", e, exc_info=True)
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the pipeline
+        db.rollback()
+        diag = diagnose_exception(exc, stage="historical GEX")
+        errors.append(diag.text)
+        log_failure(
+            logger, event="daily.gex.failed",
+            stage="historical GEX", diagnostic=diag,
+            level=logging.ERROR,
+        )
         return 0, 0, 0, errors
 
 
@@ -695,22 +760,34 @@ class DailyIngestionPipeline:
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
-        except UpstoxAuthenticationError as e:
+        except UpstoxAuthenticationError as exc:
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="daily ingestion")
             result.status = "FAILED"
-            result.errors.append(f"Authentication failed: {e.message}")
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="daily.auth_failed",
+                stage="daily ingestion", diagnostic=diag,
+            )
             _log_daily_ingestion(
                 self.db, self.run_id, "FAILED",
-                error_category="AUTH_EXPIRED",
-                error_message=f"Auth failed: {e.message}",
+                error_category=diag.category,
+                error_message=diag.text,
             )
             self.db.commit()
-        except Exception as e:  # pylint: disable=broad-exception-caught  # pipeline boundary: fail closed and persist the run log
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # pipeline boundary: fail closed and persist the run log
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="daily ingestion")
             result.status = "FAILED"
-            result.errors.append(f"Unexpected error: {e}")
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="daily.pipeline_failed",
+                stage="daily ingestion", diagnostic=diag,
+            )
             _log_daily_ingestion(
                 self.db, self.run_id, "FAILED",
-                error_category="UNKNOWN",
-                error_message=str(e)[:500],
+                error_category=diag.category,
+                error_message=diag.text,
             )
             self.db.commit()
 
@@ -725,6 +802,7 @@ class DailyIngestionPipeline:
             options_inserted=result.option_candles_inserted,
             options_instruments=result.option_instruments_processed,
             api_calls=result.api_calls,
+            error_category=category_from_errors(result.errors),
             error_message=result.errors[0] if result.errors else None,
         )
         self.db.commit()

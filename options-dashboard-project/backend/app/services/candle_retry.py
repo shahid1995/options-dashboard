@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from app.services.backfill_diagnostics import diagnose_exception, log_failure
 from app.services.upstox import UpstoxError
 
 logger = logging.getLogger(__name__)
@@ -102,9 +103,10 @@ async def fetch_with_retry(
                 if status == 429:
                     delay = max(delay, RATE_LIMIT_MIN_DELAY)
 
-                logger.warning(
-                    "Upstox error %d (attempt %d/%d), retrying in %.1fs: %s",
-                    status, attempt + 1, max_retries + 1, delay, exc.message,
+                diag = diagnose_exception(exc, stage="candle fetch")
+                log_failure(
+                    logger, event="candle_retry.retrying",
+                    stage="candle fetch", diagnostic=diag,
                 )
                 await sleep_fn(delay)
                 continue

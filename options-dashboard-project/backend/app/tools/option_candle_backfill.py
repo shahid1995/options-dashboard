@@ -59,6 +59,8 @@ from app.services.upstox import (
     UpstoxError,
 )
 
+from app.services.backfill_diagnostics import diagnose_exception
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -213,12 +215,20 @@ async def backfill_contract(
         result["candles_persisted"] = saved
         result["status"] = "ok"
 
-    except UpstoxError as e:
+    except UpstoxError as exc:
+        db.rollback()
+        diag = diagnose_exception(exc, stage="option candles")
+        status = exc.status_code
+        suffix = ""
+        if isinstance(status, int) and not isinstance(status, bool):
+            suffix = f" (HTTP {status})"
         result["status"] = "error"
-        result["error"] = f"UpstoxError({e.status_code}): {e.message}"
-    except Exception as e:  # pylint: disable=broad-exception-caught  # verification report boundary: every check reports, never raises
+        result["error"] = f"{diag.text}{suffix}"
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # verification report boundary: every check reports, never raises
+        db.rollback()
+        diag = diagnose_exception(exc, stage="option candles")
         result["status"] = "error"
-        result["error"] = f"{type(e).__name__}: {e}"
+        result["error"] = diag.text
 
     return result
 
@@ -333,6 +343,12 @@ async def run_backfill(
             # Rate limiting: delay between requests (non-blocking)
             if i < len(contracts):
                 await _async_sleep(REQUEST_DELAY_SECONDS)
+
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # top-level boundary: fail closed with a sanitized diagnostic
+        db.rollback()
+        diag = diagnose_exception(exc, stage="option candles")
+        logger.warning("Backfill failed: %s", diag.text)
+        stats["error"] = diag.text
 
     finally:
         db.close()
@@ -449,6 +465,8 @@ def main():
     print(f"  Contracts error:      {stats['contracts_error']}")
     print(f"  Candles persisted:    {stats['total_candles_persisted']}")
     print(f"  Elapsed:              {stats['elapsed_seconds']}s")
+    if stats.get("error"):
+        print(f"  Error: {stats['error']}")
     if stats["errors"]:
         print("  Errors:")
         for e in stats["errors"][:5]:

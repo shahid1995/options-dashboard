@@ -60,6 +60,8 @@ from app.services.candle_validation import validate_candle_batch, validate_candl
 from app.services.nifty_candles import record_candles
 from app.services.upstox import get_historical_candles, UpstoxError
 
+from app.services.backfill_diagnostics import diagnose_exception, log_failure
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -292,8 +294,23 @@ async def run_backfill(
                     result["fetched"], result["valid"], result["persisted"],
                 )
             except UpstoxError as exc:
-                logger.error("  %s — FAILED: %s", chunk_label, exc.message)
-                results.append({"chunk": chunk_label, "status": "error", "message": exc.message})
+                db.rollback()
+                diag = diagnose_exception(exc, stage="candle fetch")
+                log_failure(
+                    logger, event="candle_backfill.chunk_failed",
+                    stage="candle fetch", diagnostic=diag,
+                    level=logging.ERROR,
+                )
+                results.append({"chunk": chunk_label, "status": "error", "message": diag.text})
+            except Exception as exc:  # pylint: disable=broad-exception-caught  # per-chunk isolation: one bad chunk must not abort the backfill
+                db.rollback()
+                diag = diagnose_exception(exc, stage="candle fetch")
+                log_failure(
+                    logger, event="candle_backfill.chunk_failed",
+                    stage="candle fetch", diagnostic=diag,
+                    level=logging.ERROR,
+                )
+                results.append({"chunk": chunk_label, "status": "error", "message": diag.text})
     finally:
         db.close()
 

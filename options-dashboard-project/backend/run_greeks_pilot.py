@@ -28,6 +28,8 @@ from datetime import datetime, timezone
 # Ensure we can import app modules
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from app.services.backfill_diagnostics import diagnose_exception
+
 
 # ---------------------------------------------------------------------------
 # Database helpers (Phase 10B: SQLAlchemy for PostgreSQL compatibility)
@@ -166,8 +168,9 @@ def _check_integrity() -> bool:
         try:
             cnt = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
             print(f"  {t}: {cnt:,}")
-        except Exception as e:  # pylint: disable=broad-exception-caught  # diagnostic probe: report per-table count failures
-            print(f"  {t}: ERROR ({e})")
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # diagnostic probe: report per-table count failures
+            diag = diagnose_exception(exc, stage="database integrity check")
+            print(f"  {t}: ERROR ({diag.text})")
 
     opt = conn.execute("SELECT COUNT(DISTINCT instrument_key) FROM option_candles").fetchone()[0]
     grk = conn.execute("SELECT COUNT(DISTINCT instrument_key) FROM option_greeks").fetchone()[0]
@@ -547,9 +550,10 @@ def _process_one_instrument(
         stats["completed"] += 1
         stats["total_persisted"] += persisted
 
-    except Exception as e:  # pylint: disable=broad-exception-caught  # per-contract isolation: one failure must not abort the pilot run
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # per-contract isolation: one failure must not abort the pilot run
         elapsed = time.time() - start
-        print(f"  FAILED in {elapsed:.1f}s: {e}")
+        diag = diagnose_exception(exc, stage="historical greeks reconstruction")
+        print(f"  FAILED in {elapsed:.1f}s: {diag.text}")
 
         # Record failure
         conn = raw_conn()
@@ -559,7 +563,7 @@ def _process_one_instrument(
                    error_message = ?,
                    completed_at = ?
                WHERE instrument_key = ?""",
-            (str(e), datetime.now(timezone.utc).isoformat(), instrument_key),
+            (diag.text, datetime.now(timezone.utc).isoformat(), instrument_key),
         )
         conn.commit()
         conn.close()

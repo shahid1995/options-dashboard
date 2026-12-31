@@ -360,7 +360,13 @@ class TestContractsTransactions:
         result = await orch.run_contracts()
 
         assert result.status == "PARTIAL"
-        assert len(result.errors) == 1 and EXPIRY_2 in result.errors[0]
+        expected_error = (
+            "contract metadata: [UNEXPECTED_BACKFILL_ERROR] "
+            "Unexpected backfill error"
+        )
+        assert result.errors == [expected_error]
+        assert EXPIRY_2 not in result.errors[0]
+        assert "contracts fetch failed" not in result.errors[0]
 
         with new_session() as verify:
             rows = verify.execute(select(ContractSpec)).scalars().all()
@@ -373,7 +379,9 @@ class TestContractsTransactions:
         assert len(logs) == 1
         assert logs[0].status == "PARTIAL"
         assert logs[0].completed_at is not None
-        assert EXPIRY_2 in logs[0].error_message
+        assert logs[0].error_message == expected_error
+        assert logs[0].error_category == "UNEXPECTED_BACKFILL_ERROR"
+        assert EXPIRY_2 not in logs[0].error_message
         assert logs[0].rows_inserted == 1
 
     @pytest.mark.asyncio
@@ -559,8 +567,12 @@ class TestNiftyCandlesTransactions:
         )
 
         assert result.status == "PARTIAL"
-        assert len(result.errors) == 1
-        assert "simulated batch write failure" in result.errors[0]
+        expected_error = (
+            "NIFTY candles: [UNEXPECTED_BACKFILL_ERROR] "
+            "Unexpected backfill error"
+        )
+        assert result.errors == [expected_error]
+        assert "simulated batch write failure" not in result.errors[0]
         assert calls == [1, 1]  # both chunks reached persistence
         assert result.rows_inserted == 1  # only the committed chunk counts
 
@@ -576,7 +588,9 @@ class TestNiftyCandlesTransactions:
         assert len(logs) == 1
         assert logs[0].status == "PARTIAL"
         assert logs[0].completed_at is not None
-        assert "simulated batch write failure" in logs[0].error_message
+        assert logs[0].error_message == expected_error
+        assert logs[0].error_category == "UNEXPECTED_BACKFILL_ERROR"
+        assert "simulated batch write failure" not in logs[0].error_message
         assert logs[0].rows_inserted == 1
 
     @pytest.mark.asyncio
@@ -749,7 +763,13 @@ class TestOptionCandlesTransactions:
         result = await orch.run_options(expiry=EXPIRY, concurrency=1)
 
         assert result.status == "PARTIAL"
-        assert len(result.errors) == 1 and IK_PE in result.errors[0]
+        expected_error = (
+            "option candles: [UNEXPECTED_BACKFILL_ERROR] "
+            "Unexpected backfill error"
+        )
+        assert result.errors == [expected_error]
+        assert IK_PE not in result.errors[0]
+        assert "option fetch failed" not in result.errors[0]
 
         with new_session() as verify:
             rows = verify.execute(select(OptionCandle)).scalars().all()
@@ -766,13 +786,17 @@ class TestOptionCandlesTransactions:
             assert checkpoints[IK_CE].status == "COMPLETED"
             assert checkpoints[IK_CE].completed_at is not None
             assert checkpoints[IK_PE].status == "FAILED"
-            assert "option fetch failed" in checkpoints[IK_PE].error_message
+            assert checkpoints[IK_PE].error_message == expected_error
+            assert IK_PE not in checkpoints[IK_PE].error_message
+            assert "option fetch failed" not in checkpoints[IK_PE].error_message
 
         logs = _logs(new_session, "option_candles")
         assert len(logs) == 1
         assert logs[0].status == "PARTIAL"
         assert logs[0].completed_at is not None
-        assert IK_PE in logs[0].error_message
+        assert logs[0].error_message == expected_error
+        assert logs[0].error_category == "UNEXPECTED_BACKFILL_ERROR"
+        assert IK_PE not in logs[0].error_message
 
     @pytest.mark.asyncio
     async def test_cancellation_mid_instrument_propagates_and_keeps_committed_instrument(

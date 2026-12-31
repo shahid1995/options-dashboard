@@ -91,7 +91,12 @@ def validate_candle(candle: dict, index: int) -> CandleValidationResult:
     for name, val in (("open", open_p), ("high", high), ("low", low), ("close", close)):
         if val is None or not isinstance(val, (int, float)) or val <= 0:
             result.is_valid = False
-            result.errors.append(f"PRICE_NOT_POSITIVE: {name}={val}")
+            if val is None:
+                result.errors.append(f"PRICE_NOT_POSITIVE: {name}=None")
+            else:
+                result.errors.append(
+                    f"PRICE_NOT_POSITIVE: {name} must be a positive number"
+                )
 
     # OHLC_INTEGRITY: only check if all prices are valid numbers
     if result.is_valid and all(
@@ -100,23 +105,23 @@ def validate_candle(candle: dict, index: int) -> CandleValidationResult:
         if high < max(open_p, close):
             result.is_valid = False
             result.errors.append(
-                f"OHLC_INTEGRITY: high ({high}) < max(open, close) ({max(open_p, close)})"
+                "OHLC_INTEGRITY: high < max(open, close)"
             )
         if low > min(open_p, close):
             result.is_valid = False
             result.errors.append(
-                f"OHLC_INTEGRITY: low ({low}) > min(open, close) ({min(open_p, close)})"
+                "OHLC_INTEGRITY: low > min(open, close)"
             )
         if high < low:
             result.is_valid = False
             result.errors.append(
-                f"OHLC_INTEGRITY: high ({high}) < low ({low})"
+                "OHLC_INTEGRITY: high < low"
             )
 
     # NEGATIVE_VOLUME
     if volume is not None and isinstance(volume, (int, float)) and volume < 0:
         result.is_valid = False
-        result.errors.append(f"NEGATIVE_VOLUME: volume={volume}")
+        result.errors.append("NEGATIVE_VOLUME: volume must be non-negative")
 
     # TIMESTAMP_MISSING
     if open_time is None:
