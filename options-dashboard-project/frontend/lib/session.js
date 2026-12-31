@@ -1,3 +1,5 @@
+import { sanitizeNextPath } from "./redirect";
+
 const SESSION_KEY = "options_dashboard_session_id";
 
 // The backend and frontend live on different sites (Railway/Vercel), so
@@ -25,15 +27,40 @@ export const clearSessionId = () => {
   } catch (e) {}
 };
 
+// Builds the cross-origin handoff URL. The session token goes first in the
+// fragment so the receiver can read it at the start of location.hash. A
+// destination fragment is kept after the token and restored by
+// captureSessionFromUrl after the token is scrubbed.
+export const buildSessionHandoffUrl = (appUrl, redirectPath, sessionId) => {
+  const safePath = sanitizeNextPath(redirectPath);
+  const hashIndex = safePath.indexOf("#");
+  const basePath = hashIndex === -1 ? safePath : safePath.slice(0, hashIndex);
+  const destinationFragment = hashIndex === -1 ? "" : safePath.slice(hashIndex + 1);
+  const token = `session_id=${encodeURIComponent(sessionId)}`;
+  const hash = destinationFragment ? `#${token}#${destinationFragment}` : `#${token}`;
+  return `${appUrl}${basePath}${hash}`;
+};
+
 // Reads #session_id=... left by the OAuth callback redirect, stores it, and
 // scrubs it from the URL so it doesn't linger in the address bar or history.
+// A destination fragment that follows the token is preserved.
 export const captureSessionFromUrl = () => {
   if (typeof window === "undefined") return;
-  const match = window.location.hash.match(/session_id=([A-Za-z0-9_-]+)/);
-  if (match) {
-    setSessionId(match[1]);
-    window.history.replaceState(null, "", window.location.pathname + window.location.search);
-  }
+  const hash = window.location.hash;
+  if (!hash) return;
+  const match = hash.match(/session_id=([A-Za-z0-9_-]+)/);
+  if (!match) return;
+  setSessionId(match[1]);
+  const remainder = hash
+    .replace(match[0], "")
+    .replace(/^[#&]+/, "")
+    .replace(/[#&]+$/, "");
+  const nextHash = remainder ? `#${remainder}` : "";
+  window.history.replaceState(
+    null,
+    "",
+    window.location.pathname + window.location.search + nextHash
+  );
 };
 
 // Reads #id_token=... left by Google OAuth redirect flow.
@@ -55,7 +82,7 @@ export const captureGoogleIdTokenFromUrl = () => {
     const stateStr = params.get("state");
     if (stateStr) {
       const state = JSON.parse(decodeURIComponent(stateStr));
-      if (state.redirect) redirectPath = state.redirect;
+      if (state.redirect) redirectPath = sanitizeNextPath(state.redirect);
     }
   } catch {
     // Ignore malformed state — default to /dashboard

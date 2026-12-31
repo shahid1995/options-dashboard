@@ -18,7 +18,6 @@
 import { Suspense, useEffect, useMemo, useState, useCallback } from "react";
 import { useSearchParams } from "next/navigation";
 import {
-  getStatus,
   getPaperCapital,
   getPaperPositionsFiltered,
   getPaperOrdersFiltered,
@@ -26,7 +25,7 @@ import {
   getPaperJournal,
   isAuthError,
 } from "@/lib/api";
-import { captureSessionFromUrl } from "@/lib/session";
+import { useSessionStatus } from "@/lib/useSessionStatus";
 import { C, fmtIN, useIsMobile, SessionExpired } from "@/lib/ui";
 import { capitalDisplay } from "@/lib/capital";
 import PageHeader from "@/components/app/PageHeader";
@@ -415,18 +414,7 @@ function PaperDeskPageInner() {
   const searchParams = useSearchParams();
   const initialTab = searchParams.get("tab") || "overview";
   const [tab, setTab] = useState(TABS.some((t) => t.key === initialTab) ? initialTab : "overview");
-  const [loggedIn, setLoggedIn] = useState(null);
-  const [sessionExpired, setSessionExpired] = useState(false);
-
-  useEffect(() => {
-    captureSessionFromUrl();
-    getStatus()
-      .then((s) => setLoggedIn(!!s.logged_in))
-      .catch((e) => {
-        if (isAuthError(e)) setSessionExpired(true);
-        setLoggedIn(false);
-      });
-  }, []);
+  const { loggedIn, sessionExpired, statusError, setStatusError, statusRetry, setStatusRetry } = useSessionStatus();
 
   // Keep the tab in sync with an external navigation (e.g. legacy redirect).
   useEffect(() => {
@@ -446,6 +434,18 @@ function PaperDeskPageInner() {
     }
   };
 
+  if (statusError) {
+    return (
+      <ErrorState
+        title="Could not verify your session"
+        message={statusError}
+        onRetry={() => {
+          setStatusError(null);
+          setStatusRetry((value) => value + 1);
+        }}
+      />
+    );
+  }
   if (loggedIn === null) return <LoadingState message="Checking your session…" />;
   if (sessionExpired) return <SessionExpired />;
   if (loggedIn === false) {

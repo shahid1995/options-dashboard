@@ -31,6 +31,9 @@ function useAuthState(enabled = true) {
   const [authError, setAuthError] = useState(null);
   const [logoutError, setLogoutError] = useState(null);
   const [accountInactive, setAccountInactive] = useState(false);
+  // True when the backend rejected the stored session with HTTP 401, so the
+  // login page can show a distinct expired-session reason.
+  const [sessionExpired, setSessionExpired] = useState(false);
   const authRequestId = useRef(0);
   const logoutInProgress = useRef(false);
 
@@ -73,6 +76,7 @@ function useAuthState(enabled = true) {
         setUser(null);
         setSessionError(null);
         setAccountInactive(false);
+        setSessionExpired(false);
         return;
       }
       const me = await getMe();
@@ -81,6 +85,7 @@ function useAuthState(enabled = true) {
       setSessionError(null);
       setLogoutError(null);
       setAccountInactive(false);
+      setSessionExpired(false);
     } catch (e) {
       if (requestId !== authRequestId.current) return;
       const status = e?.response?.status;
@@ -91,12 +96,14 @@ function useAuthState(enabled = true) {
         setSessionError(null);
         setLogoutError(null);
         setAccountInactive(false);
+        setSessionExpired(true);
       } else if (status === 403) {
         // Inactive account: keep the stored session ID, but remove the
         // in-memory user so protected content is denied immediately.
         setUser(null);
         setSessionError(e?.message || "StrikeNova account is not active");
         setAccountInactive(true);
+        setSessionExpired(false);
       } else {
         // Network and server errors are not proof that the session is
         // invalid: keep the stored session ID and show an error/retry state.
@@ -124,6 +131,7 @@ function useAuthState(enabled = true) {
       setLoading(false);
       setAccountInactive(false);
       setSessionError(null);
+      setSessionExpired(false);
       return result;
     } catch (e) {
       const msg = e?.response?.data?.detail || e.message || "Login failed";
@@ -157,6 +165,7 @@ function useAuthState(enabled = true) {
       setLoading(false);
       setAccountInactive(false);
       setSessionError(null);
+      setSessionExpired(false);
       return result;
     } catch (e) {
       const msg = e?.response?.data?.detail || e.message || "Google login failed";
@@ -213,6 +222,7 @@ function useAuthState(enabled = true) {
       setAuthError(null);
       setLogoutError(null);
       setAccountInactive(false);
+      setSessionExpired(false);
       setLoading(false);
     } else {
       // Preserve the authenticated user and session transport; surface error.
@@ -231,6 +241,7 @@ function useAuthState(enabled = true) {
     // Backward-compatible alias.
     error: sessionError,
     accountInactive,
+    sessionExpired,
     isLoggedIn: !!user,
     login,
     loginWithGoogle,

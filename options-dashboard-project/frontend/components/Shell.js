@@ -1,8 +1,9 @@
 "use client";
 import { useState, useEffect, useMemo } from "react";
-import { usePathname } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { C, useIsMobile } from "@/lib/ui";
 import { useAuth } from "@/lib/useAuth";
+import { buildLoginPath, currentPathFromLocation } from "@/lib/redirect";
 import { MarketStatusProvider, useMarketStatus } from "./MarketStatusProvider";
 import Icon from "./app/NavIcons";
 import { StatusPill, marketLabel, marketTone } from "./app/StatusPill";
@@ -83,7 +84,7 @@ function sessionCheckedLabel(checkedAt) {
 
 /* ---------- Top bar ---------- */
 
-function TopBar({ executionMode, sidebarOpen, onToggleSidebar, authUser, onLogout, isMobile }) {
+function TopBar({ executionMode, sidebarOpen, onToggleSidebar, authUser, onLogout, isMobile, signInHref = "/login" }) {
   const { status: marketStatus, marketStatus: payload } = useMarketStatus();
   const checked = sessionCheckedLabel(payload?.checkedAt);
 
@@ -268,7 +269,7 @@ function TopBar({ executionMode, sidebarOpen, onToggleSidebar, authUser, onLogou
         </div>
       ) : (
         <a
-          href="/settings"
+          href={signInHref}
           style={{
             fontSize: 12,
             fontWeight: 700,
@@ -434,12 +435,14 @@ function MobileBottomNav({ activeKey }) {
 
 export default function Shell({ children, executionMode = "PAPER" }) {
   const pathname = usePathname();
+  const searchParams = useSearchParams();
   const isMobile = useIsMobile(900);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   // One backend-authoritative auth state shared with the page through AuthProvider.
   const { user: authUser, logout: handleLogout } = useAuth();
 
   const activeKey = useMemo(() => getActiveKey(pathname), [pathname]);
+  const signInHref = buildLoginPath(currentPathFromLocation(pathname, searchParams));
 
   // Drawer defaults: open on desktop, closed on mobile.
   useEffect(() => {
@@ -505,6 +508,7 @@ export default function Shell({ children, executionMode = "PAPER" }) {
         authUser={authUser}
         onLogout={handleLogout}
         isMobile={isMobile}
+        signInHref={signInHref}
       />
 
       <Sidebar

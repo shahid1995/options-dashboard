@@ -114,6 +114,8 @@ async function expectSignedOutShell() {
   expect(session.clearSessionId).toHaveBeenCalled();
   expect(header.textContent).toContain("Sign In");
   expect(header.textContent).not.toContain("Cookie User");
+  const signInLink = [...header.querySelectorAll("a")].find((a) => a.textContent.trim() === "Sign In");
+  expect(signInLink?.getAttribute("href")).toBe("/login?next=%2Fbrokers");
   expect(probe(container).textContent).toBe("signed-out");
 }
 

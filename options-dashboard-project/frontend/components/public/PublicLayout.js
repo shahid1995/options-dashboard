@@ -6,9 +6,8 @@ import { PUBLIC_DS_CSS } from "./motion";
 import PublicHeader from "./PublicHeader";
 import PublicFooter from "./PublicFooter";
 import AuthModalProvider from "./AuthModalContext";
-import { captureGoogleIdTokenFromUrl } from "@/lib/session";
+import { buildSessionHandoffUrl, captureGoogleIdTokenFromUrl, setSessionId } from "@/lib/session";
 import { loginGoogle } from "@/lib/api";
-import { setSessionId } from "@/lib/session";
 
 /**
  * Handles Google OAuth redirect callback on public pages.
@@ -29,8 +28,12 @@ function GoogleRedirectHandler() {
           }
           const appUrl = process.env.NEXT_PUBLIC_APP_URL || "";
           if (data?.session_id && appUrl) {
-            // Cross-origin handoff: navigate to authenticated app with session in fragment
-            window.location.assign(`${appUrl}/dashboard#session_id=${encodeURIComponent(data.session_id)}`);
+            // Cross-origin handoff: navigate to the validated return path with
+            // the session token first in the fragment. An existing destination
+            // fragment is preserved after the token.
+            window.location.assign(
+              buildSessionHandoffUrl(appUrl, redirectPath || "/dashboard", data.session_id)
+            );
           } else {
             // Fallback: same-origin navigation
             router.push(redirectPath || "/dashboard");
