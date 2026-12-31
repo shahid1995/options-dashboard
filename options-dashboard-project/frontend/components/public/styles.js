@@ -6,8 +6,8 @@ import { BREAKPOINT } from "./tokens";
 
 // Public navigation switches to the mobile menu below the design-system `lg`
 // breakpoint; PublicHeader derives its matchMedia threshold from the same token.
-const NAV_MOBILE_MAX = parseInt(BREAKPOINT.lg, 10) - 1;
-const NAV_DESKTOP_MIN = parseInt(BREAKPOINT.lg, 10);
+const NAV_MOBILE_MAX = Number.parseInt(BREAKPOINT.lg, 10) - 1;
+const NAV_DESKTOP_MIN = Number.parseInt(BREAKPOINT.lg, 10);
 // Narrow-phone thresholds: header fit at 360px+ keeps Log in visible; below
 // 360px it moves into the mobile menu only. The strategy metric grid needs
 // ~392px of panel width before its four columns fit, so it stacks below 600px.

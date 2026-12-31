@@ -174,7 +174,10 @@ export default function Dashboard() {
 
   const addAlert = (w, condition, level) => {
     if (typeof Notification !== "undefined" && Notification.permission === "default") {
-      Notification.requestPermission();
+      // requestPermission() returns a promise; handle its rejection so a blocked
+      // permission request does not surface as an unhandled rejection
+      // (javascript:S9383). Not awaited: alert creation does not depend on it.
+      Promise.resolve(Notification.requestPermission()).catch(() => {});
     }
     setAlerts((prev) => [...prev, makeAlert({ symbol: w.symbol ?? "NIFTY", expiry: w.expiry, strike: w.strike, type: w.type, condition, level })]);
   };

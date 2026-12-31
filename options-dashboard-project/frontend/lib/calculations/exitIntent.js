@@ -127,7 +127,7 @@ export function exposureFromPosition(position) {
       ? Number(position.net_quantity)
       : position.qty != null && position.action != null
         ? (normalizeSide(position.action) === SIDE.SELL ? -1 : 1) * Number(position.qty)
-        : NaN;
+        : Number.NaN;
 
   const optionType = normalizeOptionType(position.option_type ?? position.type ?? position.optionType);
   const explicitSide = normalizeSide(position.side ?? position.action);
@@ -141,7 +141,7 @@ export function exposureFromPosition(position) {
       ? Number(position.remainingQuantity)
       : FINITE(netQuantity)
         ? Math.abs(netQuantity)
-        : NaN;
+        : Number.NaN;
 
   return {
     positionId,

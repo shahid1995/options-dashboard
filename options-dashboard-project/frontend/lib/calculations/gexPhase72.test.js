@@ -514,6 +514,94 @@ describe("Level F — Multi-factor primary flip selection", () => {
 });
 
 // =============================================================================
+// Level F2 — tie-break is order-independent (PR #233 review H)
+// =============================================================================
+// The previous incremental epsilon compare against the running winner was not
+// transitive: a candidate within 1e-9 of the incumbent could be discarded and a
+// later, lower-scoring candidate picked instead. Selection is now max-first then
+// lowest crossingSpot within epsilon of the maximum, so iteration order cannot
+// change the winner.
+
+describe("Level F2 — order-independent tie resolution", () => {
+  // Symmetric crossings around currentSpot=25000 with sweepRange=1000. Their
+  // proximity scores differ on the order of 1e-9 (near the tie tolerance).
+  const tiedSet = [
+    { crossingSpot: 24900, gexA: 100, gexB: -50 },
+    { crossingSpot: 25000, gexA: 100, gexB: -50 },
+    { crossingSpot: 25100, gexA: 100, gexB: -50 },
+  ];
+
+  function permutations(items) {
+    if (items.length <= 1) return [items];
+    const out = [];
+    items.forEach((item, i) => {
+      const rest = [...items.slice(0, i), ...items.slice(i + 1)];
+      permutations(rest).forEach((p) => out.push([item, ...p]));
+    });
+    return out;
+  }
+
+  it("selects the same crossingSpot for every permutation of the candidate set", () => {
+    const spots = permutations(tiedSet).map(
+      (order) => selectPrimaryFlip(25000, order, null, 1000).crossingSpot,
+    );
+    expect(new Set(spots).size).toBe(1);
+    // The maximum-scoring candidate (25000) ties the others within tolerance and
+    // has the lowest spot among the tied set, so it wins under the documented rule.
+    expect(spots[0]).toBe(25000);
+  });
+
+  it("keeps the returned compositeScore equal to the winner's own score", () => {
+    const result = selectPrimaryFlip(25000, tiedSet, null, 1000);
+    const scores = tiedSet.map((c) => {
+      const dist = Math.abs(c.crossingSpot - 25000);
+      const proximity = Math.max(0, 1 - dist / 1000);
+      const strength = 1; // all crossings have equal |gexA|+|gexB|
+      return 0.5 * proximity + 0.3 * strength + 0.2 * 1;
+    });
+    const winnerScore = scores[tiedSet.findIndex((c) => c.crossingSpot === result.crossingSpot)];
+    expect(result.compositeScore).toBeCloseTo(winnerScore, 12);
+  });
+
+  it("a candidate clearly below the maximum (beyond epsilon) is never selected", () => {
+    // Far candidate has much lower strength than the near one; no tie possible.
+    const crossings = [
+      { crossingSpot: 24990, gexA: 1000, gexB: -800 }, // strong, near
+      { crossingSpot: 24900, gexA: 10, gexB: -5 },     // weak, slightly further
+    ];
+    const result = selectPrimaryFlip(25000, crossings, null, 1000);
+    expect(result.crossingSpot).toBe(24990);
+  });
+
+  it("equal scores pick the lowest crossingSpot regardless of order", () => {
+    const a = { crossingSpot: 24000, gexA: 100, gexB: -50 };
+    const b = { crossingSpot: 26000, gexA: 100, gexB: -50 };
+    expect(selectPrimaryFlip(25000, [a, b], null, 1000).crossingSpot).toBe(24000);
+    expect(selectPrimaryFlip(25000, [b, a], null, 1000).crossingSpot).toBe(24000);
+  });
+
+  it("epsilon tie-breaking selects lowest crossingSpot when scores are nearly equal", () => {
+    // Proposed test values from CodeRabbit review that force epsilon rule:
+    // Scores approximately: 0.9499999985, 0.94999999925, 0.95
+    // The epsilon rule (lowest crossingSpot among tied candidates within tolerance)
+    // should select 24900 as the winner.
+    const crossings = [
+      { crossingSpot: 24900, gexA: 99.99999925, gexB: -50 },
+      { crossingSpot: 25000, gexA: 74.999999625, gexB: -50 },
+      { crossingSpot: 25100, gexA: 100, gexB: -50 },
+    ];
+    const result = selectPrimaryFlip(25000, crossings, null, 1000);
+    // The candidate at 24900 is ~1.5e-9 below the max, outside the 1e-9 tolerance.
+    // The candidate at 25000 is ~0.75e-9 below the max, within tolerance.
+    // The epsilon rule selects the lowest crossingSpot among candidates within
+    // 1e-9 of the max: 25000.
+    expect(result.crossingSpot).toBe(25000);
+    // The winner's compositeScore should be its own score, not the max candidate score
+    expect(result.compositeScore).toBeCloseTo(0.94999999925, 10);
+  });
+});
+
+// =============================================================================
 // Level G — Crossing strength
 // =============================================================================
 

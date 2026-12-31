@@ -648,14 +648,17 @@ class TestProductionDbMigration:
             pytest.skip("Production database not found")
 
         conn = sqlite3.connect(db_path)
-        for t in ["nifty_candles", "contract_specs", "option_candles", "option_greeks"]:
-            try:
-                cnt = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-                # Just verify the table is accessible (row count may be 0)
-                assert cnt >= 0
-            except Exception:
-                pytest.fail(f"Table {t} is not accessible after migration")
-        conn.close()
+        try:
+            for t in ["nifty_candles", "contract_specs", "option_candles", "option_greeks"]:
+                try:
+                    cnt = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                except sqlite3.OperationalError as exc:
+                    pytest.fail(f"Table {t} is not accessible after migration: {exc}")
+                # Just verify the table is accessible (row count may be 0).
+                # Assert outside the try so a failure is not swallowed/remasked.
+                assert isinstance(cnt, int) and cnt >= 0, f"Bad row count for {t}: {cnt!r}"
+        finally:
+            conn.close()
 
     def test_production_db_integrity(self):
         """Production database passes integrity check."""

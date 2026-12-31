@@ -30,7 +30,7 @@ function HeroSignal({ label, value, detail, emphasis }) {
       <div
         style={{
           marginTop: SPACE.xs,
-          fontFamily: TYPE.data,
+          fontFamily: TYPE.fontData,
           fontSize: TYPE.data.size,
           fontWeight: 700,
           color: emphasis || COLOR.textPrimary,
@@ -226,11 +226,11 @@ export default function HomeHero({ onGetStarted }) {
           >
             <div>
               <div style={{ fontSize: TYPE.caption.size, color: COLOR.textMuted, letterSpacing: "0.08em" }}>{s.index}</div>
-              <div style={{ marginTop: SPACE.xs, fontFamily: TYPE.data, fontWeight: 700, color: COLOR.textPrimary }}>{s.spot}</div>
+              <div style={{ marginTop: SPACE.xs, fontFamily: TYPE.fontData, fontWeight: 700, color: COLOR.textPrimary }}>{s.spot}</div>
             </div>
             <div style={{ textAlign: "right" }}>
               <div style={{ fontSize: TYPE.caption.size, color: COLOR.textMuted }}>MARKET STATE</div>
-              <div style={{ marginTop: SPACE.xs, fontFamily: TYPE.dataSmall, fontWeight: 700, color: COLOR.info }}>{s.regime}</div>
+              <div style={{ marginTop: SPACE.xs, fontFamily: TYPE.fontDataSmall, fontWeight: 700, color: COLOR.info }}>{s.regime}</div>
             </div>
           </div>
 
@@ -259,11 +259,11 @@ export default function HomeHero({ onGetStarted }) {
           >
             <div style={{ display: "flex", justifyContent: "space-between", gap: SPACE.comp }}>
               <span style={{ fontSize: TYPE.caption.size, color: COLOR.textMuted }}>GAMMA FLIP</span>
-              <span style={{ fontFamily: TYPE.dataSmall, color: COLOR.textPrimary }}>{s.gammaFlip}</span>
+              <span style={{ fontFamily: TYPE.fontDataSmall, color: COLOR.textPrimary }}>{s.gammaFlip}</span>
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", gap: SPACE.comp, marginTop: SPACE.small }}>
               <span style={{ fontSize: TYPE.caption.size, color: COLOR.textMuted }}>POSITIONING</span>
-              <span style={{ fontFamily: TYPE.dataSmall, color: COLOR.info }}>{s.positioning}</span>
+              <span style={{ fontFamily: TYPE.fontDataSmall, color: COLOR.info }}>{s.positioning}</span>
             </div>
           </div>
 

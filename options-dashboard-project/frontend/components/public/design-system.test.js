@@ -102,36 +102,66 @@ describe("Design System — Tokens", () => {
   });
 
   describe("TYPE", () => {
-    it("has display, body, and data font families", () => {
-      expect(TYPE.display).toBeDefined();
-      expect(TYPE.body).toBeDefined();
-      expect(TYPE.data).toBeDefined();
+    it("font families are distinct strings, not size objects", () => {
+      ["fontDisplay", "fontBody", "fontData", "fontDataSmall"].forEach((k) => {
+        expect(typeof TYPE[k]).toBe("string");
+        expect(TYPE[k]).toMatch(/sans-serif|monospace/);
+      });
+      expect(TYPE.fontData).toContain("JetBrains Mono");
+      expect(TYPE.fontDataSmall).toBe(TYPE.fontData);
     });
 
-    it("has all heading scales", () => {
-      expect(TYPE.h1).toBeDefined();
-      expect(TYPE.h2).toBeDefined();
-      expect(TYPE.h3).toBeDefined();
-      expect(TYPE.h4).toBeDefined();
+    it("font-family and size tokens do not collide on the same key", () => {
+      // Regression: `body` and `data` were declared twice each (a font-family
+      // string and then a size object), so the object overwrote the family and
+      // `fontFamily: TYPE.data` emitted an object. The families are now namespaced.
+      ["body", "data", "dataSmall", "displayHero", "displayH1"].forEach((k) => {
+        expect(typeof TYPE[k]).toBe("object");
+        expect(typeof TYPE[k].size).toBe("string");
+      });
+    });
+
+    it("has all heading scales with real size/weight values", () => {
+      [TYPE.h1, TYPE.h2, TYPE.h3, TYPE.h4].forEach((scale) => {
+        expect(typeof scale.size).toBe("string");
+        expect(typeof scale.lineHeight).toBe("number");
+        expect(typeof scale.weight).toBe("number");
+      });
     });
 
     it("has body scale", () => {
-      expect(TYPE.bodyLarge).toBeDefined();
-      expect(TYPE.body).toBeDefined();
-      expect(TYPE.bodySmall).toBeDefined();
+      expect(TYPE.bodyLarge.size).toBe("1.125rem");
+      expect(TYPE.body.size).toBe("1rem");
+      expect(TYPE.bodySmall.size).toBe("0.875rem");
     });
 
     it("has label and caption scales", () => {
-      expect(TYPE.label).toBeDefined();
-      expect(TYPE.labelSmall).toBeDefined();
-      expect(TYPE.caption).toBeDefined();
+      expect(TYPE.label.size).toBe("0.8125rem");
+      expect(TYPE.label.uppercase).toBe(true);
+      expect(TYPE.labelSmall.size).toBe("0.6875rem");
+      expect(TYPE.caption.size).toBe("0.75rem");
     });
 
     it("has data scale", () => {
-      expect(TYPE.dataHero).toBeDefined();
-      expect(TYPE.dataLarge).toBeDefined();
-      expect(TYPE.data).toBeDefined();
-      expect(TYPE.dataSmall).toBeDefined();
+      expect(TYPE.dataHero.size).toContain("clamp");
+      expect(TYPE.dataLarge.size).toBe("1.5rem");
+      expect(TYPE.data.size).toBe("1rem");
+      expect(TYPE.dataSmall.size).toBe("0.8125rem");
+      [TYPE.dataHero, TYPE.dataLarge, TYPE.data, TYPE.dataSmall].forEach((scale) => {
+        expect(scale.tabular).toBe(true);
+      });
+    });
+
+    it("no exported TYPE key collides with a different token shape", () => {
+      // Every size token is an object, every font-family token is a string.
+      Object.entries(TYPE).forEach(([key, value]) => {
+        expect(value).not.toBeUndefined();
+        if (typeof value === "string") {
+          expect(key.startsWith("font")).toBe(true);
+        } else {
+          expect(typeof value).toBe("object");
+        }
+      });
     });
 
     it("display hero size uses clamp for responsive scaling", () => {

@@ -53,12 +53,18 @@ from app.services.candle_config import (
 )
 from app.services.candle_ingestion import (
     extract_candles_from_response,
-    normalize_candles,
+    normalize_candle,
 )
 from app.services.candle_retry import fetch_with_retry
-from app.services.candle_validation import validate_candle_batch, validate_candle
+from app.services.candle_validation import prepare_candle_batch
 from app.services.nifty_candles import record_candles
 from app.services.upstox import get_historical_candles, UpstoxError
+
+from app.services.backfill_diagnostics import (
+    diagnose_exception,
+    log_failure,
+    malformed_candle_data_diagnostic,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -173,7 +179,9 @@ async def _fetch_and_persist_chunk(
     """Fetch one chunk, normalize, validate, persist.
 
     Returns a summary dict:
-    ``{"fetched": int, "valid": int, "persisted": int, "errors": list}``
+    ``{"fetched": int, "valid": int, "persisted": int, "rejected": int,
+    "errors": list}``.  ``rejected`` counts raw provider rows dropped by
+    normalization or validation.
     """
     to_str = _date_to_str(chunk_end)
     from_str = _date_to_str(chunk_start)
@@ -190,30 +198,40 @@ async def _fetch_and_persist_chunk(
     # Extract raw candle arrays
     raw_candles = extract_candles_from_response(response)
     if not raw_candles:
-        return {"fetched": 0, "valid": 0, "persisted": 0, "errors": []}
+        return {
+            "fetched": 0, "valid": 0, "persisted": 0,
+            "rejected": 0, "errors": [],
+        }
 
     # Normalize (IST → UTC, array → dict)
-    # interval may be int (3) or str ("3min") — normalize_candles expects str
+    # interval may be int (3) or str ("3min") — normalizers expect str
     interval_str = f"{interval}min" if isinstance(interval, int) else interval
-    normalized = normalize_candles(raw_candles, symbol=symbol, interval=interval_str)
+    batch = prepare_candle_batch(
+        raw_candles,
+        lambda raw: normalize_candle(
+            raw, symbol=symbol, interval=interval_str,
+        ),
+    )
 
-    # Validate
-    report = validate_candle_batch(normalized)
+    # Persist valid candles (idempotent upsert); valid rows are kept even
+    # when other rows in the same chunk are malformed.
+    persisted = record_candles(db, batch.candles) if batch.candles else 0
 
-    # Filter: only valid candles (hard errors rejected)
-    valid_candles = [
-        c for c in normalized
-        if validate_candle(c, 0).is_valid
-    ]
-
-    # Persist valid candles (idempotent upsert)
-    persisted = record_candles(db, valid_candles) if valid_candles else 0
+    errors: list[str] = []
+    if batch.rows_rejected:
+        diag = malformed_candle_data_diagnostic("NIFTY candles")
+        errors.append(diag.text)
+        log_failure(
+            logger, event="candle_backfill.malformed_candles",
+            stage="NIFTY candles", diagnostic=diag,
+        )
 
     return {
-        "fetched": len(raw_candles),
-        "valid": report["valid"],
+        "fetched": batch.rows_fetched,
+        "valid": len(batch.candles),
         "persisted": persisted,
-        "errors": [e.errors for e in report["errors"]],
+        "rejected": batch.rows_rejected,
+        "errors": errors,
     }
 
 
@@ -286,14 +304,39 @@ async def run_backfill(
                 result = await _fetch_and_persist_chunk(
                     db, token, instrument_key, cs, ce, symbol=symbol,
                 )
-                results.append({"chunk": chunk_label, "status": "ok", **result})
+                if result["rejected"] and result["valid"]:
+                    status = "partial"
+                elif result["rejected"]:
+                    status = "error"
+                else:
+                    status = "ok"
+                entry = {"chunk": chunk_label, "status": status, **result}
+                if status == "error":
+                    entry["message"] = result["errors"][0]
+                results.append(entry)
                 logger.info(
-                    "    fetched=%d valid=%d persisted=%d",
-                    result["fetched"], result["valid"], result["persisted"],
+                    "    fetched=%d valid=%d persisted=%d rejected=%d",
+                    result["fetched"], result["valid"],
+                    result["persisted"], result["rejected"],
                 )
             except UpstoxError as exc:
-                logger.error("  %s — FAILED: %s", chunk_label, exc.message)
-                results.append({"chunk": chunk_label, "status": "error", "message": exc.message})
+                db.rollback()
+                diag = diagnose_exception(exc, stage="candle fetch")
+                log_failure(
+                    logger, event="candle_backfill.chunk_failed",
+                    stage="candle fetch", diagnostic=diag,
+                    level=logging.ERROR,
+                )
+                results.append({"chunk": chunk_label, "status": "error", "message": diag.text})
+            except Exception as exc:  # pylint: disable=broad-exception-caught  # per-chunk isolation: one bad chunk must not abort the backfill
+                db.rollback()
+                diag = diagnose_exception(exc, stage="candle fetch")
+                log_failure(
+                    logger, event="candle_backfill.chunk_failed",
+                    stage="candle fetch", diagnostic=diag,
+                    level=logging.ERROR,
+                )
+                results.append({"chunk": chunk_label, "status": "error", "message": diag.text})
     finally:
         db.close()
 
@@ -401,11 +444,19 @@ def main():
     # Summary
     if results:
         ok = sum(1 for r in results if r.get("status") == "ok")
+        partial = sum(1 for r in results if r.get("status") == "partial")
         skipped = sum(1 for r in results if r.get("status") == "skipped")
         errors = sum(1 for r in results if r.get("status") == "error")
-        total_candles = sum(r.get("persisted", 0) for r in results if r.get("status") == "ok")
-        print(f"\nDone: {ok} chunks fetched, {skipped} skipped, {errors} errors")
-        print(f"Total candles persisted: {total_candles}")
+        total_candles = sum(r.get("persisted", 0) for r in results if r.get("status") in ("ok", "partial"))
+        rejected = sum(r.get("rejected", 0) for r in results)
+        print(
+            f"\nDone: {ok} chunks fetched, {partial} partial, "
+            f"{skipped} skipped, {errors} errors"
+        )
+        print(
+            f"Total candles persisted: {total_candles} "
+            f"({rejected} provider rows rejected)"
+        )
 
 
 if __name__ == "__main__":

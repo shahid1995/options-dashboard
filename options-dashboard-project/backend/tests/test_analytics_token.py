@@ -615,8 +615,15 @@ class TestEncryptionAtRest:
 
             assert raw[0] is not None
             assert raw[0] != "plaintext-check-token"
-            # Fernet tokens start with "gAAAAA"
-            assert raw[0].startswith("gAAAAA"), f"Token not Fernet-encrypted: {raw[0][:20]}..."
+            # New ciphertext is the versioned per-salt envelope
+            # (snenc:v2:<salt>:<fernet token>) — never plaintext, never a bare
+            # legacy fixed-salt Fernet token.
+            from app.crypto import ENVELOPE_PREFIX
+            assert raw[0].startswith(ENVELOPE_PREFIX), f"Token not in versioned envelope: {raw[0][:24]}..."
+            assert not raw[0].startswith("gAAAAA"), "must not be a legacy fixed-salt token"
+            # The stored value still decrypts to the original plaintext.
+            from app.crypto import decrypt
+            assert decrypt(raw[0]) == "plaintext-check-token"
         finally:
             db.close()
 

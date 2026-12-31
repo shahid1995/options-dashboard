@@ -169,7 +169,7 @@ function PositionCard({ position }) {
             fontSize: TYPE.bodySmall.size,
             fontWeight: 700,
             color: COLOR.textPrimary,
-            fontFamily: TYPE.data,
+            fontFamily: TYPE.fontData,
             letterSpacing: "0.02em",
           }}
         >
@@ -252,7 +252,7 @@ function PositionCard({ position }) {
               fontSize: TYPE.data.size,
               fontWeight: 700,
               color: pnlColor,
-              fontFamily: TYPE.data,
+              fontFamily: TYPE.fontData,
               fontVariantNumeric: "tabular-nums",
             }}
           >
@@ -263,7 +263,7 @@ function PositionCard({ position }) {
             style={{
               fontSize: "0.6875rem",
               color: pnlColor,
-              fontFamily: TYPE.data,
+              fontFamily: TYPE.fontData,
             }}
           >
             ({isPositive ? "+" : ""}
@@ -316,7 +316,7 @@ function OrderRow({ order }) {
         padding: `${SPACE.small} 0`,
         borderBottom: `1px solid ${COLOR.borderSubtle}`,
         fontSize: TYPE.bodySmall.size,
-        fontFamily: TYPE.data,
+        fontFamily: TYPE.fontData,
         minWidth: 0,
       }}
     >
@@ -411,7 +411,7 @@ export default function PaperTradingClientPage() {
                 lineHeight: TYPE.displayH1.lineHeight,
                 letterSpacing: TYPE.displayH1.letterSpacing,
                 margin: 0,
-                fontFamily: TYPE.display,
+                fontFamily: TYPE.fontDisplay,
               }}
             >
               Practice the decision{" "}
@@ -426,7 +426,7 @@ export default function PaperTradingClientPage() {
                 lineHeight: TYPE.bodyLarge.lineHeight,
                 margin: 0,
                 maxWidth: "36rem",
-                fontFamily: TYPE.body,
+                fontFamily: TYPE.fontBody,
               }}
             >
               A simulated rehearsal environment: observe the market, form a thesis,
@@ -599,7 +599,7 @@ export default function PaperTradingClientPage() {
                       fontSize: TYPE.displayHero.size,
                       fontWeight: TYPE.displayHero.weight,
                       color: COLOR.strategy,
-                      fontFamily: TYPE.data,
+                      fontFamily: TYPE.fontData,
                       fontVariantNumeric: "tabular-nums",
                       lineHeight: 1.1,
                     }}
@@ -682,7 +682,7 @@ export default function PaperTradingClientPage() {
                         fontSize: TYPE.displayHero.size,
                         fontWeight: TYPE.displayHero.weight,
                         color: COLOR.positive,
-                        fontFamily: TYPE.data,
+                        fontFamily: TYPE.fontData,
                         fontVariantNumeric: "tabular-nums",
                         lineHeight: 1.1,
                       }}
@@ -693,7 +693,7 @@ export default function PaperTradingClientPage() {
                       style={{
                         fontSize: TYPE.body.size,
                         color: COLOR.positive,
-                        fontFamily: TYPE.data,
+                        fontFamily: TYPE.fontData,
                       }}
                     >
                       (+{DEMO_COCKPIT.pnl.todayPct}%)

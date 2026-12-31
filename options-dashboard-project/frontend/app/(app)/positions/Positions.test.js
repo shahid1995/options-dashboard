@@ -434,9 +434,11 @@ describe("ExitFlow idempotency", () => {
     const exitFlowEnd = source.indexOf("\nexport function ", exitFlowStart + 10);
     const exitFlowBody = source.slice(exitFlowStart, exitFlowEnd > -1 ? exitFlowEnd : source.length);
 
-    // 1. Verify clientOrderId is generated via useState lazy initializer (once)
+    // 1. Verify clientOrderId is generated once via a lazy useState initializer
+    //    using the secure id helper (makeClientOrderId), not a Date.now template.
     expect(exitFlowBody).toContain("const [clientOrderId] = useState(");
-    expect(exitFlowBody).toMatch(/useState\(\(\)\s*=>\s*`exit-/);
+    expect(exitFlowBody).toMatch(/useState\(\(\)\s*=>\s*makeClientOrderId\("exit"\)\)/);
+    expect(exitFlowBody).not.toMatch(/`exit-\$\{Date\.now\(\)\}/);
 
     // 2. Verify handlePreview uses clientOrderId (not a new generation)
     const previewStart = exitFlowBody.indexOf("handlePreview");

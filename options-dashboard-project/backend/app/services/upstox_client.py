@@ -244,6 +244,32 @@ V3_BASE = "https://api.upstox.com/v3"
 
 
 # ---------------------------------------------------------------------------
+# Sanitized error text
+# ---------------------------------------------------------------------------
+#
+# Upstox response bodies, error envelopes and transport exception strings are
+# untrusted provider/network content. They are never stored on an exception,
+# logged, persisted in ingestion diagnostics, or returned to a client. The
+# legacy client exposes only vetted static messages plus safe metadata
+# (category, status code, vetted entitlement code, Retry-After seconds).
+
+_UPSTOX_HTTP_ERROR_MESSAGES = {
+    400: "Upstox rejected the request (HTTP 400).",
+    401: "Upstox authentication failed (HTTP 401).",
+    403: "Upstox authorization failed (HTTP 403).",
+    404: "Upstox resource was not found (HTTP 404).",
+    429: "Upstox rate limit reached.",
+}
+
+
+def _sanitized_http_error_message(status_code: int) -> str:
+    """Vetted static message for a failed Upstox HTTP response."""
+    return _UPSTOX_HTTP_ERROR_MESSAGES.get(
+        status_code, f"Upstox request failed (HTTP {status_code})."
+    )
+
+
+# ---------------------------------------------------------------------------
 # Response validation
 # ---------------------------------------------------------------------------
 
@@ -283,17 +309,20 @@ def _validate_upstox_envelope(data: Any, method: str, path: str) -> Any:
 
     status = data.get("status")
     if status not in ("success", None):
-        # Some endpoints don't include status; treat missing status as ok
+        # Some endpoints don't include status; treat missing status as ok.
+        # The provider error text is inspected only to classify entitlement
+        # failures; it is never stored on the raised exception.
         errors = data.get("errors")
         if errors:
-            error_msg = str(errors)[:200]
+            error_msg = str(errors)
             code = _extract_error_code_from_body(data)
             if code in ENTITLEMENT_ERROR_CODES or _looks_like_entitlement_error(error_msg):
                 raise UpstoxEntitlementError(
-                    f"Upstox entitlement required: {error_msg}", error_code=code,
+                    "Upstox plan entitlement required for this data",
+                    error_code=code if code in ENTITLEMENT_ERROR_CODES else None,
                 )
             raise UpstoxResponseError(
-                f"Upstox returned status={status} with errors: {error_msg}",
+                "Upstox returned an error response envelope.",
                 status_code=400,
             )
 
@@ -386,6 +415,8 @@ class UpstoxClient:
                     )
             self.metrics.total_requests += 1
             attempt_start = time.monotonic()
+            network_error_kind: str | None = None
+            unexpected_error = False
 
             try:
                 async with httpx.AsyncClient(
@@ -409,12 +440,19 @@ class UpstoxClient:
                 if resp.status_code < 400:
                     self.metrics.successful_requests += 1
                     self._log_request(method, path, resp.status_code, elapsed, attempt)
+                    data = None
+                    invalid_json = False
                     try:
                         data = resp.json()
-                    except ValueError as exc:
+                    except ValueError:
+                        # Leave the except block before raising: JSONDecodeError
+                        # carries the raw provider body in .doc and must not
+                        # become __context__ of the raised error.
+                        invalid_json = True
+                    if invalid_json:
                         raise UpstoxResponseError(
                             f"Non-JSON response from {method} {path}"
-                        ) from exc
+                        )
                     return _validate_upstox_envelope(data, method, path)
 
                 # --- 401: Authentication failure (never retry) ---
@@ -423,7 +461,7 @@ class UpstoxClient:
                     self.metrics.failed_requests += 1
                     self._log_request(method, path, resp.status_code, elapsed, attempt)
                     raise UpstoxAuthenticationError(
-                        self._extract_error_message(resp)
+                        _sanitized_http_error_message(401)
                     )
 
                 # --- 429: Rate limit ---
@@ -463,18 +501,26 @@ class UpstoxClient:
                 if resp.status_code in (400, 403, 404):
                     self.metrics.failed_requests += 1
                     self._log_request(method, path, resp.status_code, elapsed, attempt)
-                    msg = self._extract_error_message(resp)
-                    error_code = self._extract_error_code(resp)
-                    if error_code in ENTITLEMENT_ERROR_CODES or _looks_like_entitlement_error(msg):
+                    # Provider error envelope text is inspected only to detect
+                    # entitlement failures (e.g. UDAPI1149); only the vetted
+                    # classification code can leave this block.
+                    is_entitlement, error_code = self._entitlement_info(resp)
+                    if is_entitlement:
                         # Entitlement failure: fail closed, never treat as a
                         # generic validation/forbidden error.
-                        raise UpstoxEntitlementError(msg, error_code=error_code)
+                        raise UpstoxEntitlementError(
+                            "Upstox plan entitlement required for this data",
+                            error_code=error_code,
+                        )
+                    static_msg = _sanitized_http_error_message(resp.status_code)
                     if resp.status_code == 400:
-                        raise UpstoxValidationError(msg)
+                        raise UpstoxValidationError(static_msg)
                     elif resp.status_code == 403:
-                        raise UpstoxClientError(ErrorCategory.FORBIDDEN, msg, 403)
+                        raise UpstoxClientError(
+                            ErrorCategory.FORBIDDEN, static_msg, 403
+                        )
                     else:
-                        raise UpstoxNotFoundError(msg)
+                        raise UpstoxNotFoundError(static_msg)
 
                 # --- 5xx / 408: Transient server errors (retry) ---
                 if resp.status_code in self._retry.retryable_status:
@@ -495,45 +541,49 @@ class UpstoxClient:
                 self._log_request(method, path, resp.status_code, elapsed, attempt)
                 raise UpstoxClientError(
                     ErrorCategory.UNKNOWN,
-                    f"HTTP {resp.status_code}: {self._extract_error_message(resp)}",
+                    _sanitized_http_error_message(resp.status_code),
                     status_code=resp.status_code,
                 )
 
-            except httpx.TimeoutException as e:
-                elapsed = time.monotonic() - attempt_start
-                self.metrics.total_elapsed_time += elapsed
-                self.metrics.network_failures += 1
-                last_exception = UpstoxNetworkError(f"Timeout: {e}")
-                self._log_request(method, path, None, elapsed, attempt, error=str(e))
-                if attempt < self._retry.max_attempts and self._retry.retry_on_network_error:
-                    self.metrics.retry_count += 1
-                    delay = self._compute_backoff(attempt)
-                    await self._wait_before_retry(delay)
-                    continue
-
-            except httpx.RequestError as e:
-                elapsed = time.monotonic() - attempt_start
-                self.metrics.total_elapsed_time += elapsed
-                self.metrics.network_failures += 1
-                last_exception = UpstoxNetworkError(f"Connection error: {e}")
-                self._log_request(method, path, None, elapsed, attempt, error=str(e))
-                if attempt < self._retry.max_attempts and self._retry.retry_on_network_error:
-                    self.metrics.retry_count += 1
-                    delay = self._compute_backoff(attempt)
-                    await self._wait_before_retry(delay)
-                    continue
-
+            except httpx.TimeoutException:
+                network_error_kind = "timeout"
+            except httpx.RequestError:
+                network_error_kind = "network_error"
             # UpstoxResponseError is a subclass of UpstoxClientError, so the
             # single clause below already covers it.
             except (UpstoxAuthenticationError, UpstoxValidationError,
-                    UpstoxNotFoundError, UpstoxClientError) as e:
+                    UpstoxNotFoundError, UpstoxClientError):
                 raise  # Already structured, propagate immediately
+            except Exception:  # pylint: disable=broad-exception-caught  # sanitize unexpected errors to static text
+                unexpected_error = True
 
-            except Exception as e:
+            # Sanitized error handling happens OUTSIDE the except blocks so
+            # the raw transport/JSON exception is never attached even as
+            # __context__ to the exception that escapes this client.
+            if unexpected_error:
                 self.metrics.failed_requests += 1
                 raise UpstoxClientError(
-                    ErrorCategory.UNKNOWN, f"Unexpected error: {e}"
-                ) from e
+                    ErrorCategory.UNKNOWN, "Unexpected Upstox client error."
+                )
+
+            if network_error_kind is not None:
+                elapsed = time.monotonic() - attempt_start
+                self.metrics.total_elapsed_time += elapsed
+                self.metrics.network_failures += 1
+                last_exception = UpstoxNetworkError(
+                    "Upstox request timed out."
+                    if network_error_kind == "timeout"
+                    else "Could not reach Upstox."
+                )
+                self._log_request(
+                    method, path, None, elapsed, attempt,
+                    error=network_error_kind,
+                )
+                if attempt < self._retry.max_attempts and self._retry.retry_on_network_error:
+                    self.metrics.retry_count += 1
+                    delay = self._compute_backoff(attempt)
+                    await self._wait_before_retry(delay)
+                    continue
 
         # All attempts exhausted
         self.metrics.failed_requests += 1
@@ -571,27 +621,29 @@ class UpstoxClient:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _extract_error_message(resp: httpx.Response) -> str:
-        """Extract a safe error message from Upstox response."""
+    def _entitlement_info(resp: httpx.Response) -> tuple[bool, str | None]:
+        """Classify a provider error response for plan entitlement failures.
+
+        Returns only `(is_entitlement, vetted_code)`. Provider message text
+        is inspected in-memory for classification (preserving the legacy
+        "Upstox Plus / subscription / plan" heuristic) but never returned,
+        stored, logged, or chained into an exception.
+        """
         try:
             body = resp.json()
         except ValueError:
-            return resp.text.strip()[:300] or f"HTTP {resp.status_code}"
+            return False, None
+        if not isinstance(body, dict):
+            return False, None
+        raw_code = _extract_error_code_from_body(body)
+        if raw_code in ENTITLEMENT_ERROR_CODES:
+            return True, raw_code
         errors = body.get("errors")
         if isinstance(errors, list) and errors and isinstance(errors[0], dict):
             message = errors[0].get("message", "")
-            if message:
-                return str(message)[:300]
-        return str(body)[:300]
-
-    @staticmethod
-    def _extract_error_code(resp: httpx.Response) -> str | None:
-        """Extract the Upstox error code (e.g. ``UDAPI1149``) from a response."""
-        try:
-            body = resp.json()
-        except ValueError:
-            return None
-        return _extract_error_code_from_body(body)
+            if _looks_like_entitlement_error(str(message)):
+                return True, None
+        return False, None
 
     @staticmethod
     def _parse_retry_after(resp: httpx.Response) -> float | None:

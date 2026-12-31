@@ -124,10 +124,10 @@ function PayoffChart() {
       <path d={`${pathD} L${points[points.length - 1].x},${zeroY} L${points[0].x},${zeroY} Z`} fill={COLOR.positiveDim} clipPath="url(#payoff-profit)" />
       <path d={`${pathD} L${points[points.length - 1].x},${zeroY} L${points[0].x},${zeroY} Z`} fill={COLOR.negativeDim} clipPath="url(#payoff-right)" />
       <path d={pathD} fill="none" stroke={COLOR.strategy} strokeWidth={2} strokeLinejoin="round" />
-      <text x={padding.left} y={height - 10} fill={COLOR.textFaint} fontSize={10} fontFamily={TYPE.data}>{fmtIN(minStrike)}</text>
-      <text x={width - padding.right} y={height - 10} fill={COLOR.textFaint} fontSize={10} fontFamily={TYPE.data} textAnchor="end">{fmtIN(maxStrike)}</text>
-      <text x={padding.left - 6} y={padding.top + 4} fill={COLOR.textFaint} fontSize={10} fontFamily={TYPE.data} textAnchor="end">{fmtIN(maxPnl)}</text>
-      <text x={padding.left - 6} y={height - padding.bottom + 4} fill={COLOR.textFaint} fontSize={10} fontFamily={TYPE.data} textAnchor="end">{fmtIN(minPnl)}</text>
+      <text x={padding.left} y={height - 10} fill={COLOR.textFaint} fontSize={10} fontFamily={TYPE.fontData}>{fmtIN(minStrike)}</text>
+      <text x={width - padding.right} y={height - 10} fill={COLOR.textFaint} fontSize={10} fontFamily={TYPE.fontData} textAnchor="end">{fmtIN(maxStrike)}</text>
+      <text x={padding.left - 6} y={padding.top + 4} fill={COLOR.textFaint} fontSize={10} fontFamily={TYPE.fontData} textAnchor="end">{fmtIN(maxPnl)}</text>
+      <text x={padding.left - 6} y={height - padding.bottom + 4} fill={COLOR.textFaint} fontSize={10} fontFamily={TYPE.fontData} textAnchor="end">{fmtIN(minPnl)}</text>
     </svg>
   );
 }
@@ -302,7 +302,7 @@ export default function StrategyLabClientPage() {
                             fontSize: TYPE.caption.size,
                             fontWeight: 700,
                             color: i === 2 ? COLOR.strategy : COLOR.textMuted,
-                            fontFamily: TYPE.data,
+                            fontFamily: TYPE.fontData,
                           }}
                         >
                           {item.step}
@@ -455,22 +455,22 @@ export default function StrategyLabClientPage() {
                                     background: leg.action === "SELL" ? COLOR.negativeDim : COLOR.positiveDim,
                                     color: leg.action === "SELL" ? COLOR.negative : COLOR.positive,
                                     border: `1px solid ${leg.action === "SELL" ? COLOR.negative + "30" : COLOR.positive + "30"}`,
-                                    fontFamily: TYPE.data,
+                                    fontFamily: TYPE.fontData,
                                   }}
                                 >
                                   {leg.action}
                                 </span>
                               </td>
-                              <td style={{ padding: `${SPACE.small} ${SPACE.comp}`, textAlign: "center", fontWeight: 700, fontFamily: TYPE.data, fontVariantNumeric: "tabular-nums" }}>
+                              <td style={{ padding: `${SPACE.small} ${SPACE.comp}`, textAlign: "center", fontWeight: 700, fontFamily: TYPE.fontData, fontVariantNumeric: "tabular-nums" }}>
                                 {fmtIN(leg.strike)}
                               </td>
-                              <td style={{ padding: `${SPACE.small} ${SPACE.comp}`, textAlign: "center", color: leg.type === "CE" ? COLOR.info : COLOR.intelligence, fontWeight: 600, fontFamily: TYPE.data }}>
+                              <td style={{ padding: `${SPACE.small} ${SPACE.comp}`, textAlign: "center", color: leg.type === "CE" ? COLOR.info : COLOR.intelligence, fontWeight: 600, fontFamily: TYPE.fontData }}>
                                 {leg.type}
                               </td>
-                              <td style={{ padding: `${SPACE.small} ${SPACE.comp}`, textAlign: "center", color: COLOR.textSecondary, fontFamily: TYPE.data }}>
+                              <td style={{ padding: `${SPACE.small} ${SPACE.comp}`, textAlign: "center", color: COLOR.textSecondary, fontFamily: TYPE.fontData }}>
                                 {leg.qty}
                               </td>
-                              <td style={{ padding: `${SPACE.small} ${SPACE.comp}`, textAlign: "right", fontVariantNumeric: "tabular-nums", fontFamily: TYPE.data, color: COLOR.textSecondary }}>
+                              <td style={{ padding: `${SPACE.small} ${SPACE.comp}`, textAlign: "right", fontVariantNumeric: "tabular-nums", fontFamily: TYPE.fontData, color: COLOR.textSecondary }}>
                                 {leg.ltp.toFixed(2)}
                               </td>
                             </tr>
@@ -624,7 +624,7 @@ export default function StrategyLabClientPage() {
                           fontSize: TYPE.data.size,
                           fontWeight: 700,
                           color: s.color,
-                          fontFamily: TYPE.data,
+                          fontFamily: TYPE.fontData,
                           fontVariantNumeric: "tabular-nums",
                         }}
                       >

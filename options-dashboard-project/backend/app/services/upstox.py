@@ -11,46 +11,167 @@ BASE_URL = "https://api.upstox.com/v2"
 V3_BASE_URL = "https://api.upstox.com/v3"
 
 
-class UpstoxError(Exception):
-    """An Upstox API call failed. Carries the upstream HTTP status and message."""
+# ---------------------------------------------------------------------------
+# Provider error boundary — vetted static messages only
+# ---------------------------------------------------------------------------
+#
+# Upstox error bodies are untrusted provider content: they may echo request
+# headers, tokens, API keys, auth codes or arbitrary HTML/text. Transport
+# exception text may embed URLs and headers too. Neither is ever stored on
+# UpstoxError, logged, or returned to a client. Failures carry only:
+#   * the upstream HTTP status (safe metadata),
+#   * a canonical error-class code (safe metadata, used in logs), and
+#   * a vetted static message selected from the mapping below.
 
-    def __init__(self, status_code: int, message: str):
+UPSTOX_NETWORK_ERROR_MESSAGE = "Could not reach Upstox."
+UPSTOX_UNREADABLE_RESPONSE_MESSAGE = "Upstox returned an unreadable (non-JSON) response."
+UPSTOX_DEFAULT_ERROR_MESSAGE = "Upstox request failed."
+
+_UPSTOX_STATUS_MESSAGES = {
+    400: "Upstox rejected the request.",
+    401: "Upstox authentication failed.",
+    403: "Upstox authorization failed.",
+    404: "Upstox resource was not found.",
+    409: "Upstox reported a conflict.",
+    422: "Upstox rejected the request parameters.",
+    423: "Upstox is in its daily maintenance window.",
+    429: "Upstox rate limit reached — try again shortly.",
+    500: "Upstox reported an internal error.",
+    502: "Upstox is temporarily unavailable.",
+    503: "Upstox is temporarily unavailable.",
+    504: "Upstox is temporarily unavailable.",
+}
+
+
+def error_code_for_status(status_code: int) -> str:
+    """Stable canonical error class for a provider HTTP status (safe metadata)."""
+    if status_code in (401, 403):
+        return "AUTH_FAILED"
+    if status_code == 423:
+        return "MAINTENANCE"
+    if status_code == 429:
+        return "RATE_LIMITED"
+    if status_code == 400:
+        return "BAD_REQUEST"
+    if status_code == 404:
+        return "NOT_FOUND"
+    if status_code in (500, 502, 503, 504):
+        return "UPSTREAM_UNAVAILABLE"
+    return "UPSTREAM_ERROR"
+
+
+def error_message_for_status(status_code: int) -> str:
+    """Vetted static message for a provider HTTP status."""
+    return _UPSTOX_STATUS_MESSAGES.get(status_code, UPSTOX_DEFAULT_ERROR_MESSAGE)
+
+
+class UpstoxError(Exception):
+    """An Upstox API call failed.
+
+    Carries the upstream HTTP status and a *vetted static* message. Raw
+    provider response bodies and raw network exception text are never stored
+    here (log the stable event code + status instead).
+
+    ``is_network_error`` marks transport failures; the legacy message-prefix
+    check is kept for callers that construct ``UpstoxError(502, "Could not
+    reach Upstox: ...")`` directly.
+    """
+
+    def __init__(self, status_code: int, message: str, *, network_error: bool = False):
         super().__init__(f"Upstox API error ({status_code}): {message}")
         self.status_code = status_code
         self.message = message
-
-
-def _error_message(resp: httpx.Response) -> str:
-    try:
-        body = resp.json()
-    except ValueError:
-        return resp.text.strip()[:300] or f"HTTP {resp.status_code}"
-    errors = body.get("errors")
-    if isinstance(errors, list) and errors and isinstance(errors[0], dict):
-        message = errors[0].get("message")
-        if message:
-            return message
-    return str(body)[:300]
+        self.is_network_error = bool(network_error) or (
+            status_code == 502 and str(message).startswith("Could not reach Upstox")
+        )
 
 
 async def _request(method: str, path: str, base_url: str = BASE_URL, **kwargs) -> dict:
+    resp: httpx.Response | None = None
+    network_error = False
+    unexpected_transport_error = False
     try:
         async with httpx.AsyncClient() as client:
             resp = await client.request(method, f"{base_url}{path}", **kwargs)
-    except httpx.RequestError as e:
-        logger.error("Could not reach Upstox at %s: %s", path, e)
-        raise UpstoxError(502, f"Could not reach Upstox: {e}") from e
+    except httpx.RequestError:
+        # The transport exception must not remain attached to the raised error
+        # (not even as __context__): raising happens OUTSIDE the except block
+        # so no implicit exception context is created.
+        network_error = True
+    except Exception:  # pylint: disable=broad-exception-caught  # provider boundary: never expose an unexpected transport exception
+        # Any other transport/provider exception may carry raw request URLs,
+        # headers, or provider text. Reduce it to a static error after leaving
+        # the handler so no exception context is attached.
+        unexpected_transport_error = True
+
+    if network_error:
+        logger.error(
+            "Could not reach Upstox",
+            extra={
+                "event": "upstox.request.network_error",
+                "method": method,
+                "path": path,
+                "upstream_status": 502,
+                "error_code": "NETWORK_ERROR",
+            },
+        )
+        raise UpstoxError(502, UPSTOX_NETWORK_ERROR_MESSAGE, network_error=True)
+
+    if unexpected_transport_error:
+        logger.error(
+            "Upstox request failed unexpectedly",
+            extra={
+                "event": "upstox.request.unexpected_error",
+                "method": method,
+                "path": path,
+                "upstream_status": 502,
+                "error_code": "UNEXPECTED_ERROR",
+            },
+        )
+        raise UpstoxError(502, UPSTOX_DEFAULT_ERROR_MESSAGE)
+
+    assert resp is not None
 
     if resp.status_code >= 400:
-        message = _error_message(resp)
-        logger.error("Upstox %s %s failed with %s: %s", method, path, resp.status_code, message)
-        raise UpstoxError(resp.status_code, message)
+        # Never log or propagate the provider response body.
+        logger.error(
+            "Upstox request failed",
+            extra={
+                "event": "upstox.request.failed",
+                "method": method,
+                "path": path,
+                "upstream_status": resp.status_code,
+                "error_code": error_code_for_status(resp.status_code),
+            },
+        )
+        raise UpstoxError(
+            resp.status_code, error_message_for_status(resp.status_code)
+        )
 
+    unreadable = False
+    data: dict = {}
     try:
-        return resp.json()
-    except ValueError as e:
-        logger.error("Upstox %s %s returned non-JSON response", method, path)
-        raise UpstoxError(502, "Upstox returned an unreadable (non-JSON) response") from e
+        data = resp.json()
+    except Exception:  # pylint: disable=broad-exception-caught  # provider boundary: any response-decoding failure is treated as unreadable
+        # JSONDecodeError.doc contains the raw provider body (and other
+        # decoding failures may carry provider text). Leave the except block
+        # before raising so that exception cannot become __context__.
+        unreadable = True
+
+    if unreadable:
+        logger.error(
+            "Upstox returned a non-JSON response",
+            extra={
+                "event": "upstox.request.unreadable_response",
+                "method": method,
+                "path": path,
+                "upstream_status": resp.status_code,
+                "error_code": "UNREADABLE_RESPONSE",
+            },
+        )
+        raise UpstoxError(502, UPSTOX_UNREADABLE_RESPONSE_MESSAGE)
+
+    return data
 
 
 def get_login_url(
@@ -125,7 +246,11 @@ async def exchange_code_for_token(
     )
     access_token = data.get("access_token")
     if not access_token:
-        logger.error("Upstox token response had no access_token (keys: %s)", list(data.keys()))
+        # Do not log provider response keys or values.
+        logger.error(
+            "Upstox token response missing access token",
+            extra={"event": "upstox.token.missing_access_token"},
+        )
         raise UpstoxError(502, "Upstox token response did not include an access token")
     return access_token
 

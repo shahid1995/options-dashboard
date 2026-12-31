@@ -17,6 +17,7 @@ Security properties:
 - OAuth state is HMAC-signed to prevent tampering and carry session binding.
 """
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -40,6 +41,29 @@ _sessions: dict[str, dict] = {}
 
 # Session TTL (24 hours) — matches the cookie max_age set in auth.py
 _SESSION_TTL_SECONDS = 60 * 60 * 24
+
+# Platform identity sessions (email/password and Google) are stored in the
+# same warm cache as broker tokens using a marker of the form
+# "email:<user_id>:..." / "google:<user_id>:...". A marker proves platform
+# identity only; it is NEVER a broker access token and must never be sent to
+# a broker adapter or API.
+PLATFORM_SESSION_MARKER_PREFIXES = ("email:", "google:")
+
+
+def is_platform_session_marker(token: str | None) -> bool:
+    """True when a cached value is a platform session identity marker."""
+    return isinstance(token, str) and token.startswith(
+        PLATFORM_SESSION_MARKER_PREFIXES
+    )
+
+
+def is_broker_token(token: str | None) -> bool:
+    """True only for a non-empty string that is not a platform marker."""
+    return (
+        isinstance(token, str)
+        and bool(token)
+        and not is_platform_session_marker(token)
+    )
 
 # ---------------------------------------------------------------------------
 # OAuth state management — signed with HMAC
@@ -72,7 +96,14 @@ def _get_state_hmac_key() -> bytes:
 # ---------------------------------------------------------------------------
 
 
-def set_token(token: str, *, connection_id: str | None = None, expires_at=None, persist_to_db: bool = True) -> str:
+def set_token(
+    token: str,
+    *,
+    connection_id: str | None = None,
+    expires_at=None,
+    persist_to_db: bool = True,
+    db_session=None,
+) -> str:
     """Store a broker token in memory (and optionally DB).
 
     Returns a new session ID bound to the token.
@@ -89,6 +120,12 @@ def set_token(token: str, *, connection_id: str | None = None, expires_at=None, 
         Whether to persist to DB (default True).  Set to False for
         non-broker sessions (email/password, Google) that don't need
         DB-backed token recovery after restart.
+    db_session : Session, optional
+        Caller-owned SQLAlchemy session. When provided, the token row is
+        inserted into THAT session and only flushed (not committed) so it
+        joins the caller's transaction — used by the OAuth callback so the
+        identity, connection, session record and token commit atomically.
+        The caller is responsible for commit/rollback/close on its own thread.
     """
     session_id = secrets.token_urlsafe(32)
     _sessions[session_id] = {
@@ -105,13 +142,23 @@ def set_token(token: str, *, connection_id: str | None = None, expires_at=None, 
     # broker access tokens — persisting them to DB is unnecessary and causes
     # a misleading warning.
     if persist_to_db:
-        try:
-            _persist_token_to_db(session_id, token, connection_id, expires_at)
-        except SQLAlchemyError:
-            logger.warning(
-                "Failed to persist token to DB (non-critical)",
-                extra={"event": "auth.token.persist_failed", "session_prefix": session_id[:8]},
-            )
+        if db_session is not None:
+            # Caller owns the transaction: flush only, no commit/close here.
+            # If persistence fails (encryption error, flush error, etc.),
+            # remove the in-memory cache entry so no orphaned credential remains.
+            try:
+                _persist_token_to_db(session_id, token, connection_id, expires_at, db_session)
+            except Exception:
+                _sessions.pop(session_id, None)
+                raise
+        else:
+            try:
+                _persist_token_to_db(session_id, token, connection_id, expires_at)
+            except SQLAlchemyError:
+                logger.warning(
+                    "Failed to persist token to DB (non-critical)",
+                    extra={"event": "auth.token.persist_failed", "session_prefix": session_id[:8]},
+                )
 
     return session_id
 
@@ -154,6 +201,60 @@ def get_token(session_id: str | None) -> str | None:
         return token
 
     return None
+
+
+async def get_token_async(session_id: str | None) -> str | None:
+    """Async-safe token lookup for event-loop callers.
+
+    Identical semantics to get_token(), but safe to await from an async
+    route / WebSocket / background task:
+
+    - Empty session id and the warm in-memory cache hit (including inline
+      eviction of an expired cache entry — no DB fallback, same as
+      get_token()) are cheap and run inline on the event loop.
+    - A cold cache miss runs the COMPLETE slow path (durable-session check,
+      DB read, Fernet/PBKDF2 decryption, cache populate) inside a worker
+      thread via asyncio.to_thread. get_token() opens and closes its own
+      SessionLocal inside that worker thread, so no synchronous database
+      session or key derivation ever blocks the event loop and no SQLAlchemy
+      session crosses threads.
+    """
+    if not session_id:
+        return None
+
+    entry = _sessions.get(session_id)
+    if entry is not None:
+        age = time.time() - entry["created_at"]
+        if age <= _SESSION_TTL_SECONDS:
+            return entry["access_token"]
+        # Expired in-memory entry: evict and return None without touching the
+        # DB (mirrors get_token()).
+        _sessions.pop(session_id, None)
+        logger.info(
+            "Session expired",
+            extra={"event": "auth.session.expired", "session_prefix": session_id[:8]},
+        )
+        return None
+
+    return await asyncio.to_thread(get_token, session_id)
+
+
+def get_broker_token(session_id: str | None) -> str | None:
+    """Return a cached/durable BROKER token, rejecting platform markers.
+
+    Use this instead of raw `get_token()` anywhere the value is passed to a
+    broker adapter/API or returned as a broker access token. Platform-only
+    sessions return None so callers can apply the 401 (invalid session) vs
+    403 (valid platform session, no broker connected) policy.
+    """
+    token = get_token(session_id)
+    return token if is_broker_token(token) else None
+
+
+async def get_broker_token_async(session_id: str | None) -> str | None:
+    """Async variant of `get_broker_token()` (cold lookups offloaded)."""
+    token = await get_token_async(session_id)
+    return token if is_broker_token(token) else None
 
 
 def clear_token(session_id: str | None = None) -> None:
@@ -452,12 +553,30 @@ def consume_google_oauth_state(state: str | None) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-def _persist_token_to_db(session_id: str, token: str, connection_id: str | None, expires_at) -> None:
-    """Write encrypted token to broker_tokens table."""
+def _persist_token_to_db(session_id: str, token: str, connection_id: str | None, expires_at, db_session=None) -> None:
+    """Write encrypted token to broker_tokens table.
+
+    With no ``db_session`` a short-lived session is opened and committed here
+    (the historical behaviour). With a caller-owned ``db_session`` the row is
+    only added and flushed into the caller's transaction, so it commits or
+    rolls back with the caller's work.
+    """
     from datetime import datetime, timezone
     from app.db import SessionLocal
     from app.identity import BrokerToken, hash_session_id
     from app.crypto import encrypt
+
+    if db_session is not None:
+        bt = BrokerToken(
+            connection_id=connection_id or "none",
+            session_hash=hash_session_id(session_id),
+            broker_token_encrypted=encrypt(token),
+            broker_token_expires_at=expires_at,
+            created_at=datetime.now(timezone.utc),
+        )
+        db_session.add(bt)
+        db_session.flush()
+        return
 
     db = SessionLocal()
     try:
@@ -487,7 +606,7 @@ def _load_token_from_db(session_id: str) -> str | None:
     from datetime import datetime, timezone
     from app.db import SessionLocal
     from app.identity import BrokerToken, UserSession, hash_session_id
-    from app.crypto import decrypt, get_fernet
+    from app.crypto import CryptoConfigurationError, decrypt, get_fernet
 
     session_hash = hash_session_id(session_id)
     db = SessionLocal()
@@ -528,6 +647,20 @@ def _load_token_from_db(session_id: str) -> str | None:
                 return None
             try:
                 return decrypt(bt.broker_token_encrypted)
+            except CryptoConfigurationError:
+                # Malformed encryption configuration (e.g. bad
+                # TOKEN_ENCRYPTION_PREVIOUS_KEYS) is a config fault, not token
+                # corruption: log actionable but never expose keys/tokens, and
+                # fail closed (no token) instead of letting ValueError escape.
+                logger.error(
+                    "Broker token decryption is misconfigured: "
+                    "encryption key configuration is invalid",
+                    extra={
+                        "event": "auth.token.decrypt_config_error",
+                        "session_prefix": session_id[:8],
+                    },
+                )
+                return None
             except InvalidToken:
                 logger.warning(
                     "Stored broker token could not be decrypted (invalid token)",

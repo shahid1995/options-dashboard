@@ -678,26 +678,33 @@ export function selectPrimaryFlip(currentSpot, crossings, dataQuality = null, sw
     if (mag > maxMagnitude) maxMagnitude = mag;
   }
 
-  // Score each crossing
-  let best = null;
-  let bestScore = -Infinity;
-
-  for (const c of crossings) {
+  // Score each crossing. Scores are composite floats, so "tie" means within
+  // SCORE_TIE_EPSILON of the MAXIMUM score. Comparing an incremental winner
+  // against the incumbent is order-dependent; instead compute the maximum first,
+  // then select the lowest crossingSpot among candidates within tolerance of it.
+  // That makes the winner independent of candidate iteration order (javascript:S1244
+  // epsilon kept at the previously documented value).
+  const SCORE_TIE_EPSILON = 1e-9;
+  const scored = crossings.map((c) => {
     const dist = Math.abs(c.crossingSpot - currentSpot);
     const proximityScore = Math.max(0, 1 - dist / range);
     const strengthScore = maxMagnitude > 0 ? crossingStrength(c) / maxMagnitude : 1;
     const qualityScore = qualityFraction;
-
     const score = 0.5 * proximityScore + 0.3 * strengthScore + 0.2 * qualityScore;
+    return { crossing: c, score };
+  });
 
-    if (
-      score > bestScore ||
-      (score === bestScore && (best == null || c.crossingSpot < best.crossingSpot))
-    ) {
-      best = c;
-      bestScore = score;
+  const maxScore = scored.reduce((m, s) => (s.score > m ? s.score : m), -Infinity);
+
+  let bestEntry = null;
+  for (const entry of scored) {
+    if (entry.score < maxScore - SCORE_TIE_EPSILON) continue;
+    if (bestEntry === null || entry.crossing.crossingSpot < bestEntry.crossing.crossingSpot) {
+      bestEntry = entry;
     }
   }
+  const best = bestEntry.crossing;
+  const bestScore = bestEntry.score;
 
   return {
     ...best,

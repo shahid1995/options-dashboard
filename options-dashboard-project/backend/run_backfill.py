@@ -152,6 +152,7 @@ def _print_result(result):
     print(f"  Rows fetched: {result.rows_fetched}")
     print(f"  Rows inserted:{result.rows_inserted}")
     print(f"  Rows skipped: {result.rows_skipped}")
+    print(f"  Rows rejected:{result.rows_rejected}")
     print(f"  Elapsed:      {result.elapsed_seconds}s")
     if result.errors:
         print(f"  Errors ({len(result.errors)}):")

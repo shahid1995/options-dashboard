@@ -80,6 +80,11 @@ export function useChainFeed(symbol, expiry, enabled) {
           if (!authStateDetermined.current) {
             setSessionExpired(true);
           }
+        } else if (event.code === 4403) {
+          // Valid platform session with no broker token connected: stop here
+          // instead of polling an HTTP endpoint that will only return 403.
+          setNoBrokerToken(true);
+          authStateDetermined.current = true;
         } else {
           startPolling();
         }

@@ -30,6 +30,7 @@ All quantities are LOTS. Rupee exposure scales by ``lot_size``
 from __future__ import annotations
 
 import json
+import math
 import secrets
 from datetime import datetime, timezone
 
@@ -86,9 +87,9 @@ def round_option_price(price: float | None, tick_size: float = DEFAULT_OPTION_TI
     unavailable, and a negative (invalid) price passes through unchanged so
     upstream validation can reject it explicitly.
     """
-    if price is None or not isinstance(price, (int, float)):
+    if price is None or isinstance(price, bool) or not isinstance(price, (int, float)):
         return price
-    if isinstance(price, float) and price != price:  # NaN is not a valid price
+    if isinstance(price, float) and math.isnan(price):  # NaN is not a valid price
         return None
     if tick_size is None or tick_size <= 0 or price < 0:
         return price

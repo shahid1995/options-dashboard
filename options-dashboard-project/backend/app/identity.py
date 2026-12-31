@@ -20,6 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.db import Base
+from app.crypto import CryptoConfigurationError
 
 
 SESSION_TTL = timedelta(hours=24)
@@ -376,8 +377,11 @@ def resolve_broker_token_by_session_hash(session_hash: str | None) -> str | None
             return None
         finally:
             db.close()
-    except (ImportError, InvalidToken, SQLAlchemyError):
-        # Undecryptable/absent credentials resolve to "no token", never an error.
+    except (ImportError, InvalidToken, SQLAlchemyError, CryptoConfigurationError):
+        # Undecryptable/absent credentials, AND malformed encryption
+        # configuration, resolve to "no token" rather than an error: a bad
+        # TOKEN_ENCRYPTION_PREVIOUS_KEYS value must not turn a token read into
+        # an uncaught ValueError.
         return None
 
 

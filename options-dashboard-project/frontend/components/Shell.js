@@ -362,7 +362,8 @@ export default function Shell({ children, executionMode = "PAPER" }) {
   // Lightweight auth check — reads session from localStorage and checks status
   useEffect(() => {
     let cancelled = false;
-    (async () => {
+    // Fire-and-forget: every error is caught inside the IIFE below.
+    void (async () => {
       try {
         const { getSessionId } = await import("@/lib/session");
         const { getStatus, getMe } = await import("@/lib/api");
@@ -434,15 +435,22 @@ export default function Shell({ children, executionMode = "PAPER" }) {
         onClose={() => setSidebarOpen(false)}
       />
 
-      {/* Mobile overlay */}
+      {/* Mobile overlay: a native button so it is keyboard-dismissible too
+          (javascript:S6848 — was a plain div with onClick only). */}
       {isMobile && sidebarOpen && (
-        <div
+        <button
+          type="button"
+          aria-label="Close navigation menu"
           style={{
             position: "fixed",
             top: 48,
             left: 0,
             right: 0,
             bottom: 0,
+            width: "100%",
+            border: "none",
+            padding: 0,
+            cursor: "default",
             background: "rgba(0,0,0,0.5)",
             zIndex: 80,
           }}

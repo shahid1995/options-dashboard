@@ -61,6 +61,8 @@ from app.models import (
     HistoricalGexSnapshot,
 )
 
+from app.services.backfill_diagnostics import diagnose_exception, log_failure
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -408,8 +410,12 @@ class HistoricalGexService:
                     )
                 )
                 stored += 1
-            except Exception as e:  # pylint: disable=broad-exception-caught  # per-snapshot isolation: one bad row must not abort the batch
-                logger.warning("Failed to persist GEX for %s: %s", r.instrument_key, e)
+            except Exception as exc:  # pylint: disable=broad-exception-caught  # per-snapshot isolation: one bad row must not abort the batch
+                diag = diagnose_exception(exc, stage="historical GEX")
+                log_failure(
+                    logger, event="historical_gex.persist_failed",
+                    stage="historical GEX", diagnostic=diag,
+                )
 
         self.db.commit()
         return stored

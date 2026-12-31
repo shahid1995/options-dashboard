@@ -77,7 +77,7 @@ def normalize_candle_timestamp(ist_timestamp: str | None) -> datetime:
 
     result = to_ist_naive(ist_timestamp)
     if result is None:
-        raise ValueError(f"Cannot parse timestamp: {ist_timestamp}")
+        raise ValueError("Cannot parse timestamp")
     return result
 
 

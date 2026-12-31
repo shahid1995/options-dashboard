@@ -58,7 +58,7 @@ export default function SignalMetricOverview() {
               fontSize: "clamp(1.75rem, 3vw, 2.25rem)",
               fontWeight: 700,
               color: COLOR.textPrimary,
-              fontFamily: TYPE.data,
+              fontFamily: TYPE.fontData,
               letterSpacing: "-0.02em",
               lineHeight: 1,
             }}
@@ -69,7 +69,7 @@ export default function SignalMetricOverview() {
             style={{
               fontSize: TYPE.bodySmall.size,
               color: COLOR.textMuted,
-              fontFamily: TYPE.data,
+              fontFamily: TYPE.fontData,
             }}
           >
             strength {MARKET_STATE_SCENARIO.strength}/100
@@ -87,7 +87,7 @@ export default function SignalMetricOverview() {
             style={{
               fontSize: "0.625rem",
               color: COLOR.textFaint,
-              fontFamily: TYPE.data,
+              fontFamily: TYPE.fontData,
               letterSpacing: "0.04em",
             }}
           >
@@ -119,7 +119,7 @@ export default function SignalMetricOverview() {
             style={{
               fontSize: "0.625rem",
               color: COLOR.textFaint,
-              fontFamily: TYPE.data,
+              fontFamily: TYPE.fontData,
               letterSpacing: "0.04em",
             }}
           >
@@ -182,7 +182,7 @@ export default function SignalMetricOverview() {
                   fontSize: "1.125rem",
                   fontWeight: 700,
                   color: COLOR.textPrimary,
-                  fontFamily: TYPE.data,
+                  fontFamily: TYPE.fontData,
                 }}
               >
                 {m.value}
@@ -236,7 +236,7 @@ export default function SignalMetricOverview() {
                 fontSize: "1rem",
                 fontWeight: 700,
                 color: COLOR.textPrimary,
-                fontFamily: TYPE.data,
+                fontFamily: TYPE.fontData,
               }}
             >
               {MARKET_STATE_SCENARIO.atmIv}
@@ -259,7 +259,7 @@ export default function SignalMetricOverview() {
                 fontSize: "1rem",
                 fontWeight: 700,
                 color: COLOR.textPrimary,
-                fontFamily: TYPE.data,
+                fontFamily: TYPE.fontData,
               }}
             >
               {MARKET_STATE_SCENARIO.indiaVix}
@@ -282,7 +282,7 @@ export default function SignalMetricOverview() {
                 fontSize: "1rem",
                 fontWeight: 700,
                 color: COLOR.textPrimary,
-                fontFamily: TYPE.data,
+                fontFamily: TYPE.fontData,
               }}
             >
               {MARKET_STATE_SCENARIO.ivRegime}
@@ -301,7 +301,7 @@ export default function SignalMetricOverview() {
             style={{
               fontSize: "0.625rem",
               color: COLOR.textFaint,
-              fontFamily: TYPE.data,
+              fontFamily: TYPE.fontData,
               letterSpacing: "0.04em",
             }}
           >
@@ -333,7 +333,7 @@ export default function SignalMetricOverview() {
             style={{
               fontSize: "0.625rem",
               color: COLOR.textFaint,
-              fontFamily: TYPE.data,
+              fontFamily: TYPE.fontData,
               letterSpacing: "0.04em",
             }}
           >
@@ -362,7 +362,7 @@ export default function SignalMetricOverview() {
             alignItems: "center",
             gap: SPACE.small,
             flexWrap: "wrap",
-            fontFamily: TYPE.data,
+            fontFamily: TYPE.fontData,
             fontSize: "0.875rem",
             color: COLOR.textMuted,
           }}
@@ -402,7 +402,7 @@ export default function SignalMetricOverview() {
             gap: SPACE.comp,
             flexWrap: "wrap",
             marginTop: SPACE.xs,
-            fontFamily: TYPE.data,
+            fontFamily: TYPE.fontData,
             fontSize: "0.625rem",
             color: COLOR.textMuted,
             letterSpacing: "0.04em",
@@ -494,7 +494,7 @@ export default function SignalMetricOverview() {
                   fontSize: "0.8125rem",
                   fontWeight: 700,
                   color: COLOR.textPrimary,
-                  fontFamily: TYPE.data,
+                  fontFamily: TYPE.fontData,
                 }}
               >
                 {d.value}
@@ -543,7 +543,7 @@ export default function SignalMetricOverview() {
                   fontSize: "1rem",
                   fontWeight: 700,
                   color: COLOR.textPrimary,
-                  fontFamily: TYPE.data,
+                  fontFamily: TYPE.fontData,
                 }}
               >
                 {g.value}

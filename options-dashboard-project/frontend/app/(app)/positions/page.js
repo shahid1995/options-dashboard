@@ -5,6 +5,7 @@ import { C, fmtIN, SessionExpired, useIsMobile } from "@/lib/ui";
 import { isAuthError } from "@/lib/api";
 import { captureSessionFromUrl } from "@/lib/session";
 import { getStatus } from "@/lib/api";
+import { makeClientOrderId } from "@/lib/portfolio";
 
 // ---- Constants ----
 
@@ -495,9 +496,7 @@ export function ExitFlow({ position, onClose, onExited }) {
   // Generate one stable client_order_id for the ENTIRE exit flow (preview + confirm).
   // This is the idempotency key — using the same key for preview and confirm
   // ensures the paper engine treats a retry as a replay, not a second execution.
-  const [clientOrderId] = useState(() =>
-    `exit-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
-  );
+  const [clientOrderId] = useState(() => makeClientOrderId("exit"));
   const [step, setStep] = useState("select"); // select | preview | confirming | result
   const [selector, setSelector] = useState({
     scope: "POSITION",

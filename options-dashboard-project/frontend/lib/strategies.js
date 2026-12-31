@@ -26,7 +26,11 @@ function chainMapFor(ctx, expiryDate) {
 // listed expiry after the primary one, or the primary itself if there is none.
 function nextExpiry(ctx) {
   if (!Array.isArray(ctx.expiries) || ctx.expiries.length === 0) return ctx.expiry;
-  const later = [...ctx.expiries].sort().filter((e) => e > ctx.expiry);
+  // Explicit ISO-date comparator (chronological for YYYY-MM-DD), not the
+  // default alphabetical sort (javascript:S2871).
+  const later = [...ctx.expiries]
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    .filter((e) => e > ctx.expiry);
   return later[0] ?? ctx.expiry;
 }
 

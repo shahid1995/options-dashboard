@@ -126,7 +126,7 @@ export default function EvidenceTrustSection() {
                       marginTop: SPACE.xs,
                       fontSize: TYPE.caption.size,
                       color: COLOR.strategy,
-                      fontFamily: TYPE.data,
+                      fontFamily: TYPE.fontData,
                     }}
                   >
                     {item.expansion}

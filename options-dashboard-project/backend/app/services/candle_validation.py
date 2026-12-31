@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any, Callable
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -54,6 +55,15 @@ class GapInfo:
     is_market_session: bool  # True if gap is during market hours
 
 
+@dataclass(frozen=True)
+class PreparedCandleBatch:
+    """Provider rows accepted for persistence, with rejection accounting."""
+
+    candles: list[dict]
+    rows_fetched: int
+    rows_rejected: int
+
+
 # ---------------------------------------------------------------------------
 # Single-candle validation
 # ---------------------------------------------------------------------------
@@ -91,7 +101,12 @@ def validate_candle(candle: dict, index: int) -> CandleValidationResult:
     for name, val in (("open", open_p), ("high", high), ("low", low), ("close", close)):
         if val is None or not isinstance(val, (int, float)) or val <= 0:
             result.is_valid = False
-            result.errors.append(f"PRICE_NOT_POSITIVE: {name}={val}")
+            if val is None:
+                result.errors.append(f"PRICE_NOT_POSITIVE: {name}=None")
+            else:
+                result.errors.append(
+                    f"PRICE_NOT_POSITIVE: {name} must be a positive number"
+                )
 
     # OHLC_INTEGRITY: only check if all prices are valid numbers
     if result.is_valid and all(
@@ -100,23 +115,23 @@ def validate_candle(candle: dict, index: int) -> CandleValidationResult:
         if high < max(open_p, close):
             result.is_valid = False
             result.errors.append(
-                f"OHLC_INTEGRITY: high ({high}) < max(open, close) ({max(open_p, close)})"
+                "OHLC_INTEGRITY: high < max(open, close)"
             )
         if low > min(open_p, close):
             result.is_valid = False
             result.errors.append(
-                f"OHLC_INTEGRITY: low ({low}) > min(open, close) ({min(open_p, close)})"
+                "OHLC_INTEGRITY: low > min(open, close)"
             )
         if high < low:
             result.is_valid = False
             result.errors.append(
-                f"OHLC_INTEGRITY: high ({high}) < low ({low})"
+                "OHLC_INTEGRITY: high < low"
             )
 
     # NEGATIVE_VOLUME
     if volume is not None and isinstance(volume, (int, float)) and volume < 0:
         result.is_valid = False
-        result.errors.append(f"NEGATIVE_VOLUME: volume={volume}")
+        result.errors.append("NEGATIVE_VOLUME: volume must be non-negative")
 
     # TIMESTAMP_MISSING
     if open_time is None:
@@ -221,6 +236,33 @@ def validate_candle_batch(
         "duplicates": duplicates,
         "statistics": statistics,
     }
+
+
+def prepare_candle_batch(
+    raw_candles: list[Any],
+    normalize: Callable[[Any], dict | None],
+) -> PreparedCandleBatch:
+    """Normalize and validate provider rows while reporting rejected rows.
+
+    ``rows_rejected`` counts each raw provider row dropped by either the
+    supplied normalizer or candle validation exactly once.  It does not count
+    duplicates, resume skips, or persistence failures.  The existing
+    ``normalize_candles`` helpers keep their silent-drop return contract for
+    other callers.
+    """
+    rows = raw_candles if isinstance(raw_candles, list) else []
+    accepted: list[dict] = []
+    for index, raw in enumerate(rows):
+        normalized = normalize(raw)
+        if normalized is None:
+            continue
+        if validate_candle(normalized, index).is_valid:
+            accepted.append(normalized)
+    return PreparedCandleBatch(
+        candles=accepted,
+        rows_fetched=len(rows),
+        rows_rejected=len(rows) - len(accepted),
+    )
 
 
 # ---------------------------------------------------------------------------

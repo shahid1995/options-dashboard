@@ -21,6 +21,35 @@ def get_session_id(
 
 
 @dataclass(frozen=True)
+class SessionContext:
+    """Session identifier plus the transport that supplied it.
+
+    ``source`` is ``"header"`` when the X-Session-Id header supplied the
+    value, ``"cookie"`` when only the HttpOnly ``session_id`` cookie did, and
+    ``None`` when no identifier was supplied.
+
+    The distinction matters for stale-cookie recovery: only an invalid
+    credential the browser actually sent *via the cookie* may cause the server
+    to clear that cookie. An invalid X-Session-Id header must never clear a
+    (possibly valid) cookie belonging to another session.
+    """
+    session_id: str | None
+    source: str | None
+
+
+def get_session_context(
+    x_session_id: str | None = Header(default=None),
+    session_id: str | None = Cookie(default=None, alias="session_id"),
+) -> SessionContext:
+    """Session ID and its transport (header takes precedence over cookie)."""
+    if x_session_id:
+        return SessionContext(session_id=x_session_id, source="header")
+    if session_id:
+        return SessionContext(session_id=session_id, source="cookie")
+    return SessionContext(session_id=None, source=None)
+
+
+@dataclass(frozen=True)
 class AuthenticatedUser:
     """Canonical application identity resolved from a session.
 
@@ -56,8 +85,10 @@ def _resolve_user(db: Session, sid: str) -> AuthenticatedUser:
     from app.identity import get_active_session, User
     from app.services import token_store
 
-    # Broker token: None for platform-only sessions, real token for broker sessions
-    broker_token = token_store.get_token(sid)
+    # Broker token: None for platform-only sessions, real token for broker
+    # sessions. get_broker_token() rejects cached platform identity markers
+    # (email:/google:) so they are never surfaced as an access token.
+    broker_token = token_store.get_broker_token(sid)
 
     # Platform session validity: must exist and be active
     session = get_active_session(db, sid)

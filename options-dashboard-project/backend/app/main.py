@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import settings
+from app.crypto import CryptoConfigurationError
 from app.db import init_db, SessionLocal
 from app.routers import annotations, auth, candles, chains, gex, historical_gex, live_gex, paper, resolve, templates
 
@@ -51,10 +52,6 @@ async def _gex_capture_loop(user_id: str | None = None):
     """
     import time as _time
     from app.services.gex_capture import GexCaptureService, run_retention_cleanup
-    from app.services.gex_history import (
-        DATA_SOURCE_ANALYTICS_TOKEN,
-        DATA_SOURCE_BROKER_OAUTH,
-    )
 
     interval = getattr(settings, "GEX_HISTORY_SAMPLE_SECONDS", 60)
     capture_service = GexCaptureService()
@@ -87,14 +84,10 @@ async def _gex_capture_loop(user_id: str | None = None):
             # 1. Analytics Token via explicit connection (1-year, read-only)
             # 2. OAuth session token (daily expiry, fallback)
             # 3. Skip if no token available
-            connection_id = _find_default_connection_id(user_id) if user_id else None
-            token = _get_analytics_token_for_gex(user_id, connection_id=connection_id) if user_id and connection_id else None
-            token_source = DATA_SOURCE_ANALYTICS_TOKEN
-            oauth_connection_id = None
-            if not token:
-                token, oauth_connection_id = _get_oauth_token_for_gex(user_id) if user_id else (None, None)
-                token_source = DATA_SOURCE_BROKER_OAUTH
-                connection_id = oauth_connection_id
+            # The resolution performs synchronous DB reads and possibly cold
+            # PBKDF2-backed token decryption, so it runs in a worker thread
+            # and never blocks the event loop.
+            connection_id, token, token_source = await _resolve_gex_credentials_async(user_id)
 
             if not token or not connection_id:
                 logger.debug("GEX capture skipped: no available token or broker connection")
@@ -179,7 +172,11 @@ async def _gex_capture_loop(user_id: str | None = None):
                     db.close()
 
         except asyncio.CancelledError:
-            break
+            # Cancellation must propagate (python:S7497): the loop exits by
+            # raising, not by swallowing. Cleanup already ran in the inner
+            # finally (DB session closed) before this handler sees it.
+            logger.info("GEX capture loop cancelled")
+            raise
         except Exception as exc:  # pylint: disable=broad-exception-caught  # loop isolation boundary: a failed capture cycle must never kill the background task
             consecutive_failures += 1
             logger.error(
@@ -248,7 +245,9 @@ def _get_analytics_token_for_gex(user_id: str, *, connection_id: str) -> str | N
             return get_analytics_token(db, user_id, "UPSTOX", connection_id=connection_id)
         finally:
             db.close()
-    except (ImportError, SQLAlchemyError):
+    except (ImportError, SQLAlchemyError, CryptoConfigurationError):
+        # A malformed encryption configuration must not escape as an uncaught
+        # exception on the GEX capture path; treat it as "no token" and log it.
         logger.warning("Failed to get Analytics Token for GEX capture")
         return None
 
@@ -293,6 +292,46 @@ def _get_oauth_token_for_gex(user_id: str) -> tuple[str | None, str | None]:
         db.close()
 
 
+def _resolve_gex_credentials(user_id: str | None) -> tuple[str | None, str | None, str]:
+    """Resolve the GEX capture broker token + connection (synchronous).
+
+    Token priority (user-scoped — never platform-wide):
+      1. Analytics Token via explicit connection (1-year, read-only)
+      2. OAuth session token (daily expiry, fallback)
+      3. (None, None) when no token is available
+
+    Performs synchronous DB reads and possibly cold token decryption, so it
+    must only be invoked from a worker thread (see
+    _resolve_gex_credentials_async / asyncio.to_thread).
+    """
+    from app.services.gex_history import (
+        DATA_SOURCE_ANALYTICS_TOKEN,
+        DATA_SOURCE_BROKER_OAUTH,
+    )
+
+    connection_id = _find_default_connection_id(user_id) if user_id else None
+    token = (
+        _get_analytics_token_for_gex(user_id, connection_id=connection_id)
+        if user_id and connection_id
+        else None
+    )
+    token_source = DATA_SOURCE_ANALYTICS_TOKEN
+    if not token:
+        token, oauth_connection_id = (
+            _get_oauth_token_for_gex(user_id) if user_id else (None, None)
+        )
+        token_source = DATA_SOURCE_BROKER_OAUTH
+        connection_id = oauth_connection_id
+    return connection_id, token, token_source
+
+
+async def _resolve_gex_credentials_async(
+    user_id: str | None,
+) -> tuple[str | None, str | None, str]:
+    """Offload _resolve_gex_credentials to a worker thread (non-blocking)."""
+    return await asyncio.to_thread(_resolve_gex_credentials, user_id)
+
+
 async def _interruptible_sleep(seconds: float):
     """Sleep that can be interrupted by the stop event."""
     try:
@@ -328,20 +367,27 @@ async def lifespan(_app: FastAPI):
     elif gex_capture_enabled and not gex_user_id:
         logger.warning("GEX_CAPTURE_ENABLED but GEX_USER_ID not set — capture disabled")
 
-    yield
-
-    # Shutdown: stop the capture loop
-    if _capture_task is not None and not _capture_task.done():
-        _stop_event.set()
+    try:
+        yield
+    finally:
+        # Shutdown: stop the capture loop. In a finally block so cleanup still
+        # runs if the generator is closed early (python:S9152).
         try:
-            await asyncio.wait_for(_capture_task, timeout=10)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
-            _capture_task.cancel()
-        logger.info("Background GEX capture task stopped")
-
-    # Cleanup rate limiter stale entries
-    from app.services.rate_limiter import rate_limiter
-    rate_limiter.cleanup()
+            if _capture_task is not None and not _capture_task.done():
+                _stop_event.set()
+                try:
+                    await asyncio.wait_for(_capture_task, timeout=10)
+                except asyncio.TimeoutError:
+                    _capture_task.cancel()
+                except asyncio.CancelledError:
+                    _capture_task.cancel()
+                    raise
+                logger.info("Background GEX capture task stopped")
+        finally:
+            # Nested finally so rate-limiter cleanup still runs when the capture
+            # task is cancelled (the CancelledError above propagates afterwards).
+            from app.services.rate_limiter import rate_limiter
+            rate_limiter.cleanup()
 
 
 app = FastAPI(title="Options Dashboard API", lifespan=lifespan, docs_url="/docs" if getattr(settings, "DEBUG", False) else None)

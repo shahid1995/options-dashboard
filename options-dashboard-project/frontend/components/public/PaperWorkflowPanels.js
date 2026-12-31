@@ -17,22 +17,22 @@ export function PaperDecision() {
       <div style={{ display: "grid", gridTemplateColumns: "1.25fr 0.75fr", gap: SPACE.comp, marginBottom: SPACE.compLg }}>
         <div>
           <div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>STRATEGY</div>
-          <div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.strategy, fontFamily: TYPE.data }}>{s.strategy.name}</div>
+          <div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.strategy, fontFamily: TYPE.fontData }}>{s.strategy.name}</div>
           <div style={{ fontSize: "0.75rem", color: COLOR.textMuted, marginTop: SPACE.xs }}>{s.strategy.legs.map((leg) => `${leg.action === "BUY" ? "Buy" : "Sell"} ${leg.strike} ${leg.type}`).join(" · ")}</div>
         </div>
         <div>
           <div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>SPOT</div>
-          <div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>{s.spot}</div>
+          <div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.fontData }}>{s.spot}</div>
         </div>
       </div>
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: SPACE.comp }}>
         <div style={{ paddingTop: SPACE.small, borderTop: `1px solid ${COLOR.borderSubtle}` }}>
           <div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>MAX LOSS</div>
-          <div style={{ marginTop: SPACE.xs, fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.negative, fontFamily: TYPE.data }}>{s.strategy.maxLoss}</div>
+          <div style={{ marginTop: SPACE.xs, fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.negative, fontFamily: TYPE.fontData }}>{s.strategy.maxLoss}</div>
         </div>
         <div style={{ paddingTop: SPACE.small, borderTop: `1px solid ${COLOR.borderSubtle}` }}>
           <div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>REWARD / RISK</div>
-          <div style={{ marginTop: SPACE.xs, fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.strategy, fontFamily: TYPE.data }}>{s.strategy.rewardRisk}</div>
+          <div style={{ marginTop: SPACE.xs, fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.strategy, fontFamily: TYPE.fontData }}>{s.strategy.rewardRisk}</div>
         </div>
       </div>
     </div>
@@ -54,7 +54,7 @@ export function PaperSimulation() {
         {rows.map(([label, value]) => (
           <div key={label} style={{ display: "flex", justifyContent: "space-between", padding: `${SPACE.small} ${SPACE.comp}`, background: COLOR.baseElevated, borderRadius: RADIUS.sm }}>
             <span style={{ color: COLOR.textMuted }}>{label}</span>
-            <span style={{ fontFamily: TYPE.data, fontWeight: 700, color: value === "FILLED" ? COLOR.strategy : COLOR.textPrimary }}>{value}</span>
+            <span style={{ fontFamily: TYPE.fontData, fontWeight: 700, color: value === "FILLED" ? COLOR.strategy : COLOR.textPrimary }}>{value}</span>
           </div>
         ))}
       </div>
@@ -70,13 +70,13 @@ export function PaperPosition() {
     <div>
       <h4 style={{ margin: 0, marginBottom: SPACE.comp, color: COLOR.textPrimary }}>MANAGE</h4>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: SPACE.comp, marginBottom: SPACE.compLg }}>
-        <div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>ENTRY</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>{paper.entry}</div></div>
-        <div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>CURRENT</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>{paper.current}</div></div>
-        <div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>UNREALIZED P&amp;L</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: pnlColor, fontFamily: TYPE.data }}>{paper.unrealizedPnl}</div></div>
+        <div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>ENTRY</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.fontData }}>{paper.entry}</div></div>
+        <div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>CURRENT</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.fontData }}>{paper.current}</div></div>
+        <div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>UNREALIZED P&amp;L</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: pnlColor, fontFamily: TYPE.fontData }}>{paper.unrealizedPnl}</div></div>
       </div>
       <div style={{ display: "flex", gap: SPACE.small, flexWrap: "wrap" }}>
         {["HOLD", "EXIT", "REVIEW"].map((action) => (
-          <span key={action} style={{ padding: `${SPACE.xs} ${SPACE.small}`, border: `1px solid ${COLOR.borderSubtle}`, borderRadius: RADIUS.sm, color: action === "EXIT" ? COLOR.strategy : COLOR.textSecondary, fontFamily: TYPE.data, fontSize: TYPE.caption.size, letterSpacing: "0.04em" }}>{action}</span>
+          <span key={action} style={{ padding: `${SPACE.xs} ${SPACE.small}`, border: `1px solid ${COLOR.borderSubtle}`, borderRadius: RADIUS.sm, color: action === "EXIT" ? COLOR.strategy : COLOR.textSecondary, fontFamily: TYPE.fontData, fontSize: TYPE.caption.size, letterSpacing: "0.04em" }}>{action}</span>
         ))}
       </div>
     </div>
@@ -90,8 +90,8 @@ export function PaperReview() {
     <div>
       <h4 style={{ margin: 0, marginBottom: SPACE.comp, color: COLOR.textPrimary }}>REVIEW</h4>
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: SPACE.comp, marginBottom: SPACE.compLg }}>
-        <div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>OUTCOME</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: outcomeColor, fontFamily: TYPE.data }}>{paper.outcome}</div></div>
-        <div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>RESULT</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.data }}>{paper.result}</div></div>
+        <div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>OUTCOME</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: outcomeColor, fontFamily: TYPE.fontData }}>{paper.outcome}</div></div>
+        <div><div style={{ fontSize: TYPE.caption.size, color: COLOR.textFaint }}>RESULT</div><div style={{ fontSize: TYPE.data.size, fontWeight: 700, color: COLOR.textPrimary, fontFamily: TYPE.fontData }}>{paper.result}</div></div>
       </div>
       <div style={{ paddingTop: SPACE.small, borderTop: `1px solid ${COLOR.borderSubtle}`, color: COLOR.textMuted, fontSize: "0.75rem", lineHeight: 1.6 }}>Record the thesis, market context, execution result and what changed before the next decision.</div>
     </div>

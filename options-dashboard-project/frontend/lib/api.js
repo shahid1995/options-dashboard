@@ -1,6 +1,11 @@
 import axios from "axios";
 import { getSessionId } from "./session";
 
+// GEX request timeout (milliseconds) — prevents permanently stalled in-flight
+// requests from blocking later auto-refreshes.  30s is above normal expected
+// response times but short enough to trigger fallback/retry quickly.
+const GEX_TIMEOUT_MS = 30_000;
+
 export const api = axios.create({
   baseURL: process.env.NEXT_PUBLIC_API_URL,
   withCredentials: true,
@@ -34,6 +39,8 @@ export const loginUrl = () => `${process.env.NEXT_PUBLIC_API_URL}/auth/login`;
 
 export const isAuthError = (e) => e?.response?.status === 401;
 
+// GEX requests use a configured timeout to prevent permanently stalled
+// in-flight requests from blocking later auto-refreshes.
 export const getStatus = () => api.get("/auth/status").then((r) => r.data);
 
 // ---- Phase 10.2B-5: email/password auth (manual verification) ----
@@ -258,16 +265,16 @@ export const executeTemplate = (templateId, payload) =>
 // ---- Phase 8D: GEX Intelligence APIs ----
 
 export const getGexHistory = (params = {}) =>
-  api.get("/gex/history", { params }).then((r) => r.data);
+  api.get("/gex/history", { params, timeout: GEX_TIMEOUT_MS }).then((r) => r.data);
 
 export const getGexRegime = (params = {}) =>
-  api.get("/gex/regime", { params }).then((r) => r.data);
+  api.get("/gex/regime", { params, timeout: GEX_TIMEOUT_MS }).then((r) => r.data);
 
 export const getGexFlip = (params = {}) =>
-  api.get("/gex/flip", { params }).then((r) => r.data);
+  api.get("/gex/flip", { params, timeout: GEX_TIMEOUT_MS }).then((r) => r.data);
 
 export const getGexWalls = (params = {}) =>
-  api.get("/gex/walls", { params }).then((r) => r.data);
+  api.get("/gex/walls", { params, timeout: GEX_TIMEOUT_MS }).then((r) => r.data);
 
 export const getGexAnalytics = (params = {}) =>
   api.get("/gex/analytics", { params }).then((r) => r.data);
@@ -276,7 +283,7 @@ export const getGexStats = (params = {}) =>
   api.get("/gex/stats", { params }).then((r) => r.data);
 
 export const getGexDataQuality = () =>
-  api.get("/gex/data-quality").then((r) => r.data);
+  api.get("/gex/data-quality", { timeout: GEX_TIMEOUT_MS }).then((r) => r.data);
 
 export const getGexLive = (symbol, expiryDate) =>
   api.get("/gex/live", { params: { symbol, expiry_date: expiryDate } }).then((r) => r.data);

@@ -669,25 +669,49 @@ async def verify_db_roundtrip(token: str, candle_date: str, dry_run: bool = Fals
             r = upsert_contract_spec(db, contract, source="VERIFICATION_TEST")
             print(f"  [OK] {contract['instrument_key']}: lot_size={contract['lot_size']} -> {r.action}")
 
-        # Read back and verify
+        # Read back and verify. These are diagnostic checks, not runtime security
+        # controls: they record into the report rather than assert (python:S5779 —
+        # an assert here would be swallowed by the broad except below).
+        readback_ok = True
         for contract in test_contracts:
             spec = get_contract_specification(db, contract["instrument_key"])
-            assert spec is not None
-            assert spec["lot_size"] == contract["lot_size"]
-            assert spec["minimum_lot"] == contract["minimum_lot"]
+            if spec is None:
+                readback_ok = False
+                print(f"  [FAIL] Read-back: {contract['instrument_key']} not found")
+                break
+            if spec["lot_size"] != contract["lot_size"] or spec["minimum_lot"] != contract["minimum_lot"]:
+                readback_ok = False
+                print(
+                    f"  [FAIL] Read-back mismatch: {contract['instrument_key']} "
+                    f"lot_size={spec['lot_size']} (expected {contract['lot_size']}) "
+                    f"minimum_lot={spec['minimum_lot']} (expected {contract['minimum_lot']})"
+                )
+                break
             print(f"  [OK] Read-back: {contract['instrument_key']} -> lot_size={spec['lot_size']}")
+        if not readback_ok:
+            result["status"] = "failed"
+            result["error"] = "contract metadata read-back mismatch"
+            return result
 
         # Verify immutability - try to overwrite lot_size
         overwrite_contract = test_contracts[0].copy()
         overwrite_contract["lot_size"] = 999  # different from stored 75
         r2 = upsert_contract_spec(db, overwrite_contract, source="OVERWRITE_ATTEMPT")
         spec_after = get_contract_specification(db, test_contracts[0]["instrument_key"])
-        assert spec_after["lot_size"] == 75  # should NOT be overwritten
+        immutability_ok = spec_after is not None and spec_after["lot_size"] == 75
+        result["immutability_verified"] = immutability_ok
+        if not immutability_ok:
+            print(
+                "  [FAIL] Immutability: lot_size changed on overwrite attempt "
+                f"(got {spec_after['lot_size'] if spec_after else None}, expected 75)"
+            )
+            result["status"] = "failed"
+            result["error"] = "contract metadata immutability not preserved"
+            return result
         print(f"  [OK] Immutability: lot_size preserved as 75 after overwrite attempt (action: {r2.action})")
 
         result["round_trip_candles"] = saved
         result["round_trip_contracts"] = len(test_contracts)
-        result["immutability_verified"] = spec_after["lot_size"] == 75
         result["status"] = "success"
 
         print("\n  [OK] Database round-trip: PASS")

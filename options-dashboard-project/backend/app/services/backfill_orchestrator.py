@@ -38,11 +38,13 @@ Architecture::
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
+from functools import partial
 from typing import Any
 
 from sqlalchemy import func, select
@@ -62,6 +64,16 @@ from app.services.upstox_client import (
     UpstoxEntitlementError,
     UpstoxRateLimitError,
 )
+from app.services.backfill_diagnostics import (
+    ENTITLEMENT_REQUIRED,
+    SafeDiagnostic,
+    category_from_diagnostic,
+    diagnose_exception,
+    entitlement_error_code,
+    entitlement_error_text,
+    log_failure,
+    malformed_candle_data_diagnostic,
+)
 from app.services.candle_range import build_contract_candle_plan
 from app.services.rate_limiter import GlobalRateLimiter
 
@@ -77,6 +89,11 @@ DEFAULT_INTERVAL_STR = "3min"
 DEFAULT_INTERVAL_API = "3minute"
 CANDLE_CHUNK_DAYS = 28  # Upstox 3-min limit: 1 month
 REQUEST_DELAY_SECONDS = 3.0  # Conservative delay to avoid rate limiting
+
+# Module-local async sleep seam (same convention as upstox_client): tests may
+# replace it without mutating the shared asyncio module. Production uses the
+# non-blocking asyncio.sleep.
+_async_sleep = asyncio.sleep
 
 # Phase 7.24.8C: Concurrency constants (rate limiter replaces old adaptive logic)
 DEFAULT_CONCURRENCY = 1       # Start conservatively; rate limiter auto-widens
@@ -106,6 +123,7 @@ class BackfillResult:
     rows_fetched: int = 0
     rows_inserted: int = 0
     rows_skipped: int = 0
+    rows_rejected: int = 0
     duplicates: int = 0
     errors: list[str] = field(default_factory=list)
     elapsed_seconds: float = 0.0
@@ -226,7 +244,7 @@ def _log_ingestion(
         expiry_date=expiry_date,
         session_date=session_date,
         started_at=now_str,
-        completed_at=now_str if status in ("SUCCESS", "FAILED", "PARTIAL") else None,
+        completed_at=now_str if status in ("SUCCESS", "FAILED", "PARTIAL", "CANCELLED") else None,
         status=status,
         api_calls=api_calls,
         rows_fetched=rows_fetched,
@@ -239,6 +257,15 @@ def _log_ingestion(
     )
     db.add(log)
     db.flush()
+
+
+def _category_for_errors(errors: list[str]) -> str | None:
+    """Return the stable category from our own already-sanitized diagnostics."""
+    for message in errors:
+        category = category_from_diagnostic(message)
+        if category:
+            return category
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -379,6 +406,7 @@ class BackfillOrchestrator:
                 result.api_calls += contract_result.api_calls
                 result.rows_fetched += contract_result.rows_fetched
                 result.rows_inserted += contract_result.rows_inserted
+                result.rows_rejected += contract_result.rows_rejected
                 result.errors.extend(contract_result.errors)
 
             if "nifty" in stages:
@@ -386,6 +414,7 @@ class BackfillOrchestrator:
                 result.api_calls += nifty_result.api_calls
                 result.rows_fetched += nifty_result.rows_fetched
                 result.rows_inserted += nifty_result.rows_inserted
+                result.rows_rejected += nifty_result.rows_rejected
                 result.errors.extend(nifty_result.errors)
 
             if "options" in stages:
@@ -394,25 +423,38 @@ class BackfillOrchestrator:
                 result.rows_fetched += options_result.rows_fetched
                 result.rows_inserted += options_result.rows_inserted
                 result.rows_skipped += options_result.rows_skipped
+                result.rows_rejected += options_result.rows_rejected
                 result.errors.extend(options_result.errors)
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
-        except UpstoxAuthenticationError:
+        except UpstoxAuthenticationError as exc:
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="backfill")
             result.status = "FAILED"
-            result.errors.append("Authentication failed. Please re-authenticate.")
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="backfill.run_auth_failed",
+                stage="backfill", diagnostic=diag,
+            )
             _log_ingestion(
                 self.db, self.run_id, result.operation, "FAILED",
-                error_category="AUTH_EXPIRED",
-                error_message="Access token expired or invalid",
+                error_category=diag.category,
+                error_message=diag.text,
             )
             self.db.commit()
-        except Exception as e:  # pylint: disable=broad-exception-caught  # pipeline boundary: fail closed and persist the run log
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # pipeline boundary: fail closed and persist the run log
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="backfill")
             result.status = "FAILED"
-            result.errors.append(f"Unexpected error: {e}")
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="backfill.run_failed",
+                stage="backfill", diagnostic=diag,
+            )
             _log_ingestion(
                 self.db, self.run_id, result.operation, "FAILED",
-                error_category="UNKNOWN",
-                error_message=str(e)[:500],
+                error_category=diag.category,
+                error_message=diag.text,
             )
             self.db.commit()
 
@@ -473,24 +515,71 @@ class BackfillOrchestrator:
                     result.rows_inserted += inserted
                     result.rows_skipped += idempotent
 
-                    time.sleep(REQUEST_DELAY_SECONDS)
+                    # Non-blocking delay so other async work keeps running.
+                    await _async_sleep(REQUEST_DELAY_SECONDS)
 
                 except UpstoxAuthenticationError:
                     raise
-                except UpstoxClientError as e:
-                    result.errors.append(f"Expiry {exp_date}: {e.message}")
-                    logger.warning("Contract fetch failed for %s: %s", exp_date, e.message)
-                except Exception as e:  # pylint: disable=broad-exception-caught  # per-expiry isolation: one bad expiry must not abort the refresh
-                    result.errors.append(f"Expiry {exp_date}: {e}")
+                except UpstoxClientError as exc:
+                    # Roll back any rows flushed but not committed by this
+                    # failed batch before recording the sanitized diagnostic.
+                    self.db.rollback()
+                    diag = diagnose_exception(exc, stage="contract metadata")
+                    result.errors.append(diag.text)
+                    log_failure(
+                        logger, event="backfill.contracts.expiry_failed",
+                        stage="contract metadata", diagnostic=diag,
+                    )
+                except Exception as exc:  # pylint: disable=broad-exception-caught  # per-expiry isolation: one bad expiry must not abort the refresh
+                    # Roll back any rows flushed but not committed by this failed
+                    # batch so they cannot be accidentally committed later.
+                    self.db.rollback()
+                    diag = diagnose_exception(exc, stage="contract metadata")
+                    result.errors.append(diag.text)
+                    log_failure(
+                        logger, event="backfill.contracts.expiry_failed",
+                        stage="contract metadata", diagnostic=diag,
+                    )
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
-        except UpstoxAuthenticationError as e:
+        except asyncio.CancelledError:
+            # Cancellation during the awaited delay lands here after some rows
+            # were already committed per expiry. Record a cancelled-stage row so
+            # the resume runbook sees the interrupted stage, then re-raise
+            # (never report it as SUCCESS/PARTIAL).
+            result.status = "CANCELLED"
+            # Roll back any unfinished batch work before writing the cancellation
+            # log so a later commit does not accidentally persist partial rows.
+            self.db.rollback()
+            _log_ingestion(
+                self.db, self.run_id, "contract_metadata", result.status,
+                api_calls=result.api_calls,
+                rows_fetched=result.rows_fetched,
+                rows_inserted=result.rows_inserted,
+                rows_skipped=result.rows_skipped,
+                error_message="Cancelled during stage",
+            )
+            self.db.commit()
+            raise
+        except UpstoxAuthenticationError as exc:
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="contract metadata")
             result.status = "FAILED"
-            result.errors.append(f"Authentication failed: {e.message}")
-        except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the run
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="backfill.contracts.stage_failed",
+                stage="contract metadata", diagnostic=diag,
+            )
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the run
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="contract metadata")
             result.status = "FAILED"
-            result.errors.append(str(e))
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="backfill.contracts.stage_failed",
+                stage="contract metadata", diagnostic=diag,
+            )
 
         _log_ingestion(
             self.db, self.run_id, "contract_metadata", result.status,
@@ -498,6 +587,7 @@ class BackfillOrchestrator:
             rows_fetched=result.rows_fetched,
             rows_inserted=result.rows_inserted,
             rows_skipped=result.rows_skipped,
+            error_category=_category_for_errors(result.errors),
             error_message=result.errors[0] if result.errors else None,
         )
         self.db.commit()
@@ -590,32 +680,94 @@ class BackfillOrchestrator:
                     result.rows_fetched += len(candles)
 
                     if candles:
-                        from app.services.candle_ingestion import normalize_candles
+                        from app.services.candle_ingestion import normalize_candle
                         from app.services.nifty_candles import record_candles
-                        from app.services.candle_validation import validate_candle
+                        from app.services.candle_validation import prepare_candle_batch
 
-                        normalized = normalize_candles(candles, symbol=NIFTY_SYMBOL)
-                        valid = [c for c in normalized if validate_candle(c, 0).is_valid]
-                        inserted = record_candles(self.db, valid)
+                        batch = prepare_candle_batch(
+                            candles,
+                            partial(normalize_candle, symbol=NIFTY_SYMBOL),
+                        )
+                        inserted = record_candles(self.db, batch.candles)
                         result.rows_inserted += inserted
+                        if batch.rows_rejected:
+                            result.rows_rejected += batch.rows_rejected
+                            diag = malformed_candle_data_diagnostic("NIFTY candles")
+                            if diag.text not in result.errors:
+                                result.errors.append(diag.text)
+                            log_failure(
+                                logger, event="backfill.nifty.malformed_candles",
+                                stage="NIFTY candles", diagnostic=diag,
+                            )
 
-                    time.sleep(REQUEST_DELAY_SECONDS)
+                    # Non-blocking delay so other async work keeps running.
+                    await _async_sleep(REQUEST_DELAY_SECONDS)
 
                 except UpstoxAuthenticationError:
                     raise
-                except UpstoxClientError as e:
-                    result.errors.append(f"Chunk {chunk_start}: {e.message}")
-                except Exception as e:  # pylint: disable=broad-exception-caught  # per-chunk isolation: one bad chunk must not abort the backfill
-                    result.errors.append(f"Chunk {chunk_start}: {e}")
+                except UpstoxClientError as exc:
+                    # Roll back any rows flushed but not committed by this
+                    # failed chunk before recording the sanitized diagnostic.
+                    self.db.rollback()
+                    diag = diagnose_exception(exc, stage="NIFTY candles")
+                    result.errors.append(diag.text)
+                    log_failure(
+                        logger, event="backfill.nifty.chunk_failed",
+                        stage="NIFTY candles", diagnostic=diag,
+                    )
+                except Exception as exc:  # pylint: disable=broad-exception-caught  # per-chunk isolation: one bad chunk must not abort the backfill
+                    # Roll back any rows flushed but not committed by this failed
+                    # chunk so they cannot be accidentally committed later.
+                    self.db.rollback()
+                    diag = diagnose_exception(exc, stage="NIFTY candles")
+                    result.errors.append(diag.text)
+                    log_failure(
+                        logger, event="backfill.nifty.chunk_failed",
+                        stage="NIFTY candles", diagnostic=diag,
+                    )
 
             result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
-        except UpstoxAuthenticationError as e:
+        except asyncio.CancelledError:
+            # Cancellation during the awaited delay lands here after some chunks
+            # were already committed. Record a cancelled-stage row so the resume
+            # runbook sees the interrupted stage, then re-raise.
+            result.status = "CANCELLED"
+            # Roll back any unfinished batch work before writing the cancellation
+            # log so a later commit does not accidentally persist partial rows.
+            self.db.rollback()
+            _log_ingestion(
+                self.db, self.run_id, "nifty_candles", result.status,
+                api_calls=result.api_calls,
+                rows_fetched=result.rows_fetched,
+                rows_inserted=result.rows_inserted,
+                rows_skipped=result.rows_skipped,
+                error_message="Cancelled during stage",
+                metadata_json=(
+                    json.dumps({"rows_rejected": result.rows_rejected})
+                    if result.rows_rejected else None
+                ),
+            )
+            self.db.commit()
+            raise
+        except UpstoxAuthenticationError as exc:
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="NIFTY candles")
             result.status = "FAILED"
-            result.errors.append(f"Authentication failed: {e.message}")
-        except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the run
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="backfill.nifty.stage_failed",
+                stage="NIFTY candles", diagnostic=diag,
+            )
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the run
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="NIFTY candles")
             result.status = "FAILED"
-            result.errors.append(str(e))
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="backfill.nifty.stage_failed",
+                stage="NIFTY candles", diagnostic=diag,
+            )
 
         _log_ingestion(
             self.db, self.run_id, "nifty_candles", result.status,
@@ -623,7 +775,12 @@ class BackfillOrchestrator:
             rows_fetched=result.rows_fetched,
             rows_inserted=result.rows_inserted,
             rows_skipped=result.rows_skipped,
+            error_category=_category_for_errors(result.errors),
             error_message=result.errors[0] if result.errors else None,
+            metadata_json=(
+                json.dumps({"rows_rejected": result.rows_rejected})
+                if result.rows_rejected else None
+            ),
         )
         self.db.commit()
         result.completed_at = datetime.now(timezone.utc).isoformat()
@@ -737,12 +894,24 @@ class BackfillOrchestrator:
             else:
                 result.status = "SUCCESS" if not result.errors else "PARTIAL"
 
-        except UpstoxAuthenticationError as e:
+        except UpstoxAuthenticationError as exc:
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="option candles")
             result.status = "FAILED"
-            result.errors.append(f"Authentication failed: {e.message}")
-        except Exception as e:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the run
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="backfill.options.stage_failed",
+                stage="option candles", diagnostic=diag,
+            )
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # stage boundary: record and report, never abort the run
+            self.db.rollback()
+            diag = diagnose_exception(exc, stage="option candles")
             result.status = "FAILED"
-            result.errors.append(str(e))
+            result.errors.append(diag.text)
+            log_failure(
+                logger, event="backfill.options.stage_failed",
+                stage="option candles", diagnostic=diag,
+            )
 
         _log_ingestion(
             self.db, self.run_id, "option_candles", result.status,
@@ -750,7 +919,12 @@ class BackfillOrchestrator:
             rows_fetched=result.rows_fetched,
             rows_inserted=result.rows_inserted,
             rows_skipped=result.rows_skipped,
+            error_category=_category_for_errors(result.errors),
             error_message=result.errors[0] if result.errors else None,
+            metadata_json=(
+                json.dumps({"rows_rejected": result.rows_rejected})
+                if result.rows_rejected else None
+            ),
         )
         self.db.commit()
         result.completed_at = datetime.now(timezone.utc).isoformat()
@@ -922,6 +1096,7 @@ class BackfillOrchestrator:
         async def process_one(spec: ContractSpec) -> None:
             ik = spec.instrument_key
             stopped = False
+            has_rejected_rows = False
             try:
                 # Log progress
                 progress[0] += 1
@@ -996,26 +1171,44 @@ class BackfillOrchestrator:
                 # Normalize and persist
                 if candles:
                     from app.services.option_candles import (
-                        normalize_option_candles,
+                        normalize_option_candle,
                         record_option_candles,
                     )
-                    from app.services.candle_validation import validate_candle
+                    from app.services.candle_validation import prepare_candle_batch
 
-                    normalized = normalize_option_candles(
-                        candles, instrument_key=ik,
+                    batch = prepare_candle_batch(
+                        candles,
+                        partial(normalize_option_candle, instrument_key=ik),
                     )
-                    valid = [c for c in normalized if validate_candle(c, 0).is_valid]
-                    inserted = record_option_candles(self.db, valid)
-
+                    inserted = record_option_candles(self.db, batch.candles)
                     async with lock:
                         result.rows_inserted += inserted
 
-                    _upsert_checkpoint(
-                        self.db, PIPELINE_OPTIONS, ik,
-                        status="COMPLETED", run_id=self.run_id,
-                        items_processed=inserted,
-                        items_total=len(candles),
-                    )
+                    if batch.rows_rejected:
+                        has_rejected_rows = True
+                        diag = malformed_candle_data_diagnostic("option candles")
+                        async with lock:
+                            result.rows_rejected += batch.rows_rejected
+                            if diag.text not in result.errors:
+                                result.errors.append(diag.text)
+                        log_failure(
+                            logger, event="backfill.options.malformed_candles",
+                            stage="option candles", diagnostic=diag,
+                        )
+                        _upsert_checkpoint(
+                            self.db, PIPELINE_OPTIONS, ik,
+                            status="FAILED", run_id=self.run_id,
+                            items_processed=inserted,
+                            items_total=batch.rows_fetched,
+                            error_message=diag.text,
+                        )
+                    else:
+                        _upsert_checkpoint(
+                            self.db, PIPELINE_OPTIONS, ik,
+                            status="COMPLETED", run_id=self.run_id,
+                            items_processed=inserted,
+                            items_total=batch.rows_fetched,
+                        )
                 else:
                     _upsert_checkpoint(
                         self.db, PIPELINE_OPTIONS, ik,
@@ -1025,77 +1218,101 @@ class BackfillOrchestrator:
                     )
 
                 self.db.commit()
-                await limiter.mark_instrument_done()
+                if not has_rejected_rows:
+                    await limiter.mark_instrument_done()
 
-            except UpstoxAuthenticationError:
-                # 401 is never retried; instrument stays FAILED
+            except UpstoxAuthenticationError as exc:
+                # 401 is never retried; instrument stays FAILED and the
+                # exception propagates so the run fails closed.
+                self.db.rollback()
+                diag = diagnose_exception(exc, stage="option candles")
                 _upsert_checkpoint(
                     self.db, PIPELINE_OPTIONS, ik,
                     status="FAILED", run_id=self.run_id,
-                    error_message="Authentication expired",
+                    error_message=diag.text,
                 )
                 self.db.commit()
+                log_failure(
+                    logger, event="backfill.options.auth_failed",
+                    stage="option candles", diagnostic=diag,
+                )
                 raise
 
-            except UpstoxEntitlementError as e:
+            except UpstoxEntitlementError as exc:
                 # Missing plan entitlement (e.g. UDAPI1149 — Upstox Plus is
                 # required for expired-instrument candles).  Fail closed:
                 # mark this instrument, stop the run, never retry or write
                 # partial observations.
+                self.db.rollback()
                 stop_event.set()
+                code = entitlement_error_code(exc)
+                canonical = entitlement_error_text(exc, include_code=False)
+                error_text = entitlement_error_text(exc, include_code=True)
+                diag = SafeDiagnostic(
+                    category=ENTITLEMENT_REQUIRED,
+                    message=canonical,
+                    text=error_text,
+                )
                 async with lock:
-                    result.errors.append(
-                        f"{ik}: entitlement required "
-                        f"({e.error_code or 'ENTITLEMENT_REQUIRED'})"
-                    )
+                    result.errors.append(error_text)
                     result.metadata["entitlement_required"] = True
-                    result.metadata["entitlement_error_code"] = (
-                        e.error_code or "ENTITLEMENT_REQUIRED"
-                    )
-                    result.metadata["entitlement_error"] = str(e)[:300]
+                    result.metadata["entitlement_error_code"] = code
+                    result.metadata["entitlement_error"] = canonical
                 _upsert_checkpoint(
                     self.db, PIPELINE_OPTIONS, ik,
                     status="ENTITLEMENT_REQUIRED", run_id=self.run_id,
-                    error_message=str(e)[:500],
+                    error_message=canonical,
                 )
                 self.db.commit()
-                logger.warning(
-                    "Instrument %s blocked: Upstox entitlement required (%s)",
-                    ik, e.error_code or "ENTITLEMENT_REQUIRED",
+                log_failure(
+                    logger, event="backfill.options.entitlement_required",
+                    stage="option candles", diagnostic=diag,
                 )
 
-            except UpstoxRateLimitError as e:
+            except UpstoxRateLimitError as exc:
                 # Phase 7.24.8C: 429 goes through the global rate limiter,
                 # NOT the instrument failure path.  The instrument remains
                 # PENDING for retry on the next run.  The per-chunk slot was
                 # already released before this handler runs.
-                await limiter.on_429(retry_after=e.retry_after)
+                await limiter.on_429(retry_after=exc.retry_after)
+                self.db.rollback()
+                diag = diagnose_exception(exc, stage="option candles")
 
                 async with lock:
-                    result.errors.append(f"{ik}: 429 rate limit")
+                    result.errors.append(diag.text)
 
                 # Mark as PENDING (not FAILED) so checkpoint/resume retries it
                 _upsert_checkpoint(
                     self.db, PIPELINE_OPTIONS, ik,
                     status="PENDING", run_id=self.run_id,
-                    error_message=f"Rate limited (will retry): {e.message}",
+                    error_message=f"{diag.text} (will retry)",
                 )
                 self.db.commit()
-                logger.warning("Instrument %s rate-limited (will retry)", ik)
+                log_failure(
+                    logger, event="backfill.options.rate_limited",
+                    stage="option candles", diagnostic=diag,
+                )
 
-            except Exception as e:  # pylint: disable=broad-exception-caught  # per-instrument isolation: one bad instrument must not abort the run
+            except Exception as exc:  # pylint: disable=broad-exception-caught  # per-instrument isolation: one bad instrument must not abort the run
                 await limiter.on_error()
+                # Roll back any partial candle rows/checkpoint work from this
+                # instrument before persisting its sanitized failure state.
+                self.db.rollback()
+                diag = diagnose_exception(exc, stage="option candles")
 
                 async with lock:
-                    result.errors.append(f"{ik}: {e}")
+                    result.errors.append(diag.text)
 
                 _upsert_checkpoint(
                     self.db, PIPELINE_OPTIONS, ik,
                     status="FAILED", run_id=self.run_id,
-                    error_message=str(e)[:500],
+                    error_message=diag.text,
                 )
                 self.db.commit()
-                logger.warning("Instrument %s failed: %s", ik, e)
+                log_failure(
+                    logger, event="backfill.options.instrument_failed",
+                    stage="option candles", diagnostic=diag,
+                )
 
         # Launch all tasks — rate limiter gates concurrency and pacing
         tasks = [process_one(spec) for spec in remaining]

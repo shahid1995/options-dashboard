@@ -31,6 +31,8 @@ from app.utils.db_dialect import dialect_insert
 
 from app.models import OptionCandle, ContractSpec, NiftyCandle, OptionGreeks
 
+from app.services.backfill_diagnostics import diagnose_exception, log_failure
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -716,8 +718,12 @@ class HistoricalGreeksEngine:
                     )
                 )
                 stored += 1
-            except Exception as e:  # pylint: disable=broad-exception-caught  # per-record isolation: one unstorable record must not abort the batch
-                logger.warning("Failed to persist greeks for %s: %s", r.instrument_key, e)
+            except Exception as exc:  # pylint: disable=broad-exception-caught  # per-record isolation: one unstorable record must not abort the batch
+                diag = diagnose_exception(exc, stage="historical greeks")
+                log_failure(
+                    logger, event="historical_greeks.persist_failed",
+                    stage="historical greeks", diagnostic=diag,
+                )
 
         self.db.commit()
         return stored

@@ -115,6 +115,7 @@ def _print_result(result):
     print(f"  Contracts refreshed: {result.contracts_refreshed}")
     print(f"  Option instruments: {result.option_instruments_processed}")
     print(f"  Option candles:     {result.option_candles_inserted} inserted")
+    print(f"  Rows rejected:      {result.rows_rejected}")
     print()
     print("  Greeks:")
     print(f"    Instruments:     {result.greek_instruments_processed}")

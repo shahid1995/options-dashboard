@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.brokers.domain.enums import BROKER_ID_UPSTOX
-from app.brokers.domain.errors import BrokerError
+from app.brokers.domain.errors import BrokerError, user_message_for
 from app.brokers.gateway import gateway
 from app.routers.deps import AuthenticatedUser, CurrentUser
 from app.schemas import (
@@ -220,7 +220,8 @@ async def resolve_market_prices(access_token: str, symbol: str, legs) -> dict:
                 prices[(expiry, leg.strike_price, leg.option_type)] = round_option_price(ltp)
     except BrokerError as exc:
         raise PaperExecutionError(
-            "EXECUTION_FAILED", f"Could not load market data for {symbol}: {exc.message}"
+            "EXECUTION_FAILED",
+            f"Could not load market data for {symbol}: {user_message_for(exc.code)}"
         ) from exc
     return prices
 
@@ -263,7 +264,7 @@ async def resolve_bulk_market_prices(access_token: str, position_objects) -> dic
                 prices[(symbol, p.expiry, p.strike, p.option_type)] = round_option_price(ltp)
     except BrokerError as exc:
         raise PaperExecutionError(
-            "EXECUTION_FAILED", f"Could not load market data: {exc.message}"
+            "EXECUTION_FAILED", f"Could not load market data: {user_message_for(exc.code)}"
         ) from exc
     return prices
 
@@ -772,7 +773,7 @@ async def submit_exit_intent(
             status="FAILED",
             intent_id=intent.intent_id,
             targets_resolved=len(targets),
-            errors=[f"MARKET_DATA_ERROR: {exc.message}"],
+            errors=[f"MARKET_DATA_ERROR: {user_message_for(exc.code)}"],
         )
 
     # 4. Set fill prices on targets and execute via ExecutionRouter

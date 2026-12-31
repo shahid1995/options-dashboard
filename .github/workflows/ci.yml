@@ -33,6 +33,52 @@ jobs:
         run: python -m pytest tests/test_candle_validation.py tests/test_candle_normalization.py tests/test_candle_coverage.py -q
       - name: Run scenario matrix tests
         run: python -m pytest tests/test_scenario_matrix.py tests/test_scenario_matrix_service.py tests/test_scenario_matrix_router.py tests/test_phase724_2_upstox_client.py -q
+      - name: Run PR #233 review remediation tests
+        run: python -m pytest tests/test_pr233_review_remediation.py -v
+      - name: Run PR #233 audit remediation regression tests
+        run: python -m pytest tests/test_auth_session_recovery.py tests/test_auth_platform_session_login.py tests/test_upstox_error_leakage.py tests/test_async_token_offload.py -q
+      - name: Run crypto, token-store and auth session-policy regression tests
+        run: python -m pytest tests/test_crypto.py tests/test_token_store.py tests/test_session_token_separation.py tests/test_auth_router.py tests/test_auth_login_session_policy.py tests/test_auth_callback_bound_session.py tests/test_auth_callback_cancellation.py tests/test_auth_logging_sanitization.py -q
+
+  postgres-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          # Dedicated, disposable test database only. Destructive tests refuse
+          # any other database name (see tests/_postgres_test_db_guard.py).
+          POSTGRES_DB: strikenova_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test -d strikenova_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: options-dashboard-project/backend
+    env:
+      # The destructive integration tests read only the dedicated test target
+      # and require an explicit opt-in; DATABASE_URL is intentionally not set.
+      TEST_POSTGRES_URL: postgresql+psycopg://test:test@localhost:5432/strikenova_test
+      TEST_POSTGRES_ALLOW_DESTRUCTIVE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install hash-locked test dependencies
+        run: "pip install --only-binary :all: --no-binary upstox-python-sdk,uuid --require-hashes -r requirements-dev.txt"
+      - name: Verify PostgreSQL connectivity
+        run: python -c "import psycopg; c=psycopg.connect('postgresql://test:test@localhost:5432/strikenova_test'); print('PostgreSQL OK'); c.close()"
+      - name: Run destructive-test database guard tests
+        run: python -m pytest tests/test_postgres_test_db_guard.py -v
+      - name: Run PostgreSQL transaction integration tests
+        run: python -m pytest tests/test_postgres_integration.py -v
 
   frontend:
     runs-on: ubuntu-latest
@@ -44,9 +90,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - name: Install dependencies
-        run: npm ci
+      - name: Install dependencies (lockfile, no lifecycle scripts)
+        # --ignore-scripts blocks install-time lifecycle scripts (githubactions:S6505).
+        # The only locked package with an install script is esbuild, whose
+        # postinstall merely validates the platform binary already provided by
+        # its optionalDependency (@esbuild/linux-x64 on this runner), so tests
+        # and build work without it. fsevents is macOS-only.
+        run: npm ci --ignore-scripts
       - name: Run tests
-        run: npx vitest run
+        # Use the locally installed, lockfile-pinned vitest (no on-demand npx fetch).
+        run: npm test
       - name: Build
-        run: npx next build
+        # Use the locally installed, lockfile-pinned next CLI (no on-demand npx fetch).
+        run: npm run build

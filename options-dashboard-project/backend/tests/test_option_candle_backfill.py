@@ -89,6 +89,13 @@ def _mock_error_response() -> dict:
     return {"status": "error", "errors": [{"message": "rate limit exceeded"}]}
 
 
+def _record_sleep(sleep_calls: list):
+    """Return an awaitable async-sleep replacement that records each delay."""
+    async def _sleep(delay):
+        sleep_calls.append(delay)
+    return _sleep
+
+
 # ---------------------------------------------------------------------------
 # Contract discovery tests
 # ---------------------------------------------------------------------------
@@ -268,8 +275,8 @@ class TestRunBackfill:
              patch("app.tools.option_candle_backfill.get_expired_historical_candles",
                     new_callable=AsyncMock, return_value=_mock_candle_response(2)):
 
-            # Mock time.sleep to avoid delays in tests
-            with patch("app.tools.option_candle_backfill.time.sleep"):
+            # Mock the async sleep seam to avoid delays in tests
+            with patch("app.tools.option_candle_backfill._async_sleep"):
                 stats = await run_backfill(
                     "test-token",
                     expiry="2024-10-31",
@@ -316,7 +323,7 @@ class TestRunBackfill:
         with patch("app.tools.option_candle_backfill._make_db_session", return_value=db), \
              patch("app.tools.option_candle_backfill.get_expired_historical_candles",
                     new_callable=AsyncMock, return_value=_mock_candle_response(1)), \
-             patch("app.tools.option_candle_backfill.time.sleep"):
+             patch("app.tools.option_candle_backfill._async_sleep"):
             stats = await run_backfill("test-token", expiry="2024-10-31", skip_existing=True)
 
         assert stats["contracts_discovered"] == 4
@@ -334,7 +341,7 @@ class TestRunBackfill:
         with patch("app.tools.option_candle_backfill._make_db_session", return_value=db), \
              patch("app.tools.option_candle_backfill.get_expired_historical_candles",
                     new_callable=AsyncMock, return_value=_mock_candle_response(1)), \
-             patch("app.tools.option_candle_backfill.time.sleep"):
+             patch("app.tools.option_candle_backfill._async_sleep"):
             stats = await run_backfill("test-token", expiry="2024-10-31", max_contracts=2)
 
         assert stats["contracts_fetched"] <= 2
@@ -359,7 +366,7 @@ class TestRunBackfill:
         with patch("app.tools.option_candle_backfill._make_db_session", return_value=db), \
              patch("app.tools.option_candle_backfill.get_expired_historical_candles",
                     side_effect=mock_fetch), \
-             patch("app.tools.option_candle_backfill.time.sleep"):
+             patch("app.tools.option_candle_backfill._async_sleep"):
             stats = await run_backfill("test-token", expiry="2024-10-31", skip_existing=False)
 
         assert stats["contracts_error"] >= 1
@@ -383,7 +390,10 @@ class TestRateLimiting:
         with patch("app.tools.option_candle_backfill._make_db_session", return_value=db), \
              patch("app.tools.option_candle_backfill.get_expired_historical_candles",
                     new_callable=AsyncMock, return_value=_mock_candle_response(1)), \
-             patch("app.tools.option_candle_backfill.time.sleep", side_effect=lambda s: sleep_calls.append(s)):
+             patch(
+                 "app.tools.option_candle_backfill._async_sleep",
+                 side_effect=_record_sleep(sleep_calls),
+             ):
             await run_backfill("test-token", expiry="2024-10-31", skip_existing=False)
 
         # Should have slept between contracts (not after the last one)
@@ -412,7 +422,7 @@ class TestProgressTracking:
         with patch("app.tools.option_candle_backfill._make_db_session", return_value=db), \
              patch("app.tools.option_candle_backfill.get_expired_historical_candles",
                     new_callable=AsyncMock, return_value=_mock_candle_response(1)), \
-             patch("app.tools.option_candle_backfill.time.sleep"):
+             patch("app.tools.option_candle_backfill._async_sleep"):
             await run_backfill("test-token", expiry="2024-10-31", max_contracts=2)
 
         completed = get_completed_instruments(db)
@@ -422,7 +432,7 @@ class TestProgressTracking:
         with patch("app.tools.option_candle_backfill._make_db_session", return_value=db), \
              patch("app.tools.option_candle_backfill.get_expired_historical_candles",
                     new_callable=AsyncMock, return_value=_mock_candle_response(1)), \
-             patch("app.tools.option_candle_backfill.time.sleep"):
+             patch("app.tools.option_candle_backfill._async_sleep"):
             await run_backfill("test-token", expiry="2024-10-31", skip_existing=True)
 
         completed = get_completed_instruments(db)
