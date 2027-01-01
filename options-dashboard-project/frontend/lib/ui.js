@@ -20,6 +20,22 @@ export const C = {
   gold: COLOR.strategy,
   green: COLOR.positive,
   red: COLOR.negative,
+  // Extended canonical aliases for the authenticated redesign. These are
+  // direct references to `components/public/tokens.js` — not new colours.
+  base: COLOR.base,
+  baseElevated: COLOR.baseElevated,
+  surfaceDeep: COLOR.surfaceDeep,
+  borderStrong: COLOR.borderStrong,
+  borderSubtle: COLOR.borderSubtle,
+  info: COLOR.info,
+  intelligence: COLOR.intelligence,
+  warning: COLOR.warning,
+  infoDim: COLOR.infoDim,
+  strategyDim: COLOR.strategyDim,
+  intelligenceDim: COLOR.intelligenceDim,
+  positiveDim: COLOR.positiveDim,
+  negativeDim: COLOR.negativeDim,
+  warningDim: COLOR.warningDim,
 };
 
 export const SYMBOLS = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX", "BANKEX", "SENSEX50"];

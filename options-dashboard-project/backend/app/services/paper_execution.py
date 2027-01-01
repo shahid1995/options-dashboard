@@ -1408,3 +1408,20 @@ def _execution_out(execution: StrategyExecution, db: Session, duplicated: bool) 
         errors=[],
         duplicated=duplicated,
     )
+
+
+def get_order_counts(user_id: str, db: Session) -> dict[str, int]:
+    """Return server-authoritative per-status order counts for a user.
+
+    Counts are computed with SQL aggregation, so they are not affected by
+    result-set limits or pagination.
+    """
+    rows = db.execute(
+        select(PaperOrder.status, func.count())
+        .where(PaperOrder.user_id == user_id)
+        .group_by(PaperOrder.status)
+    ).all()
+    counts: dict[str, int] = {}
+    for status, n in rows:
+        counts[str(status)] = int(n)
+    return counts

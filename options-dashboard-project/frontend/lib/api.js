@@ -11,7 +11,9 @@ export const api = axios.create({
 // the backend is on a different site.
 api.interceptors.request.use((config) => {
   const sessionId = getSessionId();
-  if (sessionId) config.headers["X-Session-Id"] = sessionId;
+  if (sessionId && config.skipSessionHeader !== true) {
+    config.headers["X-Session-Id"] = sessionId;
+  }
   return config;
 });
 
@@ -48,7 +50,14 @@ export const loginEmail = (email, password) =>
 
 export const getMe = () => api.get("/auth/me").then((r) => r.data);
 
-export const logoutUser = () => api.post("/auth/logout").then((r) => r.data);
+export const logoutUser = (config) => {
+  if (config && config.skipSessionHeader) {
+    return api
+      .post("/auth/logout", undefined, { skipSessionHeader: true })
+      .then((r) => r.data);
+  }
+  return api.post("/auth/logout").then((r) => r.data);
+};
 
 // ---- Phase A: Google OAuth ----
 
@@ -56,8 +65,8 @@ export const logoutUser = () => api.post("/auth/logout").then((r) => r.data);
 // The frontend calls this before redirecting to Google, then includes
 // the returned state in the Google OAuth URL.  On callback, the state
 // is sent alongside the id_token so the backend can validate the nonce.
-export const getGoogleState = () =>
-  api.post("/auth/google/state").then((r) => r.data);
+export const getGoogleState = (redirect) =>
+  api.post("/auth/google/state", redirect ? { redirect } : {}).then((r) => r.data);
 
 // Phase A security: state parameter binds the nonce to the auth attempt.
 export const loginGoogle = (credential, state) =>
@@ -149,6 +158,9 @@ export const getPaperOrders = () => api.get("/paper/orders").then((r) => r.data)
 
 export const getPaperOrdersFiltered = (params = {}) =>
   api.get("/paper/orders", { params }).then((r) => r.data);
+
+export const getPaperOrderCounts = () =>
+  api.get("/paper/orders/counts").then((r) => r.data);
 
 export const getPaperPortfolio = () => api.get("/paper/portfolio").then((r) => r.data);
 

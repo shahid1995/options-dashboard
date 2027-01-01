@@ -1,5 +1,6 @@
 "use client";
-import { useEffect, useState, useMemo, useCallback, useRef } from "react";
+import { Suspense, useEffect, useState, useMemo, useCallback, useRef } from "react";
+import { useSearchParams } from "next/navigation";
 import {
   getStatus,
   getExpiries,
@@ -90,7 +91,7 @@ import {
   legCountLabel,
   detectResolutionChanges,
 } from "@/lib/templates";
-import { C, TopNav, SymbolTabs, Centered, SessionExpired, Stat, StepButton, ShapeIcon, fmtIN, LOT_SIZES, useIsMobile } from "@/lib/ui";
+import { C, SymbolTabs, Centered, SessionExpired, Stat, StepButton, ShapeIcon, fmtIN, LOT_SIZES, useIsMobile } from "@/lib/ui";
 import {
   ComposedChart, Bar, Line, Area, LineChart, XAxis, YAxis, CartesianGrid, Tooltip, ReferenceLine, ResponsiveContainer,
 } from "recharts";
@@ -125,12 +126,20 @@ const fmtExpiry = (iso) => {
 // `max` (≥1920px viewports) so headings stay crisp on high-res displays.
 const fluid = (min, max) => `clamp(${min}px, ${min}px + ${((max - min) * 100) / 1920}vw, ${max}px)`;
 
-export default function PaperTradingPage() {
+function PaperTradingPageInner() {
   // ---- All hooks declared up top, unconditionally ----
+  const searchParams = useSearchParams();
   const [loggedIn, setLoggedIn] = useState(null);
   const [sessionExpired, setSessionExpired] = useState(false);
-  const [error, setError] = useState(null);
+  const [statusError, setStatusError] = useState(null);
+  const [expiryError, setExpiryError] = useState(null);
+  const [chainError, setChainError] = useState(null);
+  const [expiriesLoading, setExpiriesLoading] = useState(true);
+  const expiryRequestIdRef = useRef(0);
+  const expiryInFlightRef = useRef(false);
   const [symbol, setSymbol] = useState("NIFTY");
+  const symbolRef = useRef("NIFTY");
+  useEffect(() => { symbolRef.current = symbol; }, [symbol]);
   const [expiries, setExpiries] = useState([]);
   const [expiry, setExpiry] = useState(null);
   const [chainCache, setChainCache] = useState({}); // { [expiryDate]: chainResponse }
@@ -160,6 +169,7 @@ export default function PaperTradingPage() {
   const [drafts, setDrafts] = useState([]);
   const [myTemplates, setMyTemplates] = useState([]);
   const [myTemplatesLoading, setMyTemplatesLoading] = useState(false);
+  const [myTemplatesLoaded, setMyTemplatesLoaded] = useState(false);
   const [myTemplatesError, setMyTemplatesError] = useState(null);
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
   const [editingTemplateId, setEditingTemplateId] = useState(null);
@@ -170,7 +180,8 @@ export default function PaperTradingPage() {
   const [dynamicResolution, setDynamicResolution] = useState(null); // last resolution result
   const [dynamicResolutionLoading, setDynamicResolutionLoading] = useState(false);
   const [dynamicResolutionError, setDynamicResolutionError] = useState(null);
-  const [dynamicTemplateId, setDynamicTemplateId] = useState(null); // currently loaded dynamic template ID  const [dynamicResolutionSnapshot, setDynamicResolutionSnapshot] = useState(null); // snapshot for change detection
+  const [dynamicTemplateId, setDynamicTemplateId] = useState(null); // currently loaded dynamic template ID
+  const [dynamicResolutionSnapshot, setDynamicResolutionSnapshot] = useState(null); // snapshot for change detection
   // Phase 6.9: execution-time change confirmation state
   const [executePreviewResult, setExecutePreviewResult] = useState(null);
   const [executeConfirmOpen, setExecuteConfirmOpen] = useState(false);
@@ -239,15 +250,75 @@ export default function PaperTradingPage() {
     return st?.status === "unknown" ? MARKET_UNKNOWN_MSG : MARKET_CLOSED_MSG;
   }, [refreshMarketStatus]);
 
-  const loadChain = useCallback(async (expiryDate) => {
+  const loadChain = useCallback(async (expiryDate, requestSymbol) => {
+    const sym = requestSymbol ?? symbol;
     if (!expiryDate) return;
     try {
-      const data = await getChain(symbol, expiryDate);
+      const data = await getChain(sym, expiryDate);
+      // Guard against stale responses: a request started for another symbol
+      // must never populate the current symbol's cache or state.
+      if (sym !== symbolRef.current) return;
       setChainCache((prev) => ({ ...prev, [expiryDate]: data }));
-      setError(null);
+      setChainError(null);
     } catch (e) {
+      if (sym !== symbolRef.current) return;
       if (isAuthError(e)) setSessionExpired(true);
-      else setError(e.message);
+      else setChainError(e.message);
+    }
+  }, [symbol]);
+
+  // Manual retry for expiry loading (used after a failed expiry fetch).
+  // Expiry errors are owned separately from chain errors so a leg-chain
+  // success cannot erase an unrelated expiry-list failure.
+  const retryExpiries = useCallback(async () => {
+    if (expiryInFlightRef.current) return;
+    const requestedSymbol = symbol;
+    const requestId = ++expiryRequestIdRef.current;
+    expiryInFlightRef.current = true;
+    setExpiriesLoading(true);
+    try {
+      const d = await getExpiries(requestedSymbol);
+      if (symbolRef.current !== requestedSymbol || requestId !== expiryRequestIdRef.current) return;
+      const exps = d.expiries || [];
+      setExpiries(exps);
+      setExpiryError(null);
+      if (exps.length) {
+        const pending = pendingTemplateExpiryRef.current;
+        const explicitExpiry = explicitExpiryRef.current;
+        if (pending && exps.includes(pending)) {
+          setExpiry(pending);
+          pendingTemplateExpiryRef.current = null;
+          explicitExpiryRef.current = pending;
+        } else if (explicitExpiry && exps.includes(explicitExpiry)) {
+          setExpiry(explicitExpiry);
+          if (pending) pendingTemplateExpiryRef.current = null;
+        } else {
+          // Pending or template expiry is not available for this symbol.
+          // Show an available expiry; template legs keep their saved expiry
+          // and remain blocked by execution validation.
+          pendingTemplateExpiryRef.current = null;
+          explicitExpiryRef.current = null;
+          setExpiry(exps[0]);
+        }
+      } else {
+        // An empty expiry list is a valid response, not an endless loading
+        // state. Clear any expiry-derived selection so the UI can explain it.
+        setExpiry(null);
+        pendingTemplateExpiryRef.current = null;
+        explicitExpiryRef.current = null;
+      }
+    } catch (e) {
+      if (symbolRef.current !== requestedSymbol || requestId !== expiryRequestIdRef.current) return;
+      if (isAuthError(e)) setSessionExpired(true);
+      else setExpiryError(e.message || "Expiry list unavailable");
+      if (pendingTemplateExpiryRef.current) {
+        pendingTemplateExpiryRef.current = null;
+      }
+    } finally {
+      if (symbolRef.current === requestedSymbol && requestId === expiryRequestIdRef.current) {
+        expiryInFlightRef.current = false;
+        setExpiriesLoading(false);
+      }
     }
   }, [symbol]);
 
@@ -256,15 +327,25 @@ export default function PaperTradingPage() {
     getStatus()
       .then((s) => setLoggedIn(s.logged_in))
       .catch((e) => {
-        setError(e.message);
+        setStatusError(e.message);
         setLoggedIn(false);
       });
   }, []);
 
   useEffect(() => {
     if (!loggedIn) return;
+    let cancelled = false;
+    const requestId = ++expiryRequestIdRef.current;
+    expiryInFlightRef.current = true;
+    // Snapshot the pending expiry owned by THIS request so an obsolete
+    // completion handler can never clear/modify a newer request's state.
+    const pendingExpiryAtStart = pendingTemplateExpiryRef.current;
+    explicitExpiryRef.current = null;
     setExpiry(null);
     setExpiries([]);
+    setExpiryError(null);
+    setChainError(null);
+    setExpiriesLoading(true);
     setChainCache({});
     setLegs([]);
     setStrategyName(null);
@@ -273,13 +354,57 @@ export default function PaperTradingPage() {
     setSpotChg(null);
     getExpiries(symbol)
       .then((d) => {
-        setExpiries(d.expiries);
-        if (d.expiries.length) setExpiry(d.expiries[0]);
+        if (cancelled || requestId !== expiryRequestIdRef.current) return;
+        const exps = d.expiries || [];
+        setExpiries(exps);
+        setExpiryError(null);
+        if (exps.length) {
+          const ownsPending = pendingTemplateExpiryRef.current === pendingExpiryAtStart;
+          const explicitExpiry = explicitExpiryRef.current;
+          if (ownsPending && pendingExpiryAtStart && exps.includes(pendingExpiryAtStart)) {
+            setExpiry(pendingExpiryAtStart);
+            pendingTemplateExpiryRef.current = null;
+            explicitExpiryRef.current = pendingExpiryAtStart;
+          } else if (explicitExpiry && exps.includes(explicitExpiry)) {
+            // A template (or explicit selection) set an exact expiry while
+            // this list was loading; do not replace it with exps[0].
+            setExpiry(explicitExpiry);
+            if (ownsPending) pendingTemplateExpiryRef.current = null;
+          } else {
+            // Pending or template expiry is not available for this symbol.
+            // Show an available expiry; template legs keep their saved expiry
+            // and remain blocked by execution validation.
+            if (ownsPending) pendingTemplateExpiryRef.current = null;
+            explicitExpiryRef.current = null;
+            setExpiry(exps[0]);
+          }
+        } else {
+          setExpiry(null);
+          if (pendingTemplateExpiryRef.current === pendingExpiryAtStart) {
+            pendingTemplateExpiryRef.current = null;
+          }
+        }
       })
       .catch((e) => {
+        if (cancelled || requestId !== expiryRequestIdRef.current) return;
         if (isAuthError(e)) setSessionExpired(true);
-        else setError(e.message);
+        else setExpiryError(e.message || "Expiry list unavailable");
+        // Release pending expiry state safely (only if owned by this request)
+        // so the pending template is not wedged and can recover.
+        if (pendingTemplateExpiryRef.current === pendingExpiryAtStart) {
+          pendingTemplateExpiryRef.current = null;
+        }
+      })
+      .finally(() => {
+        if (cancelled || requestId !== expiryRequestIdRef.current) return;
+        expiryInFlightRef.current = false;
+        setExpiriesLoading(false);
       });
+    return () => {
+      cancelled = true;
+      expiryRequestIdRef.current += 1;
+      expiryInFlightRef.current = false;
+    };
   }, [loggedIn, symbol]);
 
   // Multi-expiry chain requirements (Phase 2.1): every expiry referenced by
@@ -296,6 +421,11 @@ export default function PaperTradingPage() {
   // a re-priced legs array (same expiries) never restarts the interval.
   const pollKey = [expiry, ...requiredExps].filter(Boolean).join(",");
   const pollTargets = useMemo(() => (pollKey ? pollKey.split(",") : []), [pollKey]);
+
+  const retryChains = useCallback(() => {
+    if (pollTargets.length === 0) return;
+    pollTargets.forEach((exp) => loadChain(exp, symbol));
+  }, [pollTargets, loadChain, symbol]);
 
   // Phase 6.4.1: option-chain diagnostic input — how many of the currently
   // required chains are loaded (derived from the EXISTING chain cache; the
@@ -359,6 +489,9 @@ export default function PaperTradingPage() {
     try {
       const data = await getStrategyTemplates();
       setMyTemplates(data);
+      // Mark the list as loaded only after a successful response so a failed
+      // request cannot permanently classify a URL template as unknown.
+      setMyTemplatesLoaded(true);
     } catch (e) {
       setMyTemplatesError(e.response?.data?.detail || e.message || "Failed to load templates");
     } finally {
@@ -369,6 +502,69 @@ export default function PaperTradingPage() {
   useEffect(() => {
     if (loggedIn) loadMyTemplates();
   }, [loggedIn, loadMyTemplates]);
+
+  // Tracks an automatic URL template load that was intentionally skipped
+  // (e.g. because the user already edited the strategy). Kept separate from
+  // `templateParamConsumed` so a skipped load is never mistaken for a
+  // successfully applied one.
+  const templateParamSkipped = useRef(null);
+  // Edit-generation guard: any manual edit flips this to true and blocks a
+  // late/delayed automatic template response from overwriting user work.
+  const strategyDirtyRef = useRef(false);
+
+  // My Strategies "Load in Lab" links to /paper?template=<id>. Load that saved
+  // template into the builder once the template list has resolved. Guarded by a
+  // ref so a re-render or a template-list refresh never reloads it and discards
+  // the user's in-progress edits.
+  const templateParamConsumed = useRef(null);
+  const [pendingTemplate, setPendingTemplate] = useState(null);
+  const pendingTemplateSourceRef = useRef(null);
+  const pendingTemplateExpiryRef = useRef(null);
+  // Exact expiry chosen by a template or by the user. The expiry-list
+  // response must not replace it with the default exps[0].
+  const explicitExpiryRef = useRef(null);
+
+  // Any explicit builder selection establishes manual intent and cancels a
+  // pending template application. A delayed URL template checks the dirty
+  // guard, so it cannot overwrite the user's choice afterwards.
+  const markManualBuilderIntent = useCallback(() => {
+    strategyDirtyRef.current = true;
+    pendingTemplateSourceRef.current = null;
+    pendingTemplateExpiryRef.current = null;
+    setPendingTemplate(null);
+  }, []);
+
+  useEffect(() => {
+    if (!loggedIn || !searchParams) return;
+    const wanted = searchParams.get("template");
+    if (!wanted) return;
+    if (templateParamConsumed.current === wanted) return;
+    if (templateParamSkipped.current === wanted) return;
+    // Template list still loading (or not started yet): wait for it to resolve.
+    if (myTemplatesLoading || !myTemplatesLoaded) return;
+    const match = myTemplates.find((t) => String(t.id) === wanted);
+    if (!match) {
+      // If the latest list request failed, the ID is not known to be unknown.
+      // Wait for a successful retry instead of permanently skipping it.
+      if (myTemplatesError) return;
+      // Invalid / unknown template id: do not corrupt state; mark as skipped so
+      // we do not keep retrying on every render.
+      templateParamSkipped.current = wanted;
+      return;
+    }
+    // Protect manual edits made while the template list was loading.
+    if (strategyDirtyRef.current) {
+      templateParamSkipped.current = wanted;
+      return;
+    }
+    pendingTemplateSourceRef.current = "url";
+    if (match.symbol && match.symbol !== symbol) {
+      pendingTemplateExpiryRef.current = match.legs?.[0]?.expiry ?? null;
+      setSymbol(match.symbol);
+    }
+    setPendingTemplate(match);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loggedIn, myTemplates, myTemplatesLoading, myTemplatesLoaded, myTemplatesError, searchParams, symbol]);
 
   // Load the DB-backed paper journal (account, stats, trade log).
   const loadJournal = useCallback(() => {
@@ -506,6 +702,7 @@ export default function PaperTradingPage() {
   // is never surprised by a renamed strategy after a small tweak.
   const markStrategyEdited = useCallback(() => {
     setStrategySource((s) => (s === "template" || s === "saved" ? "modified" : s));
+    strategyDirtyRef.current = true;
   }, []);
 
   // When a chain for an expiry that legs reference first loads (expiry change,
@@ -539,11 +736,12 @@ export default function PaperTradingPage() {
     const missing = missingChainExpiries(legs, chainCache);
     if (missing.length === 0) return;
     missing.forEach((exp) => {
-      if (requestedChainsRef.current.has(exp)) return;
-      requestedChainsRef.current.add(exp);
-      loadChain(exp).finally(() => requestedChainsRef.current.delete(exp));
+      const key = `${symbol}:${exp}`;
+      if (requestedChainsRef.current.has(key)) return;
+      requestedChainsRef.current.add(key);
+      loadChain(exp, symbol).finally(() => requestedChainsRef.current.delete(key));
     });
-  }, [legs, chainCache, loadChain]);
+  }, [legs, chainCache, loadChain, symbol]);
 
   // Session change % for the header (vs the first spot seen for this symbol).
   useEffect(() => {
@@ -762,6 +960,7 @@ export default function PaperTradingPage() {
       setStrategyId(newStrategyId());
       setStrategyCreatedAt(new Date().toISOString());
       setStrategySource("custom");
+      strategyDirtyRef.current = false;
       setReviewOpen(false);
       setShift(0);
       setWidth(0);
@@ -897,6 +1096,7 @@ export default function PaperTradingPage() {
   };
 
   const resetBuilderState = () => {
+    strategyDirtyRef.current = false;
     setLegs([]);
     setStrategyName(null);
     setStrategyId(newStrategyId());
@@ -1121,7 +1321,10 @@ export default function PaperTradingPage() {
     setLegs((prev) => reverseLegIn(prev, id));
   };
 
-  const resetLegPrices = () => setLegs((prev) => refreshLegPrices(prev, chainCtx));
+  const resetLegPrices = () => {
+    strategyDirtyRef.current = true;
+    setLegs((prev) => refreshLegPrices(prev, chainCtx));
+  };
 
   const changeLegStrike = (id, direction) => {
     markStrategyEdited();
@@ -1139,6 +1342,9 @@ export default function PaperTradingPage() {
 
   const loadStrategy = (strategyDef) => {
     if (!primaryChain) return;
+    // Selecting a ready-made strategy is explicit user intent: protect it from
+    // a URL template that is still waiting for the template list to resolve.
+    markManualBuilderIntent();
     // Multi-expiry strategies (calendar / diagonal) need the other expiries'
     // chains too; buildStrategyContext maps every fetched expiry to its
     // strike->row map.
@@ -1225,6 +1431,9 @@ export default function PaperTradingPage() {
   const deleteDraft = (id) => setDrafts((prev) => prev.filter((d) => d.id !== id));
 
   const loadDraft = (d) => {
+    // Loading a draft is explicit user intent immediately, even when the
+    // symbol change defers applying its legs to the next task.
+    markManualBuilderIntent();
     const sameSymbol = (d.symbol ?? "NIFTY") === symbol;
     setStrategyName(d.name ?? null);
     setStrategySource("draft");
@@ -1235,14 +1444,22 @@ export default function PaperTradingPage() {
     setShowAddLeg(false);
     if (sameSymbol) {
       setLegs(d.legs.map((l) => ({ ...l })));
+      explicitExpiryRef.current = d.expiry ?? null;
       setExpiry(d.expiry ?? null);
       if (d.expiry && !chainCache[d.expiry]) loadChain(d.expiry);
     } else {
       // The symbol-change effect resets the builder; re-apply the draft's legs
-      // after it has run.
+      // and identity after it has run. Keep manual intent asserted here too so
+      // the deferred callback cannot reopen the door for a URL template.
       setSymbol(d.symbol ?? "NIFTY");
       setTimeout(() => {
+        strategyDirtyRef.current = true;
+        setStrategyName(d.name ?? null);
+        setStrategySource("draft");
+        setStrategyId(newStrategyId());
+        setStrategyCreatedAt(new Date().toISOString());
         setLegs(d.legs.map((l) => ({ ...l })));
+        explicitExpiryRef.current = d.expiry ?? null;
         setExpiry(d.expiry ?? null);
         if (d.expiry && !chainCache[d.expiry]) loadChain(d.expiry);
       }, 0);
@@ -1268,41 +1485,69 @@ export default function PaperTradingPage() {
     }
   }, []);
 
-  const loadTemplateIntoBuilder = (template) => {
-    setLegs(templateToFrontendLegs(template));
-    setStrategyName(template.name);
+  const loadTemplateIntoBuilder = useCallback((template) => {
+    pendingTemplateSourceRef.current = "manual";
+    if (template?.symbol && template.symbol !== symbol) {
+      pendingTemplateExpiryRef.current = template.legs?.[0]?.expiry ?? null;
+      setSymbol(template.symbol);
+    }
+    setPendingTemplate(template ?? null);
+  }, [symbol]);
+
+  // Apply a pending template only once its (possibly new) symbol has settled.
+  // This runs AFTER the symbol-reset effect, so the template's legs/name are
+  // never wiped by the reset. Consumption is marked only here, after a
+  // successful application.
+  useEffect(() => {
+    if (!pendingTemplate) return;
+    const tpl = pendingTemplate;
+    if (tpl.symbol && tpl.symbol !== symbol) return; // wait for symbol reset
+    // Apply template state.
+    setLegs(templateToFrontendLegs(tpl));
+    setStrategyName(tpl.name ?? null);
     setStrategyId(newStrategyId());
     setStrategyCreatedAt(new Date().toISOString());
     setStrategySource("template");
     setReviewOpen(false);
-    resetAdjustments();
+    setShift(0);
+    setWidth(0);
+    setHedge(0);
     setShowAddLeg(false);
-    // Phase 6.8E: track dynamic template and auto-resolve
-    const isDynamicTemplate = template.legs?.some((l) => l.formula_version === 2);
+    setExecuteConfirmOpen(false);
+    setExecutePreviewResult(null);
+    setLastFailedExecution(null);
+    // Expiry handling. For a cross-symbol template the symbol-reset effect
+    // resolves the new expiry asynchronously; only set it directly here when
+    // no symbol transition is pending.
+    const firstExpiry = tpl.legs?.[0]?.expiry;
+    explicitExpiryRef.current = firstExpiry ?? null;
+    if (firstExpiry && !pendingTemplateExpiryRef.current) {
+      setExpiry(firstExpiry);
+      if (!chainCache[firstExpiry]) loadChain(firstExpiry);
+    }
+    // Dynamic template handling.
+    const isDynamicTemplate = tpl.legs?.some((l) => l.formula_version === 2);
     if (isDynamicTemplate) {
-      setDynamicTemplateId(template.id);
+      setDynamicTemplateId(tpl.id);
       setDynamicResolution(null);
       setDynamicResolutionSnapshot(null);
       setDynamicResolutionError(null);
-      // Auto-resolve after state settles
-      setTimeout(() => reEvaluateDynamicTemplate(template.id), 0);
+      setTimeout(() => reEvaluateDynamicTemplate(tpl.id), 0);
     } else {
       setDynamicTemplateId(null);
       setDynamicResolution(null);
       setDynamicResolutionSnapshot(null);
       setDynamicResolutionError(null);
     }
-    // Switch symbol if the template uses a different one
-    if (template.symbol && template.symbol !== symbol) {
-      setSymbol(template.symbol);
+    // Mark URL template as consumed only after successful application.
+    if (pendingTemplateSourceRef.current === "url") {
+      templateParamConsumed.current = String(tpl.id);
     }
-    // Load the expiry from the first leg if available
-    const firstExpiry = template.legs?.[0]?.expiry;
-    if (firstExpiry && firstExpiry !== expiry) {
-      setExpiry(firstExpiry);
-      if (!chainCache[firstExpiry]) loadChain(firstExpiry);
-    }
-  };
+    pendingTemplateSourceRef.current = null;
+    setPendingTemplate(null);
+    strategyDirtyRef.current = false;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingTemplate, symbol, chainCache, loadChain, reEvaluateDynamicTemplate]);
 
   const saveAsTemplate = async () => {
     if (legs.length === 0) return;
@@ -1383,7 +1628,7 @@ export default function PaperTradingPage() {
 
   // ---- Render ----
   if (loggedIn === null) return <Centered>Checking login…</Centered>;
-  if (error && loggedIn === false) return <Centered>Something went wrong: {error}</Centered>;
+  if (statusError && loggedIn === false) return <Centered>Something went wrong: {statusError}</Centered>;
   if (loggedIn === false)
     return (
       <Centered>
@@ -1461,7 +1706,6 @@ export default function PaperTradingPage() {
 
   return (
     <div style={{ padding: isMobile ? 10 : 16 }}>
-      <TopNav active="paper" />
       <style>{`
         .paper-row:hover { background: rgba(201,161,90,0.05); }
         .od-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
@@ -1652,7 +1896,36 @@ export default function PaperTradingPage() {
       />
 
       {!primaryChain ? (
-        <Centered>Loading chain…</Centered>
+        expiryError ? (
+          <Centered>
+            <div role="alert" style={{ color: C.red, fontSize: 12 }}>
+              {expiryError}
+              <button onClick={retryExpiries} disabled={expiriesLoading} style={{ marginLeft: 8, fontSize: 11, color: C.gold, background: "none", border: "none", cursor: expiriesLoading ? "default" : "pointer", textDecoration: "underline" }}>
+                {expiriesLoading ? "Retrying…" : "Retry"}
+              </button>
+            </div>
+          </Centered>
+        ) : chainError ? (
+          <Centered>
+            <div role="alert" style={{ color: C.red, fontSize: 12 }}>
+              {chainError}
+              <button onClick={retryChains} style={{ marginLeft: 8, fontSize: 11, color: C.gold, background: "none", border: "none", cursor: "pointer", textDecoration: "underline" }}>
+                Retry
+              </button>
+            </div>
+          </Centered>
+        ) : !expiriesLoading && expiries.length === 0 ? (
+          <Centered>
+            <div style={{ color: C.muted, fontSize: 12 }}>
+              No expiries available for {symbol}.
+              <button onClick={retryExpiries} style={{ marginLeft: 8, fontSize: 11, color: C.gold, background: "none", border: "none", cursor: "pointer", textDecoration: "underline" }}>
+                Retry
+              </button>
+            </div>
+          </Centered>
+        ) : (
+          <Centered>Loading chain…</Centered>
+        )
       ) : (
         /* ============ OUTER 40 / 60 SPLIT (independent column scroll) ============ */
         <div
@@ -1700,17 +1973,17 @@ export default function PaperTradingPage() {
                   <button onClick={resetLegPrices} style={{ fontSize: 11, color: C.gold, background: "none", border: "none", cursor: "pointer" }}>
                     ↻ Reset Prices
                   </button>
-                  <button onClick={() => { setLegs([]); resetAdjustments(); setShowAddLeg(false); }} style={{ fontSize: 11, color: C.muted, background: "none", border: "none", cursor: "pointer" }}>
+                  <button onClick={() => { strategyDirtyRef.current = true; setLegs([]); resetAdjustments(); setShowAddLeg(false); }} style={{ fontSize: 11, color: C.muted, background: "none", border: "none", cursor: "pointer" }}>
                     Clear Trades
                   </button>
                 </div>
               </div>
 
-              <SymbolTabs symbol={symbol} onChange={setSymbol} />
+              <SymbolTabs symbol={symbol} onChange={(next) => { strategyDirtyRef.current = true; setSymbol(next); }} />
               <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
                 <select
                   value={expiry ?? ""}
-                  onChange={(e) => setExpiry(e.target.value)}
+                  onChange={(e) => { strategyDirtyRef.current = true; explicitExpiryRef.current = e.target.value; setExpiry(e.target.value); }}
                   style={{ background: C.surface2, color: C.text, border: `1px solid ${C.border}`, borderRadius: 6, padding: "5px 8px", fontSize: 11.5, flex: 1, minWidth: 120 }}
                 >
                   {expiries.map((exp) => (
@@ -1725,7 +1998,22 @@ export default function PaperTradingPage() {
                   </span>
                 )}
               </div>
-              {error && <div style={{ color: C.red, fontSize: 11.5, marginTop: 8 }}>{error}</div>}
+              {expiryError && (
+                <div role="alert" style={{ color: C.red, fontSize: 11.5, marginTop: 8 }}>
+                  {expiryError}
+                  <button onClick={retryExpiries} disabled={expiriesLoading} style={{ marginLeft: 8, fontSize: 11, color: C.gold, background: "none", border: "none", cursor: expiriesLoading ? "default" : "pointer", textDecoration: "underline" }}>
+                    {expiriesLoading ? "Retrying…" : "Retry"}
+                  </button>
+                </div>
+              )}
+              {chainError && (
+                <div role="alert" style={{ color: C.red, fontSize: 11.5, marginTop: 8 }}>
+                  {chainError}
+                  <button onClick={retryChains} style={{ marginLeft: 8, fontSize: 11, color: C.gold, background: "none", border: "none", cursor: "pointer", textDecoration: "underline" }}>
+                    Retry
+                  </button>
+                </div>
+              )}
 
               {/* Legs table */}
               <div style={{ overflowX: "auto", marginTop: 10 }}>
@@ -1883,7 +2171,7 @@ export default function PaperTradingPage() {
                       type="number"
                       min={1}
                       value={multiplier}
-                      onChange={(e) => setMultiplier(Math.max(1, Number(e.target.value) || 1))}
+                      onChange={(e) => { strategyDirtyRef.current = true; setMultiplier(Math.max(1, Number(e.target.value) || 1)); }}
                       style={{ width: 46, background: C.surface2, color: C.text, border: `1px solid ${C.border}`, borderRadius: 4, padding: "2px 4px", fontSize: 10.5 }}
                     />
                   </label>
@@ -2017,7 +2305,7 @@ export default function PaperTradingPage() {
                     {STRATEGY_CATEGORIES.map((cat) => (
                       <button
                         key={cat}
-                        onClick={() => setCategory(cat)}
+                        onClick={() => { strategyDirtyRef.current = true; setCategory(cat); }}
                         style={{
                           padding: "4px 12px",
                           borderRadius: 16,
@@ -2590,9 +2878,9 @@ export default function PaperTradingPage() {
                         </span>
                       </span>
                       <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <StepButton onClick={() => setTargetPct((v) => Math.max(-15, +(v - 0.5).toFixed(1)))}>−</StepButton>
+                        <StepButton onClick={() => { strategyDirtyRef.current = true; setTargetPct((v) => Math.max(-15, +(v - 0.5).toFixed(1))); }}>−</StepButton>
                         <span style={{ fontSize: 10.5, color: C.muted }}>0.5%</span>
-                        <StepButton onClick={() => setTargetPct((v) => Math.min(15, +(v + 0.5).toFixed(1)))}>+</StepButton>
+                        <StepButton onClick={() => { strategyDirtyRef.current = true; setTargetPct((v) => Math.min(15, +(v + 0.5).toFixed(1))); }}>+</StepButton>
                       </div>
                     </div>
                     <input
@@ -2601,7 +2889,7 @@ export default function PaperTradingPage() {
                       max={15}
                       step={0.5}
                       value={targetPct}
-                      onChange={(e) => setTargetPct(Number(e.target.value))}
+                      onChange={(e) => { strategyDirtyRef.current = true; setTargetPct(Number(e.target.value)); }}
                       style={{ width: "100%" }}
                     />
                     {targetPnl != null && (
@@ -3584,5 +3872,16 @@ function AddLegForm({ onAdd, chainByStrike, strikesSorted, atmIndex }) {
         </div>
       )}
     </div>
+  );
+}
+
+// Next.js requires useSearchParams() to sit inside a Suspense boundary for the
+// static prerender pass. The inner component owns the page; this wrapper only
+// provides the boundary.
+export default function PaperTradingPage() {
+  return (
+    <Suspense fallback={<div style={{ padding: 24, color: "#98A1B6", fontSize: 13 }}>Loading strategy lab...</div>}>
+      <PaperTradingPageInner />
+    </Suspense>
   );
 }

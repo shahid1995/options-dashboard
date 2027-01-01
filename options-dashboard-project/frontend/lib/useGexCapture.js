@@ -41,6 +41,7 @@ import { loadSnapshots, saveSnapshot } from "./gexPersistence";
 export function useGexCapture(chain, options = {}) {
   const {
     symbol = null,
+    expiry = null,
     valuationDate = null,
     persistToBackend = true,
     loadHistory = true,
@@ -54,25 +55,58 @@ export function useGexCapture(chain, options = {}) {
   const [captureCount, setCaptureCount] = useState(0);
   const [latestSnapshot, setLatestSnapshot] = useState(null);
   const [loaded, setLoaded] = useState(false);
+  const prevInstrumentRef = useRef(`${symbol ?? ""}|${expiry ?? ""}`);
 
   // Initialize ring buffer
   useEffect(() => {
     bufferRef.current = new GexRingBuffer(bufferSize, captureIntervalMs);
   }, [bufferSize, captureIntervalMs]);
 
+  // Invalidate any capture from a previous instrument when the symbol changes.
+  useEffect(() => {
+    const instrument = `${symbol ?? ""}|${expiry ?? ""}`;
+    if (prevInstrumentRef.current === instrument) return;
+    prevInstrumentRef.current = instrument;
+    bufferRef.current = new GexRingBuffer(bufferSize, captureIntervalMs);
+    setLatestSnapshot(null);
+    setAnalytics(null);
+    setCaptureCount(0);
+    setLoaded(false);
+  }, [symbol, expiry, bufferSize, captureIntervalMs]);
+
   // Load historical snapshots on mount
   useEffect(() => {
     if (!loadHistory || !symbol || loaded) return;
 
+    const instrument = `${symbol ?? ""}|${expiry ?? ""}`;
     let cancelled = false;
     (async () => {
       try {
-        const snapshots = await loadSnapshots(symbol, { limit: bufferSize });
-        if (!cancelled && snapshots.length > 0 && bufferRef.current) {
-          bufferRef.current.load(snapshots);
-          setCaptureCount(bufferRef.current.size());
+        const snapshots = await loadSnapshots(symbol, { limit: bufferSize, expiry });
+        const selectedSymbol = String(symbol).toUpperCase();
+        const matching = Array.isArray(snapshots)
+          ? snapshots.filter((snapshot) => {
+              if (!snapshot || typeof snapshot !== "object") return false;
+              const snapshotSymbol = snapshot.symbol ?? snapshot.underlying ?? null;
+              if (snapshotSymbol == null || String(snapshotSymbol).toUpperCase() !== selectedSymbol) {
+                return false;
+              }
+              if (expiry != null) {
+                const snapshotExpiry = snapshot.expiry ?? snapshot.expiry_date ?? null;
+                if (snapshotExpiry !== expiry) return false;
+              }
+              return true;
+            })
+          : [];
+        // A late history response must never replace a live capture that has
+        // already landed for this instrument. Persisted snapshots only seed
+        // an empty buffer; the live capture remains the authoritative value.
+        const buf = bufferRef.current;
+        if (!cancelled && matching.length > 0 && buf && prevInstrumentRef.current === instrument && buf.size() === 0) {
+          buf.load(matching);
+          setCaptureCount(buf.size());
           // Compute analytics from loaded history
-          const result = computeGexAnalytics(bufferRef.current, { valuationDate });
+          const result = computeGexAnalytics(buf, { valuationDate });
           setAnalytics(result);
         }
       } catch {
@@ -83,17 +117,26 @@ export function useGexCapture(chain, options = {}) {
     })();
 
     return () => { cancelled = true; };
-  }, [symbol, loadHistory, bufferSize, valuationDate, loaded]);
+  }, [symbol, expiry, loadHistory, bufferSize, valuationDate, loaded]);
 
   // Capture snapshots from chain data
   useEffect(() => {
     if (!chain || !bufferRef.current) return;
 
+    const instrument = `${symbol ?? chain?.symbol ?? "NIFTY"}|${expiry ?? ""}`;
+    let cancelled = false;
     const buf = bufferRef.current;
     if (!buf.shouldCapture()) return;
 
     const spot = chain.underlying_spot_price;
     if (!spot || !Number.isFinite(spot) || spot <= 0) return;
+
+    // Reject a payload that belongs to a different instrument or expiry than
+    // the current selection. During a transition the previous chain can still
+    // be passed for one render, and it must never be captured or persisted
+    // under the new instrument.
+    if (symbol != null && chain.symbol !== symbol) return;
+    if (expiry != null && chain.expiry_date !== expiry) return;
 
     const effectiveSymbol = symbol ?? chain.symbol ?? "NIFTY";
     const now = new Date();
@@ -139,6 +182,7 @@ export function useGexCapture(chain, options = {}) {
     }
 
     // Push to ring buffer
+    if (cancelled || prevInstrumentRef.current !== instrument) return;
     buf.push(snapshot);
     setCaptureCount(buf.size());
     setLatestSnapshot(snapshot);
@@ -151,7 +195,8 @@ export function useGexCapture(chain, options = {}) {
     if (persistToBackend) {
       saveSnapshot(snapshot).catch(() => {});
     }
-  }, [chain, symbol, valuationDate, persistToBackend]);
+    return () => { cancelled = true; };
+  }, [chain, symbol, expiry, valuationDate, persistToBackend]);
 
   return {
     buffer: bufferRef.current,

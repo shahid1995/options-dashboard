@@ -9,7 +9,9 @@ import {
   OrderFilters,
   OrderDetails,
   OrderRow,
-} from "./page";
+  matchesOrderStatusTab,
+  orderStatusesForTab,
+} from "@/components/desk/OrdersView";
 
 // ---- Mock data ----
 
@@ -70,6 +72,16 @@ function html(renderFn) {
   return renderToStaticMarkup(renderFn());
 }
 
+function renderOrderRow(isExpanded = false) {
+  return html(() => (
+    <table>
+      <tbody>
+        <OrderRow order={MOCK_ORDER} isExpanded={isExpanded} onToggle={() => {}} />
+      </tbody>
+    </table>
+  ));
+}
+
 // ---- OrderStatusBadge tests ----
 
 describe("OrderStatusBadge", () => {
@@ -127,6 +139,29 @@ describe("OrderOptionBadge", () => {
 
   it("renders PE for put", () => {
     expect(html(() => <OrderOptionBadge type="put" />)).toContain("PE");
+  });
+});
+
+describe("order status tab buckets", () => {
+  it("queries the backend with each status before its result limit", () => {
+    expect(orderStatusesForTab("all")).toEqual([null]);
+    expect(orderStatusesForTab("open")).toEqual(["PENDING", "PARTIALLY_FILLED"]);
+    expect(orderStatusesForTab("filled")).toEqual(["FILLED", "PARTIALLY_FILLED"]);
+    expect(orderStatusesForTab("rejected")).toEqual(["REJECTED", "FAILED"]);
+    expect(orderStatusesForTab("cancelled")).toEqual(["CANCELLED", "EXPIRED"]);
+  });
+
+  it("matches every status in the same bucket counted by the badges", () => {
+    expect(matchesOrderStatusTab("PENDING", "open")).toBe(true);
+    expect(matchesOrderStatusTab("PARTIALLY_FILLED", "open")).toBe(true);
+    expect(matchesOrderStatusTab("FILLED", "open")).toBe(false);
+    expect(matchesOrderStatusTab("FILLED", "filled")).toBe(true);
+    expect(matchesOrderStatusTab("PARTIALLY_FILLED", "filled")).toBe(true);
+    expect(matchesOrderStatusTab("REJECTED", "rejected")).toBe(true);
+    expect(matchesOrderStatusTab("FAILED", "rejected")).toBe(true);
+    expect(matchesOrderStatusTab("CANCELLED", "cancelled")).toBe(true);
+    expect(matchesOrderStatusTab("EXPIRED", "cancelled")).toBe(true);
+    expect(matchesOrderStatusTab("PARTIALLY_FILLED", "all")).toBe(true);
   });
 });
 
@@ -263,83 +298,41 @@ describe("OrderDetails", () => {
 
 describe("OrderRow", () => {
   it("renders order data in table row", () => {
-    const h = html(() => (
-      <table>
-        <tbody>
-          <OrderRow order={MOCK_ORDER} isExpanded={false} onToggle={() => {}} />
-        </tbody>
-      </table>
-    ));
+    const h = renderOrderRow(false);
     expect(h).toContain("NIFTY");
     expect(h).toContain("BUY");
     expect(h).toContain("CE");
   });
 
   it("renders expanded details", () => {
-    const h = html(() => (
-      <table>
-        <tbody>
-          <OrderRow order={MOCK_ORDER} isExpanded={true} onToggle={() => {}} />
-        </tbody>
-      </table>
-    ));
+    const h = renderOrderRow(true);
     expect(h).toContain("ORDER");
     expect(h).toContain("INSTRUMENT");
   });
 
   it("does not render details when collapsed", () => {
-    const h = html(() => (
-      <table>
-        <tbody>
-          <OrderRow order={MOCK_ORDER} isExpanded={false} onToggle={() => {}} />
-        </tbody>
-      </table>
-    ));
+    const h = renderOrderRow(false);
     expect(h).not.toContain("ORDER");
     expect(h).not.toContain("INSTRUMENT");
   });
 
   it("renders expiry date", () => {
-    const h = html(() => (
-      <table>
-        <tbody>
-          <OrderRow order={MOCK_ORDER} isExpanded={false} onToggle={() => {}} />
-        </tbody>
-      </table>
-    ));
+    const h = renderOrderRow(false);
     expect(h).toContain("Aug");
   });
 
   it("renders strike price", () => {
-    const h = html(() => (
-      <table>
-        <tbody>
-          <OrderRow order={MOCK_ORDER} isExpanded={false} onToggle={() => {}} />
-        </tbody>
-      </table>
-    ));
+    const h = renderOrderRow(false);
     expect(h).toContain("25,000");
   });
 
   it("renders filled/total quantity", () => {
-    const h = html(() => (
-      <table>
-        <tbody>
-          <OrderRow order={MOCK_ORDER} isExpanded={false} onToggle={() => {}} />
-        </tbody>
-      </table>
-    ));
+    const h = renderOrderRow(false);
     expect(h).toContain("2/2");
   });
 
   it("renders fill price", () => {
-    const h = html(() => (
-      <table>
-        <tbody>
-          <OrderRow order={MOCK_ORDER} isExpanded={false} onToggle={() => {}} />
-        </tbody>
-      </table>
-    ));
+    const h = renderOrderRow(false);
     expect(h).toContain("150");
   });
 });

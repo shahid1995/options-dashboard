@@ -3,378 +3,512 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { act } from "react-dom/test-utils";
+import { createMounter, click, stubMatchMedia } from "@/test/appTestUtils";
 
 const h = vi.hoisted(() => {
   const state = {
     loggedIn: true,
+    me: { email: "trader@example.com", display_name: "Trader" },
+    expiriesReject: null,
+    expiries: ["2026-12-31"],
+    capital: null,
+    capitalReject: null,
+    orders: { orders: [] },
+    ordersReject: null,
+    analyticsToken: { has_analytics_token: false },
+    brokerProfile: { profile: null },
+    regime: { regimes: [] },
+    regimeReject: null,
+    gexAnalytics: null,
+    latestSnapshot: null,
+    gexOptions: null,
+    marketStatus: "unknown",
     chain: null,
+    lastUpdated: null,
     chainError: null,
     chainSessionExpired: false,
-    chainNoBrokerToken: false,
-    expiryReject: null,
-    expiryHandler: null,
-    matrix: null,
-    matrixLoading: false,
-    matrixError: null,
-    matrixSessionExpired: false,
-    matrixNoBrokerToken: false,
-    matrixEnabled: [],
-    chainCalls: [],
-    reloadCalls: 0,
-    routerPush: null,
+    feedMode: "polling",
+    routerReplace: null,
+    searchParams: new URLSearchParams(),
   };
   return { state };
 });
 
 vi.mock("next/navigation", () => ({
-  useRouter: () => ({
-    push: (...args) => {
-      h.state.routerPush?.(...args);
-    },
-  }),
+  useRouter: () => ({ replace: (...a) => h.state.routerReplace?.(...a), push: vi.fn() }),
+  useSearchParams: () => h.state.searchParams,
+  usePathname: () => "/dashboard",
 }));
 
 vi.mock("@/lib/api", () => ({
   getStatus: vi.fn(() => Promise.resolve({ logged_in: h.state.loggedIn })),
-  getExpiries: vi.fn((symbol) => {
-    if (h.state.expiryHandler) return h.state.expiryHandler(symbol);
-    if (h.state.expiryReject) return Promise.reject(h.state.expiryReject);
-    return Promise.resolve({ expiries: ["2026-12-29"] });
-  }),
+  getMe: vi.fn(() => Promise.resolve(h.state.me)),
+  getExpiries: vi.fn(() => h.state.expiriesReject ? Promise.reject(h.state.expiriesReject) : Promise.resolve({ expiries: h.state.expiries ?? ["2026-12-31"] })),
+  getPaperCapital: vi.fn(() =>
+    h.state.capitalReject ? Promise.reject(h.state.capitalReject) : Promise.resolve(h.state.capital)
+  ),
+  getPaperOrdersFiltered: vi.fn(() =>
+    h.state.ordersReject ? Promise.reject(h.state.ordersReject) : Promise.resolve(h.state.orders)
+  ),
+  getAnalyticsTokenStatus: vi.fn(() => Promise.resolve(h.state.analyticsToken)),
+  getBrokerProfile: vi.fn(() => Promise.resolve(h.state.brokerProfile)),
+  getGexRegime: vi.fn(() =>
+    h.state.regimeReject ? Promise.reject(h.state.regimeReject) : Promise.resolve(h.state.regime)
+  ),
   isAuthError: (e) => e?.response?.status === 401,
 }));
 
-vi.mock("@/lib/session", () => ({
-  captureSessionFromUrl: vi.fn(),
+vi.mock("@/lib/session", () => ({ captureSessionFromUrl: vi.fn() }));
+
+vi.mock("@/components/MarketStatusProvider", () => ({
+  useMarketStatus: () => ({ status: h.state.marketStatus, marketStatus: { message: "Provider message" } }),
 }));
 
 vi.mock("@/lib/useChainFeed", () => ({
-  useChainFeed: (symbol, expiry, enabled) => {
-    h.state.chainCalls.push([symbol, expiry, enabled]);
-    return {
-      chain: h.state.chain,
-      lastUpdated: null,
-      error: h.state.chainError,
-      mode: "polling",
-      sessionExpired: h.state.chainSessionExpired,
-      noBrokerToken: h.state.chainNoBrokerToken,
-    };
-  },
-}));
-
-vi.mock("@/lib/useScenarioMatrix", () => ({
-  useScenarioMatrix: (symbol, expiry, enabled) => {
-    h.state.matrixEnabled.push(enabled);
-    return {
-      payload: h.state.matrix,
-      loading: h.state.matrixLoading,
-      error: h.state.matrixError,
-      reload: () => {
-        h.state.reloadCalls += 1;
-      },
-      sessionExpired: h.state.matrixSessionExpired,
-      noBrokerToken: h.state.matrixNoBrokerToken,
-    };
-  },
+  useChainFeed: () => ({
+    chain: h.state.chain,
+    lastUpdated: h.state.lastUpdated,
+    error: h.state.chainError,
+    mode: h.state.feedMode,
+    sessionExpired: h.state.chainSessionExpired,
+  }),
 }));
 
 vi.mock("@/lib/useGexCapture", () => ({
-  useGexCapture: () => ({ analytics: null, captureCount: 0, latestSnapshot: null }),
+  useGexCapture: (_chain, options) => {
+    h.state.gexOptions = options;
+    return { analytics: h.state.gexAnalytics, captureCount: 0, latestSnapshot: h.state.latestSnapshot };
+  },
 }));
 
-vi.mock("@/components/GexProfileChart", () => ({
-  default: () => null,
-}));
+import HomeCommandCentre from "./page";
+import { getBrokerProfile, getExpiries, getPaperCapital, getPaperOrdersFiltered } from "@/lib/api";
 
-import Dashboard from "./page";
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 function makeChain() {
   return {
     symbol: "NIFTY",
-    expiry_date: "2026-12-29",
-    underlying_spot_price: 100,
-    chain: [
-      {
-        strike: 100,
-        call: {
-          oi: 1000,
-          chg_oi: 100,
-          volume: 500,
-          iv: 14,
-          delta: 0.5,
-          theta: -1,
-          vega: 2,
-          gamma: 0.01,
-          ltp: 12,
-        },
-        put: {
-          oi: 500,
-          chg_oi: -50,
-          volume: 300,
-          iv: 16,
-          delta: -0.5,
-          theta: -1,
-          vega: 2,
-          gamma: 0.02,
-          ltp: 9,
-        },
-      },
-    ],
+    expiry_date: "2026-12-31",
+    underlying_spot_price: 25123.45,
+    chain: [],
   };
 }
 
-function resetState(overrides = {}) {
+function reset(overrides = {}) {
   Object.assign(
     h.state,
     {
       loggedIn: true,
-      chain: makeChain(),
+      me: { email: "trader@example.com", display_name: "Trader" },
+      expiriesReject: null,
+      expiries: ["2026-12-31"],
+      capital: {
+        paper_available_cash: { value: 100000, source: "CALCULATED", status: "available" },
+        capital_used: { value: 12500, source: "CALCULATED", status: "available" },
+        paper_starting_capital: { value: 500000, source: "CALCULATED", status: "available" },
+        status: "available",
+      },
+      capitalReject: null,
+      orders: { orders: [] },
+      ordersReject: null,
+      analyticsToken: { connected: false },
+      brokerProfile: { profile: null },
+      regime: { regimes: [] },
+      regimeReject: null,
+      gexAnalytics: null,
+      latestSnapshot: null,
+      gexOptions: null,
+      marketStatus: "open",
+      chain: null,
+      lastUpdated: null,
       chainError: null,
       chainSessionExpired: false,
-      chainNoBrokerToken: false,
-      expiryReject: null,
-      expiryHandler: null,
-      matrix: null,
-      matrixLoading: false,
-      matrixError: null,
-      matrixSessionExpired: false,
-      matrixNoBrokerToken: false,
-      matrixEnabled: [],
-      chainCalls: [],
-      reloadCalls: 0,
-      routerPush: vi.fn(),
+      feedMode: "polling",
+      routerReplace: vi.fn(),
+      searchParams: new URLSearchParams(),
     },
     overrides
   );
 }
 
-const mounted = [];
+const { mount, flush, unmountAll } = createMounter(HomeCommandCentre);
 
-function mount() {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root = createRoot(container);
-  act(() => {
-    root.render(React.createElement(Dashboard));
-  });
-  mounted.push({ root, container });
-  return { container, root };
+function findButton(container, text) {
+  return [...container.querySelectorAll("button")].find((b) => b.textContent.trim().includes(text));
 }
 
-async function flush() {
-  await act(async () => {
-    await Promise.resolve();
-    await Promise.resolve();
-  });
-  await act(async () => {
-    await Promise.resolve();
-  });
+function retryForMessage(container, message) {
+  const alert = [...container.querySelectorAll('[role="alert"]')].find((el) =>
+    el.textContent.includes(message)
+  );
+  return alert?.querySelector("button") ?? null;
 }
 
-function unmountAll() {
-  while (mounted.length) {
-    const { root, container } = mounted.pop();
-    act(() => root.unmount());
-    container.remove();
-  }
-}
-
-function click(element) {
-  act(() => {
-    element.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-  });
-}
-
-function findViewButton(container, label) {
-  const group = container.querySelector('[role="group"][aria-label="Dashboard view"]');
-  if (!group) return null;
-  return [...group.querySelectorAll("button")].find((button) => button.textContent === label) || null;
-}
-
-function findSymbolButton(container, label) {
-  return [...container.querySelectorAll("button")].find((button) => button.textContent === label) || null;
+function tileContents(container, label) {
+  return [...container.querySelectorAll("div")]
+    .filter((el) => el.children.length === 0 && el.textContent.trim() === label)
+    .map((el) => el.parentElement?.textContent ?? "");
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  window.matchMedia = vi.fn().mockImplementation((query) => ({
-    matches: false,
-    media: query,
-    onchange: null,
-    addListener: vi.fn(),
-    removeListener: vi.fn(),
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-    dispatchEvent: vi.fn(),
-  }));
-  HTMLElement.prototype.scrollIntoView = vi.fn();
-  resetState();
+  stubMatchMedia();
+  reset();
+  getExpiries.mockReset();
+  getExpiries.mockImplementation(() =>
+    h.state.expiriesReject
+      ? Promise.reject(h.state.expiriesReject)
+      : Promise.resolve({ expiries: h.state.expiries ?? ["2026-12-31"] })
+  );
+  getPaperCapital.mockReset();
+  getPaperCapital.mockImplementation(() =>
+    h.state.capitalReject ? Promise.reject(h.state.capitalReject) : Promise.resolve(h.state.capital)
+  );
+  getPaperOrdersFiltered.mockReset();
+  getPaperOrdersFiltered.mockImplementation(() =>
+    h.state.ordersReject ? Promise.reject(h.state.ordersReject) : Promise.resolve(h.state.orders)
+  );
+  getBrokerProfile.mockReset();
+  getBrokerProfile.mockImplementation(() => Promise.resolve(h.state.brokerProfile));
 });
+afterEach(() => unmountAll());
 
-afterEach(() => {
-  unmountAll();
-});
-
-describe("Dashboard matrix auth scoping", () => {
-  it("keeps the dashboard and view switch when the matrix reports no broker token", async () => {
-    resetState({ matrixNoBrokerToken: true });
+describe("Home Command Centre (/dashboard)", () => {
+  it("is a Command Centre, not the option-chain screen", async () => {
     const { container } = mount();
     await flush();
-
-    expect(container.querySelector("h1").textContent).toBe("Option Chain");
-    expect(container.textContent).not.toContain("No Broker Connected");
-
-    click(findViewButton(container, "Dashboard Analytics"));
-    await flush();
-
-    expect(container.querySelector("h1").textContent).toBe("Dashboard Analytics");
-    expect(container.textContent).toContain(
-      "No broker token is available. Connect Upstox in Settings to load the scenario matrix."
-    );
-    expect(container.textContent).not.toContain("No Broker Connected");
-    expect(findViewButton(container, "Option Chain")).not.toBeNull();
-    expect(findViewButton(container, "Dashboard Analytics")).not.toBeNull();
-    expect(container.querySelector('[aria-label="Per-strike chain analytics"]')).not.toBeNull();
-    expect(container.querySelector('[aria-label="Dashboard summary"]')).not.toBeNull();
-    expect(h.state.matrixEnabled.at(-1)).toBe(true);
-
-    const refresh = container.querySelector('button[aria-label="Refresh scenario matrix"]');
-    expect(refresh).not.toBeNull();
-    expect(refresh.disabled).toBe(false);
-    click(refresh);
-    expect(h.state.reloadCalls).toBe(1);
-
-    click(findViewButton(container, "Option Chain"));
-    await flush();
-    expect(container.querySelector("h1").textContent).toBe("Option Chain");
-    expect(container.textContent).toContain("WATCHLIST & ALERTS");
-    expect(h.state.matrixEnabled.at(-1)).toBe(false);
+    expect(container.querySelector("h1").textContent).toContain("Trader");
+    expect(container.textContent).toContain("Command Centre");
+    // The option chain table itself is not rendered on Home.
+    expect(container.querySelector("table thead th")).toBeNull();
   });
 
-  it("keeps the dashboard and view switch when the matrix session expires", async () => {
-    resetState({ matrixSessionExpired: true });
+  it("shows the authoritative market session and never infers it from the clock", async () => {
+    reset({ marketStatus: "closed" });
     const { container } = mount();
     await flush();
-
-    click(findViewButton(container, "Dashboard Analytics"));
-    await flush();
-
-    expect(container.querySelector("h1").textContent).toBe("Dashboard Analytics");
-    expect(container.textContent).toContain(
-      "Broker session expired. Log in again to refresh the scenario matrix."
-    );
-    expect(container.textContent).not.toContain(
-      "Your Upstox session has expired (tokens expire daily at 3:30 AM)."
-    );
-    expect(findViewButton(container, "Option Chain")).not.toBeNull();
-    expect(container.querySelector('[aria-label="Dashboard summary"]')).not.toBeNull();
-    expect(container.querySelector('button[aria-label="Refresh scenario matrix"]')).not.toBeNull();
-  });
-
-  it("preserves the connection requirement for a chain no-broker state", async () => {
-    resetState({ chainNoBrokerToken: true });
-    const { container } = mount();
-    await flush();
-
-    expect(container.textContent).toContain("No Broker Connected");
-    expect(findViewButton(container, "Dashboard Analytics")).toBeNull();
-  });
-
-  it("preserves the session-expired screen for a chain session expiry", async () => {
-    resetState({ chainSessionExpired: true });
-    const { container } = mount();
-    await flush();
-
-    expect(container.textContent).toContain(
-      "Your Upstox session has expired (tokens expire daily at 3:30 AM)."
-    );
-    expect(findViewButton(container, "Dashboard Analytics")).toBeNull();
-  });
-
-  it("preserves expiry auth handling for missing broker and session expiry", async () => {
-    resetState({ expiryReject: { response: { status: 403 } } });
-    const first = mount();
-    await flush();
-    expect(first.container.textContent).toContain("No Broker Connected");
-    unmountAll();
-
-    resetState({ expiryReject: { response: { status: 401 } } });
+    expect(container.textContent).toContain("MARKET CLOSED");
+    reset({ marketStatus: "unknown" });
     const second = mount();
     await flush();
-    expect(second.container.textContent).toContain(
-      "Your Upstox session has expired (tokens expire daily at 3:30 AM)."
+    expect(second.container.textContent).toContain("MARKET UNKNOWN");
+  });
+
+  it("renders real paper-capital values and honest unavailable metrics", async () => {
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("₹1,00,000.00");
+    expect(container.textContent).toContain("₹5,00,000.00");
+  });
+
+  it("labels live chain GEX separately from a timestamped historical regime", async () => {
+    reset({
+      gexAnalytics: { current: { netGex: 123456 } },
+      regime: {
+        regimes: [{
+          timestamp: "2026-12-29T03:45:00Z",
+          regime: "NEGATIVE_GAMMA",
+          netGex: -987654,
+          regimeTransition: null,
+        }],
+      },
+    });
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("Live chain Net GEX");
+    expect(container.textContent).toContain("Historical gamma regime");
+    expect(container.textContent).toContain("Last stored observation:");
+    expect(container.textContent).toContain("29/12/2026");
+    expect(container.textContent).toContain("9:15:00 am");
+  });
+
+  it("labels paper cash as available cash rather than equity", async () => {
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("Available cash");
+    expect(container.textContent).not.toContain("Equity");
+  });
+
+  it("keeps distinct connection states (identity, market data, broker)", async () => {
+    reset({ analyticsToken: { connected: false }, brokerProfile: { profile: null } });
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("StrikeNova identity");
+    expect(container.textContent).toContain("Market data access");
+    expect(container.textContent).toContain("Broker connection");
+    expect(container.textContent).toContain("Not connected");
+  });
+
+  it("does not load persisted GEX history on the dashboard hook", async () => {
+    mount();
+    await flush();
+    expect(h.state.gexOptions).toMatchObject({ loadHistory: false, symbol: "NIFTY" });
+  });
+
+  it("shows a network expiry error with Retry and recovers on the same symbol", async () => {
+    getExpiries.mockRejectedValueOnce(new Error("network down"));
+    const { container } = mount();
+    await flush();
+
+    const alert = [...container.querySelectorAll('[role="alert"]')].find((el) =>
+      el.textContent.includes("network down")
     );
-  });
-});
+    expect(alert).toBeTruthy();
+    expect(container.textContent).toContain("Welcome back");
+    expect(container.textContent).not.toContain("Your session has expired");
+    expect(container.textContent).not.toContain("Connect market data to load quotes");
+    expect(getExpiries).toHaveBeenNthCalledWith(1, "NIFTY");
 
-describe("Dashboard chain/expiry state transitions", () => {
-  it("clears the previous expiry in the same update when the symbol changes", async () => {
+    const retry = alert.querySelector("button");
+    expect(retry).toBeTruthy();
+    click(retry);
+    await flush();
+
+    expect(getExpiries).toHaveBeenCalledTimes(2);
+    expect(getExpiries).toHaveBeenNthCalledWith(2, "NIFTY");
+    expect(container.textContent).not.toContain("network down");
+    expect(h.state.gexOptions.expiry).toBe("2026-12-31");
+  });
+
+  it("shows an HTTP 5xx expiry error without signing the user out", async () => {
+    getExpiries.mockRejectedValueOnce({
+      response: { status: 503 },
+      message: "Service Unavailable",
+    });
     const { container } = mount();
     await flush();
 
-    expect(h.state.chainCalls.at(-1)).toEqual(["NIFTY", "2026-12-29", true]);
-    h.state.chainCalls.length = 0;
-
-    click(findSymbolButton(container, "BANKNIFTY"));
-    // Before the new expiries load, no render may feed the old expiry into
-    // the new symbol's chain feed.
-    expect(
-      h.state.chainCalls.some(([sym, exp]) => sym === "BANKNIFTY" && exp === "2026-12-29")
-    ).toBe(false);
-    expect(h.state.chainCalls.some(([sym, exp]) => sym === "BANKNIFTY" && exp === null)).toBe(true);
-
-    await flush();
-    // Once the new symbol's expiries resolve, the first expiry is used again.
-    expect(h.state.chainCalls.at(-1)).toEqual(["BANKNIFTY", "2026-12-29", true]);
+    expect(container.textContent).toContain("Service Unavailable");
+    expect(container.textContent).toContain("Welcome back");
+    expect(container.textContent).not.toContain("Your session has expired");
+    expect(retryForMessage(container, "Service Unavailable")).toBeTruthy();
   });
 
-  it("ignores expiry responses from a previous symbol", async () => {
-    const pending = {};
-    h.state.expiryHandler = (symbol) =>
-      new Promise((resolve, reject) => {
-        pending[symbol] = { resolve, reject };
-      });
+  it("turns an expiry-request 401 into an expired-session state", async () => {
+    reset({ expiriesReject: { response: { status: 401 }, message: "session expired" } });
     const { container } = mount();
     await flush();
-    expect(pending.NIFTY).toBeDefined();
+    expect(container.textContent).toContain("Your session has expired");
+    expect(container.textContent).not.toContain("Welcome back");
+  });
 
-    click(findSymbolButton(container, "BANKNIFTY"));
+  it("explains an empty expiry list instead of asking to connect market data", async () => {
+    getExpiries.mockResolvedValueOnce({ expiries: [] });
+    const { container } = mount();
     await flush();
-    expect(pending.BANKNIFTY).toBeDefined();
-    expect(h.state.chainCalls.at(-1)).toEqual(["BANKNIFTY", null, true]);
+    expect(container.textContent).toContain("No expiries available for NIFTY");
+    expect(container.textContent).not.toContain("Connect market data to load quotes");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(findButton(container, "Retry")).toBeUndefined();
+  });
 
+  it("honors the market-data feed's session-expired signal after identity verification", async () => {
+    reset({ chainSessionExpired: true });
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("Your session has expired");
+    expect(container.textContent).not.toContain("Welcome back");
+  });
+
+  it("shows a stale banner instead of claiming live data when the chain feed errors", async () => {
+    reset({ chainError: "feed down", lastUpdated: new Date() });
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("Market-data refresh failed");
+    expect(container.textContent).toContain("STALE");
+  });
+
+  it("forwards the legacy ?view=chain deep link to the Market Explorer chain", async () => {
+    reset({ searchParams: new URLSearchParams("view=chain") });
+    mount();
+    await flush();
+    expect(h.state.routerReplace).toHaveBeenCalledWith("/market?tab=chain");
+  });
+
+  it("shows a session-expired state without clobbering identity", async () => {
+    reset({ loggedIn: false });
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("Your session has expired");
+  });
+
+  it("surfaces capital errors with a retry instead of zero-filling", async () => {
+    reset({ capitalReject: { message: "capital unavailable" } });
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("capital unavailable");
+    expect(container.textContent).toContain("Retry");
+  });
+
+  it("shows a fresh live snapshot's Net GEX and freshness label instead of a persisted history value", async () => {
+    reset({
+      latestSnapshot: { capturedAt: new Date().toISOString(), netGex: 123456 },
+      gexAnalytics: { current: { netGex: 987654 } },
+    });
+    const { container } = mount();
+    await flush();
+    const [tile] = tileContents(container, "Live chain Net GEX");
+    expect(tile).toContain("+₹1.23 L");
+    expect(tile).not.toContain("+₹9.88 L");
+    expect(tile).toContain("Calculated from the current option-chain payload");
+  });
+
+  it("keeps a fresh live value when historical analytics arrive after the capture", async () => {
+    reset({
+      latestSnapshot: { capturedAt: new Date().toISOString(), netGex: 123456 },
+      gexAnalytics: null,
+    });
+    const { container, root } = mount();
+    await flush();
+    expect(tileContents(container, "Live chain Net GEX")[0]).toContain("+₹1.23 L");
+
+    h.state.gexAnalytics = { current: { netGex: 987654 } };
     await act(async () => {
-      pending.BANKNIFTY.resolve({ expiries: ["2027-01-28"] });
+      root.render(<HomeCommandCentre />);
       await Promise.resolve();
     });
     await flush();
-    expect(h.state.chainCalls.at(-1)).toEqual(["BANKNIFTY", "2027-01-28", true]);
 
-    await act(async () => {
-      pending.NIFTY.resolve({ expiries: ["2026-12-29"] });
-      await Promise.resolve();
-    });
-    await flush();
-    expect(h.state.chainCalls.at(-1)).toEqual(["BANKNIFTY", "2027-01-28", true]);
-    expect(
-      h.state.chainCalls.some(
-        ([sym, exp]) => sym === "BANKNIFTY" && exp === "2026-12-29"
-      )
-    ).toBe(false);
-    expect(container.querySelector("select").value).toBe("2027-01-28");
+    const [tile] = tileContents(container, "Live chain Net GEX");
+    expect(tile).toContain("+₹1.23 L");
+    expect(tile).not.toContain("+₹9.88 L");
+    expect(tile).toContain("Calculated from the current option-chain payload");
   });
 
-  it("re-centers the ATM strike when returning to the chain view", async () => {
+  it("shows no live Net GEX and a stale label for an expired capture", async () => {
+    reset({
+      latestSnapshot: {
+        capturedAt: new Date(Date.now() - 11 * 60 * 1000).toISOString(),
+        netGex: 123456,
+      },
+    });
     const { container } = mount();
     await flush();
-    expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalledTimes(1);
+    const [tile] = tileContents(container, "Live chain Net GEX");
+    expect(tile).toContain("—");
+    expect(tile).not.toContain("+₹1.23 L");
+    expect(tile).toContain("Live GEX capture is stale");
+  });
 
-    click(findViewButton(container, "Dashboard Analytics"));
-    await flush();
-    click(findViewButton(container, "Option Chain"));
-    await flush();
+  it("fails safely for missing, invalid and future-dated capture timestamps", async () => {
+    const values = [undefined, "not-a-timestamp", new Date(Date.now() + 5 * 60 * 1000).toISOString()];
+    for (const capturedAt of values) {
+      reset({ latestSnapshot: { capturedAt, netGex: 123456 } });
+      const { container } = mount();
+      await flush();
+      const [tile] = tileContents(container, "Live chain Net GEX");
+      expect(tile).toContain("—");
+      expect(tile).not.toContain("+₹1.23 L");
+      expect(tile).toContain("Live GEX capture is stale");
+      unmountAll();
+    }
+  });
 
-    expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalledTimes(2);
+  it("does not present a retained previous snapshot as current when the live feed fails", async () => {
+    reset({
+      latestSnapshot: { capturedAt: new Date().toISOString(), netGex: 123456 },
+      chainError: "feed down",
+      lastUpdated: new Date(),
+    });
+    const { container } = mount();
+    await flush();
+    const [tile] = tileContents(container, "Live chain Net GEX");
+    expect(tile).toContain("—");
+    expect(tile).not.toContain("+₹1.23 L");
+    expect(tile).toContain("Live GEX capture is stale");
+    expect(container.textContent).toContain("Market-data refresh failed");
+  });
+
+  it("clears a stale broker profile when a later refresh fails and restores it on success", async () => {
+    const capital = {
+      paper_available_cash: { value: 100000, source: "CALCULATED", status: "available" },
+      capital_used: { value: 12500, source: "CALCULATED", status: "available" },
+      paper_starting_capital: { value: 500000, source: "CALCULATED", status: "available" },
+      status: "available",
+    };
+    getBrokerProfile
+      .mockResolvedValueOnce({ profile: { name: "Trader One" } })
+      .mockRejectedValueOnce(new Error("broker refresh failed"))
+      .mockResolvedValueOnce({ profile: { name: "Trader Two" } });
+    getPaperCapital
+      .mockRejectedValueOnce(new Error("capital unavailable"))
+      .mockResolvedValueOnce(capital)
+      .mockResolvedValueOnce(capital);
+    getPaperOrdersFiltered
+      .mockResolvedValueOnce({ orders: [] })
+      .mockRejectedValueOnce(new Error("orders unavailable"))
+      .mockResolvedValueOnce({ orders: [] });
+
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("Broker OAuth session is active");
+
+    click(retryForMessage(container, "capital unavailable"));
+    await flush();
+    expect(container.textContent).toContain("broker refresh failed");
+    expect(container.textContent).toContain("Error");
+    expect(container.textContent).not.toContain("Broker OAuth session is active");
+    expect(getBrokerProfile).toHaveBeenCalledTimes(2);
+
+    click(retryForMessage(container, "orders unavailable"));
+    await flush();
+    expect(container.textContent).not.toContain("broker refresh failed");
+    expect(container.textContent).toContain("Broker OAuth session is active");
+    expect(container.textContent).toContain("Connected");
+    expect(getBrokerProfile).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not let an older loadAll broker response overwrite a newer refresh", async () => {
+    const capital = {
+      paper_available_cash: { value: 100000, source: "CALCULATED", status: "available" },
+      capital_used: { value: 12500, source: "CALCULATED", status: "available" },
+      paper_starting_capital: { value: 500000, source: "CALCULATED", status: "available" },
+      status: "available",
+    };
+    const older = deferred();
+    const newer = deferred();
+    getBrokerProfile.mockResolvedValueOnce({ profile: { name: "Initial" } });
+    getPaperCapital
+      .mockRejectedValueOnce(new Error("capital unavailable"))
+      .mockResolvedValue(capital);
+    getPaperOrdersFiltered.mockRejectedValueOnce(new Error("orders unavailable"));
+    getBrokerProfile
+      .mockImplementationOnce(() => older.promise)
+      .mockImplementationOnce(() => newer.promise);
+
+    const { container } = mount();
+    await flush();
+    const retries = [...container.querySelectorAll('[role="alert"] button')].filter((b) =>
+      b.textContent.includes("Retry")
+    );
+    expect(retries.length).toBeGreaterThanOrEqual(2);
+
+    // Two retries start in one batch before React removes the error controls.
+    act(() => {
+      retries[0].dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      retries[1].dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+    expect(getBrokerProfile).toHaveBeenCalledTimes(3);
+
+    newer.resolve({ profile: { name: "Newer" } });
+    await flush();
+    expect(container.textContent).toContain("Broker OAuth session is active");
+
+    older.reject(new Error("older refresh failed"));
+    await flush();
+    expect(container.textContent).not.toContain("older refresh failed");
+    expect(container.textContent).toContain("Broker OAuth session is active");
+    expect(container.textContent).not.toContain("Error");
   });
 });

@@ -1,7 +1,9 @@
 "use client";
-import { useState, useEffect, useCallback } from "react";
-import { C } from "@/lib/ui";
+import { useState, useEffect, useCallback, useRef } from "react";
+import { C, useIsMobile } from "@/lib/ui";
 import { useAuth } from "@/lib/useAuth";
+import PageHeader from "@/components/app/PageHeader";
+import { ErrorState, Notice } from "@/components/app/DataState";
 import {
   loginUrl,
   connectBroker,
@@ -194,7 +196,7 @@ function FlashMessage({ text, isError }) {
 
 // ─── Auth form (logged out) ────────────────────────────────────────────────
 
-function AuthForm({ authLogin, authRegister }) {
+function AuthForm({ authLogin, authRegister, authError, clearAuthError }) {
   const [mode, setMode] = useState("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -229,6 +231,7 @@ function AuthForm({ authLogin, authRegister }) {
     setMode((m) => (m === "login" ? "register" : "login"));
     setMessage(null);
     setIsError(false);
+    clearAuthError?.();
   };
 
   return (
@@ -285,6 +288,7 @@ function AuthForm({ authLogin, authRegister }) {
                 setMode(m);
                 setMessage(null);
                 setIsError(false);
+                clearAuthError?.();
               }}
               style={{
                 flex: 1,
@@ -341,7 +345,7 @@ function AuthForm({ authLogin, authRegister }) {
             onBlur={(e) => { e.target.style.borderColor = C.border; }}
           />
 
-          <FlashMessage text={message} isError={isError} />
+          <FlashMessage text={message || authError || null} isError={isError || !!authError} />
 
           <button
             type="submit"
@@ -400,7 +404,7 @@ function AuthForm({ authLogin, authRegister }) {
 
 // ─── Account section ───────────────────────────────────────────────────────
 
-function AccountSection({ user, onLogout }) {
+export function AccountSection({ user, onLogout }) {
   return (
     <div style={card}>
       {/* Header row */}
@@ -460,7 +464,7 @@ function AccountSection({ user, onLogout }) {
 
 // ─── Broker connection section ─────────────────────────────────────────────
 
-function BrokerSection() {
+export function BrokerSection({ connected = null, onStatusChange } = {}) {
   const [apiKey, setApiKey] = useState("");
   const [apiSecret, setApiSecret] = useState("");
   const [loading, setLoading] = useState(false);
@@ -477,6 +481,7 @@ function BrokerSection() {
       setMessage(`Credentials stored. Status: ${result.status}`);
       setApiKey("");
       setApiSecret("");
+      onStatusChange?.();
     } catch (err) {
       setMessage(err?.response?.data?.detail || err.message || "Failed to store credentials");
       setIsError(true);
@@ -497,7 +502,13 @@ function BrokerSection() {
         }}
       >
         <div style={sectionTitle}>Broker Connection</div>
-        <StatusChip active={false} label="NOT CONNECTED" />
+        {connected === null ? (
+          <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: 0.5, color: C.faint }}>STATUS UNAVAILABLE</span>
+        ) : connected ? (
+          <StatusChip active label="CONNECTED" />
+        ) : (
+          <StatusChip active={false} label="NOT CONNECTED" />
+        )}
       </div>
 
       {/* Broker card */}
@@ -578,19 +589,43 @@ function BrokerSection() {
 
 // ─── Analytics Token section ───────────────────────────────────────────────
 
-function AnalyticsTokenSection() {
+export function AnalyticsTokenSection({ onStatusChange } = {}) {
   const [hasToken, setHasToken] = useState(null);
   const [tokenInput, setTokenInput] = useState("");
   const [loading, setLoading] = useState(false);
+  const [statusLoading, setStatusLoading] = useState(false);
+  const [statusError, setStatusError] = useState(null);
   const [message, setMessage] = useState(null);
   const [isError, setIsError] = useState(false);
 
+  const requestIdRef = useRef(0);
+  const mountedRef = useRef(false);
+
+  useEffect(() => {
+    // Set on every setup, not only the initial render. React Strict Mode
+    // replays setup -> cleanup -> setup in development, and the effect must
+    // be marked mounted again after the replay.
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
   const checkStatus = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
+    setStatusLoading(true);
+    setStatusError(null);
     try {
       const result = await getAnalyticsTokenStatus();
-      setHasToken(result.has_analytics_token);
-    } catch {
-      setHasToken(null);
+      if (!mountedRef.current || requestId !== requestIdRef.current) return;
+      setHasToken(Boolean(result?.has_analytics_token));
+      setStatusError(null);
+    } catch (err) {
+      if (!mountedRef.current || requestId !== requestIdRef.current) return;
+      // Keep the last confirmed status; surface the refresh failure separately.
+      setStatusError(err?.response?.data?.detail || err?.message || "Could not check analytics token status");
+    } finally {
+      if (mountedRef.current && requestId === requestIdRef.current) {
+        setStatusLoading(false);
+      }
     }
   }, []);
 
@@ -598,39 +633,69 @@ function AnalyticsTokenSection() {
     checkStatus();
   }, [checkStatus]);
 
+  const invalidateStatusRead = () => {
+    // Invalidate any in-flight status read so it cannot overwrite the mutation.
+    requestIdRef.current += 1;
+    setStatusLoading(false);
+  };
+
   const handleStore = async (e) => {
     e.preventDefault();
+    invalidateStatusRead();
     setLoading(true);
     setMessage(null);
     setIsError(false);
     try {
       await connectAnalyticsToken(tokenInput);
+      // The mutation result is confirmed state. Keep mutation loading
+      // independent from the follow-up status refresh.
+      setHasToken(true);
       setMessage("Analytics Token stored successfully.");
       setTokenInput("");
-      checkStatus();
+      void checkStatus();
+      onStatusChange?.();
     } catch (err) {
       setMessage(err?.response?.data?.detail || err.message || "Failed to store token");
       setIsError(true);
+      // A failed save can have invalidated an accurate initial read. Refresh
+      // again so an existing token is not left looking unknown.
+      void checkStatus();
     } finally {
       setLoading(false);
     }
   };
 
   const handleRemove = async () => {
+    invalidateStatusRead();
     setLoading(true);
     setMessage(null);
     setIsError(false);
     try {
       await removeAnalyticsToken();
+      setHasToken(false);
       setMessage("Analytics Token removed.");
-      checkStatus();
+      void checkStatus();
+      onStatusChange?.();
     } catch (err) {
       setMessage(err?.response?.data?.detail || err.message || "Failed to remove token");
       setIsError(true);
+      void checkStatus();
     } finally {
       setLoading(false);
     }
   };
+
+  const statusLabel = statusError
+    ? hasToken === null
+      ? "STATUS UNAVAILABLE"
+      : hasToken
+        ? "CONNECTED"
+        : "NOT CONNECTED"
+    : hasToken === null
+      ? "CHECKING…"
+      : hasToken
+        ? "CONNECTED"
+        : "NOT CONNECTED";
 
   return (
     <div style={card}>
@@ -646,15 +711,39 @@ function AnalyticsTokenSection() {
         <div style={sectionTitle}>Analytics Token</div>
         <StatusChip
           active={hasToken === true}
-          label={
-            hasToken === null
-              ? "CHECKING…"
-              : hasToken
-                ? "CONNECTED"
-                : "NOT CONNECTED"
-          }
+          label={statusLabel}
         />
       </div>
+
+      {statusError ? (
+        <div
+          role="alert"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            flexWrap: "wrap",
+            fontSize: 11.5,
+            color: C.red,
+            background: "rgba(228,90,90,0.08)",
+            border: "1px solid rgba(228,90,90,0.25)",
+            borderRadius: 8,
+            padding: "8px 10px",
+            marginBottom: 12,
+          }}
+        >
+          <span>{statusError}</span>
+          <button
+            type="button"
+            onClick={() => { void checkStatus(); }}
+            disabled={statusLoading}
+            style={{ ...btnOutline, padding: "3px 10px", fontSize: 11 }}
+          >
+            {statusLoading ? "Checking…" : "Retry"}
+          </button>
+        </div>
+      ) : null}
 
       {hasToken ? (
         <div>
@@ -706,12 +795,24 @@ function AnalyticsTokenSection() {
 
 // ─── Main Settings page ────────────────────────────────────────────────────
 
+function SettingsSectionLabel({ children, hint }) {
+  return (
+    <div style={{ margin: "18px 0 8px" }}>
+      <div style={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, textTransform: "uppercase", color: C.muted }}>
+        {children}
+      </div>
+      {hint ? <div style={{ fontSize: 12, color: C.faint, marginTop: 3, lineHeight: 1.55 }}>{hint}</div> : null}
+    </div>
+  );
+}
+
 export default function SettingsPage() {
-  const { user, loading, isLoggedIn, login, register, logout } = useAuth();
+  const { user, loading, isLoggedIn, login, register, logout, clearAuthError, sessionError, authError, logoutError, error, accountInactive, refresh } = useAuth();
+  const isMobile = useIsMobile();
 
   if (loading) {
     return (
-      <div style={{ maxWidth: 700 }}>
+      <div style={{ maxWidth: 760 }}>
         <div style={{ textAlign: "center", padding: "60px 20px", color: C.muted, fontSize: 13 }}>
           Checking authentication…
         </div>
@@ -720,13 +821,77 @@ export default function SettingsPage() {
   }
 
   return (
-    <div style={{ maxWidth: 700 }}>
-      {!isLoggedIn ? (
-        <AuthForm authLogin={login} authRegister={register} />
+    <div style={{ maxWidth: 820 }}>
+      <PageHeader
+        eyebrow="Account"
+        title="Settings"
+        purpose="Your StrikeNova account, security and connection preferences."
+        isMobile={isMobile}
+        breadcrumb={[{ label: "Home", href: "/dashboard" }, { label: "Settings" }]}
+      />
+
+      {accountInactive ? (
+        <ErrorState
+          title="Your account is not active"
+          message="Your StrikeNova account is not active. Protected pages are unavailable. Retry after the account is reactivated."
+          onRetry={refresh}
+        />
+      ) : !isLoggedIn && sessionError ? (
+        <ErrorState
+          title="Could not check your session"
+          message={sessionError}
+          onRetry={refresh}
+        />
+      ) : !isLoggedIn ? (
+        <AuthForm authLogin={login} authRegister={register} authError={authError} clearAuthError={clearAuthError} />
       ) : (
         <>
+          {sessionError ? (
+            <div style={{ marginBottom: 16 }}>
+              <Notice tone="negative" icon="alert">
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  {sessionError}
+                  <button
+                    type="button"
+                    onClick={refresh}
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      color: C.gold,
+                      background: C.strategyDim,
+                      border: "1px solid rgba(201,161,90,0.4)",
+                      borderRadius: 6,
+                      padding: "4px 10px",
+                      cursor: "pointer",
+                      fontFamily: "inherit",
+                    }}
+                  >
+                    Retry
+                  </button>
+                </span>
+              </Notice>
+            </div>
+          ) : null}
+          {logoutError ? (
+            <div style={{ marginBottom: 16 }}>
+              <Notice tone="negative" icon="alert">
+                {logoutError}
+              </Notice>
+            </div>
+          ) : null}
+          <SettingsSectionLabel hint="Profile and platform session. Password sign-in and sign-out controls are enforced by the backend; this screen does not bypass or weaken them.">
+            Profile &amp; security
+          </SettingsSectionLabel>
           <AccountSection user={user} onLogout={logout} />
+
+          <SettingsSectionLabel hint="Broker trading access is separate from your platform login and from read-only market data.">
+            Broker trading connection
+          </SettingsSectionLabel>
           <BrokerSection />
+
+          <SettingsSectionLabel hint="Read-only market-data access. The token value is encrypted at rest and never shown here.">
+            Market data access
+          </SettingsSectionLabel>
           <AnalyticsTokenSection />
         </>
       )}

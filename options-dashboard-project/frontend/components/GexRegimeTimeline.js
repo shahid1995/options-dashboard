@@ -33,6 +33,24 @@ function fmtTime(ts) {
   return d.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" });
 }
 
+export function normalizeRegimeDurationCertainty(value) {
+  // Only an explicit boolean is a known certainty. Missing, null, and invalid
+  // values remain unknown instead of being treated as exact or lower-bound.
+  if (value === true) return true;
+  if (value === false) return false;
+  return null;
+}
+
+export function formatRegimeDuration(duration, certainty) {
+  if (certainty === true) {
+    return `Duration: ≥ ${duration} periods (lower bound)`;
+  }
+  if (certainty === false) {
+    return `Duration: ${duration} periods`;
+  }
+  return `Duration: ${duration} periods (certainty unavailable)`;
+}
+
 function fmtGex(v) {
   if (v == null || !Number.isFinite(v)) return "—";
   const abs = Math.abs(v);
@@ -68,7 +86,9 @@ function RegimeTooltip({ active, payload }) {
       {d.regimeTransition && (
         <div style={{ color: C.faint }}>Transition: {d.regimeTransition}</div>
       )}
-      <div style={{ color: C.faint }}>Duration: {d.regimeDuration} periods</div>
+      <div style={{ color: C.faint }}>
+        {formatRegimeDuration(d.regimeDuration, d.regimeDurationCertainty)}
+      </div>
     </div>
   );
 }
@@ -83,6 +103,9 @@ export default function GexRegimeTimeline({ data, isMobile = false }) {
       spot: r.spot,
       regimeTransition: r.regimeTransition,
       regimeDuration: r.regimeDuration,
+      regimeDurationCertainty: normalizeRegimeDurationCertainty(
+        r.regimeDurationIsLowerBound
+      ),
       // Use 1 for positive, -1 for negative, 0 for neutral (for bar height)
       regimeValue:
         r.regime === "POSITIVE_GAMMA" ? 1 : r.regime === "NEGATIVE_GAMMA" ? -1 : 0,
@@ -179,6 +202,24 @@ export default function GexRegimeTimeline({ data, isMobile = false }) {
 
       <div style={{ fontSize: 10, color: C.faint, marginTop: 8, textAlign: "center" }}>
         Regime = sign of aggregate Net GEX · Structural context, not directional signal
+      </div>
+
+      {/* Accessible certainty text for assistive technology and deterministic tests */}
+      <div
+        style={{
+          position: "absolute",
+          width: 1,
+          height: 1,
+          overflow: "hidden",
+          clip: "rect(0, 0, 0, 0)",
+          whiteSpace: "nowrap",
+        }}
+      >
+        {chartData.map((entry, index) => (
+          <span key={index}>
+            {formatRegimeDuration(entry.regimeDuration, entry.regimeDurationCertainty)}
+          </span>
+        ))}
       </div>
     </div>
   );

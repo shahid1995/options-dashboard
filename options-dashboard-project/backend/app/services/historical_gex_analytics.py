@@ -126,6 +126,7 @@ class GammaRegime:
     previous_regime: Optional[str] = None
     regime_transition: Optional[str] = None  # e.g. "NEGATIVE→POSITIVE"
     regime_duration: int = 0  # consecutive timestamps in current regime
+    regime_duration_is_lower_bound: Optional[bool] = None  # true, false, or unknown (None) when evidence is unavailable
 
 
 @dataclass
@@ -295,6 +296,29 @@ class GexAnalyticsEngine:
         if end:
             stmt = stmt.where(HistoricalGexSnapshot.open_time <= end)
         return [r[0] for r in self.db.execute(stmt).all()]
+
+    def get_previous_timestamps(
+        self, before: datetime, limit: int = 2
+    ) -> list[datetime]:
+        """Get up to `limit` eligible timestamps strictly before `before`.
+
+        Uses the same calc_version and SUCCESS status filters as
+        get_timestamps. The database applies the limit after ordering newest
+        first; the result is reversed to chronological order for calculations.
+        """
+        if limit <= 0:
+            return []
+        stmt = (
+            select(HistoricalGexSnapshot.open_time)
+            .where(HistoricalGexSnapshot.calc_version == self.calc_version)
+            .where(HistoricalGexSnapshot.status == "SUCCESS")
+            .where(HistoricalGexSnapshot.open_time < before)
+            .distinct()
+            .order_by(HistoricalGexSnapshot.open_time.desc())
+            .limit(limit)
+        )
+        rows = self.db.execute(stmt).all()
+        return [r[0] for r in reversed(rows)]
 
     def aggregate_strike(self, ts: datetime) -> list[StrikeGex]:
         """Aggregate GEX by strike at a single timestamp."""

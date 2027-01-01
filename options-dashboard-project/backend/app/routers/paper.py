@@ -49,6 +49,7 @@ from app.services.paper_execution import (
     find_exit_replay,
     get_open_positions,
     get_order_history,
+    get_order_counts,
     get_portfolio,
     reconcile,
     reset_portfolio,
@@ -499,6 +500,16 @@ def orders(
         limit=limit,
         offset=offset,
     )
+
+
+@router.get("/orders/counts")
+def order_counts(
+    user: AuthenticatedUser = Depends(CurrentUser()),
+    db: Session = Depends(get_db),
+):
+    """Server-authoritative per-status paper order counts."""
+    user_id, _access_token = require_session(user)
+    return get_order_counts(user_id, db)
 
 
 @router.get("/portfolio", response_model=PortfolioOut)

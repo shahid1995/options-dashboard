@@ -3,6 +3,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { C } from "@/lib/ui";
 import { loginUrl, registerEmail, loginEmail, loginGoogle, getGoogleState } from "@/lib/api";
 import { setSessionId } from "@/lib/session";
+import { resolvePublicSenderOrigin } from "@/lib/senderOrigin";
 import { useRouter } from "next/navigation";
 
 const INPUT_STYLE = {
@@ -57,35 +58,48 @@ const GOOGLE_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID || "";
  * id_token that we send to POST /auth/google.
  */
 function GoogleSignInButton({ onError }) {
+  const [googleLoading, setGoogleLoading] = useState(false);
+  const lockRef = useRef(false);
+
   const handleGoogleClick = () => {
+    // Synchronous lock: prevent duplicate requests before any async work.
+    if (lockRef.current) return;
+
     if (!GOOGLE_CLIENT_ID) {
       onError("Google Sign-In not configured.");
       return;
     }
 
+    const senderOrigin = resolvePublicSenderOrigin();
+    if (!senderOrigin) {
+      onError("Google Sign-In is not configured for this environment.");
+      return;
+    }
+
+    // Acquire the lock synchronously, then reflect it in UI state.
+    lockRef.current = true;
+    setGoogleLoading(true);
+
     // Phase A security: Get HMAC-signed state from backend for nonce binding.
-    // The backend generates a random nonce, embeds it in HMAC-signed state,
-    // and returns the state string.  We include:
-    //   - state: the HMAC-signed blob (returned to backend for validation)
-    //   - nonce: a simple random value Google embeds in the ID token
-    // On callback, we send both state and credential to the backend.
-    // The backend validates the HMAC, extracts the expected nonce, and
-    // compares it against the JWT nonce claim.
     getGoogleState()
       .then(({ state, nonce }) => {
-        const redirectUri = window.location.origin;
+        const redirectUri = senderOrigin;
         const params = new URLSearchParams({
           client_id: GOOGLE_CLIENT_ID,
           redirect_uri: redirectUri,
           response_type: "id_token",
           scope: "openid email profile",
-          nonce: nonce, // Backend-generated nonce — will be in JWT and validated
-          state: state, // HMAC-signed state — sent back for nonce binding
+          nonce: nonce,
+          state: state,
           prompt: "select_account",
         });
+        // Retain the lock until navigation occurs.
         window.location.href = `https://accounts.google.com/o/oauth2/v2/auth?${params}`;
       })
       .catch(() => {
+        // Release the lock so the user can retry.
+        lockRef.current = false;
+        setGoogleLoading(false);
         onError("Failed to initialize Google Sign-In. Please try again.");
       });
   };
@@ -112,6 +126,8 @@ function GoogleSignInButton({ onError }) {
       <button
         type="button"
         onClick={handleGoogleClick}
+        disabled={googleLoading}
+        aria-busy={googleLoading}
         style={{
           width: "100%",
           padding: "12px 24px",
@@ -144,7 +160,7 @@ function GoogleSignInButton({ onError }) {
           <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/>
           <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/>
         </svg>
-        Continue with Google
+        {googleLoading ? "Redirecting…" : "Continue with Google"}
       </button>
     </div>
   );
