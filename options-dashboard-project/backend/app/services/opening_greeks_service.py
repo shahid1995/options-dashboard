@@ -378,8 +378,6 @@ class OpeningGreeksService:
                 raise _BaseUnavailable("opening_universe_too_large")
         except UpstoxAuthenticationError:
             raise
-        except _BaseUnavailable:
-            raise
         except UpstoxEntitlementError as exc:
             raise _BaseUnavailable("entitlement_required") from exc
         except UpstoxBudgetExhaustedError as exc:

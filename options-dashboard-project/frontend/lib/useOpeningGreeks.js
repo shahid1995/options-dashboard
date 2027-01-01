@@ -398,6 +398,7 @@ export function useOpeningGreeks(symbol, enabled, liveSpot = null) {
   // currently covered universe.  The canonical opening payload (pair/opening
   // ATM) is preserved; only contract coverage is extended.
   useEffect(() => {
+    let cancelled = false;
     const payload = entry?.key === key ? entry.payload : null;
     if (
       !key ||

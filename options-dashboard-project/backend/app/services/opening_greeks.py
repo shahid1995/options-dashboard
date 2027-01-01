@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Any, Iterable
+from datetime import date, datetime, time, timezone
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.services.historical_greeks import (
