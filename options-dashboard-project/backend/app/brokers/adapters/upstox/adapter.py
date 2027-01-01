@@ -43,7 +43,11 @@ from app.brokers.domain.models import (
     InstrumentIdentity,
 )
 from app.services import upstox
-from app.services.upstox import UpstoxError
+from app.services.upstox import (
+    UpstoxError,
+    has_entitlement_signal,
+    has_invalid_token_signal,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -115,10 +119,24 @@ class UpstoxAdapter:
         metadata = {}
         if exc.error_code:
             metadata["provider_error_code"] = exc.error_code
-        if status in (401, 403):
+        if has_invalid_token_signal(status, exc.error_code, exc.message):
             return BrokerError(
                 BrokerErrorCode.TOKEN_EXPIRED,
                 exc.message or "Upstox session expired or unauthorized.",
+                status_code=status,
+                metadata=metadata,
+            )
+        if has_entitlement_signal(exc.error_code, exc.message):
+            return BrokerError(
+                BrokerErrorCode.ENTITLEMENT_REQUIRED,
+                exc.message or "Upstox Plus plan entitlement required for this data.",
+                status_code=status,
+                metadata=metadata,
+            )
+        if status == 403:
+            return BrokerError(
+                BrokerErrorCode.FORBIDDEN,
+                exc.message or "Upstox refused access (HTTP 403 forbidden).",
                 status_code=status,
                 metadata=metadata,
             )
@@ -127,18 +145,21 @@ class UpstoxAdapter:
                 BrokerErrorCode.MAINTENANCE,
                 "Upstox is in its daily maintenance window.",
                 status_code=status,
+                metadata=metadata,
             )
         if status == 429:
             return BrokerError(
                 BrokerErrorCode.RATE_LIMITED,
                 "Upstox rate limit reached — try again shortly.",
                 status_code=status,
+                metadata=metadata,
             )
         if status == 502 and str(exc.message).startswith("Could not reach Upstox"):
             return BrokerError(
                 BrokerErrorCode.NETWORK_ERROR,
                 f"Could not reach Upstox: {exc.message}",
                 status_code=status,
+                metadata=metadata,
             )
         return BrokerError(
             BrokerErrorCode.UPSTREAM_ERROR,

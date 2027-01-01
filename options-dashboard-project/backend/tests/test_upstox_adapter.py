@@ -20,8 +20,8 @@ from app.brokers.gateway import gateway
 from app.services.upstox import UpstoxError
 
 
-def upstox_error(status_code, message="boom"):
-    return UpstoxError(status_code, message)
+def upstox_error(status_code, message="boom", error_code=None):
+    return UpstoxError(status_code, message, error_code=error_code)
 
 
 def make_fetcher(body):
@@ -40,7 +40,7 @@ def make_fetcher(body):
     "status,expected",
     [
         (401, BrokerErrorCode.TOKEN_EXPIRED),
-        (403, BrokerErrorCode.TOKEN_EXPIRED),
+        (403, BrokerErrorCode.FORBIDDEN),
         (423, BrokerErrorCode.MAINTENANCE),
         (429, BrokerErrorCode.RATE_LIMITED),
         (500, BrokerErrorCode.UPSTREAM_ERROR),
@@ -54,6 +54,50 @@ async def test_adapter_maps_http_errors_to_canonical_codes(status, expected):
     assert exc.value.code is expected
     assert exc.value.status_code == status
     assert isinstance(exc.value, BrokerError)  # never a raw UpstoxError
+
+
+async def test_adapter_maps_invalid_token_signal_to_token_expired():
+    adapter = UpstoxAdapter(
+        "tok",
+        profile_fetcher=make_fetcher(
+            upstox_error(403, "Invalid token used to access API", error_code="UDAPI100050")
+        ),
+    )
+    with pytest.raises(BrokerError) as exc:
+        await adapter.get_profile()
+    assert exc.value.code is BrokerErrorCode.TOKEN_EXPIRED
+    assert exc.value.status_code == 403
+    assert exc.value.metadata["provider_error_code"] == "UDAPI100050"
+
+
+async def test_adapter_maps_explicit_entitlement_to_entitlement_required():
+    adapter = UpstoxAdapter(
+        "tok",
+        profile_fetcher=make_fetcher(
+            upstox_error(403, "Upstox Plus plan required", error_code="UDAPI1149")
+        ),
+    )
+    with pytest.raises(BrokerError) as exc:
+        await adapter.get_profile()
+    assert exc.value.code is BrokerErrorCode.ENTITLEMENT_REQUIRED
+    assert exc.value.code not in BrokerErrorCode.SESSION_CODES
+    assert exc.value.status_code == 403
+    assert exc.value.metadata["provider_error_code"] == "UDAPI1149"
+
+
+async def test_adapter_preserves_generic_forbidden_error_code_metadata():
+    adapter = UpstoxAdapter(
+        "tok",
+        profile_fetcher=make_fetcher(
+            upstox_error(403, "Forbidden", error_code="UDAPI1007")
+        ),
+    )
+    with pytest.raises(BrokerError) as exc:
+        await adapter.get_profile()
+    assert exc.value.code is BrokerErrorCode.FORBIDDEN
+    assert exc.value.code not in BrokerErrorCode.SESSION_CODES
+    assert exc.value.status_code == 403
+    assert exc.value.metadata["provider_error_code"] == "UDAPI1007"
 
 
 async def test_adapter_maps_network_error_to_network_error():

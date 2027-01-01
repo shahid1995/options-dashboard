@@ -34,6 +34,8 @@ from app.services import token_store
 from tests.test_helpers import create_test_identity
 from app.services.broker_margin import (
     BROKER_BAD_RESPONSE,
+    BROKER_ENTITLEMENT_REQUIRED,
+    BROKER_FORBIDDEN,
     BROKER_FUNDS_UNAVAILABLE,
     BROKER_MAINTENANCE,
     BROKER_MARGIN_UNAVAILABLE,
@@ -273,7 +275,21 @@ def test_map_margin_payload_preserves_required_and_rows():
 
 def test_classify_upstox_error_codes():
     assert classify_upstox_error(UpstoxError(401, "x"), "funds").code == BROKER_TOKEN_EXPIRED
-    assert classify_upstox_error(UpstoxError(403, "x"), "margin").code == BROKER_TOKEN_EXPIRED
+    assert classify_upstox_error(UpstoxError(403, "x"), "margin").code == BROKER_FORBIDDEN
+    assert (
+        classify_upstox_error(
+            UpstoxError(403, "Upstox Plus plan required", error_code="UDAPI1149"),
+            "margin",
+        ).code
+        == BROKER_ENTITLEMENT_REQUIRED
+    )
+    assert (
+        classify_upstox_error(
+            UpstoxError(403, "Invalid token", error_code="UDAPI100050"),
+            "margin",
+        ).code
+        == BROKER_TOKEN_EXPIRED
+    )
     assert classify_upstox_error(UpstoxError(423, "x"), "funds").code == BROKER_MAINTENANCE
     assert classify_upstox_error(UpstoxError(429, "x"), "funds").code == BROKER_RATE_LIMITED
     assert classify_upstox_error(UpstoxError(502, "x"), "funds").code == BROKER_FUNDS_UNAVAILABLE

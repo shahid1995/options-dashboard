@@ -23,7 +23,10 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.routers.deps import AuthenticatedUser, CurrentUser, get_session_id
 from app.services import token_store
-from app.services.analytics_token_validation import analytics_token_rejection_detail
+from app.services.analytics_token_validation import (
+    analytics_token_rejection_detail,
+    provider_restriction_detail,
+)
 from app.services.gex_history import (
     record_gex_snapshot,
     get_gex_snapshots,
@@ -293,6 +296,16 @@ async def trigger_capture(
                 ) from e
             token_store.clear_token(session_id)
             raise HTTPException(status_code=401, detail="Upstox session expired.") from e
+        if e.code in (BrokerErrorCode.FORBIDDEN, BrokerErrorCode.ENTITLEMENT_REQUIRED):
+            raise HTTPException(
+                status_code=403,
+                detail=provider_restriction_detail(
+                    e.status_code,
+                    e.message,
+                    e.metadata.get("provider_error_code"),
+                    analytics_token=access.source == SOURCE_ANALYTICS_TOKEN,
+                ),
+            ) from e
         raise HTTPException(status_code=502, detail=f"Upstox API error: {e.message}") from e
 
     # Capture and persist — scoped to this user

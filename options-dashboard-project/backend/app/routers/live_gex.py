@@ -25,7 +25,10 @@ from app.brokers.domain.errors import BrokerError, BrokerErrorCode
 from app.brokers.gateway import gateway
 from app.routers.deps import get_session_id
 from app.services import token_store
-from app.services.analytics_token_validation import analytics_token_rejection_detail
+from app.services.analytics_token_validation import (
+    analytics_token_rejection_detail,
+    provider_restriction_detail,
+)
 from app.services.live_gex import LiveGexService
 from app.services.market_data_access import (
     SOURCE_ANALYTICS_TOKEN,
@@ -108,6 +111,16 @@ async def _fetch_chain(
             raise HTTPException(
                 status_code=401,
                 detail="Upstox session expired. Please log in again.",
+            ) from e
+        if e.code in (BrokerErrorCode.FORBIDDEN, BrokerErrorCode.ENTITLEMENT_REQUIRED):
+            raise HTTPException(
+                status_code=403,
+                detail=provider_restriction_detail(
+                    e.status_code,
+                    e.message,
+                    e.metadata.get("provider_error_code"),
+                    analytics_token=source == SOURCE_ANALYTICS_TOKEN,
+                ),
             ) from e
         raise HTTPException(
             status_code=502,

@@ -57,6 +57,10 @@ FORBIDDEN_MESSAGE = (
     "Upstox refused market-data access for this token (HTTP 403 forbidden). "
     "Check the token and app permissions."
 )
+BROKER_FORBIDDEN_MESSAGE = (
+    "Upstox refused market-data access for this broker session (HTTP 403 "
+    "forbidden). Check the Upstox app permissions."
+)
 UNAVAILABLE_MESSAGE = (
     "Could not verify the Analytics Token with Upstox because the provider is "
     "temporarily unavailable. Try again."
@@ -154,6 +158,35 @@ def _is_entitlement_error(
     """True only when the provider gives an explicit entitlement signal."""
     del status_code  # A generic HTTP status is never proof of entitlement.
     return has_entitlement_signal(error_code, message)
+
+
+def broker_restriction_detail(
+    status_code: int | None,
+    message: str | None = None,
+    error_code: str | None = None,
+) -> str:
+    """Build a restriction detail for an OAuth broker session."""
+    classification = classify_provider_failure(status_code, message, error_code)
+    if classification.status == ENTITLEMENT:
+        return ENTITLEMENT_MESSAGE
+    if classification.status == FORBIDDEN:
+        return BROKER_FORBIDDEN_MESSAGE
+    if classification.status == INVALID:
+        return "Upstox session expired. Please log in again."
+    return UNAVAILABLE_MESSAGE
+
+
+def provider_restriction_detail(
+    status_code: int | None,
+    message: str | None = None,
+    error_code: str | None = None,
+    *,
+    analytics_token: bool,
+) -> str:
+    """Build a provider-restriction detail for the token source."""
+    if analytics_token:
+        return analytics_token_rejection_detail(status_code, message, error_code)
+    return broker_restriction_detail(status_code, message, error_code)
 
 
 def analytics_token_rejection_detail(
