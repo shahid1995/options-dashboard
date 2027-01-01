@@ -229,6 +229,7 @@ describe("Home Command Centre (/dashboard)", () => {
     expect(container.textContent).toContain("Historical gamma regime");
     expect(container.textContent).toContain("Last stored observation:");
     expect(container.textContent).toContain("29/12/2026");
+    expect(container.textContent).toContain("9:15:00 am");
   });
 
   it("labels paper cash as available cash rather than equity", async () => {

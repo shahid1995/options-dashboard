@@ -41,3 +41,59 @@ describe("GexRegimeTimeline", () => {
     expect(html).toContain("NEUTRAL");
   });
 });
+
+describe("GexRegimeTimeline duration certainty", () => {
+  function makeRegime(flag) {
+    return {
+      regimes: [
+        {
+          timestamp: "2026-08-26T09:15:00",
+          spot: 24200,
+          netGex: 50000,
+          regime: "POSITIVE_GAMMA",
+          regimeDuration: 2,
+          regimeDurationIsLowerBound: flag,
+        },
+      ],
+      count: 1,
+    };
+  }
+
+  it("shows a confirmed lower bound", () => {
+    const html = render(<GexRegimeTimeline data={makeRegime(true)} />);
+    expect(html).toContain("Duration: ≥ 2 periods (lower bound)");
+  });
+
+  it("shows an exact duration", () => {
+    const html = render(<GexRegimeTimeline data={makeRegime(false)} />);
+    expect(html).toContain("Duration: 2 periods");
+    expect(html).not.toContain("certainty unavailable");
+    expect(html).not.toContain("lower bound");
+  });
+
+  it("shows unknown certainty when the flag is missing", () => {
+    const data = {
+      regimes: [
+        {
+          timestamp: "2026-08-26T09:15:00",
+          spot: 24200,
+          netGex: 50000,
+          regime: "POSITIVE_GAMMA",
+          regimeDuration: 2,
+        },
+      ],
+      count: 1,
+    };
+    const html = render(<GexRegimeTimeline data={data} />);
+    expect(html).toContain("Duration: 2 periods (certainty unavailable)");
+    expect(html).not.toContain("lower bound");
+  });
+
+  it("shows unknown certainty for null and invalid values", () => {
+    for (const flag of [null, "yes", 42]) {
+      const html = render(<GexRegimeTimeline data={makeRegime(flag)} />);
+      expect(html).toContain("Duration: 2 periods (certainty unavailable)");
+      expect(html).not.toContain("lower bound");
+    }
+  });
+});

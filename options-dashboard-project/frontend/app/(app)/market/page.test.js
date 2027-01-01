@@ -244,6 +244,57 @@ describe("Market symbol and expiry transitions", () => {
     ).toBe(false);
   });
 
+  it("clears parent expiry when the symbol changes from Option Chain and returns to Overview", async () => {
+    h.tab = "overview";
+    h.expiriesBySymbol = {
+      NIFTY: ["2026-12-31"],
+      BANKNIFTY: ["2027-01-28"],
+    };
+    const bankExpiries = deferred();
+    h.deferredExpiries = { BANKNIFTY: bankExpiries };
+    const { container } = mount();
+    await flush();
+
+    expect(expirySelectValue(container)).toBe("2026-12-31");
+
+    const chainTab = [...container.querySelectorAll("[role=\"tab\"]")].find((tab) =>
+      tab.textContent.includes("Option Chain")
+    );
+    click(chainTab);
+    await flush();
+
+    const changeInstrument = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent.trim() === "Change instrument"
+    );
+    click(changeInstrument);
+    await flush();
+
+    // The parent expiry must not survive the instrument change while the
+    // chain view is open; the old expiry select is also gone from Overview.
+    expect(container.querySelector("#me-expiry")).toBeNull();
+
+    const overviewTab = [...container.querySelectorAll("[role=\"tab\"]")].find((tab) =>
+      tab.textContent.trim() === "Overview"
+    );
+    click(overviewTab);
+    await flush();
+
+    expect(api.getExpiries).toHaveBeenCalledWith("BANKNIFTY");
+    expect(expirySelectValue(container)).toBe("");
+    expect(
+      h.chainFeedCalls.some(
+        ([symbol, expiry, enabled]) =>
+          symbol === "BANKNIFTY" && expiry === "2026-12-31" && enabled
+      )
+    ).toBe(false);
+
+    bankExpiries.resolve({ expiries: ["2027-01-28"] });
+    await flush();
+
+    expect(expirySelectValue(container)).toBe("2027-01-28");
+    expect(h.chainFeedCalls).toContainEqual(["BANKNIFTY", "2027-01-28", true]);
+  });
+
   it("retries expiry fetch using the currently selected symbol, not the default", async () => {
     h.tab = "overview";
     h.expiriesBySymbol = { NIFTY: ["2026-12-31"], BANKNIFTY: ["2027-01-28"] };

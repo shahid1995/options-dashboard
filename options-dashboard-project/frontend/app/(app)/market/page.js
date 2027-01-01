@@ -337,7 +337,7 @@ function MarketExplorerPageInner() {
             panel={tabForPanel}
             compactHeader
             symbol={symbol}
-            onSymbolChange={setSymbol}
+            onSymbolChange={changeSymbol}
           />
         </div>
       )}

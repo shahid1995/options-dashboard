@@ -50,7 +50,7 @@ const signed = (v) =>
 const fmtSnapshotTime = (value) => {
   if (!value) return "timestamp unavailable";
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "timestamp unavailable" : date.toLocaleString("en-IN");
+  return Number.isNaN(date.getTime()) ? "timestamp unavailable" : date.toLocaleString("en-IN", { timeZone: "Asia/Kolkata" });
 };
 
 function PanelTitle({ children, action }) {
