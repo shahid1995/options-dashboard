@@ -630,6 +630,33 @@ describe("AnalyticsTokenSection — status and mutation coordination", () => {
     expect(findButtonWithText(container, "Replace Analytics Token")).toBeFalsy();
   });
 
+  it("shows a removal failure while the token remains unverified", async () => {
+    const unverified = {
+      has_analytics_token: true,
+      valid: null,
+      status: "unverified",
+      connection_id: "conn-unverified",
+      message: "Could not verify the Analytics Token with Upstox. Try again.",
+    };
+    getAnalyticsTokenStatus
+      .mockResolvedValueOnce(unverified)
+      .mockResolvedValue(unverified);
+    removeAnalyticsToken.mockRejectedValue({
+      response: { data: { detail: "Could not remove Analytics Token." } },
+      message: "Could not remove Analytics Token.",
+    });
+    const { container } = harness.mount();
+    await harness.flush();
+    expect(container.textContent).toContain("UNVERIFIED");
+
+    click(findButtonWithText(container, "Remove Analytics Token"));
+    await harness.flush();
+
+    expect(removeAnalyticsToken).toHaveBeenCalledWith("UPSTOX", "conn-unverified");
+    expect(container.textContent).toContain("UNVERIFIED");
+    expect(container.textContent).toContain("Could not remove Analytics Token.");
+  });
+
   it("shows a distinct provider entitlement error instead of invalid credentials", async () => {
     const container = await mountWithProviderError(
       "entitlement",

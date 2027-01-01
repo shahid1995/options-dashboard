@@ -88,6 +88,7 @@ class UserSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    session_type: Mapped[str] = mapped_column(String(20), default="platform")
     broker_connection_id: Mapped[str | None] = mapped_column(
         ForeignKey("broker_connections.id"), nullable=True
     )
@@ -251,13 +252,26 @@ def create_session_record(
 ) -> UserSession:
     """Create a durable session record linking session → user.
 
+    ``session_type`` records whether this login is platform authentication or
+    a broker OAuth session. It is derived from the session-scoped token store
+    entry at creation time, never from the user's durable identity source.
+
     broker_connection_id links the session to the specific broker
     connection used for authentication (nullable for backward compat).
     """
+    from app.services import token_store
+
+    cached = token_store.get_cached_token(session_id)
+    session_type = (
+        "platform"
+        if cached is None or token_store.is_platform_session_marker(cached)
+        else "broker"
+    )
     now = _utcnow()
     record = UserSession(
         user_id=user_id,
         session_hash=hash_session_id(session_id),
+        session_type=session_type,
         broker_connection_id=broker_connection_id,
         created_at=now,
         expires_at=now + SESSION_TTL,
@@ -797,26 +811,23 @@ def remove_analytics_token(
     db: Session,
     user_id: str,
     broker: str,
+    *,
+    connection_id: str | None = None,
 ) -> bool:
-    """Remove the Analytics Token from a user's broker connection.
+    """Remove the Analytics Token from a user's selected broker connection.
 
-    Phase 10.2B-6: If this was a data-only connection (broker_account_id='data-only'),
-    also update data_status to 'inactive'.
+    Uses the same user-owned connection selection as status: an explicit
+    ``connection_id`` must be owned by the user and belong to this broker with
+    connected status, active data authorization, and a stored token. Without an
+    id, the default token-bearing connection is preferred, then the first
+    active token-bearing connected connection.
 
     Returns True if a token was removed, False if none existed.
     """
-    broker_upper = broker.upper()
-    conn = (
-        db.query(BrokerConnection)
-        .filter(
-            BrokerConnection.user_id == user_id,
-            BrokerConnection.broker == broker_upper,
-            BrokerConnection.status == "connected",
-            BrokerConnection.is_default == True,
-        )
-        .first()
+    conn = get_analytics_connection(
+        db, user_id, broker, connection_id=connection_id
     )
-    if conn is None or conn.broker_analytics_token_encrypted is None:
+    if conn is None:
         return False
     conn.broker_analytics_token_encrypted = None
     conn.data_status = "inactive"

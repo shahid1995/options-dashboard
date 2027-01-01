@@ -125,6 +125,23 @@ def set_token(token: str, *, connection_id: str | None = None, expires_at=None, 
     return session_id
 
 
+def get_cached_token(session_id: str | None) -> str | None:
+    """Return the unexpired in-memory token value for a session, if present.
+
+    Unlike ``get_token()`` this never opens a DB session. Use it at session
+    creation to classify platform markers versus broker credentials without
+    perturbing the caller's transaction.
+    """
+    if not session_id:
+        return None
+    entry = _sessions.get(session_id)
+    if entry is None:
+        return None
+    if time.time() - entry["created_at"] > _SESSION_TTL_SECONDS:
+        return None
+    return entry["access_token"]
+
+
 def get_token(session_id: str | None) -> str | None:
     """Return the broker access token for the given session.
 

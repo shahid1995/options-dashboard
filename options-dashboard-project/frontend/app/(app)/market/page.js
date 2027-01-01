@@ -39,6 +39,7 @@ function OverviewPanel({ symbol, onChangeSymbol, expiries, expiry, onChangeExpir
   const spot = chain?.underlying_spot_price ?? null;
   const priceMode = priceModeLabel(marketStatus);
   const hasQuote = spot != null;
+  const connectionMessage = feedNoBrokerMessage || noBrokerMessage || "";
 
   return (
     <div
@@ -52,8 +53,8 @@ function OverviewPanel({ symbol, onChangeSymbol, expiries, expiry, onChangeExpir
       ) : feedNoBrokerToken || noBrokerToken ? (
         <div style={{ gridColumn: "1 / -1" }}>
           <NeedsConnection
-            title={/invalid|expired/i.test(noBrokerMessage || feedNoBrokerMessage || "") ? "Replace market data token" : "Connect market data"}
-            message={feedNoBrokerMessage || noBrokerMessage || "Market data access is not connected. Add the read-only Analytics Token in Connections."}
+            title={/invalid|expired/i.test(connectionMessage) ? "Replace market data token" : "Connect market data"}
+            message={connectionMessage || "Market data access is not connected. Add the read-only Analytics Token in Connections."}
             actionLabel="Open Connections"
             href="/brokers"
           />

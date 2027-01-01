@@ -22,6 +22,8 @@ export function useChainFeed(symbol, expiry, enabled) {
     setChain(null);
     chainRef.current = null;
     setError(null);
+    setNoBrokerToken(false);
+    setNoBrokerMessage(null);
     if (!enabled || !symbol || !expiry) return;
 
     let cancelled = false;
@@ -35,6 +37,8 @@ export function useChainFeed(symbol, expiry, enabled) {
       chainRef.current = data;
       setLastUpdated(new Date());
       setError(null);
+      setNoBrokerToken(false);
+      setNoBrokerMessage(null);
     };
 
     const poll = () => {

@@ -677,7 +677,7 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
     setMessage(null);
     setIsError(false);
     try {
-      await removeAnalyticsToken();
+      await removeAnalyticsToken("UPSTOX", tokenStatus?.connection_id || null);
       setTokenStatus({ has_analytics_token: false, valid: false, status: "not_connected" });
       setMessage("Analytics Token removed.");
       void checkStatus();
@@ -781,6 +781,11 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
             {tokenStatus?.message || "A token is stored, but Upstox validity could not be confirmed right now."}{" "}
             Market data requests will still be attempted with the stored token.
           </div>
+          {message ? (
+            <div style={{ marginBottom: 10 }}>
+              <FlashMessage text={message} isError={isError} />
+            </div>
+          ) : null}
           <button onClick={handleRemove} disabled={loading} style={{ ...btnDanger, opacity: loading ? 0.6 : 1 }}>
             {loading ? "Removing…" : "Remove Analytics Token"}
           </button>

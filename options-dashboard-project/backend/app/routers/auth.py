@@ -652,40 +652,42 @@ def _verify_google_token(credential: str, expected_nonce: str) -> dict | None:
 # ---------------------------------------------------------------------------
 
 @router.get("/status")
-def status(session_id: str | None = Depends(get_session_id)):
+def status(
+    session_id: str | None = Depends(get_session_id),
+    db: Session = Depends(get_db),
+):
     """Frontend calls this to check if the current session is valid."""
-    return {"logged_in": token_store.get_token(session_id) is not None}
+    if token_store.get_token(session_id) is not None:
+        return {"logged_in": True}
+    return {"logged_in": get_active_session(db, session_id) is not None}
 
 
 @router.get("/me")
-def me(session_id: str | None = Depends(get_session_id), db: Session = Depends(get_db)):
+def me(
+    user: AuthenticatedUser = Depends(CurrentUser()),
+    db: Session = Depends(get_db),
+):
     """Return the authenticated StrikeNova account without broker secrets."""
-    if token_store.get_token(session_id) is None:
-        raise HTTPException(status_code=401, detail="Not logged in")
-
-    session = get_active_session(db, session_id)
-    if session is None:
-        raise HTTPException(status_code=401, detail="StrikeNova session is invalid or expired")
-
-    user = db.query(User).filter(User.id == session.user_id).one_or_none()
-    if user is None or user.status != "active":
+    account = db.query(User).filter(User.id == user.user_id).one_or_none()
+    if account is None or account.status != "active":
         raise HTTPException(status_code=403, detail="StrikeNova account is not active")
 
     return {
-        "user_id": user.id,
-        "email": user.email,
-        "display_name": user.display_name,
-        "status": user.status,
-        "identity_source": user.identity_source,
-        "broker_provider": user.broker_provider,
-        "created_at": _serialize_utc(user.created_at),
-        "last_login_at": _serialize_utc(user.last_login_at),
+        "user_id": account.id,
+        "email": account.email,
+        "display_name": account.display_name,
+        "status": account.status,
+        "identity_source": account.identity_source,
+        "broker_provider": account.broker_provider,
+        "created_at": _serialize_utc(account.created_at),
+        "last_login_at": _serialize_utc(account.last_login_at),
     }
 
 
 @router.post("/logout")
 def logout(session_id: str | None = Depends(get_session_id), db: Session = Depends(get_db)):
-    if token_store.get_token(session_id) is None:
+    session = get_active_session(db, session_id)
+    if token_store.get_token(session_id) is None and session is None:
         raise HTTPException(status_code=401, detail="Not logged in")
 
     revoke_session(db, session_id)
@@ -839,17 +841,26 @@ async def analytics_token_status(
 @router.delete("/analytics-token")
 def delete_analytics_token(
     broker: str = Query(default="UPSTOX"),
+    connection_id: str | None = Query(default=None),
     user: AuthenticatedUser = Depends(CurrentUser()),
     db: Session = Depends(get_db),
 ):
-    """Remove the user's Analytics Token for this broker."""
-    removed = remove_analytics_token(db, user.user_id, broker)
+    """Remove the user's Analytics Token for this broker.
+
+    When ``connection_id`` is supplied it must identify a user-owned, connected
+    connection for this broker with an active stored token. Without it, the
+    same owned-connection selection used by status is applied.
+    """
+    broker_id = broker.upper()
+    removed = remove_analytics_token(
+        db, user.user_id, broker_id, connection_id=connection_id
+    )
     db.commit()
 
     if not removed:
         raise HTTPException(
             status_code=404,
-            detail=f"No Analytics Token found for {broker.upper()}",
+            detail=f"No Analytics Token found for {broker_id}",
         )
 
-    return {"ok": True, "broker": broker.upper(), "message": "Analytics Token removed"}
+    return {"ok": True, "broker": broker_id, "message": "Analytics Token removed"}

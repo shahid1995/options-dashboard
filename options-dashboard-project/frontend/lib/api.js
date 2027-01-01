@@ -93,8 +93,12 @@ export const connectAnalyticsToken = (analyticsToken, broker = "UPSTOX") =>
 export const getAnalyticsTokenStatus = (broker = "UPSTOX") =>
   api.get("/auth/analytics-token/status", { params: { broker } }).then((r) => r.data);
 
-export const removeAnalyticsToken = (broker = "UPSTOX") =>
-  api.delete("/auth/analytics-token", { params: { broker } }).then((r) => r.data);
+export const removeAnalyticsToken = (broker = "UPSTOX", connectionId = null) =>
+  api
+    .delete("/auth/analytics-token", {
+      params: connectionId ? { broker, connection_id: connectionId } : { broker },
+    })
+    .then((r) => r.data);
 
 export const getExpiries = (symbol) =>
   api.get(`/chains/${symbol}/expiries`).then((r) => r.data);

@@ -9,11 +9,12 @@ These tests cover the complete read-only market-data flow:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -36,6 +37,7 @@ from app.services.analytics_token_validation import (
     clear_validation_cache,
 )
 from app.services.upstox import UpstoxError
+from app.routers.deps import _resolve_user
 
 
 @pytest.fixture(autouse=True)
@@ -952,3 +954,288 @@ def test_google_session_without_market_data_ws_closes_4403():
         ) as ws:
             ws.receive_json()
     assert exc_info.value.code == 4403
+
+
+# ---------------------------------------------------------------------------
+# Platform session metadata survives cache loss / restart
+# ---------------------------------------------------------------------------
+
+
+def _google_login(monkeypatch, *, sub: str, email: str):
+    monkeypatch.setattr(
+        "app.routers.auth._verify_google_token",
+        lambda credential, expected_nonce: {
+            "sub": sub,
+            "email": email,
+            "name": "Platform Test",
+        },
+    )
+    resp = _client().post(
+        "/auth/google",
+        json={"credential": "test-jwt", "state": token_store.create_google_oauth_state()},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    return body["session_id"], body["user"]["user_id"]
+
+
+def _drop_memory_session(session_id: str):
+    token_store._sessions.pop(session_id, None)  # simulate backend restart
+    assert token_store._sessions.get(session_id) is None
+
+
+def test_new_google_session_survives_cache_loss_and_uses_analytics_token(monkeypatch):
+    unique = uuid4().hex
+    session_id, user_id = _google_login(
+        monkeypatch,
+        sub=f"google-{unique}",
+        email=f"google-{unique}@example.com",
+    )
+    _drop_memory_session(session_id)
+    assert token_store.get_token(session_id) is None
+    _store_token(user_id, "new-google-analytics-token")
+    mock = AsyncMock(return_value={"data": [{"expiry": "2026-12-31"}]})
+    monkeypatch.setattr(upstox, "get_option_contracts", mock)
+
+    resp = _client().get(
+        "/chains/NIFTY/expiries", headers={"X-Session-Id": session_id}
+    )
+    assert resp.status_code == 200
+    assert mock.await_args.args[0] == "new-google-analytics-token"
+
+
+def test_google_linked_upstox_session_survives_cache_loss(monkeypatch):
+    unique = uuid4().hex
+    email = f"linked-{unique}@example.com"
+    db = SessionLocal()
+    try:
+        user_id = str(uuid4())
+        db.add(
+            User(
+                id=user_id,
+                email=email,
+                status="active",
+                identity_source="upstox",
+                broker_provider="UPSTOX",
+                broker_user_id=f"broker-{unique}",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    session_id, logged_in_user_id = _google_login(
+        monkeypatch, sub=f"google-{unique}", email=email
+    )
+    assert logged_in_user_id == user_id
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == user_id).one()
+        assert user.identity_source == "upstox"
+        assert user.google_sub == f"google-{unique}"
+    finally:
+        db.close()
+
+    _drop_memory_session(session_id)
+    assert token_store.get_token(session_id) is None
+    db = SessionLocal()
+    try:
+        resolved = _resolve_user(db, session_id)
+        assert resolved.user_id == user_id
+        assert resolved.access_token is None
+    finally:
+        db.close()
+
+    _store_token(user_id, "linked-upstox-analytics-token")
+    mock = AsyncMock(return_value={"data": [{"expiry": "2026-12-31"}]})
+    monkeypatch.setattr(upstox, "get_option_contracts", mock)
+    client = _client()
+    assert client.get(
+        "/auth/status", headers={"X-Session-Id": session_id}
+    ).json() == {"logged_in": True}
+    assert client.get(
+        "/auth/me", headers={"X-Session-Id": session_id}
+    ).status_code == 200
+    resp = client.get(
+        "/chains/NIFTY/expiries", headers={"X-Session-Id": session_id}
+    )
+    assert resp.status_code == 200
+    assert mock.await_args.args[0] == "linked-upstox-analytics-token"
+    assert client.post(
+        "/auth/logout", headers={"X-Session-Id": session_id}
+    ).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "mutation,expected_status",
+    [
+        ("expired", 401),
+        ("revoked", 401),
+        ("suspended", 403),
+    ],
+)
+def test_platform_session_rejects_invalid_state_after_cache_loss(
+    monkeypatch, mutation, expected_status
+):
+    unique = uuid4().hex
+    session_id, user_id = _google_login(
+        monkeypatch,
+        sub=f"google-{unique}",
+        email=f"invalid-{unique}@example.com",
+    )
+    _drop_memory_session(session_id)
+    db = SessionLocal()
+    try:
+        session = get_active_session(db, session_id)
+        if mutation == "expired":
+            session.expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+        elif mutation == "revoked":
+            session.revoked_at = datetime.now(timezone.utc)
+        else:
+            user = db.query(User).filter(User.id == user_id).one()
+            user.status = "suspended"
+        db.commit()
+        with pytest.raises(HTTPException) as exc_info:
+            _resolve_user(db, session_id)
+        assert exc_info.value.status_code == expected_status
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# Analytics Token deletion targets the connection reported by status
+# ---------------------------------------------------------------------------
+
+
+def _make_connection(
+    db,
+    user_id: str,
+    *,
+    is_default: bool,
+    token: str | None = None,
+    broker_account_id: str = "acct",
+):
+    from app.crypto import encrypt
+
+    conn = BrokerConnection(
+        id=str(uuid4()),
+        user_id=user_id,
+        broker="UPSTOX",
+        broker_account_id=broker_account_id,
+        is_default=is_default,
+        status="connected",
+        data_status="active" if token else "inactive",
+        data_source="analytics_token" if token else None,
+        broker_analytics_token_encrypted=encrypt(token) if token else None,
+        connected_at=datetime.now(timezone.utc),
+    )
+    db.add(conn)
+    db.flush()
+    return conn.id
+
+
+def _seed_default_and_nondefault_tokens(user_id: str):
+    db = SessionLocal()
+    try:
+        default_id = _make_connection(
+            db, user_id, is_default=True, token=None, broker_account_id="default"
+        )
+        nondefault_id = _make_connection(
+            db,
+            user_id,
+            is_default=False,
+            token="reported-nondefault-token",
+            broker_account_id="nondefault",
+        )
+        db.commit()
+        return default_id, nondefault_id
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("send_connection_id", [False, True])
+def test_delete_removes_reported_nondefault_analytics_token(
+    monkeypatch, send_connection_id
+):
+    user_id, session_id = _make_platform_user("google")
+    default_id, nondefault_id = _seed_default_and_nondefault_tokens(user_id)
+    monkeypatch.setattr(
+        "app.routers.auth.validate_upstox_analytics_token",
+        AsyncMock(return_value=AnalyticsTokenValidation(VALID)),
+    )
+    client = _client()
+    status_resp = client.get(
+        "/auth/analytics-token/status?broker=UPSTOX",
+        headers={"X-Session-Id": session_id},
+    )
+    assert status_resp.status_code == 200
+    assert status_resp.json()["connection_id"] == nondefault_id
+
+    params = {"broker": "UPSTOX"}
+    if send_connection_id:
+        params["connection_id"] = status_resp.json()["connection_id"]
+    delete_resp = client.delete(
+        "/auth/analytics-token",
+        params=params,
+        headers={"X-Session-Id": session_id},
+    )
+    assert delete_resp.status_code == 200
+
+    db = SessionLocal()
+    try:
+        default = db.query(BrokerConnection).filter(BrokerConnection.id == default_id).one()
+        nondefault = db.query(BrokerConnection).filter(BrokerConnection.id == nondefault_id).one()
+        assert default.broker_analytics_token_encrypted is None
+        assert nondefault.broker_analytics_token_encrypted is None
+        assert nondefault.data_status == "inactive"
+        assert get_analytics_token(db, user_id, "UPSTOX") is None
+    finally:
+        db.close()
+
+
+def test_delete_with_unrelated_connection_id_does_not_remove_reported_token():
+    user_id, session_id = _make_platform_user("google")
+    default_id, nondefault_id = _seed_default_and_nondefault_tokens(user_id)
+    client = _client()
+    resp = client.delete(
+        "/auth/analytics-token",
+        params={"broker": "UPSTOX", "connection_id": default_id},
+        headers={"X-Session-Id": session_id},
+    )
+    assert resp.status_code == 404
+    db = SessionLocal()
+    try:
+        nondefault = db.query(BrokerConnection).filter(BrokerConnection.id == nondefault_id).one()
+        assert get_analytics_token(db, user_id, "UPSTOX") == "reported-nondefault-token"
+        assert nondefault.broker_analytics_token_encrypted is not None
+    finally:
+        db.close()
+
+
+def test_delete_cannot_remove_another_users_token():
+    owner_id, _ = _make_platform_user("google")
+    _, attacker_session = _make_platform_user("google")
+    db = SessionLocal()
+    try:
+        victim_connection_id = _make_connection(
+            db,
+            owner_id,
+            is_default=True,
+            token="victim-token",
+            broker_account_id="victim",
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    resp = _client().delete(
+        "/auth/analytics-token",
+        params={"broker": "UPSTOX", "connection_id": victim_connection_id},
+        headers={"X-Session-Id": attacker_session},
+    )
+    assert resp.status_code == 404
+    db = SessionLocal()
+    try:
+        assert get_analytics_token(db, owner_id, "UPSTOX") == "victim-token"
+    finally:
+        db.close()
