@@ -971,3 +971,70 @@ It should make it possible for a future engineer or AI agent to understand:
 - what would justify revisiting it.
 
 The goal is not to record every technical choice. The goal is to prevent architectural drift by preserving the decisions that future implementations must continue to respect.
+
+---
+
+## ADR-024 — Opening-to-Live Dashboard Greek Block
+
+**Status:** Active  
+**Date:** 2027-01-01  
+**Category:** Dashboard Analytics / Backend Data / Security
+
+### Context
+
+The workbook `Dashboard!B22:E25` and `S22:V25` compare live Greeks with
+morning opening Greeks for the current and next NIFTY expiry. ADR-022 clause 1
+limited Dashboard Analytics to one selected chain and no new endpoint. Two
+expiries cannot both be derived from that one feed, and the opening side needs
+the 09:15 first 3-minute candle open. Upstox exposes no bulk intraday candle
+call and the live chain drops option instrument keys.
+
+### Decision
+
+1. This block is the only exception to ADR-022 clause 1. It adds the
+   authenticated on-demand route `GET /chains/{symbol}/opening-greeks`, which
+   returns per-contract opening inputs, never Call/Put/Diff aggregates.
+2. Opening data uses the caller's broker token only. It fetches the exact
+   09:15 candle open for NIFTY spot and for required option contracts, computes
+   opening Greeks with the existing `calculate_greeks_for_candle` and expiry
+   logic, and normalises model annual theta to per-day (`1/365`) and vega per
+   1.00 volatility to per point (`0.01`). No lot multiplier is applied.
+3. Opening Greeks are explicitly model-derived from candle opens; live Greeks
+   remain broker-provided. The UI and payload preserve that provenance. The
+   close-based `OptionGreeks` table is not an opening source.
+4. No database table, migration, background collector, or persisted snapshot
+   is added. Successful opening values are cached only in process memory, keyed
+   by authenticated user, trade date and symbol. Missing results are never
+   cached as complete and cached data is never shared across users.
+5. The backend fetches only the union of the opening-anchored S Vega universe
+   and the live-ATM dynamic universe. Requests are bounded by a fixed universe
+   limit, bounded concurrency, a dedicated outbound budget whose combination
+   with the matrix budget stays under broker limits, and an authenticated
+   route rate limit.
+6. The block may use at most two additional `useChainFeed` subscriptions for
+   the current/next pair. A pair expiry matching the selected feed reuses that
+   feed; all additional feeds close when Dashboard Analytics unmounts. The pair
+   comes from the opening payload and is not relabelled from a changed expiry
+   list.
+7. The frontend computes the two expiry blocks and preserves the workbook
+   asymmetry: current-expiry Put Delta is absolute live sum minus absolute
+   opening sum; next-expiry Put Delta is signed. Diff is Call minus Put.
+   Missing inputs make only the affected metric unavailable.
+8. Existing Dashboard Analytics, canonical chain GEX, and `OptionGreeks`
+   semantics are unchanged. Scheduler/GEX background loops are not extended.
+
+### Consequences
+
+- A user's first view after 09:18 can fan out to many per-instrument intraday
+  calls when most of the chain is in range. The cache prevents repeat fetch fan
+  out in the same process; multiple backend workers or a restart can repeat it.
+- The universe limit or budget can make a large request incomplete. Metrics
+  with missing inputs are unavailable, never truncated or zero-filled.
+- Cross-worker cache sharing and durable opening snapshots remain out of scope.
+
+### Evidence
+
+- `options-dashboard-project/backend/app/services/opening_greeks.py`
+- `options-dashboard-project/backend/app/services/opening_greeks_service.py`
+- `options-dashboard-project/frontend/lib/dashboard/greekChange.js`
+- `options-dashboard-project/frontend/components/dashboard/GreekChangePanel.js`

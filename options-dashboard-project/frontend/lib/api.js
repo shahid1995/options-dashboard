@@ -111,6 +111,16 @@ export const getScenarioMatrix = (symbol, expiryDate) =>
     .get(`/chains/${symbol}/scenario-matrix`, { params: { expiry_date: expiryDate } })
     .then((r) => r.data);
 
+// Opening-to-live Greek baseline inputs (ADR-024). Returns per-contract
+// model opening values, never aggregate Call/Put/Diff.  live_spot is optional
+// and only selects the required opening universe for dynamic metrics.
+export const getOpeningGreeks = (symbol, liveSpot = null) =>
+  api
+    .get(`/chains/${symbol}/opening-greeks`, {
+      params: liveSpot == null ? {} : { live_spot: liveSpot },
+    })
+    .then((r) => r.data);
+
 // ---- Paper trading journal (DB-backed, trades + legs tables) ----
 
 export const submitPaperFill = (order) => api.post("/paper/fills", order).then((r) => r.data);

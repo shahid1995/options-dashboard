@@ -108,6 +108,54 @@ Do not add entries for:
 - Recorded ADR-023, superseding ADR-022 clause 6 gating only. No deployment;
   live Upstox and browser verification were not performed in this change.
 
+### 2027-01-01 — Dashboard opening-to-live Greek block (ADR-024)
+
+**Category:** Product | Architecture | Data
+
+**Change**
+
+- Added authenticated on-demand `GET /chains/{symbol}/opening-greeks` using the
+  caller's Upstox token to fetch the exact 09:15 IST first 3-minute candle open
+  for NIFTY spot and each required option contract. Opening Greeks are
+  reconstructed with the existing StrikeNova model (`calculate_greeks_for_candle`)
+  and normalised to theta per calendar day (`1/365`) and vega per 1% IV point
+  (`0.01`), with no lot multiplier and no database writes or shared cache.
+- Added a Dashboard Analytics block showing Delta, Theta, D Vega and S Vega for
+  Call, Put and Diff on the current and next expiry pair returned with opening
+  data. Dynamic metrics use live-ATM +/-150 thresholds; S Vega uses
+  opening-ATM +/-300 thresholds. Current-expiry Put Delta is absolute live sum
+  minus absolute opening sum; next-expiry Put Delta is signed; Diff is Call
+  minus Put. Missing inputs make only affected cells unavailable, never zero.
+- The block reuses the selected chain feed when its expiry matches the pair and
+  opens at most two additional `useChainFeed` subscriptions; the pair is fixed
+  from the opening response so rollover cannot relabel rows. The opening fetch
+  runs once when the view mounts, with one scheduled retry if the 09:15 candle
+  is not ready yet and a manual retry control.
+
+**Why**
+
+The workbook `Dashboard!B22:E25` and `S22:V25` compare live Greeks with 09:15
+opening Greeks for two expiries; ADR-022's single-feed limit could not provide
+two expiries or the opening baseline.
+
+**Impact**
+
+Adds one route, a dedicated outbound budget and route rate limit, process-local
+per-user opening cache, a pure frontend Greek-change model, and a presentational
+panel. No migration, collector, persisted snapshot, GEX change or existing chain
+Greek change. Restart or multiple workers can repeat broker fetches.
+
+**Verification**
+
+Backend focused tests (opening helper/service plus chains router) and frontend
+Vitest suite plus `next build` run locally; no live Upstox or browser
+verification was performed.
+
+**Related decision/invariant**
+
+ADR-024 (supersedes ADR-022 clause 1 for this block only); ADR-002, ADR-016,
+ADR-017, ADR-018, ADR-019 and INV-004 preserved.
+
 ### 2026-12 — Issue #211: historical option data and GEX Intelligence truthfulness
 
 - Fixed expired option-candle ingestion to request a bounded, contiguous

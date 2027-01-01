@@ -14,12 +14,16 @@ from app.routers.deps import AuthenticatedUser, CurrentUser, get_session_id
 from app.services import token_store
 from app.services.rate_limiter import rate_limiter
 from app.services.scenario_matrix_service import ScenarioMatrixService
+from app.services.opening_greeks import ContractDataError
+from app.services.opening_greeks_service import OpeningGreeksService
 from app.services.upstox_client import UpstoxAuthenticationError
 
 logger = logging.getLogger(__name__)
 
 # Stateless service: on-demand read-only matrix (ADR-023).
 _scenario_matrix_service = ScenarioMatrixService()
+# User-scoped, process-local, read-only opening baseline cache (ADR-024).
+_opening_greeks_service = OpeningGreeksService()
 
 router = APIRouter()
 
@@ -142,6 +146,44 @@ async def get_scenario_matrix(
     except UpstoxAuthenticationError as exc:
         if session_id:
             token_store.clear_token(session_id)
+        raise HTTPException(
+            status_code=401,
+            detail="Upstox session expired. Please log in again.",
+        ) from exc
+
+
+@router.get("/{symbol}/opening-greeks")
+async def get_opening_greeks(
+    symbol: str,
+    live_spot: float | None = Query(
+        default=None,
+        gt=0,
+        description="Optional current spot used only to select the required opening universe",
+    ),
+    user: AuthenticatedUser = Depends(CurrentUser()),
+    session_id: str | None = Depends(get_session_id),
+):
+    """Opening-to-live Greek inputs (ADR-024).
+
+    Returns per-contract opening values, never aggregate Call/Put/Diff.  The
+    caller's broker token is used; no shared cache, persistence or fallback.
+    """
+    symbol = resolve_symbol(symbol)
+    token = require_token(session_id)
+    rate_limiter.check(session_id, "/chains/opening-greeks")
+    try:
+        return await _opening_greeks_service.get_opening(
+            user_id=user.user_id,
+            token=token,
+            symbol=symbol,
+            live_spot=live_spot,
+        )
+    except ContractDataError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except UpstoxAuthenticationError as exc:
+        # Only clear the exact token that failed; a newer rotated token for the
+        # same session must not be discarded by an older in-flight failure.
+        token_store.clear_token_if_matches(session_id, token)
         raise HTTPException(
             status_code=401,
             detail="Upstox session expired. Please log in again.",
