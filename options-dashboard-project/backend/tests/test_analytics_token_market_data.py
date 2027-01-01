@@ -27,10 +27,12 @@ from app.identity import (
 )
 from app.services import token_store, upstox
 from app.services.analytics_token_validation import (
+    ENTITLEMENT,
     INVALID,
     UNAVAILABLE,
     VALID,
     AnalyticsTokenValidation,
+    clear_validation_cache,
 )
 from app.services.upstox import UpstoxError
 
@@ -39,8 +41,10 @@ from app.services.upstox import UpstoxError
 def _tables_and_clean_tokens():
     Base.metadata.create_all(SessionLocal().get_bind())
     token_store.clear_token()
+    clear_validation_cache()
     yield
     token_store.clear_token()
+    clear_validation_cache()
 
 
 def _make_platform_user(identity_source: str = "google"):
@@ -124,6 +128,32 @@ def test_connect_rejects_invalid_token_without_storing(monkeypatch):
         db.close()
 
 
+def test_connect_rejects_provider_entitlement_error_as_403_without_storing(monkeypatch):
+    user_id, session_id = _make_platform_user()
+    monkeypatch.setattr(
+        "app.routers.auth.validate_upstox_analytics_token",
+        AsyncMock(
+            return_value=AnalyticsTokenValidation(
+                ENTITLEMENT,
+                "Upstox accepted this token but refused market-data access (HTTP 403).",
+            )
+        ),
+    )
+    resp = _client().post(
+        "/auth/connect-analytics-token",
+        json={"broker": "UPSTOX", "analytics_token": "token-without-plan"},
+        headers={"X-Session-Id": session_id},
+    )
+    assert resp.status_code == 403
+    assert "refused market-data access" in resp.json()["detail"]
+    assert "invalid or expired" not in resp.json()["detail"]
+    db = SessionLocal()
+    try:
+        assert get_analytics_token(db, user_id, "UPSTOX") is None
+    finally:
+        db.close()
+
+
 def test_connect_returns_502_when_provider_unavailable_and_does_not_store(monkeypatch):
     user_id, session_id = _make_platform_user()
     monkeypatch.setattr(
@@ -189,6 +219,108 @@ def test_status_reports_invalid_for_provider_401(monkeypatch):
     assert "revoked-token" not in str(body)
 
 
+def test_status_reports_provider_entitlement_separately_from_invalid(monkeypatch):
+    user_id, session_id = _make_platform_user()
+    _store_token(user_id, "unentitled-token")
+    monkeypatch.setattr(
+        "app.routers.auth.validate_upstox_analytics_token",
+        AsyncMock(
+            return_value=AnalyticsTokenValidation(
+                ENTITLEMENT,
+                "Upstox accepted this token but refused market-data access (HTTP 403).",
+            )
+        ),
+    )
+    resp = _client().get(
+        "/auth/analytics-token/status?broker=UPSTOX",
+        headers={"X-Session-Id": session_id},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["has_analytics_token"] is True
+    assert body["valid"] is False
+    assert body["status"] == "entitlement"
+    assert "refused market-data access" in body["message"]
+    assert "invalid or expired" not in body["message"]
+
+
+def test_status_payload_keys_are_consistent(monkeypatch):
+    user_id, session_id = _make_platform_user()
+    expected_keys = {
+        "has_analytics_token",
+        "valid",
+        "status",
+        "broker",
+        "connection_id",
+        "message",
+    }
+    resp = _client().get(
+        "/auth/analytics-token/status?broker=UPSTOX",
+        headers={"X-Session-Id": session_id},
+    )
+    assert resp.status_code == 200
+    assert set(resp.json()) == expected_keys
+
+    _store_token(user_id, "shape-token")
+    monkeypatch.setattr(
+        "app.routers.auth.validate_upstox_analytics_token",
+        AsyncMock(return_value=AnalyticsTokenValidation(VALID)),
+    )
+    resp = _client().get(
+        "/auth/analytics-token/status?broker=UPSTOX",
+        headers={"X-Session-Id": session_id},
+    )
+    assert resp.status_code == 200
+    assert set(resp.json()) == expected_keys
+
+
+def test_status_validation_is_cached_between_page_loads(monkeypatch):
+    user_id, session_id = _make_platform_user()
+    _store_token(user_id, "cached-status-token")
+    mock = AsyncMock(return_value={"data": []})
+    monkeypatch.setattr(upstox, "get_option_contracts", mock)
+    client = _client()
+
+    for _ in range(3):
+        resp = client.get(
+            "/auth/analytics-token/status?broker=UPSTOX",
+            headers={"X-Session-Id": session_id},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "connected"
+
+    assert mock.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_status_validations_share_one_upstream_call(monkeypatch):
+    import asyncio
+
+    from app.services.analytics_token_validation import validate_upstox_analytics_token
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def slow_contracts(_token, _instrument_key):
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return {"data": []}
+
+    monkeypatch.setattr(upstox, "get_option_contracts", slow_contracts)
+    first = asyncio.create_task(validate_upstox_analytics_token("shared-token"))
+    await started.wait()
+    second = asyncio.create_task(validate_upstox_analytics_token("shared-token"))
+    await asyncio.sleep(0)
+    release.set()
+    results = await asyncio.gather(first, second)
+
+    assert [result.status for result in results] == [VALID, VALID]
+    assert calls == 1
+
+
 def test_status_reports_unverified_when_provider_unavailable(monkeypatch):
     user_id, session_id = _make_platform_user()
     _store_token(user_id, "stored-token")
@@ -215,15 +347,24 @@ def test_validation_service_classifies_401_403_and_transport_failures(monkeypatc
     )
     assert (awaitable_result(validate_upstox_analytics_token("ok"))).status == VALID
 
-    for status in (401, 403):
-        monkeypatch.setattr(
-            upstox,
-            "get_option_contracts",
-            AsyncMock(side_effect=UpstoxError(status, "Invalid token")),
-        )
-        assert (
-            awaitable_result(validate_upstox_analytics_token("bad")).status == INVALID
-        )
+    monkeypatch.setattr(
+        upstox,
+        "get_option_contracts",
+        AsyncMock(side_effect=UpstoxError(401, "Invalid token")),
+    )
+    invalid = awaitable_result(validate_upstox_analytics_token("bad-credentials"))
+    assert invalid.status == INVALID
+    assert "invalid or expired" in invalid.message
+
+    monkeypatch.setattr(
+        upstox,
+        "get_option_contracts",
+        AsyncMock(side_effect=UpstoxError(403, "Forbidden")),
+    )
+    entitlement = awaitable_result(validate_upstox_analytics_token("no-entitlement"))
+    assert entitlement.status == ENTITLEMENT
+    assert "refused market-data access" in entitlement.message
+    assert "invalid or expired" not in entitlement.message
 
     monkeypatch.setattr(
         upstox,
@@ -477,6 +618,23 @@ def test_google_session_with_analytics_token_can_read_stored_candles():
     )
     assert resp.status_code == 200
     assert resp.json()["symbol"] == "NIFTY"
+
+
+def test_analytics_token_entitlement_rejection_is_not_reported_as_invalid(monkeypatch):
+    user_id, session_id = _make_platform_user("google")
+    _store_token(user_id, "unentitled-live-token")
+    monkeypatch.setattr(
+        upstox,
+        "get_option_contracts",
+        AsyncMock(side_effect=UpstoxError(403, "Forbidden")),
+    )
+
+    resp = _client().get(
+        "/chains/NIFTY/expiries", headers={"X-Session-Id": session_id}
+    )
+    assert resp.status_code == 403
+    assert "refused market-data access" in resp.json()["detail"]
+    assert "invalid or expired" not in resp.json()["detail"]
 
 
 def test_scenario_matrix_analytics_token_rejection_returns_403_without_logout(monkeypatch):

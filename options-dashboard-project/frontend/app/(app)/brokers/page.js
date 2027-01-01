@@ -67,9 +67,11 @@ function MarketDataAccessCard({ refreshKey = 0 }) {
         ? "Connected"
         : state === ANALYTICS_TOKEN_STATES.INVALID
           ? "Invalid token"
-          : state === ANALYTICS_TOKEN_STATES.UNVERIFIED
-            ? "Unverified"
-            : "Not connected";
+          : state === ANALYTICS_TOKEN_STATES.ENTITLEMENT
+            ? "No market data access"
+            : state === ANALYTICS_TOKEN_STATES.UNVERIFIED
+              ? "Unverified"
+              : "Not connected";
   const tone = error || status == null
     ? "neutral"
     : state === ANALYTICS_TOKEN_STATES.CONNECTED
@@ -87,10 +89,12 @@ function MarketDataAccessCard({ refreshKey = 0 }) {
         broker trading access. The token value is never shown.
       </p>
       {!error && status != null && state !== ANALYTICS_TOKEN_STATES.CONNECTED && state !== ANALYTICS_TOKEN_STATES.NOT_CONNECTED ? (
-        <div style={{ fontSize: 12, color: state === ANALYTICS_TOKEN_STATES.INVALID ? C.negative : C.muted }}>
+        <div style={{ fontSize: 12, color: state === ANALYTICS_TOKEN_STATES.INVALID || state === ANALYTICS_TOKEN_STATES.ENTITLEMENT ? C.negative : C.muted }}>
           {status?.message || (state === ANALYTICS_TOKEN_STATES.INVALID
             ? "Upstox rejected the stored Analytics Token. Replace it below."
-            : "Stored token validity could not be confirmed.")}
+            : state === ANALYTICS_TOKEN_STATES.ENTITLEMENT
+              ? "Upstox refused market-data access for this token. Check permissions or plan."
+              : "Stored token validity could not be confirmed.")}
         </div>
       ) : null}
       {error ? <div style={{ fontSize: 12, color: C.negative }}>{error}</div> : null}

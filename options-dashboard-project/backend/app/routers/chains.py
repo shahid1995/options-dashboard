@@ -12,6 +12,7 @@ from app.brokers.domain.errors import BrokerError, BrokerErrorCode
 from app.brokers.gateway import gateway
 from app.routers.deps import AuthenticatedUser, CurrentUser, get_session_id
 from app.services import token_store
+from app.services.analytics_token_validation import analytics_token_rejection_detail
 from app.services.market_data_access import (
     SOURCE_ANALYTICS_TOKEN,
     SOURCE_BROKER_OAUTH,
@@ -114,7 +115,9 @@ async def call_upstox(
             if source == SOURCE_ANALYTICS_TOKEN:
                 raise HTTPException(
                     status_code=403,
-                    detail="Market-data token is invalid or expired. Replace the Analytics Token in Connections.",
+                    detail=analytics_token_rejection_detail(
+                        e.status_code, e.message
+                    ),
                 ) from e
             if session_id:
                 token_store.clear_token(session_id)
@@ -157,7 +160,9 @@ async def get_scenario_matrix(
         if access.source == SOURCE_ANALYTICS_TOKEN:
             raise HTTPException(
                 status_code=403,
-                detail="Market-data token is invalid or expired. Replace the Analytics Token in Connections.",
+                detail=analytics_token_rejection_detail(
+                    getattr(exc, "status_code", None), str(exc)
+                ),
             ) from exc
         if session_id:
             token_store.clear_token(session_id)
@@ -226,7 +231,6 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
         await websocket.close(code=4401 if exc.status_code == 401 else 4403)
         return
     token = access.token
-    source = access.source
 
     # Phase 8C: Try Upstox V3 WebSocket feed first
     feed = None

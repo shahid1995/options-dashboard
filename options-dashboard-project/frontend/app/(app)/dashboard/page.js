@@ -382,18 +382,22 @@ function HomeCommandCentreInner() {
       ? "Connected"
       : analyticsState === ANALYTICS_TOKEN_STATES.INVALID
         ? "Invalid token"
-        : analyticsState === ANALYTICS_TOKEN_STATES.UNVERIFIED
-          ? "Unverified"
-          : "Not connected";
+        : analyticsState === ANALYTICS_TOKEN_STATES.ENTITLEMENT
+          ? "No market data access"
+          : analyticsState === ANALYTICS_TOKEN_STATES.UNVERIFIED
+            ? "Unverified"
+            : "Not connected";
   const analyticsDetail = analyticsTokenError
     ? analyticsTokenError
     : analyticsConnected
       ? "Read-only analytics token is verified and configured."
       : analyticsState === ANALYTICS_TOKEN_STATES.INVALID
         ? analyticsToken?.message || "Upstox rejected the stored Analytics Token. Replace it in Connections."
-        : analyticsState === ANALYTICS_TOKEN_STATES.UNVERIFIED
-          ? analyticsToken?.message || "A token is stored, but Upstox validity could not be confirmed."
-          : "Connect read-only market data to load quotes. This is separate from broker access.";
+        : analyticsState === ANALYTICS_TOKEN_STATES.ENTITLEMENT
+          ? analyticsToken?.message || "Upstox refused market-data access for this token. Check permissions or plan."
+          : analyticsState === ANALYTICS_TOKEN_STATES.UNVERIFIED
+            ? analyticsToken?.message || "A token is stored, but Upstox validity could not be confirmed."
+            : "Connect read-only market data to load quotes. This is separate from broker access.";
 
   const latestRegime = regime?.regimes?.length ? regime.regimes[regime.regimes.length - 1] : null;
   // Keep the live chain metric independent from the last persisted regime

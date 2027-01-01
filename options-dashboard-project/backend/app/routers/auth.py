@@ -13,7 +13,6 @@ from app.brokers.gateway import gateway
 from app.config import settings
 from app.db import SessionLocal, get_db
 from app.identity import (
-    BrokerConnection,
     User,
     create_session_record,
     get_active_session,
@@ -32,8 +31,11 @@ from app.identity import (
 from app.routers.deps import CurrentUser, AuthenticatedUser, get_session_id
 from app.services import token_store
 from app.services.analytics_token_validation import (
+    ENTITLEMENT,
     INVALID,
+    INVALID_CREDENTIALS_MESSAGE,
     UNAVAILABLE,
+    UNAVAILABLE_MESSAGE,
     VALID,
     validate_upstox_analytics_token,
 )
@@ -725,20 +727,21 @@ async def connect_analytics_token(
         if validation.status == INVALID:
             raise HTTPException(
                 status_code=400,
+                detail=validation.message or INVALID_CREDENTIALS_MESSAGE,
+            )
+        if validation.status == ENTITLEMENT:
+            raise HTTPException(
+                status_code=403,
                 detail=validation.message
-                or "Upstox rejected this Analytics Token as invalid or expired.",
+                or "Upstox refused market-data access for this token (HTTP 403).",
             )
         if validation.status == UNAVAILABLE:
             raise HTTPException(
                 status_code=502,
-                detail=validation.message
-                or "Could not verify the Analytics Token with Upstox. Try again.",
+                detail=validation.message or UNAVAILABLE_MESSAGE,
             )
         if validation.status != VALID:
-            raise HTTPException(
-                status_code=502,
-                detail="Could not verify the Analytics Token with Upstox. Try again.",
-            )
+            raise HTTPException(status_code=502, detail=UNAVAILABLE_MESSAGE)
 
     try:
         store_analytics_token(db, user.user_id, broker_id, analytics_token)
@@ -746,13 +749,23 @@ async def connect_analytics_token(
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
 
+    conn = get_analytics_connection(db, user.user_id, broker_id)
+    if broker_id == "UPSTOX":
+        valid, state, message = True, "connected", "Analytics Token validated and stored"
+    else:
+        valid, state, message = (
+            None,
+            "unverified",
+            "Analytics Token stored; validity cannot be verified for this broker.",
+        )
     return {
         "ok": True,
-        "broker": broker_id,
         "has_analytics_token": True,
-        "valid": True,
-        "status": "connected",
-        "message": "Analytics Token validated and stored",
+        "valid": valid,
+        "status": state,
+        "broker": broker_id,
+        "connection_id": conn.id if conn else None,
+        "message": message,
     }
 
 
@@ -776,6 +789,7 @@ async def analytics_token_status(
             "valid": False,
             "status": "not_connected",
             "broker": broker_id,
+            "connection_id": None,
             "message": "No Analytics Token stored",
         }
 
@@ -796,13 +810,11 @@ async def analytics_token_status(
     if validation.status == VALID:
         valid, state, message = True, "connected", None
     elif validation.status == INVALID:
-        valid = False
-        state = "invalid"
-        message = validation.message
+        valid, state, message = False, "invalid", validation.message
+    elif validation.status == ENTITLEMENT:
+        valid, state, message = False, "entitlement", validation.message
     else:
-        valid = None
-        state = "unverified"
-        message = validation.message
+        valid, state, message = None, "unverified", validation.message
 
     return {
         "has_analytics_token": True,

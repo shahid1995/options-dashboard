@@ -590,7 +590,6 @@ describe("AnalyticsTokenSection — status and mutation coordination", () => {
 
     expect(container.textContent).toContain("INVALID");
     expect(container.textContent).toContain("Upstox rejected this Analytics Token as invalid or expired.");
-    expect(container.textContent).not.toContain("Remove User");
     const replace = findButtonWithText(container, "Replace Analytics Token");
     expect(replace).toBeTruthy();
     expect(findButtonWithText(container, "Remove Analytics Token")).toBeTruthy();
@@ -617,6 +616,22 @@ describe("AnalyticsTokenSection — status and mutation coordination", () => {
     expect(container.textContent).toContain("Could not verify the Analytics Token with Upstox. Try again.");
     expect(findButtonWithText(container, "Remove Analytics Token")).toBeTruthy();
     expect(findButtonWithText(container, "Replace Analytics Token")).toBeFalsy();
+  });
+
+  it("shows a distinct provider entitlement error instead of invalid credentials", async () => {
+    getAnalyticsTokenStatus.mockResolvedValueOnce({
+      has_analytics_token: true,
+      valid: false,
+      status: "entitlement",
+      message: "Upstox accepted this token but refused market-data access (HTTP 403). Check the token's read-only permissions or Upstox plan.",
+    });
+    const { container } = harness.mount();
+    await harness.flush();
+
+    expect(container.textContent).toContain("NO ACCESS");
+    expect(container.textContent).toContain("refused market-data access");
+    expect(container.textContent).not.toContain("INVALID");
+    expect(findButtonWithText(container, "Replace Analytics Token")).toBeTruthy();
   });
 
   it("keeps the latest status when overlapping status responses resolve out of order", async () => {

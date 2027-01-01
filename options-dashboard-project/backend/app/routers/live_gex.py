@@ -25,6 +25,7 @@ from app.brokers.domain.errors import BrokerError, BrokerErrorCode
 from app.brokers.gateway import gateway
 from app.routers.deps import get_session_id
 from app.services import token_store
+from app.services.analytics_token_validation import analytics_token_rejection_detail
 from app.services.live_gex import LiveGexService
 from app.services.market_data_access import (
     SOURCE_ANALYTICS_TOKEN,
@@ -97,7 +98,9 @@ async def _fetch_chain(
                 # Google/email platform session or clear an OAuth session.
                 raise HTTPException(
                     status_code=403,
-                    detail="Market-data token is invalid or expired. Replace the Analytics Token in Connections.",
+                    detail=analytics_token_rejection_detail(
+                        e.status_code, e.message
+                    ),
                 ) from e
             token_store.clear_token(session_id)
             raise HTTPException(

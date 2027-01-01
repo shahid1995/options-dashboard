@@ -699,9 +699,11 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
       ? "CONNECTED"
       : tokenState === ANALYTICS_TOKEN_STATES.INVALID
         ? "INVALID"
-        : tokenState === ANALYTICS_TOKEN_STATES.UNVERIFIED
-          ? "UNVERIFIED"
-          : "NOT CONNECTED";
+        : tokenState === ANALYTICS_TOKEN_STATES.ENTITLEMENT
+          ? "NO ACCESS"
+          : tokenState === ANALYTICS_TOKEN_STATES.UNVERIFIED
+            ? "UNVERIFIED"
+            : "NOT CONNECTED";
   const statusLabel = statusError
     ? hasToken === null
       ? "STATUS UNAVAILABLE"
@@ -783,9 +785,9 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
         </div>
       )}
 
-      {(tokenStatus === null || tokenState === ANALYTICS_TOKEN_STATES.NOT_CONNECTED || tokenState === ANALYTICS_TOKEN_STATES.INVALID) && (
+      {(tokenStatus === null || tokenState === ANALYTICS_TOKEN_STATES.NOT_CONNECTED || tokenState === ANALYTICS_TOKEN_STATES.INVALID || tokenState === ANALYTICS_TOKEN_STATES.ENTITLEMENT) && (
         <form onSubmit={handleStore} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {tokenState === ANALYTICS_TOKEN_STATES.INVALID ? (
+          {tokenState === ANALYTICS_TOKEN_STATES.INVALID || tokenState === ANALYTICS_TOKEN_STATES.ENTITLEMENT ? (
             <div style={{ fontSize: 12, color: C.red, marginBottom: 2, lineHeight: 1.5 }}>
               {tokenStatus?.message || "Upstox rejected the stored Analytics Token. Replace it with a valid token."}
             </div>
@@ -811,9 +813,9 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
             disabled={loading}
             style={{ ...btnPrimary, opacity: loading ? 0.6 : 1 }}
           >
-            {loading ? "Storing…" : tokenState === ANALYTICS_TOKEN_STATES.INVALID ? "Replace Analytics Token" : "Store Analytics Token"}
+            {loading ? "Storing…" : tokenState === ANALYTICS_TOKEN_STATES.INVALID || tokenState === ANALYTICS_TOKEN_STATES.ENTITLEMENT ? "Replace Analytics Token" : "Store Analytics Token"}
           </button>
-          {tokenState === ANALYTICS_TOKEN_STATES.INVALID && (
+          {(tokenState === ANALYTICS_TOKEN_STATES.INVALID || tokenState === ANALYTICS_TOKEN_STATES.ENTITLEMENT) && (
             <button
               type="button"
               onClick={handleRemove}

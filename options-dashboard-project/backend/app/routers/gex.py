@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.routers.deps import AuthenticatedUser, CurrentUser, get_session_id
 from app.services import token_store
+from app.services.analytics_token_validation import analytics_token_rejection_detail
 from app.services.gex_history import (
     record_gex_snapshot,
     get_gex_snapshots,
@@ -259,7 +260,6 @@ async def trigger_capture(
         SOURCE_ANALYTICS_TOKEN,
         resolve_market_data_access,
     )
-    from app.services import token_store as _token_store
 
     # Validate inputs
     symbol = symbol.upper()
@@ -274,7 +274,7 @@ async def trigger_capture(
     # session user's own active Analytics Token.
     access = resolve_market_data_access(
         session_id,
-        broker_token=_token_store.get_token(session_id) if session_id else None,
+        broker_token=token_store.get_token(session_id) if session_id else None,
         db=db,
     )
     adapter = gateway.create(BROKER_ID_UPSTOX, access_token=access.token)
@@ -285,7 +285,9 @@ async def trigger_capture(
             if access.source == SOURCE_ANALYTICS_TOKEN:
                 raise HTTPException(
                     status_code=403,
-                    detail="Market-data token is invalid or expired. Replace the Analytics Token in Connections.",
+                    detail=analytics_token_rejection_detail(
+                        e.status_code, e.message
+                    ),
                 ) from e
             token_store.clear_token(session_id)
             raise HTTPException(status_code=401, detail="Upstox session expired.") from e
