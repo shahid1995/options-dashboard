@@ -1,140 +1,178 @@
 """Alembic environment configuration for StrikeNova.
 
-This env.py is designed to work with both:
+This env.py supports:
 1. CLI-driven migrations (alembic upgrade head)
-2. Programmatic migration via init_db() (startup)
-3. In-memory test databases (via monkeypatched engine)
-
-When a caller sets ``config.attributes['connectable']``, run_migrations_online()
-reuses that engine instead of creating a new one. This uses Alembic's official
-Config.attributes mechanism and is critical for in-memory SQLite tests where
-each engine gets its own database.
+2. Programmatic migrations during application startup
+3. In-memory SQLite test databases via Config.attributes['connectable']
+4. SQLite and PostgreSQL dialects without applying SQLite-specific batch
+   behavior to PostgreSQL migrations.
 """
 
+from __future__ import annotations
+
+import logging
 import os
 import sys
-import logging
-
-from sqlalchemy import engine_from_config, pool
 
 from alembic import context
+from sqlalchemy import engine_from_config, pool
 
 # Add backend/ to sys.path so app.* imports resolve.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Import all models so Base.metadata knows about every table.
-# This MUST happen before setting target_metadata.
-from app.db import Base  # noqa: E402
-from app import models  # noqa: E402, F401  — registers tables on Base.metadata
-from app.identity import User, UserSession, BrokerConnection, BrokerToken  # noqa: E402, F401  — Phase 10.1/10.2B identity tables
+from app.db import Base, resolve_migration_database_url  # noqa: E402
+from app import models  # noqa: E402, F401
+from app.identity import User, UserSession, BrokerConnection, BrokerToken  # noqa: E402, F401
 
-# this is the Alembic Config object, which provides
-# access to the values within the .ini file in use.
 config = context.config
 
-# Configure logging for Alembic WITHOUT using fileConfig.
-# fileConfig() modifies the root logger globally (adds StreamHandler,
-# changes level), which interferes with pytest's caplog fixture.
-# Instead, configure only the specific loggers Alembic needs.
+# Keep Alembic logging isolated so pytest/caplog behavior is unaffected.
 logging.getLogger("alembic").setLevel(logging.INFO)
 logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
 
-# Metadata for autogenerate support — Alembic compares this against
-# the live database to detect schema differences.
 target_metadata = Base.metadata
 
 
-
-
 def _resolve_database_url() -> str:
-    """Resolve the database URL, respecting alembic config first.
+    """Resolve the database URL used by Alembic.
 
-    Priority:
-    1. sqlalchemy.url set in alembic config (via CLI or set_main_option)
-    2. DATABASE_URL environment variable (production / Railway)
-    3. Relative sqlite path resolved to backend/paper_journal.db
+    Delegates to :func:`app.db.resolve_migration_database_url` so a
+    standalone CLI invocation (``alembic upgrade head``) resolves its
+    identity exactly like application-startup migrations (ADR-016/PR #107
+    review). Precedence:
+
+    1. ``sqlalchemy.url`` supplied by the caller/CLI configuration
+       (highest-priority, intentional operator override)
+    2. ``STRIKENOVA_MIGRATION_DATABASE_URL`` (dedicated migration identity)
+    3. ``DATABASE_URL`` (runtime identity; historical single-identity
+       behavior)
+    4. backend/paper_journal.db SQLite fallback
+
+    Without this, a manual CLI run could silently migrate under the
+    DML-only runtime identity and create future tables that lack the
+    runtime default privileges (ADR-018).
     """
-    # Check if config has a non-default URL set (e.g. from CLI or programmatic call)
     config_url = config.get_main_option("sqlalchemy.url")
-    if config_url and not config_url.startswith("driver://"):
-        return config_url
+    return resolve_migration_database_url(config_url)
 
-    db_url = os.environ.get("DATABASE_URL")
-    if db_url:
-        return db_url
 
-    backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    default_db_path = os.path.join(backend_dir, "paper_journal.db")
-    return f"sqlite:///{default_db_path}"
+def _render_as_batch(url: str) -> bool:
+    """Use Alembic batch mode only for SQLite schema operations."""
+    return url.startswith("sqlite")
 
 
 def run_migrations_offline() -> None:
-    """Run migrations in 'offline' mode.
-
-    This configures the context with just a URL
-    and not an Engine, though an Engine is acceptable
-    here as well. By skipping the Engine creation
-    we don't even need a DBAPI to be available.
-
-    Calls to context.execute() here emit the given string to the
-    script output.
-    """
+    """Run migrations in offline mode using the resolved dialect."""
+    _clear_run_diagnostics()
     url = _resolve_database_url()
     context.configure(
         url=url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
-        # Render ENUM values as VARCHAR for SQLite compatibility
-        render_as_batch=True,
+        render_as_batch=_render_as_batch(url),
     )
 
     with context.begin_transaction():
         context.run_migrations()
 
 
-def run_migrations_online() -> None:
-    """Run migrations in 'online' mode.
+def _clear_run_diagnostics() -> None:
+    """Forget diagnostics an earlier run on this ``Config`` left behind.
 
-    In this scenario we need to create an Engine
-    and associate a connection with the context.
+    ``Config`` is reusable (a retried startup, ``alembic upgrade`` called twice
+    in one process, an acceptance test that reuses its config), and
+    ``config.attributes`` lives as long as the config does. A PostgreSQL run
+    records ``migration_connection_pid`` there, so without clearing it a later
+    run — including one against SQLite, which never records a pid — would
+    appear to carry the *previous* run's pid. Dropping it at every run boundary
+    means the attribute exists only when this run wrote it.
     """
-    # Check if the caller (e.g. init_db) provided an engine via
-    # Alembic's Config.attributes mechanism. This is the official way
-    # to share a connection and is critical for in-memory SQLite tests.
+    config.attributes.pop("migration_connection_pid", None)
+
+
+def _run_on_connection(connection, lease_guard) -> None:
+    """Configure the migration context on an existing Connection and run.
+
+    When the caller supplies a Connection that is already inside a transaction
+    (the ADR-017 DDL transaction), Alembic must not open or commit its own:
+    exactly one COMMIT exists on that connection and it belongs to the caller
+    (ADR §13.1–§13.2).
+    """
+    is_postgres = connection.dialect.name != "sqlite"
+    if is_postgres and lease_guard is None:
+        # No test-only opt-in: every PostgreSQL schema is built through
+        # ``python -m app.migrate upgrade head`` (ADR-017 §13), and no test may
+        # re-enable an unleased DDL path.
+        raise RuntimeError(
+            "refusing to run Alembic against PostgreSQL without the ADR-017 "
+            "migration lease: use 'python -m app.migrate upgrade head'"
+        )
+
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        render_as_batch=connection.dialect.name == "sqlite",
+    )
+
+    # Diagnostic only: lets the acceptance tests prove that the lease and the
+    # DDL share one physical connection (ADR §13.1). It is never identity or
+    # authorization evidence, and ``_clear_run_diagnostics`` removes it at the
+    # start of every run so a reused Config cannot report a stale pid.
+    if is_postgres:
+        config.attributes["migration_connection_pid"] = connection.exec_driver_sql(
+            "SELECT pg_backend_pid()"
+        ).scalar()
+
+    if connection.in_transaction():
+        context.run_migrations()
+    else:
+        with context.begin_transaction():
+            context.run_migrations()
+
+
+def run_migrations_online() -> None:
+    """Run migrations online using the supplied connection or a new engine."""
+    _clear_run_diagnostics()
+    lease_guard = config.attributes.get("lease_guard")
+    connection = config.attributes.get("connection")
+    if connection is not None:
+        _run_on_connection(connection, lease_guard)
+        return
+
     connectable = config.attributes.get("connectable")
+    # An engine built here is owned here and must be disposed even when
+    # opening its connection or running the migrations raises. A caller's
+    # ``connectable`` stays caller-owned: disposing it would tear down a pool
+    # (or an in-memory SQLite database) the caller is still using.
+    owned_engine = None
     if connectable is None:
         url = _resolve_database_url()
+        configuration = config.get_section(config.config_ini_section, {})
+        configuration["sqlalchemy.url"] = url
 
-        # Configure for the dialect
         if url.startswith("sqlite"):
-            connect_args = {"check_same_thread": False}
-            configuration = config.get_section(config.config_ini_section, {})
-            configuration["sqlalchemy.url"] = url
             connectable = engine_from_config(
                 configuration,
                 prefix="sqlalchemy.",
-                connect_args=connect_args,
+                connect_args={"check_same_thread": False},
                 poolclass=pool.NullPool,
             )
         else:
-            configuration = config.get_section(config.config_ini_section, {})
-            configuration["sqlalchemy.url"] = url
             connectable = engine_from_config(
                 configuration,
                 prefix="sqlalchemy.",
                 poolclass=pool.NullPool,
             )
+        owned_engine = connectable
 
-    with connectable.connect() as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=target_metadata,
-            render_as_batch=True,
-        )
-
-        with context.begin_transaction():
-            context.run_migrations()
+    try:
+        with connectable.connect() as opened:
+            _run_on_connection(opened, lease_guard)
+    finally:
+        if owned_engine is not None:
+            owned_engine.dispose()
 
 
 if context.is_offline_mode():

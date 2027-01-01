@@ -326,6 +326,14 @@ def backfill_exposures(db: Session, user_id: str) -> int:
     ``maintain_exposure_on_exit`` leaves it untouched — safe). Idempotent:
     rows already present for an order are never duplicated. Returns the
     number of rows created.
+
+    The transaction boundary belongs to the caller (ADR §7.3): the rows are
+    flushed, never committed here. On PostgreSQL the startup path wraps each
+    user in one protected transaction whose first statement is lease entry and
+    whose last statement before COMMIT refreshes the lease, so committing here
+    would break that contract. The flushed rows are visible to this session's
+    own queries as soon as the call returns; a direct caller that wants them
+    to survive its session must commit or roll back itself.
     """
     created = 0
     positions = list(
@@ -375,14 +383,22 @@ def backfill_exposures(db: Session, user_id: str) -> int:
             db, user_id, position.strategy_execution_id, entry_orders, position.updated_at or position.opened_at
         )
         created += len(new_rows)
-    db.commit()
+    # Flush only: the caller owns the transaction boundary (ADR §7.3 and the
+    # docstring above).
+    db.flush()
     return created
 
 
 def backfill_all_exposures(db: Session) -> int:
-    """Run the conservative backfill for every user (startup migration)."""
+    """Run the conservative backfill for every user (SQLite startup path).
+
+    Commits once per user. The PostgreSQL startup path does not use this
+    helper: it drives the same ``backfill_exposures`` per-user function inside
+    lease-protected transactions (see ``app.db.run_startup_backfill``).
+    """
     user_ids = list(db.scalars(select(Position.user_id).distinct()).all())
     total = 0
     for user_id in user_ids:
         total += backfill_exposures(db, user_id)
+        db.commit()
     return total
