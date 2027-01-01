@@ -43,6 +43,9 @@ DEFAULT_RULES: dict[str, RateLimitRule] = {
     # On-demand scenario matrix fans out to Upstox candle endpoints; keep a
     # tighter per-session ceiling than the regular chain routes (ADR-023).
     "/chains/scenario-matrix": RateLimitRule(max_requests=6, window_seconds=60),
+    # Opening baseline fans out per required contract, but successful results
+    # are cached.  The client requests only on pair discovery and ATM changes.
+    "/chains/opening-greeks": RateLimitRule(max_requests=12, window_seconds=60),
 }
 
 

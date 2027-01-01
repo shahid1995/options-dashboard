@@ -42,6 +42,9 @@ vi.mock("@/lib/api", () => ({
     if (h.state.expiryReject) return Promise.reject(h.state.expiryReject);
     return Promise.resolve({ expiries: ["2026-12-29"] });
   }),
+  getOpeningGreeks: vi.fn(() =>
+    Promise.resolve({ status: "unavailable", reason: "opening_not_ready", contracts: [], pair: null })
+  ),
   isAuthError: (e) => e?.response?.status === 401,
 }));
 

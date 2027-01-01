@@ -4,6 +4,7 @@ import { C } from "@/lib/ui";
 import { buildDashboardModel } from "@/lib/dashboard/chainModel";
 import { buildScenarioMatrixModel } from "@/lib/dashboard/scenarioMatrix";
 import TopScenarioMatrix from "./TopScenarioMatrix";
+import GreekChangePanel from "./GreekChangePanel";
 import DashboardSummaryStrip from "./DashboardSummaryStrip";
 import ChainAnalyticsTable from "./ChainAnalyticsTable";
 import RankedBlocks from "./RankedBlocks";
@@ -12,6 +13,9 @@ export default function DashboardAnalyticsPanel({
   data,
   lastUpdated = null,
   symbol = null,
+  selectedExpiry = null,
+  feedError = null,
+  feedMode = null,
   initialView = "oi",
   matrix = null,
   matrixLoading = false,
@@ -45,6 +49,14 @@ export default function DashboardAnalyticsPanel({
         sessionExpired={matrixSessionExpired}
         noBrokerToken={matrixNoBrokerToken}
         onRefresh={onRefreshMatrix}
+      />
+      <GreekChangePanel
+        symbol={symbol}
+        selectedExpiry={selectedExpiry}
+        selectedChain={data}
+        selectedLastUpdated={lastUpdated}
+        selectedError={feedError}
+        selectedMode={feedMode}
       />
       {!hasChain ? (
         <div style={{ fontSize: 13, color: C.muted }}>No chain data available for this expiry.</div>

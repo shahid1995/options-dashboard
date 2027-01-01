@@ -359,6 +359,9 @@ export default function OptionChainSurface({
           data={chain}
           lastUpdated={lastUpdated}
           symbol={symbol}
+          selectedExpiry={expiry}
+          feedError={error}
+          feedMode={mode}
           matrix={scenarioMatrix}
           matrixLoading={matrixLoading}
           matrixError={matrixError}

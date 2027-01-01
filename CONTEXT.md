@@ -131,6 +131,14 @@ Async retry waits do not block the event loop by default, a zero or absent
 `Retry-After` uses normal backoff, and `Retry-After` is clamped to the client
 retry policy's `max_delay`.
 
+The opening-to-live Greek block (ADR-024) is a separate on-demand read:
+`GET /chains/NIFTY/opening-greeks` uses the caller's Upstox token for exact
+09:15 first-candle opens and reconstructs opening Greeks with the existing model.
+The backend returns per-contract inputs (no aggregates), caches successful
+values per user/trade date only in process memory, and the frontend joins them
+to at most two pair `useChainFeed` subscriptions (reusing the selected feed).
+No collection, persistence, shared token, or GEX-loop extension is involved.
+
 ### Historical Data
 
 Historical/capture pipelines are intentionally controlled and currently disabled by default where the relevant configuration flags are false.

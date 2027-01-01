@@ -191,6 +191,25 @@ def clear_token(session_id: str | None = None) -> None:
             )
 
 
+def clear_token_if_matches(session_id: str | None, expected_token: str) -> bool:
+    """Clear a session token only if it is still the token that failed.
+
+    Prevents a slow authentication failure from an older broker token from
+    clearing a newer token that was rotated into the same session while the
+    failed request was in flight.
+    """
+    if not session_id or not expected_token:
+        return False
+    entry = _sessions.get(session_id)
+    current = entry.get("access_token") if entry is not None else get_token(session_id)
+    if not isinstance(current, str) or not secrets.compare_digest(
+        current, expected_token
+    ):
+        return False
+    clear_token(session_id)
+    return True
+
+
 def get_session_count() -> int:
     """Return the number of active sessions (for monitoring)."""
     return len(_sessions)
