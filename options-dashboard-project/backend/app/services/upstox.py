@@ -11,26 +11,99 @@ BASE_URL = "https://api.upstox.com/v2"
 V3_BASE_URL = "https://api.upstox.com/v3"
 
 
-class UpstoxError(Exception):
-    """An Upstox API call failed. Carries the upstream HTTP status and message."""
+ENTITLEMENT_ERROR_CODES = frozenset({"UDAPI1149"})
+INVALID_TOKEN_ERROR_CODES = frozenset({"UDAPI100050"})
 
-    def __init__(self, status_code: int, message: str):
+
+def has_entitlement_signal(
+    error_code: str | None = None, message: str | None = None
+) -> bool:
+    """True only for documented, explicit Upstox plan/entitlement signals."""
+    code = (error_code or "").strip().upper()
+    if code in ENTITLEMENT_ERROR_CODES:
+        return True
+    lowered = (message or "").lower()
+    if "udapi1149" in lowered:
+        return True
+    return "plus" in lowered and (
+        "subscription" in lowered or "entitlement" in lowered or "plan" in lowered
+    )
+
+
+def has_invalid_token_signal(
+    status_code: int | None,
+    error_code: str | None = None,
+    message: str | None = None,
+) -> bool:
+    """True when the provider explicitly reports invalid or expired credentials."""
+    if status_code == 401:
+        return True
+    code = (error_code or "").strip().upper()
+    if code in INVALID_TOKEN_ERROR_CODES:
+        return True
+    lowered = (message or "").lower()
+    return any(
+        phrase in lowered
+        for phrase in (
+            "invalid token",
+            "invalid_token",
+            "token is invalid",
+            "invalid access token",
+            "token expired",
+            "token has expired",
+            "expired token",
+            "invalid or expired",
+        )
+    )
+
+
+class UpstoxError(Exception):
+    """An Upstox API call failed with structured HTTP status and error code."""
+
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        error_code: str | None = None,
+    ):
         super().__init__(f"Upstox API error ({status_code}): {message}")
         self.status_code = status_code
         self.message = message
+        self.error_code = error_code
 
 
-def _error_message(resp: httpx.Response) -> str:
+def _error_details(resp: httpx.Response) -> tuple[str, str | None]:
+    """Extract a safe provider message and structured Upstox error code."""
     try:
         body = resp.json()
     except ValueError:
-        return resp.text.strip()[:300] or f"HTTP {resp.status_code}"
+        return resp.text.strip()[:300] or f"HTTP {resp.status_code}", None
+    if not isinstance(body, dict):
+        return str(body)[:300], None
+
     errors = body.get("errors")
-    if isinstance(errors, list) and errors and isinstance(errors[0], dict):
-        message = errors[0].get("message")
-        if message:
-            return message
-    return str(body)[:300]
+    if isinstance(errors, list):
+        for entry in errors:
+            if not isinstance(entry, dict):
+                continue
+            message = entry.get("message")
+            code = (
+                entry.get("errorCode")
+                or entry.get("error_code")
+                or entry.get("code")
+            )
+            if message or code:
+                return (
+                    str(message)[:300] if message else str(body)[:300],
+                    str(code) if code else None,
+                )
+
+    code = body.get("errorCode") or body.get("error_code")
+    return str(body)[:300], str(code) if code else None
+
+
+def _error_message(resp: httpx.Response) -> str:
+    return _error_details(resp)[0]
 
 
 async def _request(method: str, path: str, base_url: str = BASE_URL, **kwargs) -> dict:
@@ -42,9 +115,16 @@ async def _request(method: str, path: str, base_url: str = BASE_URL, **kwargs) -
         raise UpstoxError(502, f"Could not reach Upstox: {e}") from e
 
     if resp.status_code >= 400:
-        message = _error_message(resp)
-        logger.error("Upstox %s %s failed with %s: %s", method, path, resp.status_code, message)
-        raise UpstoxError(resp.status_code, message)
+        message, error_code = _error_details(resp)
+        logger.error(
+            "Upstox %s %s failed with %s (%s): %s",
+            method,
+            path,
+            resp.status_code,
+            error_code or "no-error-code",
+            message,
+        )
+        raise UpstoxError(resp.status_code, message, error_code)
 
     try:
         return resp.json()

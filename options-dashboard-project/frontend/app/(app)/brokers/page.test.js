@@ -171,6 +171,26 @@ describe("ConnectionsPage — cookie-only session", () => {
     expect(container.textContent).not.toContain("Your account is not active");
   });
 
+  it("shows a generic forbidden error without claiming a plan restriction", async () => {
+    api.getStatus.mockResolvedValue({ logged_in: true });
+    api.getMe.mockResolvedValue({ user_id: "user-1", email: "cookie@test.com" });
+    api.getAnalyticsTokenStatus.mockResolvedValue({
+      has_analytics_token: true,
+      valid: false,
+      status: "forbidden",
+      message: "Upstox refused market-data access for this token (HTTP 403 forbidden). Check the token and app permissions.",
+    });
+    harness = createMounter(ConnectionsPage);
+
+    const { container } = harness.mount();
+    await harness.flush();
+
+    expect(container.textContent).toContain("Market Data Access");
+    expect(container.textContent).toContain("Access denied");
+    expect(container.textContent).toContain("HTTP 403 forbidden");
+    expect(container.textContent).not.toContain("Upstox Plus");
+  });
+
   it("shows an invalid market-data token instead of a connected state", async () => {
     api.getStatus.mockResolvedValue({ logged_in: true });
     api.getMe.mockResolvedValue({ user_id: "user-1", email: "cookie@test.com" });

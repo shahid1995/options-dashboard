@@ -32,6 +32,9 @@ from app.routers.deps import CurrentUser, AuthenticatedUser, get_session_id
 from app.services import token_store
 from app.services.analytics_token_validation import (
     ENTITLEMENT,
+    ENTITLEMENT_MESSAGE,
+    FORBIDDEN,
+    FORBIDDEN_MESSAGE,
     INVALID,
     INVALID_CREDENTIALS_MESSAGE,
     UNAVAILABLE,
@@ -732,8 +735,12 @@ async def connect_analytics_token(
         if validation.status == ENTITLEMENT:
             raise HTTPException(
                 status_code=403,
-                detail=validation.message
-                or "Upstox refused market-data access for this token (HTTP 403).",
+                detail=validation.message or ENTITLEMENT_MESSAGE,
+            )
+        if validation.status == FORBIDDEN:
+            raise HTTPException(
+                status_code=403,
+                detail=validation.message or FORBIDDEN_MESSAGE,
             )
         if validation.status == UNAVAILABLE:
             raise HTTPException(
@@ -779,7 +786,8 @@ async def analytics_token_status(
 
     Returns only metadata — never the token value.  ``has_analytics_token``
     remains for backward compatibility; ``status`` is one of ``connected``,
-    ``invalid``, ``unverified``, or ``not_connected``.
+    ``invalid``, ``entitlement``, ``forbidden``, ``unverified``, or
+    ``not_connected``.
     """
     broker_id = broker.upper()
     conn = get_analytics_connection(db, user.user_id, broker_id)
@@ -813,6 +821,8 @@ async def analytics_token_status(
         valid, state, message = False, "invalid", validation.message
     elif validation.status == ENTITLEMENT:
         valid, state, message = False, "entitlement", validation.message
+    elif validation.status == FORBIDDEN:
+        valid, state, message = False, "forbidden", validation.message
     else:
         valid, state, message = None, "unverified", validation.message
 

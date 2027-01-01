@@ -39,6 +39,11 @@ from typing import Any, Awaitable, Callable, Protocol
 
 import httpx
 
+from app.services.upstox import (
+    ENTITLEMENT_ERROR_CODES,
+    has_entitlement_signal,
+)
+
 # Module-local alias so tests can replace the client's default waiter without
 # mutating the shared asyncio module.
 _async_sleep = asyncio.sleep
@@ -76,25 +81,51 @@ class ErrorCategory(str, Enum):
 class UpstoxClientError(Exception):
     """Base exception for all UpstoxClient errors."""
 
-    def __init__(self, category: ErrorCategory, message: str, status_code: int | None = None):
+    def __init__(
+        self,
+        category: ErrorCategory,
+        message: str,
+        status_code: int | None = None,
+        error_code: str | None = None,
+    ):
         self.category = category
         self.message = message
         self.status_code = status_code
+        self.error_code = error_code
         super().__init__(f"[{category.value}] {message}")
 
 
 class UpstoxAuthenticationError(UpstoxClientError):
     """Access token is invalid or expired (HTTP 401)."""
 
-    def __init__(self, message: str = "Access token is invalid or expired"):
-        super().__init__(ErrorCategory.AUTH_EXPIRED, message, status_code=401)
+    def __init__(
+        self,
+        message: str = "Access token is invalid or expired",
+        error_code: str | None = None,
+    ):
+        super().__init__(
+            ErrorCategory.AUTH_EXPIRED,
+            message,
+            status_code=401,
+            error_code=error_code,
+        )
 
 
 class UpstoxRateLimitError(UpstoxClientError):
     """Rate limit exceeded (HTTP 429)."""
 
-    def __init__(self, message: str = "Rate limit exceeded", retry_after: float | None = None):
-        super().__init__(ErrorCategory.RATE_LIMIT, message, status_code=429)
+    def __init__(
+        self,
+        message: str = "Rate limit exceeded",
+        retry_after: float | None = None,
+        error_code: str | None = None,
+    ):
+        super().__init__(
+            ErrorCategory.RATE_LIMIT,
+            message,
+            status_code=429,
+            error_code=error_code,
+        )
         self.retry_after = retry_after
 
 
@@ -109,43 +140,58 @@ class UpstoxEntitlementError(UpstoxClientError):
 
     def __init__(self, message: str = "Upstox plan entitlement required for this data",
                  error_code: str | None = None):
-        super().__init__(ErrorCategory.ENTITLEMENT_REQUIRED, message, status_code=403)
-        self.error_code = error_code
-
-
-# Error codes that mean "authenticated, but plan/entitlement is insufficient".
-ENTITLEMENT_ERROR_CODES = frozenset({"UDAPI1149"})
+        super().__init__(
+            ErrorCategory.ENTITLEMENT_REQUIRED,
+            message,
+            status_code=403,
+            error_code=error_code,
+        )
 
 
 def _looks_like_entitlement_error(text: str | None) -> bool:
     """True when an Upstox error text indicates a missing plan entitlement."""
-    if not text:
-        return False
-    lowered = text.lower()
-    return "plus" in lowered and (
-        "subscription" in lowered or "entitlement" in lowered or "plan" in lowered
-    )
+    return has_entitlement_signal(None, text)
 
 
 class UpstoxValidationError(UpstoxClientError):
     """Bad request / validation error (HTTP 400)."""
 
-    def __init__(self, message: str = "Bad request"):
-        super().__init__(ErrorCategory.BAD_REQUEST, message, status_code=400)
+    def __init__(self, message: str = "Bad request", error_code: str | None = None):
+        super().__init__(
+            ErrorCategory.BAD_REQUEST,
+            message,
+            status_code=400,
+            error_code=error_code,
+        )
 
 
 class UpstoxNotFoundError(UpstoxClientError):
     """Resource not found (HTTP 404)."""
 
-    def __init__(self, message: str = "Resource not found"):
-        super().__init__(ErrorCategory.NOT_FOUND, message, status_code=404)
+    def __init__(self, message: str = "Resource not found", error_code: str | None = None):
+        super().__init__(
+            ErrorCategory.NOT_FOUND,
+            message,
+            status_code=404,
+            error_code=error_code,
+        )
 
 
 class UpstoxServerError(UpstoxClientError):
     """Upstox server error (HTTP 5xx)."""
 
-    def __init__(self, message: str = "Upstox server error", status_code: int = 500):
-        super().__init__(ErrorCategory.SERVER_ERROR, message, status_code=status_code)
+    def __init__(
+        self,
+        message: str = "Upstox server error",
+        status_code: int = 500,
+        error_code: str | None = None,
+    ):
+        super().__init__(
+            ErrorCategory.SERVER_ERROR,
+            message,
+            status_code=status_code,
+            error_code=error_code,
+        )
 
 
 class UpstoxNetworkError(UpstoxClientError):
@@ -423,7 +469,8 @@ class UpstoxClient:
                     self.metrics.failed_requests += 1
                     self._log_request(method, path, resp.status_code, elapsed, attempt)
                     raise UpstoxAuthenticationError(
-                        self._extract_error_message(resp)
+                        self._extract_error_message(resp),
+                        error_code=self._extract_error_code(resp),
                     )
 
                 # --- 429: Rate limit ---
@@ -457,6 +504,7 @@ class UpstoxClient:
                     raise UpstoxRateLimitError(
                         f"Rate limit exceeded after {attempt} attempts",
                         retry_after=retry_after,
+                        error_code=self._extract_error_code(resp),
                     )
 
                 # --- 400, 403, 404: Permanent client errors (no retry) ---
@@ -470,11 +518,16 @@ class UpstoxClient:
                         # generic validation/forbidden error.
                         raise UpstoxEntitlementError(msg, error_code=error_code)
                     if resp.status_code == 400:
-                        raise UpstoxValidationError(msg)
+                        raise UpstoxValidationError(msg, error_code=error_code)
                     elif resp.status_code == 403:
-                        raise UpstoxClientError(ErrorCategory.FORBIDDEN, msg, 403)
+                        raise UpstoxClientError(
+                            ErrorCategory.FORBIDDEN,
+                            msg,
+                            403,
+                            error_code=error_code,
+                        )
                     else:
-                        raise UpstoxNotFoundError(msg)
+                        raise UpstoxNotFoundError(msg, error_code=error_code)
 
                 # --- 5xx / 408: Transient server errors (retry) ---
                 if resp.status_code in self._retry.retryable_status:

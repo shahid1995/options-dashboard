@@ -286,7 +286,9 @@ async def trigger_capture(
                 raise HTTPException(
                     status_code=403,
                     detail=analytics_token_rejection_detail(
-                        e.status_code, e.message
+                        e.status_code,
+                        e.message,
+                        e.metadata.get("provider_error_code"),
                     ),
                 ) from e
             token_store.clear_token(session_id)

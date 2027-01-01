@@ -116,7 +116,9 @@ async def call_upstox(
                 raise HTTPException(
                     status_code=403,
                     detail=analytics_token_rejection_detail(
-                        e.status_code, e.message
+                        e.status_code,
+                        e.message,
+                        e.metadata.get("provider_error_code"),
                     ),
                 ) from e
             if session_id:
@@ -161,7 +163,9 @@ async def get_scenario_matrix(
             raise HTTPException(
                 status_code=403,
                 detail=analytics_token_rejection_detail(
-                    getattr(exc, "status_code", None), str(exc)
+                    getattr(exc, "status_code", None),
+                    str(exc),
+                    getattr(exc, "error_code", None),
                 ),
             ) from exc
         if session_id:

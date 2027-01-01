@@ -112,11 +112,15 @@ class UpstoxAdapter:
         credential); the canonical code is what the app branches on.
         """
         status = exc.status_code
+        metadata = {}
+        if exc.error_code:
+            metadata["provider_error_code"] = exc.error_code
         if status in (401, 403):
             return BrokerError(
                 BrokerErrorCode.TOKEN_EXPIRED,
-                "Upstox session expired or unauthorized.",
+                exc.message or "Upstox session expired or unauthorized.",
                 status_code=status,
+                metadata=metadata,
             )
         if status == 423:
             return BrokerError(
@@ -140,6 +144,7 @@ class UpstoxAdapter:
             BrokerErrorCode.UPSTREAM_ERROR,
             exc.message,
             status_code=status,
+            metadata=metadata,
         )
 
     # ---- low-level fetch helpers (token + fetcher resolution) -------------

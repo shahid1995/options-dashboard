@@ -701,7 +701,9 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
         ? "INVALID"
         : tokenState === ANALYTICS_TOKEN_STATES.ENTITLEMENT
           ? "NO ACCESS"
-          : tokenState === ANALYTICS_TOKEN_STATES.UNVERIFIED
+          : tokenState === ANALYTICS_TOKEN_STATES.FORBIDDEN
+            ? "ACCESS DENIED"
+            : tokenState === ANALYTICS_TOKEN_STATES.UNVERIFIED
             ? "UNVERIFIED"
             : "NOT CONNECTED";
   const statusLabel = statusError
@@ -785,11 +787,15 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
         </div>
       )}
 
-      {(tokenStatus === null || tokenState === ANALYTICS_TOKEN_STATES.NOT_CONNECTED || tokenState === ANALYTICS_TOKEN_STATES.INVALID || tokenState === ANALYTICS_TOKEN_STATES.ENTITLEMENT) && (
+      {(tokenStatus === null || tokenState === ANALYTICS_TOKEN_STATES.NOT_CONNECTED || tokenState === ANALYTICS_TOKEN_STATES.INVALID || tokenState === ANALYTICS_TOKEN_STATES.ENTITLEMENT || tokenState === ANALYTICS_TOKEN_STATES.FORBIDDEN) && (
         <form onSubmit={handleStore} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {tokenState === ANALYTICS_TOKEN_STATES.INVALID || tokenState === ANALYTICS_TOKEN_STATES.ENTITLEMENT ? (
+          {tokenState === ANALYTICS_TOKEN_STATES.INVALID || tokenState === ANALYTICS_TOKEN_STATES.ENTITLEMENT || tokenState === ANALYTICS_TOKEN_STATES.FORBIDDEN ? (
             <div style={{ fontSize: 12, color: C.red, marginBottom: 2, lineHeight: 1.5 }}>
-              {tokenStatus?.message || "Upstox rejected the stored Analytics Token. Replace it with a valid token."}
+              {tokenStatus?.message || (tokenState === ANALYTICS_TOKEN_STATES.ENTITLEMENT
+                ? "Upstox refused market-data access because the account does not have the required plan entitlement."
+                : tokenState === ANALYTICS_TOKEN_STATES.FORBIDDEN
+                  ? "Upstox returned HTTP 403 (access denied) for this token. Check the token and app permissions."
+                  : "Upstox rejected the stored Analytics Token. Replace it with a valid token.")}
             </div>
           ) : (
             <div style={{ fontSize: 12, color: C.muted, marginBottom: 2, lineHeight: 1.5 }}>
@@ -813,9 +819,9 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
             disabled={loading}
             style={{ ...btnPrimary, opacity: loading ? 0.6 : 1 }}
           >
-            {loading ? "Storing…" : tokenState === ANALYTICS_TOKEN_STATES.INVALID || tokenState === ANALYTICS_TOKEN_STATES.ENTITLEMENT ? "Replace Analytics Token" : "Store Analytics Token"}
+            {loading ? "Storing…" : tokenState === ANALYTICS_TOKEN_STATES.INVALID || tokenState === ANALYTICS_TOKEN_STATES.ENTITLEMENT || tokenState === ANALYTICS_TOKEN_STATES.FORBIDDEN ? "Replace Analytics Token" : "Store Analytics Token"}
           </button>
-          {(tokenState === ANALYTICS_TOKEN_STATES.INVALID || tokenState === ANALYTICS_TOKEN_STATES.ENTITLEMENT) && (
+          {(tokenState === ANALYTICS_TOKEN_STATES.INVALID || tokenState === ANALYTICS_TOKEN_STATES.ENTITLEMENT || tokenState === ANALYTICS_TOKEN_STATES.FORBIDDEN) && (
             <button
               type="button"
               onClick={handleRemove}

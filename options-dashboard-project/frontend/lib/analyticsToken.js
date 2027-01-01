@@ -3,7 +3,7 @@
  *
  * Backward compatible with older status payloads that only returned
  * `has_analytics_token`: those are treated as connected.  Newer payloads add
- * `status` (connected | invalid | entitlement | unverified | not_connected)
+ * `status` (connected | invalid | entitlement | forbidden | unverified | not_connected)
  * and `valid`.
  */
 export const ANALYTICS_TOKEN_STATES = {
@@ -11,6 +11,7 @@ export const ANALYTICS_TOKEN_STATES = {
   CONNECTED: "connected",
   INVALID: "invalid",
   ENTITLEMENT: "entitlement",
+  FORBIDDEN: "forbidden",
   UNVERIFIED: "unverified",
 };
 
@@ -20,6 +21,9 @@ export function analyticsTokenState(status) {
   }
   if (status.status === "entitlement") {
     return ANALYTICS_TOKEN_STATES.ENTITLEMENT;
+  }
+  if (status.status === "forbidden") {
+    return ANALYTICS_TOKEN_STATES.FORBIDDEN;
   }
   if (status.status === "invalid" || status.valid === false) {
     return ANALYTICS_TOKEN_STATES.INVALID;

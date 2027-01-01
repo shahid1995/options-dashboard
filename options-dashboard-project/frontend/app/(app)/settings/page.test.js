@@ -623,14 +623,33 @@ describe("AnalyticsTokenSection — status and mutation coordination", () => {
       has_analytics_token: true,
       valid: false,
       status: "entitlement",
-      message: "Upstox accepted this token but refused market-data access (HTTP 403). Check the token's read-only permissions or Upstox plan.",
+      message: "Upstox refused market-data access because the account does not have the required Upstox Plus plan entitlement.",
     });
     const { container } = harness.mount();
     await harness.flush();
 
     expect(container.textContent).toContain("NO ACCESS");
     expect(container.textContent).toContain("refused market-data access");
+    expect(container.textContent).toContain("Upstox Plus plan entitlement");
     expect(container.textContent).not.toContain("INVALID");
+    expect(findButtonWithText(container, "Replace Analytics Token")).toBeTruthy();
+  });
+
+  it("shows a generic forbidden error without claiming an entitlement restriction", async () => {
+    getAnalyticsTokenStatus.mockResolvedValueOnce({
+      has_analytics_token: true,
+      valid: false,
+      status: "forbidden",
+      message: "Upstox refused market-data access for this token (HTTP 403 forbidden). Check the token and app permissions.",
+    });
+    const { container } = harness.mount();
+    await harness.flush();
+
+    expect(container.textContent).toContain("ACCESS DENIED");
+    expect(container.textContent).toContain("HTTP 403 forbidden");
+    expect(container.textContent).not.toContain("NO ACCESS");
+    expect(container.textContent).not.toContain("INVALID");
+    expect(container.textContent).not.toContain("Upstox Plus");
     expect(findButtonWithText(container, "Replace Analytics Token")).toBeTruthy();
   });
 

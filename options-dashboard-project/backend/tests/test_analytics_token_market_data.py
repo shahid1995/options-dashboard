@@ -28,6 +28,7 @@ from app.identity import (
 from app.services import token_store, upstox
 from app.services.analytics_token_validation import (
     ENTITLEMENT,
+    FORBIDDEN,
     INVALID,
     UNAVAILABLE,
     VALID,
@@ -154,6 +155,33 @@ def test_connect_rejects_provider_entitlement_error_as_403_without_storing(monke
         db.close()
 
 
+def test_connect_rejects_generic_403_without_claiming_entitlement(monkeypatch):
+    user_id, session_id = _make_platform_user()
+    token = "generic-forbidden-connect-token"
+    monkeypatch.setattr(
+        upstox,
+        "get_option_contracts",
+        AsyncMock(side_effect=UpstoxError(403, "Forbidden")),
+    )
+    resp = _client().post(
+        "/auth/connect-analytics-token",
+        json={"broker": "UPSTOX", "analytics_token": token},
+        headers={"X-Session-Id": session_id},
+    )
+    assert resp.status_code == 403
+    detail = resp.json()["detail"]
+    assert "HTTP 403" in detail
+    assert "entitlement" not in detail.lower()
+    assert "upstox plus" not in detail.lower()
+    assert "invalid or expired" not in detail.lower()
+    assert token not in detail
+    db = SessionLocal()
+    try:
+        assert get_analytics_token(db, user_id, "UPSTOX") is None
+    finally:
+        db.close()
+
+
 def test_connect_returns_502_when_provider_unavailable_and_does_not_store(monkeypatch):
     user_id, session_id = _make_platform_user()
     monkeypatch.setattr(
@@ -244,6 +272,72 @@ def test_status_reports_provider_entitlement_separately_from_invalid(monkeypatch
     assert "invalid or expired" not in body["message"]
 
 
+def test_status_reports_generic_403_as_forbidden(monkeypatch):
+    user_id, session_id = _make_platform_user()
+    token = "generic-forbidden-status-token"
+    _store_token(user_id, token)
+    monkeypatch.setattr(
+        upstox,
+        "get_option_contracts",
+        AsyncMock(side_effect=UpstoxError(403, "Access denied")),
+    )
+    resp = _client().get(
+        "/auth/analytics-token/status?broker=UPSTOX",
+        headers={"X-Session-Id": session_id},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["has_analytics_token"] is True
+    assert body["valid"] is False
+    assert body["status"] == "forbidden"
+    assert "HTTP 403" in body["message"]
+    assert "entitlement" not in body["message"].lower()
+    assert "invalid or expired" not in body["message"].lower()
+    assert token not in str(body)
+
+
+def test_status_reports_explicit_entitlement_code(monkeypatch):
+    user_id, session_id = _make_platform_user()
+    _store_token(user_id, "entitlement-code-status-token")
+    monkeypatch.setattr(
+        upstox,
+        "get_option_contracts",
+        AsyncMock(
+            side_effect=UpstoxError(403, "Forbidden", error_code="UDAPI1149")
+        ),
+    )
+    resp = _client().get(
+        "/auth/analytics-token/status?broker=UPSTOX",
+        headers={"X-Session-Id": session_id},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "entitlement"
+    assert body["valid"] is False
+    assert "Upstox Plus plan entitlement" in body["message"]
+    assert "invalid or expired" not in body["message"].lower()
+
+
+def test_status_reports_explicit_plus_plan_message_as_entitlement(monkeypatch):
+    user_id, session_id = _make_platform_user()
+    _store_token(user_id, "plus-message-status-token")
+    monkeypatch.setattr(
+        upstox,
+        "get_option_contracts",
+        AsyncMock(
+            side_effect=UpstoxError(403, "Upstox Plus plan required")
+        ),
+    )
+    resp = _client().get(
+        "/auth/analytics-token/status?broker=UPSTOX",
+        headers={"X-Session-Id": session_id},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "entitlement"
+    assert "Upstox Plus plan entitlement" in body["message"]
+
+
 def test_status_payload_keys_are_consistent(monkeypatch):
     user_id, session_id = _make_platform_user()
     expected_keys = {
@@ -321,6 +415,24 @@ async def test_concurrent_status_validations_share_one_upstream_call(monkeypatch
     assert calls == 1
 
 
+def test_status_validation_caches_generic_forbidden_result(monkeypatch):
+    user_id, session_id = _make_platform_user()
+    _store_token(user_id, "cached-forbidden-token")
+    mock = AsyncMock(side_effect=UpstoxError(403, "Forbidden"))
+    monkeypatch.setattr(upstox, "get_option_contracts", mock)
+    client = _client()
+
+    for _ in range(3):
+        resp = client.get(
+            "/auth/analytics-token/status?broker=UPSTOX",
+            headers={"X-Session-Id": session_id},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "forbidden"
+
+    assert mock.await_count == 1
+
+
 def test_status_reports_unverified_when_provider_unavailable(monkeypatch):
     user_id, session_id = _make_platform_user()
     _store_token(user_id, "stored-token")
@@ -339,7 +451,48 @@ def test_status_reports_unverified_when_provider_unavailable(monkeypatch):
     assert body["status"] == "unverified"
 
 
-def test_validation_service_classifies_401_403_and_transport_failures(monkeypatch):
+def test_upstox_error_details_preserves_code_and_message():
+    import httpx
+
+    from app.services.upstox import _error_details
+
+    response = httpx.Response(
+        403,
+        json={
+            "status": "error",
+            "errors": [
+                {
+                    "errorCode": "UDAPI1149",
+                    "message": "Upstox Plus plan required",
+                }
+            ],
+        },
+    )
+    message, code = _error_details(response)
+    assert message == "Upstox Plus plan required"
+    assert code == "UDAPI1149"
+
+
+def test_adapter_preserves_provider_error_code_in_metadata(monkeypatch):
+    from app.brokers.adapters.upstox.adapter import UpstoxAdapter
+    from app.brokers.domain.errors import BrokerError
+
+    adapter = UpstoxAdapter(
+        "adapter-token",
+        contracts_fetcher=AsyncMock(
+            side_effect=UpstoxError(
+                403, "Upstox Plus plan required", error_code="UDAPI1149"
+            )
+        ),
+    )
+    with pytest.raises(BrokerError) as exc_info:
+        awaitable_result(adapter.get_option_contracts("NIFTY"))
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.message == "Upstox Plus plan required"
+    assert exc_info.value.metadata["provider_error_code"] == "UDAPI1149"
+
+
+def test_validation_service_classifies_provider_failures(monkeypatch):
     from app.services.analytics_token_validation import validate_upstox_analytics_token
 
     monkeypatch.setattr(
@@ -350,7 +503,11 @@ def test_validation_service_classifies_401_403_and_transport_failures(monkeypatc
     monkeypatch.setattr(
         upstox,
         "get_option_contracts",
-        AsyncMock(side_effect=UpstoxError(401, "Invalid token")),
+        AsyncMock(
+            side_effect=UpstoxError(
+                401, "Invalid token used to access API", error_code="UDAPI100050"
+            )
+        ),
     )
     invalid = awaitable_result(validate_upstox_analytics_token("bad-credentials"))
     assert invalid.status == INVALID
@@ -361,20 +518,85 @@ def test_validation_service_classifies_401_403_and_transport_failures(monkeypatc
         "get_option_contracts",
         AsyncMock(side_effect=UpstoxError(403, "Forbidden")),
     )
-    entitlement = awaitable_result(validate_upstox_analytics_token("no-entitlement"))
-    assert entitlement.status == ENTITLEMENT
-    assert "refused market-data access" in entitlement.message
-    assert "invalid or expired" not in entitlement.message
+    forbidden = awaitable_result(validate_upstox_analytics_token("generic-forbidden"))
+    assert forbidden.status == FORBIDDEN
+    assert "HTTP 403" in forbidden.message
+    assert "entitlement" not in forbidden.message.lower()
+    assert "invalid or expired" not in forbidden.message.lower()
 
     monkeypatch.setattr(
         upstox,
         "get_option_contracts",
-        AsyncMock(side_effect=UpstoxError(500, "upstream error")),
+        AsyncMock(
+            side_effect=UpstoxError(403, "Forbidden", error_code="UDAPI1149")
+        ),
     )
-    assert (
-        awaitable_result(validate_upstox_analytics_token("unknown")).status
-        == UNAVAILABLE
+    entitlement = awaitable_result(validate_upstox_analytics_token("entitlement-code"))
+    assert entitlement.status == ENTITLEMENT
+    assert "Upstox Plus plan entitlement" in entitlement.message
+    assert "invalid or expired" not in entitlement.message.lower()
+
+    monkeypatch.setattr(
+        upstox,
+        "get_option_contracts",
+        AsyncMock(
+            side_effect=UpstoxError(403, "Upstox Plus plan subscription required")
+        ),
     )
+    entitlement_text = awaitable_result(
+        validate_upstox_analytics_token("entitlement-message")
+    )
+    assert entitlement_text.status == ENTITLEMENT
+
+    monkeypatch.setattr(
+        upstox,
+        "get_option_contracts",
+        AsyncMock(
+            side_effect=UpstoxError(
+                403, "Invalid token used to access API", error_code="UDAPI100050"
+            )
+        ),
+    )
+    invalid_code = awaitable_result(validate_upstox_analytics_token("invalid-code"))
+    assert invalid_code.status == INVALID
+
+    for index, error in enumerate(
+        [
+            UpstoxError(500, "upstream error"),
+            UpstoxError(503, "service unavailable"),
+            UpstoxError(429, "rate limit exceeded"),
+            TimeoutError("provider timeout"),
+        ]
+    ):
+        monkeypatch.setattr(
+            upstox,
+            "get_option_contracts",
+            AsyncMock(side_effect=error),
+        )
+        result = awaitable_result(
+            validate_upstox_analytics_token(f"temporary-{index}")
+        )
+        assert result.status == UNAVAILABLE
+        assert "temporarily unavailable" in result.message
+
+
+def test_validation_service_timeout_is_unavailable(monkeypatch):
+    import asyncio
+
+    from app.services import analytics_token_validation
+    from app.services.analytics_token_validation import validate_upstox_analytics_token
+
+    async def slow_contracts(_token, _instrument_key):
+        await asyncio.sleep(1)
+        return {"data": []}
+
+    monkeypatch.setattr(upstox, "get_option_contracts", slow_contracts)
+    monkeypatch.setattr(
+        analytics_token_validation, "_VALIDATION_TIMEOUT_SECONDS", 0.01
+    )
+    result = awaitable_result(validate_upstox_analytics_token("timed-out-token"))
+    assert result.status == UNAVAILABLE
+    assert "temporarily unavailable" in result.message
 
 
 def awaitable_result(coro):
@@ -626,6 +848,27 @@ def test_analytics_token_entitlement_rejection_is_not_reported_as_invalid(monkey
     monkeypatch.setattr(
         upstox,
         "get_option_contracts",
+        AsyncMock(
+            side_effect=UpstoxError(403, "Forbidden", error_code="UDAPI1149")
+        ),
+    )
+
+    resp = _client().get(
+        "/chains/NIFTY/expiries", headers={"X-Session-Id": session_id}
+    )
+    assert resp.status_code == 403
+    assert "Upstox Plus plan entitlement" in resp.json()["detail"]
+    assert "invalid or expired" not in resp.json()["detail"]
+
+
+def test_analytics_token_generic_403_rejection_is_not_reported_as_entitlement(
+    monkeypatch,
+):
+    user_id, session_id = _make_platform_user("google")
+    _store_token(user_id, "generic-forbidden-live-token")
+    monkeypatch.setattr(
+        upstox,
+        "get_option_contracts",
         AsyncMock(side_effect=UpstoxError(403, "Forbidden")),
     )
 
@@ -633,8 +876,50 @@ def test_analytics_token_entitlement_rejection_is_not_reported_as_invalid(monkey
         "/chains/NIFTY/expiries", headers={"X-Session-Id": session_id}
     )
     assert resp.status_code == 403
-    assert "refused market-data access" in resp.json()["detail"]
-    assert "invalid or expired" not in resp.json()["detail"]
+    detail = resp.json()["detail"]
+    assert "HTTP 403" in detail
+    assert "entitlement" not in detail.lower()
+    assert "upstox plus" not in detail.lower()
+    assert "invalid or expired" not in detail.lower()
+
+
+def test_live_gex_generic_403_is_reported_as_forbidden(monkeypatch):
+    user_id, session_id = _make_platform_user("google")
+    _store_token(user_id, "generic-forbidden-gex-token")
+    monkeypatch.setattr(
+        upstox,
+        "get_option_chain",
+        AsyncMock(side_effect=UpstoxError(403, "Access denied")),
+    )
+
+    resp = _client().get(
+        "/gex/live?expiry_date=2026-09-24",
+        headers={"X-Session-Id": session_id},
+    )
+    assert resp.status_code == 403
+    detail = resp.json()["detail"]
+    assert "HTTP 403" in detail
+    assert "entitlement" not in detail.lower()
+    assert "invalid or expired" not in detail.lower()
+
+
+def test_gex_capture_entitlement_code_returns_plan_message(monkeypatch):
+    user_id, session_id = _make_platform_user("google")
+    _store_token(user_id, "entitlement-capture-token")
+    monkeypatch.setattr(
+        upstox,
+        "get_option_chain",
+        AsyncMock(
+            side_effect=UpstoxError(403, "Forbidden", error_code="UDAPI1149")
+        ),
+    )
+
+    resp = _client().post(
+        "/gex/capture?symbol=NIFTY&expiry_date=2026-09-24",
+        headers={"X-Session-Id": session_id},
+    )
+    assert resp.status_code == 403
+    assert "Upstox Plus plan entitlement" in resp.json()["detail"]
 
 
 def test_scenario_matrix_analytics_token_rejection_returns_403_without_logout(monkeypatch):

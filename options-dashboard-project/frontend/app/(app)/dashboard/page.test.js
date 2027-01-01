@@ -249,6 +249,23 @@ describe("Home Command Centre (/dashboard)", () => {
     expect(container.textContent).toContain("Not connected");
   });
 
+  it("shows a generic forbidden market-data state without claiming an entitlement restriction", async () => {
+    reset({
+      analyticsToken: {
+        has_analytics_token: true,
+        valid: false,
+        status: "forbidden",
+        message: "Upstox refused market-data access for this token (HTTP 403 forbidden). Check the token and app permissions.",
+      },
+    });
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("Access denied");
+    expect(container.textContent).toContain("HTTP 403 forbidden");
+    expect(container.textContent).not.toContain("No market data access");
+    expect(container.textContent).not.toContain("Upstox Plus");
+  });
+
   it("does not load persisted GEX history on the dashboard hook", async () => {
     mount();
     await flush();

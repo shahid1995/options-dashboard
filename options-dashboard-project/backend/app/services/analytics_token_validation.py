@@ -7,18 +7,21 @@ classifies the result without ever logging or returning the token.
 
 Classification:
   - ``valid``       — Upstox accepted the token for market data.
-  - ``invalid``     — Upstox rejected the token credentials (HTTP 401).
-  - ``entitlement`` — Upstox accepted the token but refused access for the
-                      account's plan or permissions (HTTP 403 / entitlement).
-  - ``unavailable`` — the check could not be completed (network/upstream).
+  - ``invalid``     — Upstox rejected the token as invalid or expired.
+  - ``entitlement`` — the provider returned an explicit documented plan or
+                      entitlement restriction signal (for example UDAPI1149).
+  - ``forbidden``   — a generic HTTP 403 / forbidden / access-denied response
+                      without an explicit entitlement signal.
+  - ``unavailable`` — provider outage, timeout, rate limit, or another
+                      temporary or unexpected failure.
 
 Results are cached per token hash for a short time, and concurrent checks for
 the same token share one upstream request.  A status page load therefore
 cannot trigger repeated Upstox calls.  The request also has a hard timeout so
 page loads cannot wait indefinitely on the provider.
 
-Callers must fail closed on ``invalid``/``entitlement`` and must not present an
-unverified token as connected.
+Callers must fail closed on ``invalid``/``entitlement``/``forbidden`` and must
+not present an unverified token as connected.
 """
 
 from __future__ import annotations
@@ -31,24 +34,38 @@ from dataclasses import dataclass
 
 from app.brokers.adapters.upstox.mapper import UPSTOX_INSTRUMENT_KEYS
 from app.services import upstox
+from app.services.upstox import (
+    INVALID_TOKEN_ERROR_CODES,
+    has_entitlement_signal,
+    has_invalid_token_signal,
+)
 
 VALID = "valid"
 INVALID = "invalid"
 ENTITLEMENT = "entitlement"
+FORBIDDEN = "forbidden"
 UNAVAILABLE = "unavailable"
 
 INVALID_CREDENTIALS_MESSAGE = (
     "Upstox rejected this Analytics Token as invalid or expired."
 )
 ENTITLEMENT_MESSAGE = (
-    "Upstox accepted this token but refused market-data access (HTTP 403). "
-    "Check the token's read-only permissions or Upstox plan."
+    "Upstox refused market-data access because the account does not have the "
+    "required Upstox Plus plan entitlement."
 )
-UNAVAILABLE_MESSAGE = "Could not verify the Analytics Token with Upstox. Try again."
+FORBIDDEN_MESSAGE = (
+    "Upstox refused market-data access for this token (HTTP 403 forbidden). "
+    "Check the token and app permissions."
+)
+UNAVAILABLE_MESSAGE = (
+    "Could not verify the Analytics Token with Upstox because the provider is "
+    "temporarily unavailable. Try again."
+)
 
 _VALID_TTL_SECONDS = 300.0
 _INVALID_TTL_SECONDS = 60.0
 _ENTITLEMENT_TTL_SECONDS = 60.0
+_FORBIDDEN_TTL_SECONDS = 60.0
 _UNAVAILABLE_TTL_SECONDS = 10.0
 _VALIDATION_TIMEOUT_SECONDS = 3.0
 _MAX_CACHE_ENTRIES = 1024
@@ -89,6 +106,8 @@ def _cache_set(key: str, result: AnalyticsTokenValidation) -> None:
         ttl = _INVALID_TTL_SECONDS
     elif result.status == ENTITLEMENT:
         ttl = _ENTITLEMENT_TTL_SECONDS
+    elif result.status == FORBIDDEN:
+        ttl = _FORBIDDEN_TTL_SECONDS
     else:
         ttl = _UNAVAILABLE_TTL_SECONDS
     expires_at = time.monotonic() + ttl
@@ -109,23 +128,54 @@ def clear_validation_cache() -> None:
         _CACHE.clear()
 
 
-def _is_entitlement_error(status_code: int | None, message: str | None) -> bool:
-    """True when Upstox refused access because of plan/permission entitlement."""
+def classify_provider_failure(
+    status_code: int | None,
+    message: str | None = None,
+    error_code: str | None = None,
+) -> AnalyticsTokenValidation:
+    """Classify a failed Upstox response using explicit provider signals."""
+    code = (error_code or "").strip().upper()
+    if status_code == 401 or code in INVALID_TOKEN_ERROR_CODES:
+        return AnalyticsTokenValidation(INVALID, INVALID_CREDENTIALS_MESSAGE)
+    if has_entitlement_signal(error_code, message):
+        return AnalyticsTokenValidation(ENTITLEMENT, ENTITLEMENT_MESSAGE)
+    if has_invalid_token_signal(status_code, error_code, message):
+        return AnalyticsTokenValidation(INVALID, INVALID_CREDENTIALS_MESSAGE)
     if status_code == 403:
-        return True
-    lowered = (message or "").lower()
-    if "udapi1149" in lowered or "entitlement" in lowered:
-        return True
-    return "plan" in lowered and ("plus" in lowered or "subscription" in lowered)
+        return AnalyticsTokenValidation(FORBIDDEN, FORBIDDEN_MESSAGE)
+    return AnalyticsTokenValidation(UNAVAILABLE, UNAVAILABLE_MESSAGE)
+
+
+def _is_entitlement_error(
+    status_code: int | None = None,
+    message: str | None = None,
+    error_code: str | None = None,
+) -> bool:
+    """True only when the provider gives an explicit entitlement signal."""
+    del status_code  # A generic HTTP status is never proof of entitlement.
+    return has_entitlement_signal(error_code, message)
 
 
 def analytics_token_rejection_detail(
-    status_code: int | None, message: str | None = None
+    status_code: int | None,
+    message: str | None = None,
+    error_code: str | None = None,
 ) -> str:
-    """Build a provider-rejection detail that separates auth from entitlement."""
-    if _is_entitlement_error(status_code, message):
+    """Build a provider-rejection detail that reflects its real cause."""
+    classification = classify_provider_failure(status_code, message, error_code)
+    if classification.status == ENTITLEMENT:
         return (
             f"{ENTITLEMENT_MESSAGE} Replace the Analytics Token in Connections "
+            "if it is the wrong token."
+        )
+    if classification.status == FORBIDDEN:
+        return (
+            f"{FORBIDDEN_MESSAGE} Replace the Analytics Token in Connections "
+            "if it is the wrong token or the app lacks access."
+        )
+    if classification.status == UNAVAILABLE:
+        return (
+            f"{UNAVAILABLE_MESSAGE} Replace the Analytics Token in Connections "
             "if it is the wrong token."
         )
     return f"{INVALID_CREDENTIALS_MESSAGE} Replace the Analytics Token in Connections."
@@ -140,11 +190,9 @@ async def _validate_remote(token: str) -> AnalyticsTokenValidation:
     except asyncio.TimeoutError:
         return AnalyticsTokenValidation(UNAVAILABLE, UNAVAILABLE_MESSAGE)
     except upstox.UpstoxError as exc:
-        if exc.status_code == 401:
-            return AnalyticsTokenValidation(INVALID, INVALID_CREDENTIALS_MESSAGE)
-        if _is_entitlement_error(exc.status_code, exc.message):
-            return AnalyticsTokenValidation(ENTITLEMENT, ENTITLEMENT_MESSAGE)
-        return AnalyticsTokenValidation(UNAVAILABLE, UNAVAILABLE_MESSAGE)
+        return classify_provider_failure(
+            exc.status_code, exc.message, exc.error_code
+        )
     except Exception:  # pylint: disable=broad-exception-caught  # validation boundary: any transport failure is unavailable, never valid
         return AnalyticsTokenValidation(UNAVAILABLE, UNAVAILABLE_MESSAGE)
     return AnalyticsTokenValidation(VALID)
