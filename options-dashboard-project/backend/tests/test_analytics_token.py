@@ -46,6 +46,19 @@ def clear_token_store():
     token_store.clear_token()
 
 
+@pytest.fixture(autouse=True)
+def mock_upstox_analytics_validation(monkeypatch):
+    """Provider validation is covered in test_analytics_token_market_data.py."""
+    from app.services.analytics_token_validation import VALID, AnalyticsTokenValidation
+
+    async def _valid(token: str):
+        return AnalyticsTokenValidation(VALID)
+
+    monkeypatch.setattr(
+        "app.routers.auth.validate_upstox_analytics_token", _valid
+    )
+
+
 def _get_db():
     from app.db import SessionLocal
     return SessionLocal()

@@ -13,6 +13,7 @@ export function useChainFeed(symbol, expiry, enabled) {
   const [mode, setMode] = useState(null); // "live" | "polling"
   const [sessionExpired, setSessionExpired] = useState(false);
   const [noBrokerToken, setNoBrokerToken] = useState(false);
+  const [noBrokerMessage, setNoBrokerMessage] = useState(null);
   const chainRef = useRef(null);
   // Track whether HTTP endpoint already determined the auth state
   const authStateDetermined = useRef(false);
@@ -46,8 +47,10 @@ export function useChainFeed(symbol, expiry, enabled) {
             authStateDetermined.current = true;
             clearInterval(pollTimer);
           } else if (e?.response?.status === 403) {
-            // Phase A fix: 403 = valid StrikeNova session but no broker token
+            // 403 = valid StrikeNova session but no usable market-data token
+            // (no broker token/Analytics Token, or an invalid Analytics Token).
             setNoBrokerToken(true);
+            setNoBrokerMessage(e?.response?.data?.detail || null);
             authStateDetermined.current = true;
             clearInterval(pollTimer);
           } else {
@@ -98,5 +101,5 @@ export function useChainFeed(symbol, expiry, enabled) {
     };
   }, [symbol, expiry, enabled]);
 
-  return { chain, lastUpdated, error, mode, sessionExpired, noBrokerToken };
+  return { chain, lastUpdated, error, mode, sessionExpired, noBrokerToken, noBrokerMessage };
 }

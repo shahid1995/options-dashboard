@@ -17,6 +17,7 @@ from app.identity import (
     User,
     create_session_record,
     get_active_session,
+    get_analytics_connection,
     get_or_create_connection,
     get_or_create_user_from_google,
     get_or_create_user_from_upstox,
@@ -30,6 +31,12 @@ from app.identity import (
 )
 from app.routers.deps import CurrentUser, AuthenticatedUser, get_session_id
 from app.services import token_store
+from app.services.analytics_token_validation import (
+    INVALID,
+    UNAVAILABLE,
+    VALID,
+    validate_upstox_analytics_token,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -691,20 +698,18 @@ def logout(session_id: str | None = Depends(get_session_id), db: Session = Depen
 
 
 @router.post("/connect-analytics-token")
-def connect_analytics_token(
+async def connect_analytics_token(
     broker: str = Body(default="UPSTOX", embed=True),
     analytics_token: str = Body(..., embed=True),
     user: AuthenticatedUser = Depends(CurrentUser()),
     db: Session = Depends(get_db),
 ):
-    """Store the user's Analytics Token for read-only market data access.
+    """Validate and store the user's Analytics Token for read-only market data.
 
-    The user must have an active broker connection for this broker.
-    The Analytics Token is encrypted and stored on the broker_connection row.
-
-    Validation:
-    - analytics_token must be non-empty
-    - Maximum length: 512 characters
+    The token is checked against Upstox read-only market data before it is
+    stored, so an invalid or expired token is never shown as connected.
+    The token is encrypted at rest on the user-owned connection row and is
+    never returned by any endpoint.
     """
     analytics_token = analytics_token.strip()
     if not analytics_token:
@@ -714,46 +719,98 @@ def connect_analytics_token(
             status_code=422, detail="analytics_token must be 512 characters or fewer"
         )
 
+    broker_id = broker.upper()
+    if broker_id == "UPSTOX":
+        validation = await validate_upstox_analytics_token(analytics_token)
+        if validation.status == INVALID:
+            raise HTTPException(
+                status_code=400,
+                detail=validation.message
+                or "Upstox rejected this Analytics Token as invalid or expired.",
+            )
+        if validation.status == UNAVAILABLE:
+            raise HTTPException(
+                status_code=502,
+                detail=validation.message
+                or "Could not verify the Analytics Token with Upstox. Try again.",
+            )
+        if validation.status != VALID:
+            raise HTTPException(
+                status_code=502,
+                detail="Could not verify the Analytics Token with Upstox. Try again.",
+            )
+
     try:
-        store_analytics_token(db, user.user_id, broker, analytics_token)
+        store_analytics_token(db, user.user_id, broker_id, analytics_token)
         db.commit()
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
 
-    return {"ok": True, "broker": broker.upper(), "message": "Analytics Token stored"}
+    return {
+        "ok": True,
+        "broker": broker_id,
+        "has_analytics_token": True,
+        "valid": True,
+        "status": "connected",
+        "message": "Analytics Token validated and stored",
+    }
 
 
 @router.get("/analytics-token/status")
-def analytics_token_status(
+async def analytics_token_status(
     broker: str = Query(default="UPSTOX"),
     user: AuthenticatedUser = Depends(CurrentUser()),
     db: Session = Depends(get_db),
 ):
-    """Check if the user has an Analytics Token stored for this broker.
+    """Check stored Analytics Token presence AND Upstox validity.
 
-    Does NOT return the actual token — only whether it exists.
+    Returns only metadata — never the token value.  ``has_analytics_token``
+    remains for backward compatibility; ``status`` is one of ``connected``,
+    ``invalid``, ``unverified``, or ``not_connected``.
     """
-    conn = (
-        db.query(BrokerConnection)
-        .filter(
-            BrokerConnection.user_id == user.user_id,
-            BrokerConnection.broker == broker.upper(),
-            BrokerConnection.status == "connected",
-            BrokerConnection.is_default == True,
-        )
-        .first()
-    )
-    if conn is None:
+    broker_id = broker.upper()
+    conn = get_analytics_connection(db, user.user_id, broker_id)
+    if conn is None or not conn.broker_analytics_token_encrypted:
         return {
             "has_analytics_token": False,
-            "broker": broker.upper(),
-            "message": "No connected broker found",
+            "valid": False,
+            "status": "not_connected",
+            "broker": broker_id,
+            "message": "No Analytics Token stored",
         }
 
+    if broker_id != "UPSTOX":
+        return {
+            "has_analytics_token": True,
+            "valid": None,
+            "status": "unverified",
+            "broker": broker_id,
+            "connection_id": conn.id,
+            "message": "Token validity cannot be verified for this broker.",
+        }
+
+    from app.crypto import decrypt
+
+    token = decrypt(conn.broker_analytics_token_encrypted)
+    validation = await validate_upstox_analytics_token(token)
+    if validation.status == VALID:
+        valid, state, message = True, "connected", None
+    elif validation.status == INVALID:
+        valid = False
+        state = "invalid"
+        message = validation.message
+    else:
+        valid = None
+        state = "unverified"
+        message = validation.message
+
     return {
-        "has_analytics_token": conn.broker_analytics_token_encrypted is not None,
-        "broker": broker.upper(),
+        "has_analytics_token": True,
+        "valid": valid,
+        "status": state,
+        "broker": broker_id,
         "connection_id": conn.id,
+        "message": message,
     }
 
 

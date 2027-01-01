@@ -43,11 +43,26 @@ MAX_QUERY_RANGE_DAYS = 365
 # ---------------------------------------------------------------------------
 
 def _require_session(session_id: str | None) -> str:
-    """Validate the session and return the session_id."""
-    token = token_store.get_token(session_id) if session_id else None
-    if not token:
+    """Validate the platform session and return the session_id.
+
+    Stored candle data is read-only market data.  A valid platform session
+    (Google/email) is sufficient; a broker OAuth token is not required.
+    """
+    if not session_id:
         raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
-    return session_id
+    token = token_store.get_token(session_id)
+    if token or token_store.has_platform_session(session_id):
+        return session_id
+    from app.db import SessionLocal
+    from app.identity import get_active_session
+
+    db = SessionLocal()
+    try:
+        if get_active_session(db, session_id) is not None:
+            return session_id
+    finally:
+        db.close()
+    raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
 
 
 # ---------------------------------------------------------------------------

@@ -162,6 +162,21 @@ describe("Market Explorer chain and expiry state", () => {
     expect(container.textContent).toContain("Connect market data");
     expect(container.textContent).toContain("Open Connections");
   });
+
+  it("shows replacement guidance when the Analytics Token is invalid", async () => {
+    h.expiryReject = {
+      response: {
+        status: 403,
+        data: { detail: "Market-data token is invalid or expired. Replace the Analytics Token in Connections." },
+      },
+      message: "Market-data token is invalid or expired.",
+    };
+    const { container } = mount();
+    await flush();
+    expect(container.textContent).toContain("Replace market data token");
+    expect(container.textContent).toContain("Replace the Analytics Token in Connections.");
+    expect(container.textContent).toContain("Open Connections");
+  });
 });
 
 describe("Market symbol and expiry transitions", () => {

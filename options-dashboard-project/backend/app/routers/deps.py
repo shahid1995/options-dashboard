@@ -56,8 +56,9 @@ def _resolve_user(db: Session, sid: str) -> AuthenticatedUser:
     from app.identity import get_active_session, User
     from app.services import token_store
 
-    # Broker token: None for platform-only sessions, real token for broker sessions
-    broker_token = token_store.get_token(sid)
+    # Broker token: None for platform-only sessions, real token for broker sessions.
+    # A cached email:/google: marker is an identity marker, never a broker token.
+    cached = token_store.get_token(sid)
 
     # Platform session validity: must exist and be active
     session = get_active_session(db, sid)
@@ -67,6 +68,18 @@ def _resolve_user(db: Session, sid: str) -> AuthenticatedUser:
     user = db.query(User).filter(User.id == session.user_id).one_or_none()
     if user is None or user.status != "active":
         raise HTTPException(status_code=403, detail="StrikeNova account is not active.")
+
+    if cached is None:
+        # Platform-only identities (Google/email) keep a DB-backed platform
+        # session even when the in-memory marker is gone after a restart.
+        # A broker-identity (upstox) session without its broker token is dead.
+        if user.identity_source in ("google", "email"):
+            return AuthenticatedUser(user_id=user.id, access_token=None)
+        raise HTTPException(status_code=401, detail="Session is invalid or expired.")
+
+    broker_token = (
+        None if token_store.is_platform_session_marker(cached) else cached
+    )
 
     # access_token is None for platform-only sessions (no broker connected)
     return AuthenticatedUser(user_id=user.id, access_token=broker_token)

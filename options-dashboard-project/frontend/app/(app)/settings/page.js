@@ -4,6 +4,7 @@ import { C, useIsMobile } from "@/lib/ui";
 import { useAuth } from "@/lib/useAuth";
 import PageHeader from "@/components/app/PageHeader";
 import { ErrorState, Notice } from "@/components/app/DataState";
+import { ANALYTICS_TOKEN_STATES, analyticsTokenState } from "@/lib/analyticsToken";
 import {
   loginUrl,
   connectBroker,
@@ -590,7 +591,7 @@ export function BrokerSection({ connected = null, onStatusChange } = {}) {
 // ─── Analytics Token section ───────────────────────────────────────────────
 
 export function AnalyticsTokenSection({ onStatusChange } = {}) {
-  const [hasToken, setHasToken] = useState(null);
+  const [tokenStatus, setTokenStatus] = useState(null);
   const [tokenInput, setTokenInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [statusLoading, setStatusLoading] = useState(false);
@@ -616,7 +617,7 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
     try {
       const result = await getAnalyticsTokenStatus();
       if (!mountedRef.current || requestId !== requestIdRef.current) return;
-      setHasToken(Boolean(result?.has_analytics_token));
+      setTokenStatus(result ?? { has_analytics_token: false });
       setStatusError(null);
     } catch (err) {
       if (!mountedRef.current || requestId !== requestIdRef.current) return;
@@ -646,10 +647,15 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
     setMessage(null);
     setIsError(false);
     try {
-      await connectAnalyticsToken(tokenInput);
-      // The mutation result is confirmed state. Keep mutation loading
+      const result = await connectAnalyticsToken(tokenInput);
+      // The mutation result is confirmed state (the backend validates the
+      // token with Upstox before storing it). Keep mutation loading
       // independent from the follow-up status refresh.
-      setHasToken(true);
+      setTokenStatus(
+        result && typeof result.has_analytics_token === "boolean"
+          ? result
+          : { has_analytics_token: true, valid: true, status: "connected" }
+      );
       setMessage("Analytics Token stored successfully.");
       setTokenInput("");
       void checkStatus();
@@ -672,7 +678,7 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
     setIsError(false);
     try {
       await removeAnalyticsToken();
-      setHasToken(false);
+      setTokenStatus({ has_analytics_token: false, valid: false, status: "not_connected" });
       setMessage("Analytics Token removed.");
       void checkStatus();
       onStatusChange?.();
@@ -685,17 +691,24 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
     }
   };
 
+  const hasToken = tokenStatus === null ? null : tokenStatus.has_analytics_token === true;
+  const tokenState = analyticsTokenState(tokenStatus);
+  const stateLabel = tokenStatus === null
+    ? null
+    : tokenState === ANALYTICS_TOKEN_STATES.CONNECTED
+      ? "CONNECTED"
+      : tokenState === ANALYTICS_TOKEN_STATES.INVALID
+        ? "INVALID"
+        : tokenState === ANALYTICS_TOKEN_STATES.UNVERIFIED
+          ? "UNVERIFIED"
+          : "NOT CONNECTED";
   const statusLabel = statusError
     ? hasToken === null
       ? "STATUS UNAVAILABLE"
-      : hasToken
-        ? "CONNECTED"
-        : "NOT CONNECTED"
+      : stateLabel
     : hasToken === null
       ? "CHECKING…"
-      : hasToken
-        ? "CONNECTED"
-        : "NOT CONNECTED";
+      : stateLabel;
 
   return (
     <div style={card}>
@@ -710,7 +723,7 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
       >
         <div style={sectionTitle}>Analytics Token</div>
         <StatusChip
-          active={hasToken === true}
+          active={tokenState === ANALYTICS_TOKEN_STATES.CONNECTED}
           label={statusLabel}
         />
       </div>
@@ -745,20 +758,43 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
         </div>
       ) : null}
 
-      {hasToken ? (
+      {tokenState === ANALYTICS_TOKEN_STATES.CONNECTED && (
         <div>
           <div style={{ fontSize: 12, color: C.muted, marginBottom: 12, lineHeight: 1.5 }}>
-            Your Upstox Analytics Token is stored and will be used for background GEX data capture.
+            Your Upstox Analytics Token is verified and used for read-only market data
+            (quotes and option chains). Optional background GEX capture also uses it when
+            enabled on the server.
           </div>
           <button onClick={handleRemove} disabled={loading} style={{ ...btnDanger, opacity: loading ? 0.6 : 1 }}>
             {loading ? "Removing…" : "Remove Analytics Token"}
           </button>
         </div>
-      ) : (
-        <form onSubmit={handleStore} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ fontSize: 12, color: C.muted, marginBottom: 2, lineHeight: 1.5 }}>
-            Store your Upstox Analytics Token for read-only market data access (1-year validity).
+      )}
+
+      {tokenState === ANALYTICS_TOKEN_STATES.UNVERIFIED && (
+        <div>
+          <div style={{ fontSize: 12, color: C.warning, marginBottom: 12, lineHeight: 1.5 }}>
+            {tokenStatus?.message || "A token is stored, but Upstox validity could not be confirmed right now."}{" "}
+            Market data requests will still be attempted with the stored token.
           </div>
+          <button onClick={handleRemove} disabled={loading} style={{ ...btnDanger, opacity: loading ? 0.6 : 1 }}>
+            {loading ? "Removing…" : "Remove Analytics Token"}
+          </button>
+        </div>
+      )}
+
+      {(tokenStatus === null || tokenState === ANALYTICS_TOKEN_STATES.NOT_CONNECTED || tokenState === ANALYTICS_TOKEN_STATES.INVALID) && (
+        <form onSubmit={handleStore} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {tokenState === ANALYTICS_TOKEN_STATES.INVALID ? (
+            <div style={{ fontSize: 12, color: C.red, marginBottom: 2, lineHeight: 1.5 }}>
+              {tokenStatus?.message || "Upstox rejected the stored Analytics Token. Replace it with a valid token."}
+            </div>
+          ) : (
+            <div style={{ fontSize: 12, color: C.muted, marginBottom: 2, lineHeight: 1.5 }}>
+              Store your Upstox Analytics Token for read-only market data access (1-year validity).
+              The token is verified with Upstox before it is saved.
+            </div>
+          )}
           <input
             type="password"
             placeholder="Analytics Token"
@@ -775,12 +811,22 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
             disabled={loading}
             style={{ ...btnPrimary, opacity: loading ? 0.6 : 1 }}
           >
-            {loading ? "Storing…" : "Store Analytics Token"}
+            {loading ? "Storing…" : tokenState === ANALYTICS_TOKEN_STATES.INVALID ? "Replace Analytics Token" : "Store Analytics Token"}
           </button>
+          {tokenState === ANALYTICS_TOKEN_STATES.INVALID && (
+            <button
+              type="button"
+              onClick={handleRemove}
+              disabled={loading}
+              style={{ ...btnDanger, alignSelf: "flex-start", opacity: loading ? 0.6 : 1 }}
+            >
+              {loading ? "Removing…" : "Remove Analytics Token"}
+            </button>
+          )}
         </form>
       )}
 
-      {message && hasToken && (
+      {message && tokenState === ANALYTICS_TOKEN_STATES.CONNECTED && (
         <div style={{ marginTop: 10 }}>
           <FlashMessage text={message} isError={isError} />
         </div>

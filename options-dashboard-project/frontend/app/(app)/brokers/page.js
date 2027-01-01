@@ -19,6 +19,7 @@ import {
   getMarketStatus,
   isAuthError,
 } from "@/lib/api";
+import { ANALYTICS_TOKEN_STATES, analyticsTokenState } from "@/lib/analyticsToken";
 import { captureSessionFromUrl } from "@/lib/session";
 import { useAuth } from "@/lib/useAuth";
 import { C, useIsMobile } from "@/lib/ui";
@@ -57,21 +58,41 @@ function MarketDataAccessCard({ refreshKey = 0 }) {
     check();
   }, [check]);
 
-  const has = status?.has_analytics_token === true;
+  const state = analyticsTokenState(status);
+  const label = error
+    ? "Unavailable"
+    : status == null
+      ? "Unknown"
+      : state === ANALYTICS_TOKEN_STATES.CONNECTED
+        ? "Connected"
+        : state === ANALYTICS_TOKEN_STATES.INVALID
+          ? "Invalid token"
+          : state === ANALYTICS_TOKEN_STATES.UNVERIFIED
+            ? "Unverified"
+            : "Not connected";
+  const tone = error || status == null
+    ? "neutral"
+    : state === ANALYTICS_TOKEN_STATES.CONNECTED
+      ? "positive"
+      : "warning";
   return (
     <section style={card}>
       <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6, flexWrap: "wrap" }}>
         <Icon name="market" size={18} color={C.info} />
         <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0, color: C.text }}>Market Data Access</h2>
-        <StatusPill
-          tone={error ? "neutral" : status == null ? "neutral" : has ? "positive" : "warning"}
-          label={error ? "Unavailable" : status == null ? "Unknown" : has ? "Connected" : "Not connected"}
-        />
+        <StatusPill tone={tone} label={label} />
       </div>
       <p style={{ fontSize: 12.5, color: C.muted, margin: "0 0 6px", lineHeight: 1.6 }}>
         Read-only analytics access used to load quotes and option chains. This is separate from
         broker trading access. The token value is never shown.
       </p>
+      {!error && status != null && state !== ANALYTICS_TOKEN_STATES.CONNECTED && state !== ANALYTICS_TOKEN_STATES.NOT_CONNECTED ? (
+        <div style={{ fontSize: 12, color: state === ANALYTICS_TOKEN_STATES.INVALID ? C.negative : C.muted }}>
+          {status?.message || (state === ANALYTICS_TOKEN_STATES.INVALID
+            ? "Upstox rejected the stored Analytics Token. Replace it below."
+            : "Stored token validity could not be confirmed.")}
+        </div>
+      ) : null}
       {error ? <div style={{ fontSize: 12, color: C.negative }}>{error}</div> : null}
     </section>
   );

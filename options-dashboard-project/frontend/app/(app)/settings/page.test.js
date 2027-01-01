@@ -576,6 +576,49 @@ describe("AnalyticsTokenSection — status and mutation coordination", () => {
     expect(container.textContent).not.toContain("Remove Analytics Token");
   });
 
+  it("shows an invalid token rejected by Upstox with a replace flow", async () => {
+    getAnalyticsTokenStatus.mockResolvedValueOnce({
+      has_analytics_token: true,
+      valid: false,
+      status: "invalid",
+      message: "Upstox rejected this Analytics Token as invalid or expired.",
+    });
+    connectAnalyticsToken.mockResolvedValue({ ok: true, valid: true, status: "connected", has_analytics_token: true });
+    getAnalyticsTokenStatus.mockResolvedValue({ has_analytics_token: true, valid: true, status: "connected" });
+    const { container } = harness.mount();
+    await harness.flush();
+
+    expect(container.textContent).toContain("INVALID");
+    expect(container.textContent).toContain("Upstox rejected this Analytics Token as invalid or expired.");
+    expect(container.textContent).not.toContain("Remove User");
+    const replace = findButtonWithText(container, "Replace Analytics Token");
+    expect(replace).toBeTruthy();
+    expect(findButtonWithText(container, "Remove Analytics Token")).toBeTruthy();
+
+    typeInto(container.querySelector('input[type="password"]'), "new-valid-token");
+    click(replace);
+    await harness.flush();
+
+    expect(connectAnalyticsToken).toHaveBeenCalledWith("new-valid-token");
+    expect(container.textContent).toContain("CONNECTED");
+  });
+
+  it("shows an unverified state when Upstox validity cannot be confirmed", async () => {
+    getAnalyticsTokenStatus.mockResolvedValueOnce({
+      has_analytics_token: true,
+      valid: null,
+      status: "unverified",
+      message: "Could not verify the Analytics Token with Upstox. Try again.",
+    });
+    const { container } = harness.mount();
+    await harness.flush();
+
+    expect(container.textContent).toContain("UNVERIFIED");
+    expect(container.textContent).toContain("Could not verify the Analytics Token with Upstox. Try again.");
+    expect(findButtonWithText(container, "Remove Analytics Token")).toBeTruthy();
+    expect(findButtonWithText(container, "Replace Analytics Token")).toBeFalsy();
+  });
+
   it("keeps the latest status when overlapping status responses resolve out of order", async () => {
     const first = deferred();
     const second = deferred();

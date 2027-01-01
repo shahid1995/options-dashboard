@@ -708,17 +708,14 @@ def store_analytics_token(
     return conn
 
 
-def get_analytics_token(
+def get_analytics_connection(
     db: Session,
     user_id: str,
     broker: str,
     *,
     connection_id: str | None = None,
-) -> str | None:
-    """Retrieve and decrypt the Analytics Token for a user's broker connection.
-
-    Phase 10.2B-6: Works with both data-only and full OAuth connections.
-    Requires data_status == 'active' for explicit data authorization.
+) -> BrokerConnection | None:
+    """Resolve the user-owned connection holding an active Analytics Token.
 
     Resolution:
       1. If connection_id is provided, resolve exactly that connection
@@ -726,15 +723,12 @@ def get_analytics_token(
       2. Otherwise, prefer is_default=True connection.
       3. Fallback: first connected connection with active data.
 
-    Returns None if no Analytics Token is stored or data is inactive.
+    Returns None if no active Analytics Token connection exists.
     """
-    from app.crypto import decrypt
-
     broker_upper = broker.upper()
 
-    # Path 1: Exact connection_id — deterministic, user-scoped
     if connection_id is not None:
-        conn = (
+        return (
             db.query(BrokerConnection)
             .filter(
                 BrokerConnection.id == connection_id,
@@ -746,11 +740,7 @@ def get_analytics_token(
             )
             .first()
         )
-        if conn is None:
-            return None
-        return decrypt(conn.broker_analytics_token_encrypted)
 
-    # Path 2: No connection_id — prefer default, fallback to first active
     conn = (
         db.query(BrokerConnection)
         .filter(
@@ -764,7 +754,6 @@ def get_analytics_token(
         .first()
     )
     if conn is None:
-        # Fallback: any connected connection with active data
         conn = (
             db.query(BrokerConnection)
             .filter(
@@ -777,6 +766,28 @@ def get_analytics_token(
             .order_by(BrokerConnection.is_default.desc(), BrokerConnection.created_at.asc())
             .first()
         )
+    return conn
+
+
+def get_analytics_token(
+    db: Session,
+    user_id: str,
+    broker: str,
+    *,
+    connection_id: str | None = None,
+) -> str | None:
+    """Retrieve and decrypt the Analytics Token for a user's broker connection.
+
+    Phase 10.2B-6: Works with both data-only and full OAuth connections.
+    Requires data_status == 'active' for explicit data authorization.
+
+    Returns None if no Analytics Token is stored or data is inactive.
+    """
+    from app.crypto import decrypt
+
+    conn = get_analytics_connection(
+        db, user_id, broker, connection_id=connection_id
+    )
     if conn is None:
         return None
     return decrypt(conn.broker_analytics_token_encrypted)

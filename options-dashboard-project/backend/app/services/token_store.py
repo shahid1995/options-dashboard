@@ -38,6 +38,15 @@ logger = logging.getLogger(__name__)
 # session_id → {"access_token": str, "created_at": float}
 _sessions: dict[str, dict] = {}
 
+# Non-broker platform sessions (Google/email) store an identity marker in
+# the in-memory cache.  It is a session marker, NEVER a broker token.
+_PLATFORM_SESSION_MARKER_PREFIXES = ("email:", "google:")
+
+
+def is_platform_session_marker(token: str | None) -> bool:
+    """Return whether a cached value is a platform session identity marker."""
+    return bool(token) and token.startswith(_PLATFORM_SESSION_MARKER_PREFIXES)
+
 # Session TTL (24 hours) — matches the cookie max_age set in auth.py
 _SESSION_TTL_SECONDS = 60 * 60 * 24
 

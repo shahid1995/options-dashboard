@@ -32,9 +32,9 @@ const TABS = [
   { key: "watchlists", label: "Watchlists & Alerts" },
 ];
 
-function OverviewPanel({ symbol, onChangeSymbol, expiries, expiry, onChangeExpiry, isMobile, expiryLoading, expiryError, noBrokerToken, onRetryExpiries }) {
+function OverviewPanel({ symbol, onChangeSymbol, expiries, expiry, onChangeExpiry, isMobile, expiryLoading, expiryError, noBrokerToken, noBrokerMessage, onRetryExpiries }) {
   const { status: marketStatus, marketStatus: statusPayload } = useMarketStatus();
-  const { chain, lastUpdated, error, mode, sessionExpired: feedSessionExpired, noBrokerToken: feedNoBrokerToken } = useChainFeed(symbol, expiry, !!expiry);
+  const { chain, lastUpdated, error, mode, sessionExpired: feedSessionExpired, noBrokerToken: feedNoBrokerToken, noBrokerMessage: feedNoBrokerMessage } = useChainFeed(symbol, expiry, !!expiry);
 
   const spot = chain?.underlying_spot_price ?? null;
   const priceMode = priceModeLabel(marketStatus);
@@ -52,8 +52,8 @@ function OverviewPanel({ symbol, onChangeSymbol, expiries, expiry, onChangeExpir
       ) : feedNoBrokerToken || noBrokerToken ? (
         <div style={{ gridColumn: "1 / -1" }}>
           <NeedsConnection
-            title="Connect market data"
-            message="Market data access is not connected. Add the read-only Analytics Token in Connections."
+            title={/invalid|expired/i.test(noBrokerMessage || feedNoBrokerMessage || "") ? "Replace market data token" : "Connect market data"}
+            message={feedNoBrokerMessage || noBrokerMessage || "Market data access is not connected. Add the read-only Analytics Token in Connections."}
             actionLabel="Open Connections"
             href="/brokers"
           />
@@ -230,6 +230,7 @@ function MarketExplorerPageInner() {
   const [expiryLoading, setExpiryLoading] = useState(false);
   const [expiryRetry, setExpiryRetry] = useState(0);
   const [noBrokerToken, setNoBrokerToken] = useState(false);
+  const [noBrokerMessage, setNoBrokerMessage] = useState(null);
 
 
   // Expiries are fetched only for the Overview snapshot. The chain surface owns
@@ -243,6 +244,7 @@ function MarketExplorerPageInner() {
     setExpiries([]);
     setExpiryError(null);
     setNoBrokerToken(false);
+    setNoBrokerMessage(null);
     getExpiries(symbol)
       .then((d) => {
         if (cancelled) return;
@@ -253,7 +255,10 @@ function MarketExplorerPageInner() {
       .catch((e) => {
         if (cancelled) return;
         if (isAuthError(e)) setSessionExpired(true);
-        else if (e?.response?.status === 403) setNoBrokerToken(true);
+        else if (e?.response?.status === 403) {
+          setNoBrokerToken(true);
+          setNoBrokerMessage(e?.response?.data?.detail || null);
+        }
         else setExpiryError(e.message || "Could not load expiries");
       })
       .finally(() => {
@@ -323,6 +328,7 @@ function MarketExplorerPageInner() {
           expiryLoading={expiryLoading}
           expiryError={expiryError}
           noBrokerToken={noBrokerToken}
+          noBrokerMessage={noBrokerMessage}
           onRetryExpiries={() => setExpiryRetry((value) => value + 1)}
         />
       )}

@@ -12,6 +12,12 @@ from app.brokers.domain.errors import BrokerError, BrokerErrorCode
 from app.brokers.gateway import gateway
 from app.routers.deps import AuthenticatedUser, CurrentUser, get_session_id
 from app.services import token_store
+from app.services.market_data_access import (
+    SOURCE_ANALYTICS_TOKEN,
+    SOURCE_BROKER_OAUTH,
+    MarketDataAccess,
+    resolve_market_data_access,
+)
 from app.services.rate_limiter import rate_limiter
 from app.services.scenario_matrix_service import ScenarioMatrixService
 from app.services.upstox_client import UpstoxAuthenticationError
@@ -32,12 +38,6 @@ WS_PUSH_INTERVAL_SECONDS = 3
 WS_LIVE_PUSH_INTERVAL_SECONDS = 1  # Push live ticks more frequently
 
 WS_SESSION_PROTOCOL = "options-dashboard-session"
-_PLATFORM_SESSION_MARKER_PREFIXES = ("email:", "google:")
-
-
-def _is_platform_session_marker(token: str | None) -> bool:
-    """Return whether a cached value is a platform session identity marker."""
-    return bool(token) and token.startswith(_PLATFORM_SESSION_MARKER_PREFIXES)
 
 
 def ws_session(websocket: WebSocket) -> tuple[str | None, str | None]:
@@ -54,30 +54,27 @@ def ws_session(websocket: WebSocket) -> tuple[str | None, str | None]:
     return websocket.cookies.get("session_id"), None
 
 
+def require_market_data_access(session_id: str | None) -> MarketDataAccess:
+    """Resolve read-only market-data access for the session.
+
+    Broker OAuth token first; otherwise the signed-in platform user's own
+    active read-only Analytics Token. Raises 401 when not logged in and 403
+    when an active session has no market-data access.
+    """
+    return resolve_market_data_access(
+        session_id,
+        broker_token=token_store.get_token(session_id) if session_id else None,
+    )
+
+
 def require_token(session_id: str | None) -> str:
-    """Return the broker access token for the session.
+    """Return the read-only market-data token for the session.
 
     Raises 401 if session is invalid/expired (not logged in).
-    Raises 403 if session is valid but no broker token is available
-    (Google/email session without broker connection).
+    Raises 403 if session is valid but no broker token or Analytics Token
+    is available.
     """
-    token = token_store.get_token(session_id)
-    if token and not _is_platform_session_marker(token):
-        return token
-
-    # A cached email:/google: identity marker is not a broker access token.
-    # Reject it without clearing the platform session; for a cache miss, check
-    # whether the session itself is a valid platform-only session.
-    from app.services.token_store import has_platform_session
-    if token or has_platform_session(session_id):
-        # Valid platform session exists but no broker token
-        raise HTTPException(
-            status_code=403,
-            detail="No broker token available. Connect your broker to view market data.",
-        )
-
-    # No valid session at all
-    raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
+    return require_market_data_access(session_id).token
 
 
 def resolve_symbol(symbol: str) -> str:
@@ -95,9 +92,17 @@ def validate_expiry_date(expiry_date: str) -> str:
     return expiry_date
 
 
-async def call_upstox(coro, *, session_id: str | None = None):
-    """Awaits a broker-gateway call, translating session failures into a 401
-    that also clears the stored token (broker tokens expire daily at 3:30 AM).
+async def call_upstox(
+    coro,
+    *,
+    session_id: str | None = None,
+    source: str = SOURCE_BROKER_OAUTH,
+):
+    """Awaits a broker-gateway call and maps auth failures by token source.
+
+    Broker OAuth failures clear the session token and return 401 (broker
+    tokens expire daily at 3:30 AM).  An Analytics Token rejection returns
+    403 so a Google/email platform session is never treated as expired.
 
     The coroutine comes from a broker ADAPTER, so failures arrive as
     canonical BrokerError — never a provider exception.
@@ -106,6 +111,11 @@ async def call_upstox(coro, *, session_id: str | None = None):
         return await coro
     except BrokerError as e:
         if e.code in BrokerErrorCode.SESSION_CODES:
+            if source == SOURCE_ANALYTICS_TOKEN:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Market-data token is invalid or expired. Replace the Analytics Token in Connections.",
+                ) from e
             if session_id:
                 token_store.clear_token(session_id)
             raise HTTPException(status_code=401, detail="Upstox session expired. Please log in again.") from e
@@ -115,9 +125,13 @@ async def call_upstox(coro, *, session_id: str | None = None):
 @router.get("/{symbol}/expiries")
 async def list_expiries(symbol: str, session_id: str | None = Depends(get_session_id)):
     symbol = resolve_symbol(symbol)
-    token = require_token(session_id)
-    adapter = gateway.create(BROKER_ID_UPSTOX, access_token=token)
-    return await call_upstox(adapter.get_option_contracts(symbol), session_id=session_id)
+    access = require_market_data_access(session_id)
+    adapter = gateway.create(BROKER_ID_UPSTOX, access_token=access.token)
+    return await call_upstox(
+        adapter.get_option_contracts(symbol),
+        session_id=session_id,
+        source=access.source,
+    )
 
 
 @router.get("/{symbol}/scenario-matrix")
@@ -135,11 +149,16 @@ async def get_scenario_matrix(
     """
     symbol = resolve_symbol(symbol)
     expiry_date = validate_expiry_date(expiry_date)
-    token = require_token(session_id)
+    access = require_market_data_access(session_id)
     rate_limiter.check(session_id, "/chains/scenario-matrix")
     try:
-        return await _scenario_matrix_service.get_matrix(token, symbol, expiry_date)
+        return await _scenario_matrix_service.get_matrix(access.token, symbol, expiry_date)
     except UpstoxAuthenticationError as exc:
+        if access.source == SOURCE_ANALYTICS_TOKEN:
+            raise HTTPException(
+                status_code=403,
+                detail="Market-data token is invalid or expired. Replace the Analytics Token in Connections.",
+            ) from exc
         if session_id:
             token_store.clear_token(session_id)
         raise HTTPException(
@@ -156,9 +175,13 @@ async def get_chain(
 ):
     symbol = resolve_symbol(symbol)
     expiry_date = validate_expiry_date(expiry_date)
-    token = require_token(session_id)
-    adapter = gateway.create(BROKER_ID_UPSTOX, access_token=token)
-    return await call_upstox(adapter.get_option_chain(symbol, expiry_date), session_id=session_id)
+    access = require_market_data_access(session_id)
+    adapter = gateway.create(BROKER_ID_UPSTOX, access_token=access.token)
+    return await call_upstox(
+        adapter.get_option_chain(symbol, expiry_date),
+        session_id=session_id,
+        source=access.source,
+    )
 
 
 @router.websocket("/ws/{symbol}")
@@ -174,7 +197,9 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
     HTTP polling or WebSocket.
 
     Close codes:
-      4401 — auth issues (token expired)
+      4401 — platform session missing/expired, or broker token expired
+      4403 — platform session has no market-data access, or its Analytics
+             Token was rejected/removed (client falls back to polling)
       4404 — unknown symbol
       4422 — malformed expiry date
       4502 — broker/API error
@@ -193,13 +218,15 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
         await websocket.close(code=4422)
         return
 
-    # Get the broker token
-    # get_token() returns None for platform-only sessions (Google/email)
-    # and real broker tokens for broker sessions.
-    token = token_store.get_token(session_id)
-    if not token:
-        await websocket.close(code=4401)
+    # Resolve read-only market-data access: broker OAuth token first, else the
+    # platform user's own active Analytics Token.
+    try:
+        access = require_market_data_access(session_id)
+    except HTTPException as exc:
+        await websocket.close(code=4401 if exc.status_code == 401 else 4403)
         return
+    token = access.token
+    source = access.source
 
     # Phase 8C: Try Upstox V3 WebSocket feed first
     feed = None
@@ -263,6 +290,9 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
             )
 
             last_push = 0.0
+            last_auth_check = 0.0
+            current_access = access
+            current_token = token
             while True:
                 # Check if client is still connected
                 try:
@@ -271,14 +301,21 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                 except Exception:  # pylint: disable=broad-exception-caught  # client-liveness probe: any failure means the socket is gone
                     break
 
-                # Check token validity periodically
-                current_token = token_store.get_token(session_id)
-                if not current_token:
-                    await websocket.close(code=4401)
-                    return
+                # Re-resolve market-data access periodically so removed tokens
+                # or expired sessions stop the stream.
+                now = time.time()
+                if now - last_auth_check >= WS_LIVE_PUSH_INTERVAL_SECONDS:
+                    try:
+                        current_access = require_market_data_access(session_id)
+                    except HTTPException as exc:
+                        await websocket.close(
+                            code=4401 if exc.status_code == 401 else 4403
+                        )
+                        return
+                    current_token = current_access.token
+                    last_auth_check = now
 
                 # Push chain data at configured interval
-                now = time.time()
                 if now - last_push >= WS_LIVE_PUSH_INTERVAL_SECONDS:
                     try:
                         chain = feed.get_option_chain(symbol, expiry_date)
@@ -305,8 +342,11 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                         last_push = time.time()
                     except BrokerError as e:
                         if e.code in BrokerErrorCode.SESSION_CODES:
-                            token_store.clear_token(session_id)
-                            await websocket.close(code=4401)
+                            if current_access.source == SOURCE_ANALYTICS_TOKEN:
+                                await websocket.close(code=4403)
+                            else:
+                                token_store.clear_token(session_id)
+                                await websocket.close(code=4401)
                             return
 
                 await asyncio.sleep(0.1)  # Small sleep to prevent busy-waiting
@@ -318,17 +358,24 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                 extra={"symbol": symbol, "expiry": expiry_date},
             )
             while True:
-                token = token_store.get_token(session_id)
-                if not token:
-                    await websocket.close(code=4401)
+                try:
+                    access = require_market_data_access(session_id)
+                except HTTPException as exc:
+                    await websocket.close(
+                        code=4401 if exc.status_code == 401 else 4403
+                    )
                     return
+                token = access.token
                 try:
                     adapter = gateway.create(BROKER_ID_UPSTOX, access_token=token)
                     chain = await adapter.get_option_chain(symbol, expiry_date)
                 except BrokerError as e:
                     if e.code in BrokerErrorCode.SESSION_CODES:
-                        token_store.clear_token(session_id)
-                        await websocket.close(code=4401)
+                        if access.source == SOURCE_ANALYTICS_TOKEN:
+                            await websocket.close(code=4403)
+                        else:
+                            token_store.clear_token(session_id)
+                            await websocket.close(code=4401)
                     else:
                         await websocket.close(code=4502)
                     return

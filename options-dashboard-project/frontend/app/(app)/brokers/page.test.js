@@ -170,4 +170,24 @@ describe("ConnectionsPage — cookie-only session", () => {
     expect(container.textContent).toContain("StrikeNova Identity");
     expect(container.textContent).not.toContain("Your account is not active");
   });
+
+  it("shows an invalid market-data token instead of a connected state", async () => {
+    api.getStatus.mockResolvedValue({ logged_in: true });
+    api.getMe.mockResolvedValue({ user_id: "user-1", email: "cookie@test.com" });
+    api.getAnalyticsTokenStatus.mockResolvedValue({
+      has_analytics_token: true,
+      valid: false,
+      status: "invalid",
+      message: "Upstox rejected this Analytics Token as invalid or expired.",
+    });
+    harness = createMounter(ConnectionsPage);
+
+    const { container } = harness.mount();
+    await harness.flush();
+
+    expect(container.textContent).toContain("Market Data Access");
+    expect(container.textContent).toContain("Invalid token");
+    expect(container.textContent).toContain("Upstox rejected this Analytics Token as invalid or expired.");
+    expect(container.textContent).not.toContain("Market Data AccessConnected");
+  });
 });
