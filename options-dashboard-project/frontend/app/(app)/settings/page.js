@@ -617,7 +617,15 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
     try {
       const result = await getAnalyticsTokenStatus();
       if (!mountedRef.current || requestId !== requestIdRef.current) return;
-      setTokenStatus(result ?? { has_analytics_token: false });
+      if (result === null || result === undefined) {
+        // An empty response is not proof that no token exists. Keep the
+        // last confirmed status and surface a safe unverified indication.
+        setStatusError(
+          "Analytics Token status could not be verified. The previous status is retained."
+        );
+        return;
+      }
+      setTokenStatus(result);
       setStatusError(null);
     } catch (err) {
       if (!mountedRef.current || requestId !== requestIdRef.current) return;

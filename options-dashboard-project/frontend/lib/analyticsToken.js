@@ -19,19 +19,34 @@ export function analyticsTokenState(status) {
   if (!status || status.has_analytics_token !== true) {
     return ANALYTICS_TOKEN_STATES.NOT_CONNECTED;
   }
-  if (status.status === "entitlement") {
+  const providerStatus = status.status;
+  if (providerStatus === "not_connected") {
+    return ANALYTICS_TOKEN_STATES.NOT_CONNECTED;
+  }
+  if (providerStatus === "entitlement") {
     return ANALYTICS_TOKEN_STATES.ENTITLEMENT;
   }
-  if (status.status === "forbidden") {
+  if (providerStatus === "forbidden") {
     return ANALYTICS_TOKEN_STATES.FORBIDDEN;
   }
-  if (status.status === "invalid" || status.valid === false) {
+  if (providerStatus === "invalid" || status.valid === false) {
     return ANALYTICS_TOKEN_STATES.INVALID;
   }
-  if (status.status === "unverified" || status.valid === null) {
+  if (providerStatus === "unverified" || status.valid === null) {
     return ANALYTICS_TOKEN_STATES.UNVERIFIED;
   }
-  return ANALYTICS_TOKEN_STATES.CONNECTED;
+  // A verified connected state requires an explicit connected status (or a
+  // legacy payload with no status field).  Any other/contradictory value must
+  // not be treated as usable.
+  if (
+    providerStatus === undefined ||
+    providerStatus === null ||
+    providerStatus === "" ||
+    providerStatus === "connected"
+  ) {
+    return ANALYTICS_TOKEN_STATES.CONNECTED;
+  }
+  return ANALYTICS_TOKEN_STATES.NOT_CONNECTED;
 }
 
 export function isAnalyticsTokenUsable(status) {

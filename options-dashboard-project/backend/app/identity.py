@@ -249,24 +249,54 @@ def create_session_record(
     user_id: str,
     session_id: str,
     broker_connection_id: str | None = None,
+    session_type: str | None = None,
+    *,
+    auth_flow: str | None = None,
+    login_type: str | None = None,
+    session_kind: str | None = None,
+    is_platform_session: bool | None = None,
+    platform: bool | None = None,
+    broker_oauth: bool | None = None,
 ) -> UserSession:
     """Create a durable session record linking session → user.
 
     ``session_type`` records whether this login is platform authentication or
-    a broker OAuth session. It is derived from the session-scoped token store
-    entry at creation time, never from the user's durable identity source.
+    a broker OAuth session. It must come from explicit, durable evidence of
+    the authentication flow (or an explicit argument), never from the user's
+    durable identity source and never solely from an empty token cache.
 
     broker_connection_id links the session to the specific broker
-    connection used for authentication (nullable for backward compat).
+    connection used for authentication (nullable for backward compat).  A
+    non-null broker_connection_id is durable evidence of a broker OAuth
+    session even when the cached broker token is unavailable.
     """
     from app.services import token_store
 
-    cached = token_store.get_cached_token(session_id)
-    session_type = (
-        "platform"
-        if cached is None or token_store.is_platform_session_marker(cached)
-        else "broker"
-    )
+    resolved_type = session_type or auth_flow or login_type or session_kind
+    if resolved_type is None:
+        if is_platform_session is True or platform is True:
+            resolved_type = "platform"
+        elif is_platform_session is False or platform is False or broker_oauth is True:
+            resolved_type = "broker"
+        elif broker_connection_id is not None:
+            resolved_type = "broker"
+        else:
+            cached = token_store.get_cached_token(session_id)
+            if cached is None:
+                # No durable evidence and no cached token: preserve the
+                # historical default for platform-style callers.  A broker
+                # OAuth session must pass explicit evidence (or a non-null
+                # broker_connection_id) instead of relying on this path.
+                resolved_type = "platform"
+            elif token_store.is_platform_session_marker(cached):
+                resolved_type = "platform"
+            else:
+                resolved_type = "broker"
+
+    if resolved_type not in ("platform", "broker"):
+        raise ValueError(f"Unknown session type: {resolved_type}")
+
+    session_type = resolved_type
     now = _utcnow()
     record = UserSession(
         user_id=user_id,
@@ -824,9 +854,39 @@ def remove_analytics_token(
 
     Returns True if a token was removed, False if none existed.
     """
-    conn = get_analytics_connection(
-        db, user_id, broker, connection_id=connection_id
-    )
+    broker_upper = broker.upper()
+
+    # Removal must be able to target a token even when its data status is not
+    # active (expired/inactive), while read/use paths keep requiring active
+    # data.  Selection is still strictly user- and broker-scoped.
+    if connection_id is not None:
+        conn = (
+            db.query(BrokerConnection)
+            .filter(
+                BrokerConnection.id == connection_id,
+                BrokerConnection.user_id == user_id,
+                BrokerConnection.broker == broker_upper,
+                BrokerConnection.status == "connected",
+                BrokerConnection.broker_analytics_token_encrypted.isnot(None),
+            )
+            .first()
+        )
+    else:
+        conn = (
+            db.query(BrokerConnection)
+            .filter(
+                BrokerConnection.user_id == user_id,
+                BrokerConnection.broker == broker_upper,
+                BrokerConnection.status == "connected",
+                BrokerConnection.broker_analytics_token_encrypted.isnot(None),
+            )
+            .order_by(
+                BrokerConnection.is_default.desc(),
+                BrokerConnection.created_at.asc(),
+            )
+            .first()
+        )
+
     if conn is None:
         return False
     conn.broker_analytics_token_encrypted = None

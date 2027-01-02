@@ -75,12 +75,26 @@ export function useChainFeed(symbol, expiry, enabled) {
     try {
       ws = new WebSocket(chainWsUrl(symbol, expiry), chainWsProtocols());
       ws.onmessage = (event) => {
+        if (cancelled) return;
+        if (typeof event.data !== "string" || event.data.trim() === "") {
+          // Empty keep-alives are not option-chain data.
+          return;
+        }
+        let parsed;
+        try {
+          parsed = JSON.parse(event.data);
+        } catch (e) {
+          // Malformed JSON does not count as usable data.
+          return;
+        }
+        if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.chain)) {
+          // Irrelevant payloads do not count as usable option-chain data.
+          return;
+        }
         gotWsData = true;
         if (noDataTimer) { clearTimeout(noDataTimer); noDataTimer = null; }
         setMode("live");
-        try {
-          onData(JSON.parse(event.data));
-        } catch (e) {}
+        onData(parsed);
       };
       ws.onclose = (event) => {
         if (noDataTimer) { clearTimeout(noDataTimer); noDataTimer = null; }

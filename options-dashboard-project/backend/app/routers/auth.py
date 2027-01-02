@@ -205,6 +205,7 @@ async def callback(
         create_session_record(
             db, user.id, session_id,
             broker_connection_id=connection.id if connection else None,
+            session_type="broker",
         )
         db.commit()  # Commit all DB changes from this callback
     except HTTPException:
@@ -404,7 +405,7 @@ def login_email(
         expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
         persist_to_db=False,  # Platform sessions use UserSession, not BrokerToken
     )
-    create_session_record(db, user.id, session_id)
+    create_session_record(db, user.id, session_id, session_type="platform")
     db.commit()
 
     return {
@@ -514,7 +515,7 @@ def google_auth(
         expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
         persist_to_db=False,  # Platform sessions use UserSession, not BrokerToken
     )
-    create_session_record(db, user.id, session_id)
+    create_session_record(db, user.id, session_id, session_type="platform")
     db.commit()
 
     return {
@@ -739,6 +740,24 @@ async def connect_analytics_token(
 
     broker_id = broker.upper()
     if broker_id == "UPSTOX":
+        # Verify ownership of an eligible connected broker connection before
+        # any external Upstox validation request is made.
+        from app.identity import BrokerConnection
+
+        eligible_connection = (
+            db.query(BrokerConnection)
+            .filter(
+                BrokerConnection.user_id == user.user_id,
+                BrokerConnection.broker == broker_id,
+                BrokerConnection.status == "connected",
+            )
+            .first()
+        )
+        if eligible_connection is None:
+            raise HTTPException(
+                status_code=404,
+                detail="No connected Upstox broker connection found",
+            )
         validation = await validate_upstox_analytics_token(analytics_token)
         if validation.status == INVALID:
             raise HTTPException(

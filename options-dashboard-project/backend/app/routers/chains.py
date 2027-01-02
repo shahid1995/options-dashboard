@@ -407,6 +407,14 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
         if client_gone:
             pass
         elif live_failed or not (use_websocket_feed and feed and feed.state.value not in ("disconnected", "auth_failed")):
+            # Disconnect any live feed before indefinite HTTP polling so it
+            # does not keep consuming resources.
+            if feed is not None:
+                try:
+                    await feed.disconnect()
+                except Exception:  # pylint: disable=broad-exception-caught  # best-effort teardown
+                    pass
+                feed = None
             # HTTP polling fallback (original behavior)
             logger.info(
                 "HTTP polling mode for client",

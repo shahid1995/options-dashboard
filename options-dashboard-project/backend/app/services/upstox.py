@@ -81,6 +81,8 @@ def _error_details(resp: httpx.Response) -> tuple[str, str | None]:
     if not isinstance(body, dict):
         return str(body)[:300], None
 
+    top_level_code = body.get("errorCode") or body.get("error_code")
+
     errors = body.get("errors")
     if isinstance(errors, list):
         for entry in errors:
@@ -93,12 +95,16 @@ def _error_details(resp: httpx.Response) -> tuple[str, str | None]:
                 or entry.get("code")
             )
             if message or code:
+                # Fall back to a top-level code when the entry has a useful
+                # message but no structured code of its own.
+                if not code:
+                    code = top_level_code
                 return (
                     str(message)[:300] if message else str(body)[:300],
                     str(code) if code else None,
                 )
 
-    code = body.get("errorCode") or body.get("error_code")
+    code = top_level_code
     return str(body)[:300], str(code) if code else None
 
 
