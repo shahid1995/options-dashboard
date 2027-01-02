@@ -318,6 +318,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
 
             last_push = 0.0
             last_auth_check = 0.0
+            last_stale_recovery = 0.0
             current_access = access
             current_token = token
             no_data_deadline = time.time() + WS_NO_OPTION_DATA_TIMEOUT_SECONDS
@@ -368,27 +369,37 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                             extra={"error": str(e)},
                         )
 
-                # If feed is stale, try to recover
+                # If feed is stale, try to recover, but throttle provider calls
+                # to the live push interval so the 100 ms loop does not hammer
+                # the broker HTTP endpoint.
                 if feed.is_stale() and feed_state == "live":
-                    logger.warning(
-                        "Feed data stale, attempting recovery",
-                        extra={"symbol": symbol},
-                    )
-                    # Try HTTP fallback for this push
-                    try:
-                        adapter = gateway.create(BROKER_ID_UPSTOX, access_token=current_token)
-                        chain = await adapter.get_option_chain(symbol, expiry_date)
-                        await websocket.send_json(chain)
-                        last_push = time.time()
-                        no_data_deadline = time.time() + WS_NO_OPTION_DATA_TIMEOUT_SECONDS
-                    except BrokerError as e:
-                        if e.code in BrokerErrorCode.SESSION_CODES:
-                            if current_access.source == SOURCE_ANALYTICS_TOKEN:
-                                await websocket.close(code=4403)
-                            else:
-                                token_store.clear_token(session_id)
-                                await websocket.close(code=4401)
-                            return
+                    now_recovery = time.time()
+                    if now_recovery - last_stale_recovery >= WS_LIVE_PUSH_INTERVAL_SECONDS:
+                        last_stale_recovery = now_recovery
+                        logger.warning(
+                            "Feed data stale, attempting recovery",
+                            extra={"symbol": symbol},
+                        )
+                        # Try HTTP fallback for this push
+                        try:
+                            adapter = gateway.create(BROKER_ID_UPSTOX, access_token=current_token)
+                            chain = await adapter.get_option_chain(symbol, expiry_date)
+                            # Only treat a response with usable option-chain
+                            # rows as a successful recovery push. Empty or
+                            # malformed responses do not reset the no-data
+                            # timeout.
+                            if isinstance(chain, dict) and chain.get("chain"):
+                                await websocket.send_json(chain)
+                                last_push = time.time()
+                                no_data_deadline = time.time() + WS_NO_OPTION_DATA_TIMEOUT_SECONDS
+                        except BrokerError as e:
+                            if e.code in BrokerErrorCode.SESSION_CODES:
+                                if current_access.source == SOURCE_ANALYTICS_TOKEN:
+                                    await websocket.close(code=4403)
+                                else:
+                                    token_store.clear_token(session_id)
+                                    await websocket.close(code=4401)
+                                return
 
                 # Bounded no-option-data fallback: an open socket with fresh
                 # index ticks but no option-chain data is not a healthy feed.

@@ -61,6 +61,20 @@ def _make_platform_user(identity_source: str = "google"):
         )
         db.add(user)
         db.flush()
+        # Eligible connected Upstox broker connection required before Analytics
+        # Token validation can run.
+        db.add(
+            BrokerConnection(
+                id=str(uuid4()),
+                user_id=user.id,
+                broker="UPSTOX",
+                broker_account_id="eligible-broker",
+                status="connected",
+                is_default=False,
+                connected_at=datetime.now(timezone.utc),
+            )
+        )
+        db.flush()
         session_id = token_store.set_token(
             f"{'google' if identity_source == 'google' else 'email'}:{user.id}:token",
             persist_to_db=False,

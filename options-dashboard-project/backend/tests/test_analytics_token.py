@@ -386,9 +386,8 @@ class TestAnalyticsTokenEndpoints:
             json={"broker": "UPSTOX", "analytics_token": "token"},
             headers={"X-Session-Id": session_id},
         )
-        # Phase 10.2B-6: Creates data-only connection instead of 404
-        assert response.status_code == 200
-        assert response.json()["ok"] is True
+        # Broker ownership is required before validation; no connected broker => 404
+        assert response.status_code == 404
 
     def test_analytics_token_status_returns_boolean(self, user_a, connection_a):
         """GET /auth/analytics-token/status returns boolean, not token."""
