@@ -828,13 +828,23 @@ def get_analytics_token(
     Returns None if no Analytics Token is stored or data is inactive.
     """
     from app.crypto import decrypt
+    from cryptography.fernet import InvalidToken
+    import logging
 
     conn = get_analytics_connection(
         db, user_id, broker, connection_id=connection_id
     )
     if conn is None:
         return None
-    return decrypt(conn.broker_analytics_token_encrypted)
+    try:
+        return decrypt(conn.broker_analytics_token_encrypted)
+    except InvalidToken:
+        # Fail closed: a corrupted or undecryptable ciphertext is never a
+        # usable token.  The stored value is left untouched.
+        logging.getLogger(__name__).warning(
+            "Analytics Token ciphertext could not be decrypted; treating as unavailable"
+        )
+        return None
 
 
 def remove_analytics_token(

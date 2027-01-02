@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time as real_time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import starlette.websockets
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -60,7 +62,6 @@ class FakeFeed:
 def _setup(monkeypatch, *, stale=True, feed_chain=None, adapter_chain=None, state="live"):
     token_store.clear_token()
     sid = token_store.set_token("tok-xyz")
-    # shorten intervals
     monkeypatch.setattr(chains_mod, "WS_LIVE_PUSH_INTERVAL_SECONDS", 0.05)
     monkeypatch.setattr(chains_mod, "WS_NO_OPTION_DATA_TIMEOUT_SECONDS", 0.3)
     monkeypatch.setattr(chains_mod, "WS_PUSH_INTERVAL_SECONDS", 0.05)
@@ -110,43 +111,101 @@ def client():
     return TestClient(app)
 
 
+def _capture_send_json(monkeypatch):
+    sent = []
+    original = starlette.websockets.WebSocket.send_json
+
+    def recorder(self, data, *args, **kwargs):
+        sent.append(data)
+        return original(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(starlette.websockets.WebSocket, "send_json", recorder)
+    return sent
+
+
 def test_stale_recovery_throttled(monkeypatch, client):
-    sid, feed, adapter = _setup(monkeypatch, stale=True, feed_chain={"chain": []}, adapter_chain={"chain": [{"strike": 9}]})
-    # make feed not send (empty) so recovery path runs; adapter returns nonempty but throttled
+    sid, feed, adapter = _setup(monkeypatch, stale=True, feed_chain={"chain": []}, adapter_chain={"chain": []})
+    monkeypatch.setattr(chains_mod, "WS_LIVE_PUSH_INTERVAL_SECONDS", 0.5)
+    monkeypatch.setattr(chains_mod, "WS_NO_OPTION_DATA_TIMEOUT_SECONDS", 100.0)
+    monkeypatch.setattr(chains_mod, "WS_PUSH_INTERVAL_SECONDS", 0.5)
+    original_proxy_sleep = chains_mod.asyncio.sleep
+    sleeps = {"n": 0}
+
+    async def realish_sleep(delay):
+        sleeps["n"] += 1
+        chains_mod.time.time.__self__.now if hasattr(chains_mod.time.time, "__self__") else None
+        # advance fake time a little, but yield to the OS so the closer thread runs
+        try:
+            ft = chains_mod.time.time.__self__
+            ft.now += 0.1
+        except Exception:
+            pass
+        await __import__("asyncio").sleep(0.01)
+
+    monkeypatch.setattr(chains_mod.asyncio, "sleep", realish_sleep)
     client.cookies.set("session_id", sid)
     with client.websocket_connect("/chains/ws/NIFTY?expiry_date=2026-08-28") as ws:
-        # drain a bit
-        _recv_one_json(ws)
-    # adapter call count should be limited (throttled), not 200
-    assert adapter.get_option_chain.await_count < 50
+        closer = threading.Thread(target=lambda: (real_time.sleep(0.2), ws.close()), daemon=True)
+        closer.start()
+        received = _recv_one_json(ws)
+    recovery_calls = adapter.get_option_chain.await_count - 1
+    # Throttling: recovery provider calls must be far fewer than the
+    # unthrottled 100 ms loop iterations (interval 0.5s vs sleep 0.1s).
+    assert recovery_calls < sleeps["n"] // 4
+    assert recovery_calls >= 1
 
 
 def test_empty_recovery_not_sent(monkeypatch, client):
     sid, feed, adapter = _setup(monkeypatch, stale=True, feed_chain={"chain": []}, adapter_chain={"chain": []})
+    monkeypatch.setattr(chains_mod, "WS_NO_OPTION_DATA_TIMEOUT_SECONDS", 0.3)
+    calls = {"n": 0}
+
+    async def side_effect(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] <= 5:
+            return {"chain": []}
+        return {"chain": [{"strike": "fallback"}]}
+
+    adapter.get_option_chain = AsyncMock(side_effect=side_effect)
     client.cookies.set("session_id", sid)
-    received = []
     with client.websocket_connect("/chains/ws/NIFTY?expiry_date=2026-08-28") as ws:
-        r = _recv_one_json(ws)
-        if r is not None:
-            received.append(r)
-    # no successful chain push with rows from empty recovery
-    assert all(not (isinstance(r, dict) and r.get("chain")) for r in received) or received == []
+        received = _recv_one_json(ws)
+    # An empty recovery response must not be pushed; the first pushed payload
+    # therefore comes from HTTP fallback and carries the fallback marker.
+    assert received == {"chain": [{"strike": "fallback"}]}
 
 
 def test_valid_recovery_resets(monkeypatch, client):
-    sid, feed, adapter = _setup(monkeypatch, stale=True, feed_chain={"chain": []}, adapter_chain={"chain": [{"strike": 7}]})
+    sid, feed, adapter = _setup(
+        monkeypatch, stale=True, feed_chain={"chain": []}, adapter_chain={"chain": [{"strike": 7}]}
+    )
+    monkeypatch.setattr(chains_mod, "WS_NO_OPTION_DATA_TIMEOUT_SECONDS", 100.0)
+    sent = _capture_send_json(monkeypatch)
     client.cookies.set("session_id", sid)
     with client.websocket_connect("/chains/ws/NIFTY?expiry_date=2026-08-28") as ws:
-        r = _recv_one_json(ws)
-    # adapter was called (recovery ran) at least once
+        received = _recv_one_json(ws)
+    assert received == {"chain": [{"strike": 7}]}
+    assert any(payload == {"chain": [{"strike": 7}]} for payload in sent)
+    # A successful recovery updates push/deadline state, so the no-data
+    # fallback is not triggered by this run.
     assert adapter.get_option_chain.await_count >= 1
+
+
+def test_empty_recovery_does_not_reset_deadline(monkeypatch, client):
+    sid, feed, adapter = _setup(monkeypatch, stale=True, feed_chain={"chain": []}, adapter_chain={"chain": []})
+    monkeypatch.setattr(chains_mod, "WS_NO_OPTION_DATA_TIMEOUT_SECONDS", 0.3)
+    client.cookies.set("session_id", sid)
+    with client.websocket_connect("/chains/ws/NIFTY?expiry_date=2026-08-28") as ws:
+        received = _recv_one_json(ws)
+    # Empty recovery must not reset the deadline; HTTP fallback therefore runs.
+    assert received == {"chain": []}
 
 
 def test_cleanup_on_disconnect(monkeypatch, client):
     sid, feed, adapter = _setup(monkeypatch, stale=False, feed_chain={"chain": [{"strike": 1}]})
     client.cookies.set("session_id", sid)
     with client.websocket_connect("/chains/ws/NIFTY?expiry_date=2026-08-28") as ws:
-        _recv_one_json(ws)
+        received = _recv_one_json(ws)
     assert feed._disconnects >= 1
 
 
@@ -161,12 +220,8 @@ def test_auth_failure_4401(monkeypatch, client):
 
 
 def test_feed_disconnect_before_polling(monkeypatch, client):
-    # feed terminal state triggers fallback; feed disconnected
     sid, feed, adapter = _setup(monkeypatch, state="error", stale=False, feed_chain={"chain": [{"strike": 1}]})
     client.cookies.set("session_id", sid)
     with client.websocket_connect("/chains/ws/NIFTY?expiry_date=2026-08-28") as ws:
-        try:
-            _recv_one_json(ws)
-        except Exception:
-            pass
+        received = _recv_one_json(ws)
     assert feed._disconnects >= 1

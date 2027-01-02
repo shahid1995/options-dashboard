@@ -108,10 +108,6 @@ def _error_details(resp: httpx.Response) -> tuple[str, str | None]:
     return str(body)[:300], str(code) if code else None
 
 
-def _error_message(resp: httpx.Response) -> str:
-    return _error_details(resp)[0]
-
-
 async def _request(method: str, path: str, base_url: str = BASE_URL, **kwargs) -> dict:
     try:
         async with httpx.AsyncClient() as client:

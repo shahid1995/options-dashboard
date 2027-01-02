@@ -21,7 +21,11 @@ from app.services.analytics_token_validation import AnalyticsTokenValidation, VA
 
 
 def _db():
-    Base.metadata.create_all(SessionLocal().get_bind())
+    setup_db = SessionLocal()
+    try:
+        Base.metadata.create_all(setup_db.get_bind())
+    finally:
+        setup_db.close()
     return SessionLocal()
 
 

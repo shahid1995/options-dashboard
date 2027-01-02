@@ -317,6 +317,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
             )
 
             last_push = 0.0
+            chain_pushed = False
             last_auth_check = 0.0
             last_stale_recovery = 0.0
             current_access = access
@@ -359,9 +360,10 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                 if now - last_push >= WS_LIVE_PUSH_INTERVAL_SECONDS:
                     try:
                         chain = feed.get_option_chain(symbol, expiry_date)
-                        if chain.get("chain"):  # Only push if we have data
+                        if isinstance(chain, dict) and isinstance(chain.get("chain"), list) and chain.get("chain"):
                             await websocket.send_json(chain)
                             last_push = now
+                            chain_pushed = True
                             no_data_deadline = now + WS_NO_OPTION_DATA_TIMEOUT_SECONDS
                     except Exception as e:  # pylint: disable=broad-exception-caught  # one push failing must not tear down the live stream
                         logger.debug(
@@ -388,9 +390,10 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                             # rows as a successful recovery push. Empty or
                             # malformed responses do not reset the no-data
                             # timeout.
-                            if isinstance(chain, dict) and chain.get("chain"):
+                            if isinstance(chain, dict) and isinstance(chain.get("chain"), list) and chain.get("chain"):
                                 await websocket.send_json(chain)
                                 last_push = time.time()
+                                chain_pushed = True
                                 no_data_deadline = time.time() + WS_NO_OPTION_DATA_TIMEOUT_SECONDS
                         except BrokerError as e:
                             if e.code in BrokerErrorCode.SESSION_CODES:
@@ -403,7 +406,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
 
                 # Bounded no-option-data fallback: an open socket with fresh
                 # index ticks but no option-chain data is not a healthy feed.
-                if last_push == 0.0 and now > no_data_deadline:
+                if not chain_pushed and now > no_data_deadline:
                     logger.warning(
                         "No option-chain data received within timeout, falling back to HTTP",
                         extra={"symbol": symbol},

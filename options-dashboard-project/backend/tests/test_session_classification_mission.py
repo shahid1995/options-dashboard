@@ -10,7 +10,11 @@ from app.services import token_store
 
 
 def _db():
-    Base.metadata.create_all(SessionLocal().get_bind())
+    setup_db = SessionLocal()
+    try:
+        Base.metadata.create_all(setup_db.get_bind())
+    finally:
+        setup_db.close()
     return SessionLocal()
 
 
@@ -103,8 +107,11 @@ def test_broker_session_missing_token_rejected():
         sid = f"broker-session-{uuid4()}"
         create_session_record(db, user_id, sid, broker_connection_id="conn-1", session_type="broker")
         db.commit()
-        with __import__("pytest").raises(Exception):
+        from fastapi import HTTPException
+
+        with __import__("pytest").raises(HTTPException) as exc_info:
             _resolve_user(db, sid)
+        assert exc_info.value.status_code == 401
     finally:
         db.close()
 

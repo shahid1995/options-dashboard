@@ -275,3 +275,33 @@ describe("useChainFeed cleanup and polling", () => {
     expect(api.getChain).toHaveBeenCalledTimes(3);
   });
 });
+
+describe("useChainFeed late websocket after polling fallback", () => {
+  it("keeps polling mode and HTTP data after a late websocket message", async () => {
+    vi.useFakeTimers();
+    api.getChain.mockResolvedValue({ chain: [{ strike: 1 }] });
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-31", enabled: true });
+    await flush();
+    const ws = wsInstances[0];
+
+    vi.advanceTimersByTime(8000);
+    await flush();
+
+    expect(probe.getState().mode).toBe("polling");
+    expect(probe.getState().chain).toEqual({ chain: [{ strike: 1 }] });
+
+    const callsBefore = api.getChain.mock.calls.length;
+
+    act(() => {
+      ws.onmessage({ data: JSON.stringify({ chain: [{ strike: 999 }] }) });
+    });
+
+    expect(probe.getState().mode).toBe("polling");
+    expect(probe.getState().chain).toEqual({ chain: [{ strike: 1 }] });
+
+    vi.advanceTimersByTime(5000);
+    await flush();
+
+    expect(api.getChain.mock.calls.length).toBe(callsBefore + 1);
+  });
+});

@@ -5,6 +5,10 @@
  * `has_analytics_token`: those are treated as connected.  Newer payloads add
  * `status` (connected | invalid | entitlement | forbidden | unverified | not_connected)
  * and `valid`.
+ *
+ * A present but unrecognised status never implies a usable token.  When the
+ * stored token exists but its status cannot be verified, prefer UNVERIFIED
+ * over NOT_CONNECTED so the UI does not imply that no token exists.
  */
 export const ANALYTICS_TOKEN_STATES = {
   NOT_CONNECTED: "not_connected",
@@ -20,6 +24,8 @@ export function analyticsTokenState(status) {
     return ANALYTICS_TOKEN_STATES.NOT_CONNECTED;
   }
   const providerStatus = status.status;
+
+  // Explicit statuses retain their intended mappings.
   if (providerStatus === "not_connected") {
     return ANALYTICS_TOKEN_STATES.NOT_CONNECTED;
   }
@@ -29,24 +35,43 @@ export function analyticsTokenState(status) {
   if (providerStatus === "forbidden") {
     return ANALYTICS_TOKEN_STATES.FORBIDDEN;
   }
-  if (providerStatus === "invalid" || status.valid === false) {
+  if (providerStatus === "invalid") {
     return ANALYTICS_TOKEN_STATES.INVALID;
   }
-  if (providerStatus === "unverified" || status.valid === null) {
+  if (providerStatus === "unverified") {
     return ANALYTICS_TOKEN_STATES.UNVERIFIED;
   }
-  // A verified connected state requires an explicit connected status (or a
-  // legacy payload with no status field).  Any other/contradictory value must
-  // not be treated as usable.
-  if (
-    providerStatus === undefined ||
-    providerStatus === null ||
-    providerStatus === "" ||
-    providerStatus === "connected"
-  ) {
+
+  // Legacy payload: no status field.  A contradictory valid value still
+  // overrides the legacy connected default.
+  if (providerStatus === undefined) {
+    if (status.valid === false) {
+      return ANALYTICS_TOKEN_STATES.INVALID;
+    }
+    if (status.valid === null) {
+      return ANALYTICS_TOKEN_STATES.UNVERIFIED;
+    }
     return ANALYTICS_TOKEN_STATES.CONNECTED;
   }
-  return ANALYTICS_TOKEN_STATES.NOT_CONNECTED;
+
+  // Explicit connected status is connected unless the valid value contradicts it.
+  if (providerStatus === "connected") {
+    if (status.valid === false) {
+      return ANALYTICS_TOKEN_STATES.INVALID;
+    }
+    if (status.valid === null) {
+      return ANALYTICS_TOKEN_STATES.UNVERIFIED;
+    }
+    return ANALYTICS_TOKEN_STATES.CONNECTED;
+  }
+
+  // Any present but unrecognised status (including null and "") must never be
+  // treated as connected or usable.  A contradictory invalid result still
+  // surfaces as invalid; otherwise prefer unverified over not_connected.
+  if (status.valid === false) {
+    return ANALYTICS_TOKEN_STATES.INVALID;
+  }
+  return ANALYTICS_TOKEN_STATES.UNVERIFIED;
 }
 
 export function isAnalyticsTokenUsable(status) {

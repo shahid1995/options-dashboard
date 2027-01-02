@@ -32,6 +32,7 @@ export function useChainFeed(symbol, expiry, enabled) {
     let pollTimer = null;
     let noDataTimer = null;
     let gotWsData = false;
+    let pollingFallback = false;
 
     const onData = (data) => {
       if (cancelled) return;
@@ -67,6 +68,7 @@ export function useChainFeed(symbol, expiry, enabled) {
 
     const startPolling = () => {
       if (cancelled || pollTimer) return;
+      pollingFallback = true;
       setMode("polling");
       poll();
       pollTimer = setInterval(poll, POLL_INTERVAL_MS);
@@ -75,7 +77,7 @@ export function useChainFeed(symbol, expiry, enabled) {
     try {
       ws = new WebSocket(chainWsUrl(symbol, expiry), chainWsProtocols());
       ws.onmessage = (event) => {
-        if (cancelled) return;
+        if (cancelled || pollingFallback) return;
         if (typeof event.data !== "string" || event.data.trim() === "") {
           // Empty keep-alives are not option-chain data.
           return;
@@ -104,6 +106,7 @@ export function useChainFeed(symbol, expiry, enabled) {
       ws.onclose = (event) => {
         if (noDataTimer) { clearTimeout(noDataTimer); noDataTimer = null; }
         if (cancelled) return;
+        if (pollingFallback) return;
         if (event.code === 4401) {
           // Phase A fix: If HTTP endpoint already determined the auth state,
           // respect it.  Otherwise default to sessionExpired (backward compat).
@@ -121,6 +124,7 @@ export function useChainFeed(symbol, expiry, enabled) {
       noDataTimer = setTimeout(() => {
         if (cancelled || gotWsData) return;
         if (noDataTimer) { noDataTimer = null; }
+        pollingFallback = true;
         if (ws) { try { ws.close(); } catch (e) {} }
         startPolling();
       }, NO_DATA_TIMEOUT_MS);
