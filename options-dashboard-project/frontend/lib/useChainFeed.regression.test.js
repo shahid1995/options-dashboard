@@ -162,6 +162,81 @@ describe("useChainFeed no-data fallback", () => {
   });
 });
 
+describe("useChainFeed empty-chain rejection", () => {
+  it("does not set live mode for an empty chain", async () => {
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-31", enabled: true });
+    await flush();
+    const ws = wsInstances[0];
+    act(() => {
+      ws.onmessage({ data: JSON.stringify({ chain: [] }) });
+    });
+    expect(probe.getState().mode).not.toBe("live");
+    expect(probe.getState().chain).toBeNull();
+  });
+
+  it("does not clear the no-data timer for an empty chain", async () => {
+    vi.useFakeTimers();
+    api.getChain.mockResolvedValue({ chain: [{ strike: 1 }] });
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-31", enabled: true });
+    await flush();
+    const ws = wsInstances[0];
+    act(() => {
+      ws.onmessage({ data: JSON.stringify({ chain: [] }) });
+    });
+    // timer still active: advancing time triggers fallback
+    vi.advanceTimersByTime(8000);
+    await flush();
+    expect(probe.getState().mode).toBe("polling");
+    expect(api.getChain).toHaveBeenCalled();
+  });
+
+  it("switches to live on a subsequent valid nonempty chain", async () => {
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-31", enabled: true });
+    await flush();
+    const ws = wsInstances[0];
+    act(() => {
+      ws.onmessage({ data: JSON.stringify({ chain: [] }) });
+    });
+    expect(probe.getState().mode).not.toBe("live");
+    act(() => {
+      ws.onmessage({ data: JSON.stringify({ chain: [{ strike: 25000 }] }) });
+    });
+    expect(probe.getState().mode).toBe("live");
+    expect(probe.getState().chain).toEqual({ chain: [{ strike: 25000 }] });
+  });
+
+  it("repeated empty chains do not suppress HTTP fallback", async () => {
+    vi.useFakeTimers();
+    api.getChain.mockResolvedValue({ chain: [{ strike: 1 }] });
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-31", enabled: true });
+    await flush();
+    const ws = wsInstances[0];
+    for (let i = 0; i < 5; i++) {
+      act(() => {
+        ws.onmessage({ data: JSON.stringify({ chain: [] }) });
+      });
+    }
+    vi.advanceTimersByTime(8000);
+    await flush();
+    expect(probe.getState().mode).toBe("polling");
+    expect(api.getChain).toHaveBeenCalled();
+  });
+
+  it("does not overwrite previously confirmed chain data", async () => {
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-31", enabled: true });
+    await flush();
+    const ws = wsInstances[0];
+    act(() => {
+      ws.onmessage({ data: JSON.stringify({ chain: [{ strike: 1 }] }) });
+    });
+    const before = probe.getState().chain;
+    act(() => {
+      ws.onmessage({ data: JSON.stringify({ chain: [] }) });
+    });
+    expect(probe.getState().chain).toEqual(before);
+  });
+});
+
 describe("useChainFeed cleanup and polling", () => {
   it("cleans up the websocket on unmount", async () => {
     const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-31", enabled: true });
@@ -171,6 +246,15 @@ describe("useChainFeed cleanup and polling", () => {
     act(() => root.unmount());
     container.remove();
     expect(ws.closed).toBe(true);
+  });
+
+  it("closes the previous websocket on symbol change", async () => {
+    const probe = mountProbe({ symbol: "NIFTY", expiry: "2026-12-31", enabled: true });
+    await flush();
+    const firstWs = wsInstances[0];
+    probe.rerender({ symbol: "BANKNIFTY", expiry: "2026-12-31", enabled: true });
+    await flush();
+    expect(firstWs.closed).toBe(true);
   });
 
   it("starts only one polling interval when websocket is unavailable", async () => {

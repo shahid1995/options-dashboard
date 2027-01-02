@@ -87,8 +87,13 @@ export function useChainFeed(symbol, expiry, enabled) {
           // Malformed JSON does not count as usable data.
           return;
         }
-        if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.chain)) {
-          // Irrelevant payloads do not count as usable option-chain data.
+        if (
+          !parsed ||
+          typeof parsed !== "object" ||
+          !Array.isArray(parsed.chain) ||
+          parsed.chain.length === 0
+        ) {
+          // Irrelevant or empty payloads do not count as usable option-chain data.
           return;
         }
         gotWsData = true;

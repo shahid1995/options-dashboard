@@ -79,7 +79,7 @@ def _make_platform_user(identity_source: str = "google"):
             f"{'google' if identity_source == 'google' else 'email'}:{user.id}:token",
             persist_to_db=False,
         )
-        create_session_record(db, user.id, session_id)
+        create_session_record(db, user.id, session_id, session_type="platform")
         db.commit()
         return user.id, session_id
     finally:
