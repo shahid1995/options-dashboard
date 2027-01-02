@@ -197,6 +197,7 @@ def test_error_taxonomy_has_required_codes():
         "MAINTENANCE", "INVALID_INSTRUMENT", "INVALID_QUANTITY", "INVALID_PRICE",
         "ORDER_REJECTED", "ORDER_NOT_FOUND", "ORDER_ALREADY_FINAL",
         "ACCOUNT_RESTRICTED", "SEGMENT_DISABLED", "STATIC_IP_REQUIRED",
+        "FORBIDDEN", "ENTITLEMENT_REQUIRED",
         "CAPABILITY_UNSUPPORTED", "BROKER_UNKNOWN",
     }
     assert required <= {c.value for c in BrokerErrorCode}
@@ -205,6 +206,8 @@ def test_error_taxonomy_has_required_codes():
 def test_session_codes_recognized():
     assert BrokerErrorCode.AUTH_REQUIRED in BrokerErrorCode.SESSION_CODES
     assert BrokerErrorCode.TOKEN_EXPIRED in BrokerErrorCode.SESSION_CODES
+    assert BrokerErrorCode.FORBIDDEN not in BrokerErrorCode.SESSION_CODES
+    assert BrokerErrorCode.ENTITLEMENT_REQUIRED not in BrokerErrorCode.SESSION_CODES
     assert BrokerErrorCode.RATE_LIMITED not in BrokerErrorCode.SESSION_CODES
 
 

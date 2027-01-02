@@ -23,6 +23,10 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.routers.deps import AuthenticatedUser, CurrentUser, get_session_id
 from app.services import token_store
+from app.services.analytics_token_validation import (
+    analytics_token_rejection_detail,
+    provider_restriction_detail,
+)
 from app.services.gex_history import (
     record_gex_snapshot,
     get_gex_snapshots,
@@ -255,6 +259,10 @@ async def trigger_capture(
     from app.brokers.domain.errors import BrokerError, BrokerErrorCode
     from app.brokers.gateway import gateway
     from app.services.gex_capture import GexCaptureService
+    from app.services.market_data_access import (
+        SOURCE_ANALYTICS_TOKEN,
+        resolve_market_data_access,
+    )
 
     # Validate inputs
     symbol = symbol.upper()
@@ -265,18 +273,56 @@ async def trigger_capture(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="expiry_date must be YYYY-MM-DD") from exc
 
-    # Fetch chain from customer's broker — token comes from AuthenticatedUser
-    adapter = gateway.create(BROKER_ID_UPSTOX, access_token=user.access_token)
+    # Resolve read-only market-data access: broker OAuth token first, else the
+    # session user's own active Analytics Token.
+    access = resolve_market_data_access(
+        session_id,
+        broker_token=token_store.get_token(session_id) if session_id else None,
+        db=db,
+    )
+    adapter = gateway.create(BROKER_ID_UPSTOX, access_token=access.token)
     try:
         chain = await adapter.get_option_chain(symbol, expiry_date)
     except BrokerError as e:
         if e.code in BrokerErrorCode.SESSION_CODES:
+            if access.source == SOURCE_ANALYTICS_TOKEN:
+                raise HTTPException(
+                    status_code=403,
+                    detail=analytics_token_rejection_detail(
+                        e.status_code,
+                        e.message,
+                        e.metadata.get("provider_error_code"),
+                    ),
+                ) from e
             token_store.clear_token(session_id)
             raise HTTPException(status_code=401, detail="Upstox session expired.") from e
+        if e.code in (BrokerErrorCode.FORBIDDEN, BrokerErrorCode.ENTITLEMENT_REQUIRED):
+            raise HTTPException(
+                status_code=403,
+                detail=provider_restriction_detail(
+                    e.status_code,
+                    e.message,
+                    e.metadata.get("provider_error_code"),
+                    analytics_token=access.source == SOURCE_ANALYTICS_TOKEN,
+                ),
+            ) from e
         raise HTTPException(status_code=502, detail=f"Upstox API error: {e.message}") from e
 
     # Capture and persist — scoped to this user
+    data_source = (
+        "analytics_token"
+        if access.source == SOURCE_ANALYTICS_TOKEN
+        else "broker_oauth"
+    )
     capture_service = GexCaptureService()
-    result = capture_service.capture_once(db, chain, expiry=expiry_date, symbol=symbol, owner_id=user_id)
+    result = capture_service.capture_once(
+        db,
+        chain,
+        expiry=expiry_date,
+        symbol=symbol,
+        owner_id=user_id,
+        connection_id=access.connection_id,
+        data_source=data_source,
+    )
 
     return result

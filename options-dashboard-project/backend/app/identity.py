@@ -88,6 +88,7 @@ class UserSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    session_type: Mapped[str] = mapped_column(String(20), default="platform")
     broker_connection_id: Mapped[str | None] = mapped_column(
         ForeignKey("broker_connections.id"), nullable=True
     )
@@ -248,16 +249,59 @@ def create_session_record(
     user_id: str,
     session_id: str,
     broker_connection_id: str | None = None,
+    session_type: str | None = None,
+    *,
+    auth_flow: str | None = None,
+    login_type: str | None = None,
+    session_kind: str | None = None,
+    is_platform_session: bool | None = None,
+    platform: bool | None = None,
+    broker_oauth: bool | None = None,
 ) -> UserSession:
     """Create a durable session record linking session → user.
 
+    ``session_type`` records whether this login is platform authentication or
+    a broker OAuth session. It must come from explicit, durable evidence of
+    the authentication flow (or an explicit argument), never from the user's
+    durable identity source and never solely from an empty token cache.
+
     broker_connection_id links the session to the specific broker
-    connection used for authentication (nullable for backward compat).
+    connection used for authentication (nullable for backward compat).  A
+    non-null broker_connection_id is durable evidence of a broker OAuth
+    session even when the cached broker token is unavailable.
     """
+    from app.services import token_store
+
+    resolved_type = session_type or auth_flow or login_type or session_kind
+    if resolved_type is None:
+        if is_platform_session is True or platform is True:
+            resolved_type = "platform"
+        elif is_platform_session is False or platform is False or broker_oauth is True:
+            resolved_type = "broker"
+        elif broker_connection_id is not None:
+            resolved_type = "broker"
+        else:
+            cached = token_store.get_cached_token(session_id)
+            if cached is None:
+                # No durable evidence and no cached token: preserve the
+                # historical default for platform-style callers.  A broker
+                # OAuth session must pass explicit evidence (or a non-null
+                # broker_connection_id) instead of relying on this path.
+                resolved_type = "platform"
+            elif token_store.is_platform_session_marker(cached):
+                resolved_type = "platform"
+            else:
+                resolved_type = "broker"
+
+    if resolved_type not in ("platform", "broker"):
+        raise ValueError(f"Unknown session type: {resolved_type}")
+
+    session_type = resolved_type
     now = _utcnow()
     record = UserSession(
         user_id=user_id,
         session_hash=hash_session_id(session_id),
+        session_type=session_type,
         broker_connection_id=broker_connection_id,
         created_at=now,
         expires_at=now + SESSION_TTL,
@@ -708,17 +752,14 @@ def store_analytics_token(
     return conn
 
 
-def get_analytics_token(
+def get_analytics_connection(
     db: Session,
     user_id: str,
     broker: str,
     *,
     connection_id: str | None = None,
-) -> str | None:
-    """Retrieve and decrypt the Analytics Token for a user's broker connection.
-
-    Phase 10.2B-6: Works with both data-only and full OAuth connections.
-    Requires data_status == 'active' for explicit data authorization.
+) -> BrokerConnection | None:
+    """Resolve the user-owned connection holding an active Analytics Token.
 
     Resolution:
       1. If connection_id is provided, resolve exactly that connection
@@ -726,15 +767,12 @@ def get_analytics_token(
       2. Otherwise, prefer is_default=True connection.
       3. Fallback: first connected connection with active data.
 
-    Returns None if no Analytics Token is stored or data is inactive.
+    Returns None if no active Analytics Token connection exists.
     """
-    from app.crypto import decrypt
-
     broker_upper = broker.upper()
 
-    # Path 1: Exact connection_id — deterministic, user-scoped
     if connection_id is not None:
-        conn = (
+        return (
             db.query(BrokerConnection)
             .filter(
                 BrokerConnection.id == connection_id,
@@ -746,11 +784,7 @@ def get_analytics_token(
             )
             .first()
         )
-        if conn is None:
-            return None
-        return decrypt(conn.broker_analytics_token_encrypted)
 
-    # Path 2: No connection_id — prefer default, fallback to first active
     conn = (
         db.query(BrokerConnection)
         .filter(
@@ -764,7 +798,6 @@ def get_analytics_token(
         .first()
     )
     if conn is None:
-        # Fallback: any connected connection with active data
         conn = (
             db.query(BrokerConnection)
             .filter(
@@ -777,35 +810,94 @@ def get_analytics_token(
             .order_by(BrokerConnection.is_default.desc(), BrokerConnection.created_at.asc())
             .first()
         )
+    return conn
+
+
+def get_analytics_token(
+    db: Session,
+    user_id: str,
+    broker: str,
+    *,
+    connection_id: str | None = None,
+) -> str | None:
+    """Retrieve and decrypt the Analytics Token for a user's broker connection.
+
+    Phase 10.2B-6: Works with both data-only and full OAuth connections.
+    Requires data_status == 'active' for explicit data authorization.
+
+    Returns None if no Analytics Token is stored or data is inactive.
+    """
+    from app.crypto import decrypt
+    from cryptography.fernet import InvalidToken
+    import logging
+
+    conn = get_analytics_connection(
+        db, user_id, broker, connection_id=connection_id
+    )
     if conn is None:
         return None
-    return decrypt(conn.broker_analytics_token_encrypted)
+    try:
+        return decrypt(conn.broker_analytics_token_encrypted)
+    except InvalidToken:
+        # Fail closed: a corrupted or undecryptable ciphertext is never a
+        # usable token.  The stored value is left untouched.
+        logging.getLogger(__name__).warning(
+            "Analytics Token ciphertext could not be decrypted; treating as unavailable"
+        )
+        return None
 
 
 def remove_analytics_token(
     db: Session,
     user_id: str,
     broker: str,
+    *,
+    connection_id: str | None = None,
 ) -> bool:
-    """Remove the Analytics Token from a user's broker connection.
+    """Remove the Analytics Token from a user's selected broker connection.
 
-    Phase 10.2B-6: If this was a data-only connection (broker_account_id='data-only'),
-    also update data_status to 'inactive'.
+    Uses the same user-owned connection selection as status: an explicit
+    ``connection_id`` must be owned by the user and belong to this broker with
+    connected status, active data authorization, and a stored token. Without an
+    id, the default token-bearing connection is preferred, then the first
+    active token-bearing connected connection.
 
     Returns True if a token was removed, False if none existed.
     """
     broker_upper = broker.upper()
-    conn = (
-        db.query(BrokerConnection)
-        .filter(
-            BrokerConnection.user_id == user_id,
-            BrokerConnection.broker == broker_upper,
-            BrokerConnection.status == "connected",
-            BrokerConnection.is_default == True,
+
+    # Removal must be able to target a token even when its data status is not
+    # active (expired/inactive), while read/use paths keep requiring active
+    # data.  Selection is still strictly user- and broker-scoped.
+    if connection_id is not None:
+        conn = (
+            db.query(BrokerConnection)
+            .filter(
+                BrokerConnection.id == connection_id,
+                BrokerConnection.user_id == user_id,
+                BrokerConnection.broker == broker_upper,
+                BrokerConnection.status == "connected",
+                BrokerConnection.broker_analytics_token_encrypted.isnot(None),
+            )
+            .first()
         )
-        .first()
-    )
-    if conn is None or conn.broker_analytics_token_encrypted is None:
+    else:
+        conn = (
+            db.query(BrokerConnection)
+            .filter(
+                BrokerConnection.user_id == user_id,
+                BrokerConnection.broker == broker_upper,
+                BrokerConnection.status == "connected",
+                BrokerConnection.broker_analytics_token_encrypted.isnot(None),
+            )
+            .order_by(
+                BrokerConnection.is_default.desc(),
+                BrokerConnection.created_at.asc(),
+            )
+            .first()
+        )
+
+    if conn is None:
         return False
     conn.broker_analytics_token_encrypted = None
     conn.data_status = "inactive"

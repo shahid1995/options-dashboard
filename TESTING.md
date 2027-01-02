@@ -314,6 +314,7 @@ GitHub Actions is the repository's automated verification layer.
 - Python 3.13 setup;
 - hash-locked dependency installation from `requirements-dev.txt` (including pytest and its plugins);
 - application import verification;
+- dedicated Analytics Token validation and market-data regression tests;
 - selected GEX tests;
 - selected candle tests.
 

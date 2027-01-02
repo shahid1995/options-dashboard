@@ -30,6 +30,7 @@ import { useExpirySelection } from "@/lib/useExpirySelection";
 import { capitalDisplay } from "@/lib/capital";
 import { fmtGex } from "@/lib/gexFormatting";
 import { priceModeLabel } from "@/lib/marketStatus";
+import { ANALYTICS_TOKEN_STATES, analyticsTokenState } from "@/lib/analyticsToken";
 import PageHeader from "@/components/app/PageHeader";
 import Icon from "@/components/app/NavIcons";
 import { StatusPill, marketLabel, marketTone, brokerTone, brokerLabel } from "@/components/app/StatusPill";
@@ -373,7 +374,34 @@ function HomeCommandCentreInner() {
       : brokerFailure
         ? "error"
         : "not_connected";
-  const analyticsConnected = analyticsToken?.has_analytics_token === true;
+  const analyticsState = analyticsTokenState(analyticsToken);
+  const analyticsConnected = analyticsState === ANALYTICS_TOKEN_STATES.CONNECTED;
+  const analyticsValue = analyticsTokenError
+    ? "Unavailable"
+    : analyticsConnected
+      ? "Connected"
+      : analyticsState === ANALYTICS_TOKEN_STATES.INVALID
+        ? "Invalid token"
+        : analyticsState === ANALYTICS_TOKEN_STATES.ENTITLEMENT
+          ? "No market data access"
+          : analyticsState === ANALYTICS_TOKEN_STATES.FORBIDDEN
+            ? "Access denied"
+            : analyticsState === ANALYTICS_TOKEN_STATES.UNVERIFIED
+            ? "Unverified"
+            : "Not connected";
+  const analyticsDetail = analyticsTokenError
+    ? analyticsTokenError
+    : analyticsConnected
+      ? "Read-only analytics token is verified and configured."
+      : analyticsState === ANALYTICS_TOKEN_STATES.INVALID
+        ? analyticsToken?.message || "Upstox rejected the stored Analytics Token. Replace it in Connections."
+        : analyticsState === ANALYTICS_TOKEN_STATES.ENTITLEMENT
+          ? analyticsToken?.message || "Upstox refused market-data access for this token. Check permissions or plan."
+          : analyticsState === ANALYTICS_TOKEN_STATES.FORBIDDEN
+            ? analyticsToken?.message || "Upstox returned HTTP 403 (access denied) for this token. Check the token and app permissions."
+            : analyticsState === ANALYTICS_TOKEN_STATES.UNVERIFIED
+              ? analyticsToken?.message || "A token is stored, but Upstox validity could not be confirmed."
+              : "Connect read-only market data to load quotes. This is separate from broker access.";
 
   const latestRegime = regime?.regimes?.length ? regime.regimes[regime.regimes.length - 1] : null;
   // Keep the live chain metric independent from the last persisted regime
@@ -727,16 +755,10 @@ function HomeCommandCentreInner() {
               icon="market"
               label="Market data access"
               tone={analyticsTokenError ? "neutral" : analyticsConnected ? "positive" : "warning"}
-              value={analyticsTokenError ? "Unavailable" : analyticsConnected ? "Connected" : "Not connected"}
-              detail={
-                analyticsTokenError
-                  ? analyticsTokenError
-                  : analyticsConnected
-                    ? "Read-only analytics token is configured."
-                    : "Connect read-only market data to load quotes. This is separate from broker access."
-              }
+              value={analyticsValue}
+              detail={analyticsDetail}
               href="/brokers"
-              actionLabel="Connect"
+              actionLabel={analyticsState === ANALYTICS_TOKEN_STATES.NOT_CONNECTED ? "Connect" : "Manage"}
             />
             <ConnectionRow
               icon="connections"

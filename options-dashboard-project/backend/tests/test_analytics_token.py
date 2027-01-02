@@ -46,6 +46,19 @@ def clear_token_store():
     token_store.clear_token()
 
 
+@pytest.fixture(autouse=True)
+def mock_upstox_analytics_validation(monkeypatch):
+    """Provider validation is covered in test_analytics_token_market_data.py."""
+    from app.services.analytics_token_validation import VALID, AnalyticsTokenValidation
+
+    async def _valid(token: str):
+        return AnalyticsTokenValidation(VALID)
+
+    monkeypatch.setattr(
+        "app.routers.auth.validate_upstox_analytics_token", _valid
+    )
+
+
 def _get_db():
     from app.db import SessionLocal
     return SessionLocal()
@@ -352,8 +365,8 @@ class TestAnalyticsTokenEndpoints:
         )
         assert response.status_code == 422
 
-    def test_connect_analytics_token_creates_data_only(self, user_a):
-        """Phase 10.2B-6: No connected broker → creates data-only connection."""
+    def test_connect_analytics_token_creates_data_only(self, user_a, connection_a):
+        """Phase 10.2B-6: Eligible connected broker → stores Analytics Token."""
         from fastapi.testclient import TestClient
         from app.main import app
         from app.services.token_store import set_token
@@ -362,7 +375,9 @@ class TestAnalyticsTokenEndpoints:
         db = _get_db()
         try:
             from app.identity import create_session_record
-            create_session_record(db, user_a.id, session_id)
+            create_session_record(
+                db, user_a.id, session_id, broker_connection_id=connection_a.id
+            )
             db.commit()
         finally:
             db.close()
@@ -373,7 +388,7 @@ class TestAnalyticsTokenEndpoints:
             json={"broker": "UPSTOX", "analytics_token": "token"},
             headers={"X-Session-Id": session_id},
         )
-        # Phase 10.2B-6: Creates data-only connection instead of 404
+        # Eligible connected broker present → validation runs and token stored
         assert response.status_code == 200
         assert response.json()["ok"] is True
 

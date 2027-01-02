@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from datetime import datetime, date, timedelta, timezone
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import create_engine
@@ -23,6 +24,7 @@ from sqlalchemy.pool import StaticPool
 from fastapi.testclient import TestClient
 
 from app.db import Base, get_db
+from app.identity import User, create_session_record, get_active_session
 from app.main import app
 from app.models import NiftyCandle
 from app.services.candle_coverage import (
@@ -35,6 +37,7 @@ from app.services.candle_coverage import (
     MIN_VALIDATION,
     MIN_ROBUST,
 )
+from app.services import token_store
 from app.services.token_store import set_token, clear_token
 
 
@@ -61,8 +64,14 @@ def db():
 
 @pytest.fixture
 def client(db):
-    """FastAPI test client with DB override and session."""
-    session_id = set_token("test-token-78E")
+    """FastAPI test client with DB override and a canonical platform session."""
+    user_id = str(uuid4())
+    user = User(id=user_id, status="active", identity_source="email")
+    db.add(user)
+    db.flush()
+    session_id = set_token("email:test@example.com:session", persist_to_db=False)
+    create_session_record(db, user_id, session_id)
+    db.commit()
     app.dependency_overrides[get_db] = lambda: db
 
     class _Headers:
@@ -350,6 +359,26 @@ class TestCandleAPI:
         c, _ = client
         resp = c.get("/candles")
         assert resp.status_code == 401
+
+    def test_platform_session_with_empty_cache_reads_candles(self, client, db):
+        """A Google/email platform session works without a broker token or cache."""
+        c, headers = client
+        token_store._sessions.pop(headers["X-Session-Id"], None)
+        for path in ("/candles", "/candles/count", "/candles/coverage"):
+            assert c.get(path, headers=headers).status_code == 200
+
+    @pytest.mark.parametrize("status", ["suspended", "disabled"])
+    def test_inactive_user_cannot_read_candles(self, client, db, status):
+        """An inactive user is rejected even with an otherwise valid session."""
+        c, headers = client
+        session_id = headers["X-Session-Id"]
+        token_store._sessions.pop(session_id, None)
+        session = get_active_session(db, session_id)
+        user = db.query(User).filter(User.id == session.user_id).one()
+        user.status = status
+        db.commit()
+        for path in ("/candles", "/candles/count", "/candles/coverage"):
+            assert c.get(path, headers=headers).status_code == 403
 
     def test_invalid_interval(self, client):
         c, headers = client

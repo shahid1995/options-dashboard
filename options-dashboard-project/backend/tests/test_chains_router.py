@@ -220,15 +220,50 @@ def test_chain_banknifty_uses_bank_instrument_key(client, logged_in, monkeypatch
     mock.assert_awaited_once_with("tok-xyz", INSTRUMENT_KEYS["BANKNIFTY"], "2026-08-28")
 
 
-@pytest.mark.parametrize("status", [401, 403])
-def test_chain_upstox_auth_error_clears_token_and_returns_401(client, logged_in, monkeypatch, status):
-    monkeypatch.setattr(upstox, "get_option_chain", AsyncMock(side_effect=upstox_error(status)))
+def test_chain_upstox_auth_error_clears_token_and_returns_401(client, logged_in, monkeypatch):
+    monkeypatch.setattr(upstox, "get_option_chain", AsyncMock(side_effect=upstox_error(401)))
 
     resp = client.get("/chains/NIFTY", params={"expiry_date": "2026-08-28"})
 
     assert resp.status_code == 401
     assert "session expired" in resp.json()["detail"].lower()
     assert token_store.get_token(logged_in) is None
+
+
+def test_chain_upstox_forbidden_does_not_clear_token(client, logged_in, monkeypatch):
+    monkeypatch.setattr(
+        upstox,
+        "get_option_chain",
+        AsyncMock(side_effect=upstox_error(403, "Forbidden")),
+    )
+
+    resp = client.get("/chains/NIFTY", params={"expiry_date": "2026-08-28"})
+
+    assert resp.status_code == 403
+    detail = resp.json()["detail"]
+    assert "HTTP 403 forbidden" in detail
+    assert "session expired" not in detail.lower()
+    assert token_store.get_token(logged_in) == "tok-xyz"
+
+
+def test_chain_upstox_entitlement_does_not_clear_token(client, logged_in, monkeypatch):
+    monkeypatch.setattr(
+        upstox,
+        "get_option_chain",
+        AsyncMock(
+            side_effect=UpstoxError(
+                403, "Forbidden", error_code="UDAPI1149"
+            )
+        ),
+    )
+
+    resp = client.get("/chains/NIFTY", params={"expiry_date": "2026-08-28"})
+
+    assert resp.status_code == 403
+    detail = resp.json()["detail"]
+    assert "Upstox Plus plan entitlement" in detail
+    assert "session expired" not in detail.lower()
+    assert token_store.get_token(logged_in) == "tok-xyz"
 
 
 def test_chain_upstox_server_error_returns_502(client, logged_in, monkeypatch):
@@ -301,9 +336,15 @@ def test_ws_malformed_expiry_date_closes_4422(client, logged_in):
 
 
 def test_ws_upstox_auth_error_clears_token_and_closes_4401(client, logged_in, monkeypatch):
-    monkeypatch.setattr(upstox, "get_option_chain", AsyncMock(side_effect=upstox_error(403)))
+    monkeypatch.setattr(upstox, "get_option_chain", AsyncMock(side_effect=upstox_error(401)))
     assert ws_close_code(client, "/chains/ws/NIFTY?expiry_date=2026-08-28", logged_in) == 4401
     assert token_store.get_token(logged_in) is None
+
+
+def test_ws_upstox_forbidden_keeps_token_and_closes_4502(client, logged_in, monkeypatch):
+    monkeypatch.setattr(upstox, "get_option_chain", AsyncMock(side_effect=upstox_error(403)))
+    assert ws_close_code(client, "/chains/ws/NIFTY?expiry_date=2026-08-28", logged_in) == 4502
+    assert token_store.get_token(logged_in) == "tok-xyz"
 
 
 def test_ws_upstox_server_error_closes_4502(client, logged_in, monkeypatch):

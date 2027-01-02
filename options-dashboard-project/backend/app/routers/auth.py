@@ -13,10 +13,10 @@ from app.brokers.gateway import gateway
 from app.config import settings
 from app.db import SessionLocal, get_db
 from app.identity import (
-    BrokerConnection,
     User,
     create_session_record,
     get_active_session,
+    get_analytics_connection,
     get_or_create_connection,
     get_or_create_user_from_google,
     get_or_create_user_from_upstox,
@@ -30,6 +30,18 @@ from app.identity import (
 )
 from app.routers.deps import CurrentUser, AuthenticatedUser, get_session_id
 from app.services import token_store
+from app.services.analytics_token_validation import (
+    ENTITLEMENT,
+    ENTITLEMENT_MESSAGE,
+    FORBIDDEN,
+    FORBIDDEN_MESSAGE,
+    INVALID,
+    INVALID_CREDENTIALS_MESSAGE,
+    UNAVAILABLE,
+    UNAVAILABLE_MESSAGE,
+    VALID,
+    validate_upstox_analytics_token,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +205,7 @@ async def callback(
         create_session_record(
             db, user.id, session_id,
             broker_connection_id=connection.id if connection else None,
+            session_type="broker",
         )
         db.commit()  # Commit all DB changes from this callback
     except HTTPException:
@@ -392,7 +405,7 @@ def login_email(
         expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
         persist_to_db=False,  # Platform sessions use UserSession, not BrokerToken
     )
-    create_session_record(db, user.id, session_id)
+    create_session_record(db, user.id, session_id, session_type="platform")
     db.commit()
 
     return {
@@ -502,7 +515,7 @@ def google_auth(
         expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
         persist_to_db=False,  # Platform sessions use UserSession, not BrokerToken
     )
-    create_session_record(db, user.id, session_id)
+    create_session_record(db, user.id, session_id, session_type="platform")
     db.commit()
 
     return {
@@ -640,40 +653,53 @@ def _verify_google_token(credential: str, expected_nonce: str) -> dict | None:
 # ---------------------------------------------------------------------------
 
 @router.get("/status")
-def status(session_id: str | None = Depends(get_session_id)):
-    """Frontend calls this to check if the current session is valid."""
-    return {"logged_in": token_store.get_token(session_id) is not None}
+def status(
+    session_id: str | None = Depends(get_session_id),
+    db: Session = Depends(get_db),
+):
+    """Frontend calls this to check if the current session is valid.
+
+    Uses the same canonical authentication evaluation as ``CurrentUser`` /
+    ``_resolve_user`` so broker sessions whose token has been cleared are
+    not reported as logged in, while valid platform sessions without a
+    broker OAuth token remain authenticated.
+    """
+    from app.routers.deps import _session_authentication_state
+
+    if not session_id:
+        return {"logged_in": False}
+    authenticated, _code, _user_id, _token = _session_authentication_state(
+        db, session_id
+    )
+    return {"logged_in": authenticated}
 
 
 @router.get("/me")
-def me(session_id: str | None = Depends(get_session_id), db: Session = Depends(get_db)):
+def me(
+    user: AuthenticatedUser = Depends(CurrentUser()),
+    db: Session = Depends(get_db),
+):
     """Return the authenticated StrikeNova account without broker secrets."""
-    if token_store.get_token(session_id) is None:
-        raise HTTPException(status_code=401, detail="Not logged in")
-
-    session = get_active_session(db, session_id)
-    if session is None:
-        raise HTTPException(status_code=401, detail="StrikeNova session is invalid or expired")
-
-    user = db.query(User).filter(User.id == session.user_id).one_or_none()
-    if user is None or user.status != "active":
+    account = db.query(User).filter(User.id == user.user_id).one_or_none()
+    if account is None or account.status != "active":
         raise HTTPException(status_code=403, detail="StrikeNova account is not active")
 
     return {
-        "user_id": user.id,
-        "email": user.email,
-        "display_name": user.display_name,
-        "status": user.status,
-        "identity_source": user.identity_source,
-        "broker_provider": user.broker_provider,
-        "created_at": _serialize_utc(user.created_at),
-        "last_login_at": _serialize_utc(user.last_login_at),
+        "user_id": account.id,
+        "email": account.email,
+        "display_name": account.display_name,
+        "status": account.status,
+        "identity_source": account.identity_source,
+        "broker_provider": account.broker_provider,
+        "created_at": _serialize_utc(account.created_at),
+        "last_login_at": _serialize_utc(account.last_login_at),
     }
 
 
 @router.post("/logout")
 def logout(session_id: str | None = Depends(get_session_id), db: Session = Depends(get_db)):
-    if token_store.get_token(session_id) is None:
+    session = get_active_session(db, session_id)
+    if token_store.get_token(session_id) is None and session is None:
         raise HTTPException(status_code=401, detail="Not logged in")
 
     revoke_session(db, session_id)
@@ -691,20 +717,18 @@ def logout(session_id: str | None = Depends(get_session_id), db: Session = Depen
 
 
 @router.post("/connect-analytics-token")
-def connect_analytics_token(
+async def connect_analytics_token(
     broker: str = Body(default="UPSTOX", embed=True),
     analytics_token: str = Body(..., embed=True),
     user: AuthenticatedUser = Depends(CurrentUser()),
     db: Session = Depends(get_db),
 ):
-    """Store the user's Analytics Token for read-only market data access.
+    """Validate and store the user's Analytics Token for read-only market data.
 
-    The user must have an active broker connection for this broker.
-    The Analytics Token is encrypted and stored on the broker_connection row.
-
-    Validation:
-    - analytics_token must be non-empty
-    - Maximum length: 512 characters
+    The token is checked against Upstox read-only market data before it is
+    stored, so an invalid or expired token is never shown as connected.
+    The token is encrypted at rest on the user-owned connection row and is
+    never returned by any endpoint.
     """
     analytics_token = analytics_token.strip()
     if not analytics_token:
@@ -714,63 +738,159 @@ def connect_analytics_token(
             status_code=422, detail="analytics_token must be 512 characters or fewer"
         )
 
+    broker_id = broker.upper()
+    if broker_id == "UPSTOX":
+        # Verify ownership of an eligible connected broker connection before
+        # any external Upstox validation request is made.
+        from app.identity import BrokerConnection
+
+        eligible_connection = (
+            db.query(BrokerConnection)
+            .filter(
+                BrokerConnection.user_id == user.user_id,
+                BrokerConnection.broker == broker_id,
+                BrokerConnection.status == "connected",
+            )
+            .first()
+        )
+        if eligible_connection is None:
+            raise HTTPException(
+                status_code=404,
+                detail="No connected Upstox broker connection found",
+            )
+        validation = await validate_upstox_analytics_token(analytics_token)
+        if validation.status == INVALID:
+            raise HTTPException(
+                status_code=400,
+                detail=validation.message or INVALID_CREDENTIALS_MESSAGE,
+            )
+        if validation.status == ENTITLEMENT:
+            raise HTTPException(
+                status_code=403,
+                detail=validation.message or ENTITLEMENT_MESSAGE,
+            )
+        if validation.status == FORBIDDEN:
+            raise HTTPException(
+                status_code=403,
+                detail=validation.message or FORBIDDEN_MESSAGE,
+            )
+        if validation.status == UNAVAILABLE:
+            raise HTTPException(
+                status_code=502,
+                detail=validation.message or UNAVAILABLE_MESSAGE,
+            )
+        if validation.status != VALID:
+            raise HTTPException(status_code=502, detail=UNAVAILABLE_MESSAGE)
+
     try:
-        store_analytics_token(db, user.user_id, broker, analytics_token)
+        store_analytics_token(db, user.user_id, broker_id, analytics_token)
         db.commit()
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
 
-    return {"ok": True, "broker": broker.upper(), "message": "Analytics Token stored"}
+    conn = get_analytics_connection(db, user.user_id, broker_id)
+    if broker_id == "UPSTOX":
+        valid, state, message = True, "connected", "Analytics Token validated and stored"
+    else:
+        valid, state, message = (
+            None,
+            "unverified",
+            "Analytics Token stored; validity cannot be verified for this broker.",
+        )
+    return {
+        "ok": True,
+        "has_analytics_token": True,
+        "valid": valid,
+        "status": state,
+        "broker": broker_id,
+        "connection_id": conn.id if conn else None,
+        "message": message,
+    }
 
 
 @router.get("/analytics-token/status")
-def analytics_token_status(
+async def analytics_token_status(
     broker: str = Query(default="UPSTOX"),
     user: AuthenticatedUser = Depends(CurrentUser()),
     db: Session = Depends(get_db),
 ):
-    """Check if the user has an Analytics Token stored for this broker.
+    """Check stored Analytics Token presence AND Upstox validity.
 
-    Does NOT return the actual token — only whether it exists.
+    Returns only metadata — never the token value.  ``has_analytics_token``
+    remains for backward compatibility; ``status`` is one of ``connected``,
+    ``invalid``, ``entitlement``, ``forbidden``, ``unverified``, or
+    ``not_connected``.
     """
-    conn = (
-        db.query(BrokerConnection)
-        .filter(
-            BrokerConnection.user_id == user.user_id,
-            BrokerConnection.broker == broker.upper(),
-            BrokerConnection.status == "connected",
-            BrokerConnection.is_default == True,
-        )
-        .first()
-    )
-    if conn is None:
+    broker_id = broker.upper()
+    conn = get_analytics_connection(db, user.user_id, broker_id)
+    if conn is None or not conn.broker_analytics_token_encrypted:
         return {
             "has_analytics_token": False,
-            "broker": broker.upper(),
-            "message": "No connected broker found",
+            "valid": False,
+            "status": "not_connected",
+            "broker": broker_id,
+            "connection_id": None,
+            "message": "No Analytics Token stored",
         }
 
+    if broker_id != "UPSTOX":
+        return {
+            "has_analytics_token": True,
+            "valid": None,
+            "status": "unverified",
+            "broker": broker_id,
+            "connection_id": conn.id,
+            "message": "Token validity cannot be verified for this broker.",
+        }
+
+    from app.crypto import decrypt
+
+    token = decrypt(conn.broker_analytics_token_encrypted)
+    validation = await validate_upstox_analytics_token(token)
+    if validation.status == VALID:
+        valid, state, message = True, "connected", None
+    elif validation.status == INVALID:
+        valid, state, message = False, "invalid", validation.message
+    elif validation.status == ENTITLEMENT:
+        valid, state, message = False, "entitlement", validation.message
+    elif validation.status == FORBIDDEN:
+        valid, state, message = False, "forbidden", validation.message
+    else:
+        valid, state, message = None, "unverified", validation.message
+
     return {
-        "has_analytics_token": conn.broker_analytics_token_encrypted is not None,
-        "broker": broker.upper(),
+        "has_analytics_token": True,
+        "valid": valid,
+        "status": state,
+        "broker": broker_id,
         "connection_id": conn.id,
+        "message": message,
     }
 
 
 @router.delete("/analytics-token")
 def delete_analytics_token(
     broker: str = Query(default="UPSTOX"),
+    connection_id: str | None = Query(default=None),
     user: AuthenticatedUser = Depends(CurrentUser()),
     db: Session = Depends(get_db),
 ):
-    """Remove the user's Analytics Token for this broker."""
-    removed = remove_analytics_token(db, user.user_id, broker)
+    """Remove the user's Analytics Token for this broker.
+
+    When ``connection_id`` is supplied it must identify a user-owned, connected
+    connection for this broker with an active stored token. Without it, the
+    same owned-connection selection used by status is applied.
+    """
+    broker_id = broker.upper()
+    removed = remove_analytics_token(
+        db, user.user_id, broker_id, connection_id=connection_id
+    )
     db.commit()
 
     if not removed:
         raise HTTPException(
             status_code=404,
-            detail=f"No Analytics Token found for {broker.upper()}",
+            detail=f"No Analytics Token found for {broker_id}",
         )
 
-    return {"ok": True, "broker": broker.upper(), "message": "Analytics Token removed"}
+    return {"ok": True, "broker": broker_id, "message": "Analytics Token removed"}

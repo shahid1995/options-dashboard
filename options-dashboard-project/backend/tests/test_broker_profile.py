@@ -22,6 +22,8 @@ from app.services import broker_profile, token_store
 from app.services.broker_profile import (
     BROKER_AUTH_REQUIRED,
     BROKER_BAD_RESPONSE,
+    BROKER_ENTITLEMENT_REQUIRED,
+    BROKER_FORBIDDEN,
     BROKER_MAINTENANCE,
     BROKER_NETWORK_ERROR,
     BROKER_PROFILE_UNAVAILABLE,
@@ -240,6 +242,32 @@ async def test_token_expired_maps_to_structured_code():
     assert summary["profile"] is None
     assert summary["error"] == BROKER_TOKEN_EXPIRED
     assert summary["message"]
+
+
+async def test_generic_forbidden_does_not_map_to_token_expired():
+    summary = await get_broker_profile_summary(
+        "user-1", "tok", profile_fetcher=make_fetcher(upstox_error(403, "Forbidden"))
+    )
+    assert summary["status"] == "unavailable"
+    assert summary["error"] == BROKER_FORBIDDEN
+    assert summary["error"] != BROKER_TOKEN_EXPIRED
+    assert "HTTP 403 forbidden" in summary["message"]
+
+
+async def test_entitlement_does_not_map_to_token_expired():
+    from app.services.upstox import UpstoxError
+
+    summary = await get_broker_profile_summary(
+        "user-1",
+        "tok",
+        profile_fetcher=make_fetcher(
+            UpstoxError(403, "Upstox Plus plan required", error_code="UDAPI1149")
+        ),
+    )
+    assert summary["status"] == "unavailable"
+    assert summary["error"] == BROKER_ENTITLEMENT_REQUIRED
+    assert summary["error"] != BROKER_TOKEN_EXPIRED
+    assert "plan entitlement" in summary["message"].lower()
 
 
 async def test_rate_limit_maps_to_structured_code():

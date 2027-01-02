@@ -130,15 +130,21 @@ def test_status_logged_out(client):
     assert resp.json() == {"logged_in": False}
 
 
-def test_status_logged_in(client):
-    session_id = token_store.set_token("tok-xyz")
+def test_status_logged_in(client, db_session):
+    from tests.test_helpers import create_test_identity
+
+    session_id, _ = create_test_identity(db_session, "tok-xyz")
+    db_session.commit()
     resp = client.get("/auth/status", cookies={"session_id": session_id})
     assert resp.status_code == 200
     assert resp.json() == {"logged_in": True}
 
 
-def test_status_logged_in_via_header(client):
-    session_id = token_store.set_token("tok-xyz")
+def test_status_logged_in_via_header(client, db_session):
+    from tests.test_helpers import create_test_identity
+
+    session_id, _ = create_test_identity(db_session, "tok-xyz")
+    db_session.commit()
     resp = client.get("/auth/status", headers={"X-Session-Id": session_id})
     assert resp.status_code == 200
     assert resp.json() == {"logged_in": True}

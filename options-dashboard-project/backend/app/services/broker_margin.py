@@ -73,7 +73,11 @@ from app.services.capital import (
     MarginProvider,
     is_valid_number,
 )
-from app.services.upstox import UpstoxError
+from app.services.upstox import (
+    UpstoxError,
+    has_entitlement_signal,
+    has_invalid_token_signal,
+)
 
 # ---- Structured broker errors (§24) -----------------------------------------
 
@@ -86,6 +90,8 @@ MISSING_INSTRUMENT_KEY = "MISSING_INSTRUMENT_KEY"
 MARGIN_REQUEST_TOO_LARGE = "MARGIN_REQUEST_TOO_LARGE"
 BROKER_BAD_RESPONSE = "BROKER_BAD_RESPONSE"
 BROKER_MAINTENANCE = "BROKER_MAINTENANCE"
+BROKER_FORBIDDEN = "BROKER_FORBIDDEN"
+BROKER_ENTITLEMENT_REQUIRED = "BROKER_ENTITLEMENT_REQUIRED"
 
 MAINTENANCE_MESSAGE = (
     "Upstox Funds service is in its daily maintenance window (12:00 AM – 5:30 AM IST)."
@@ -116,9 +122,19 @@ def classify_upstox_error(exc: UpstoxError, kind: str = "funds") -> BrokerMargin
     limit and the 423 maintenance window always map to their own codes.
     """
     fallback = BROKER_FUNDS_UNAVAILABLE if kind == "funds" else BROKER_MARGIN_UNAVAILABLE
-    if exc.status_code in (401, 403):
+    if has_invalid_token_signal(exc.status_code, exc.error_code, exc.message):
         return BrokerMarginError(
             BROKER_TOKEN_EXPIRED, "Upstox session expired or unauthorized — broker data is unavailable."
+        )
+    if has_entitlement_signal(exc.error_code, exc.message):
+        return BrokerMarginError(
+            BROKER_ENTITLEMENT_REQUIRED,
+            "Upstox plan entitlement required — this account does not include access to this data.",
+        )
+    if exc.status_code == 403:
+        return BrokerMarginError(
+            BROKER_FORBIDDEN,
+            "Upstox refused access (HTTP 403 forbidden) — check your Upstox app permissions.",
         )
     if exc.status_code == 423:
         return BrokerMarginError(BROKER_MAINTENANCE, MAINTENANCE_MESSAGE)
@@ -137,6 +153,16 @@ def classify_broker_error(exc: BrokerError, kind: str = "funds") -> BrokerMargin
     if exc.code in (BrokerErrorCode.AUTH_REQUIRED, BrokerErrorCode.TOKEN_EXPIRED):
         return BrokerMarginError(
             BROKER_TOKEN_EXPIRED, "Upstox session expired or unauthorized — broker data is unavailable."
+        )
+    if exc.code is BrokerErrorCode.ENTITLEMENT_REQUIRED:
+        return BrokerMarginError(
+            BROKER_ENTITLEMENT_REQUIRED,
+            "Upstox plan entitlement required — this account does not include access to this data.",
+        )
+    if exc.code is BrokerErrorCode.FORBIDDEN:
+        return BrokerMarginError(
+            BROKER_FORBIDDEN,
+            "Upstox refused access (HTTP 403 forbidden) — check your Upstox app permissions.",
         )
     if exc.code is BrokerErrorCode.MAINTENANCE:
         return BrokerMarginError(BROKER_MAINTENANCE, MAINTENANCE_MESSAGE)

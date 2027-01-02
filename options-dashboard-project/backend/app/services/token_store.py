@@ -38,6 +38,15 @@ logger = logging.getLogger(__name__)
 # session_id → {"access_token": str, "created_at": float}
 _sessions: dict[str, dict] = {}
 
+# Non-broker platform sessions (Google/email) store an identity marker in
+# the in-memory cache.  It is a session marker, NEVER a broker token.
+_PLATFORM_SESSION_MARKER_PREFIXES = ("email:", "google:")
+
+
+def is_platform_session_marker(token: str | None) -> bool:
+    """Return whether a cached value is a platform session identity marker."""
+    return bool(token) and token.startswith(_PLATFORM_SESSION_MARKER_PREFIXES)
+
 # Session TTL (24 hours) — matches the cookie max_age set in auth.py
 _SESSION_TTL_SECONDS = 60 * 60 * 24
 
@@ -114,6 +123,23 @@ def set_token(token: str, *, connection_id: str | None = None, expires_at=None, 
             )
 
     return session_id
+
+
+def get_cached_token(session_id: str | None) -> str | None:
+    """Return the unexpired in-memory token value for a session, if present.
+
+    Unlike ``get_token()`` this never opens a DB session. Use it at session
+    creation to classify platform markers versus broker credentials without
+    perturbing the caller's transaction.
+    """
+    if not session_id:
+        return None
+    entry = _sessions.get(session_id)
+    if entry is None:
+        return None
+    if time.time() - entry["created_at"] > _SESSION_TTL_SECONDS:
+        return None
+    return entry["access_token"]
 
 
 def get_token(session_id: str | None) -> str | None:

@@ -37,6 +37,20 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
+async function mountWithTokenStatus(status) {
+  api.getStatus.mockResolvedValue({ logged_in: true });
+  api.getMe.mockResolvedValue({ user_id: "user-1", email: "cookie@test.com" });
+  api.getAnalyticsTokenStatus.mockResolvedValue({
+    has_analytics_token: true,
+    valid: false,
+    ...status,
+  });
+  harness = createMounter(ConnectionsPage);
+  const { container } = harness.mount();
+  await harness.flush();
+  return container;
+}
+
 describe("ConnectionsPage — cookie-only session", () => {
   it("renders the authenticated Connections view when a valid cookie session exists without local storage", async () => {
     api.getStatus.mockResolvedValue({ logged_in: true });
@@ -169,5 +183,29 @@ describe("ConnectionsPage — cookie-only session", () => {
     expect(container.textContent).toContain("Connections");
     expect(container.textContent).toContain("StrikeNova Identity");
     expect(container.textContent).not.toContain("Your account is not active");
+  });
+
+  it("shows a generic forbidden error without claiming a plan restriction", async () => {
+    const container = await mountWithTokenStatus({
+      status: "forbidden",
+      message: "Upstox refused market-data access for this token (HTTP 403 forbidden). Check the token and app permissions.",
+    });
+
+    expect(container.textContent).toContain("Market Data Access");
+    expect(container.textContent).toContain("Access denied");
+    expect(container.textContent).toContain("HTTP 403 forbidden");
+    expect(container.textContent).not.toContain("Upstox Plus");
+  });
+
+  it("shows an invalid market-data token instead of a connected state", async () => {
+    const container = await mountWithTokenStatus({
+      status: "invalid",
+      message: "Upstox rejected this Analytics Token as invalid or expired.",
+    });
+
+    expect(container.textContent).toContain("Market Data Access");
+    expect(container.textContent).toContain("Invalid token");
+    expect(container.textContent).toContain("Upstox rejected this Analytics Token as invalid or expired.");
+    expect(container.textContent).not.toContain("Market Data AccessConnected");
   });
 });

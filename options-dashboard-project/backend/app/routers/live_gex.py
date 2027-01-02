@@ -25,7 +25,16 @@ from app.brokers.domain.errors import BrokerError, BrokerErrorCode
 from app.brokers.gateway import gateway
 from app.routers.deps import get_session_id
 from app.services import token_store
+from app.services.analytics_token_validation import (
+    analytics_token_rejection_detail,
+    provider_restriction_detail,
+)
 from app.services.live_gex import LiveGexService
+from app.services.market_data_access import (
+    SOURCE_ANALYTICS_TOKEN,
+    MarketDataAccess,
+    resolve_market_data_access,
+)
 
 router = APIRouter()
 
@@ -37,23 +46,20 @@ _live_gex_service = LiveGexService()
 # Auth helpers (consistent with chains.py / gex.py)
 # ---------------------------------------------------------------------------
 
+def _require_market_data_access(session_id: str | None) -> MarketDataAccess:
+    """Resolve the session's read-only market-data token and its source."""
+    broker_token = token_store.get_token(session_id) if session_id else None
+    return resolve_market_data_access(session_id, broker_token=broker_token)
+
+
 def _require_token(session_id: str | None) -> str:
-    """Validate session and return the broker access token.
+    """Validate session and return the read-only market-data token.
 
-    Raises 401 if session is invalid/expired (not logged in).
-    Raises 403 if session is valid but no broker token is available.
+    Accepts a broker OAuth session token or a platform session with an active
+    user-owned Analytics Token. Raises 401 when not logged in and 403 when a
+    valid session has no market-data access.
     """
-    token = token_store.get_token(session_id) if session_id else None
-    if token:
-        return token
-
-    # No broker token — check if session is valid at all
-    if session_id and token_store.has_platform_session(session_id):
-        raise HTTPException(
-            status_code=403,
-            detail="No broker token available. Connect your broker to view market data.",
-        )
-    raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
+    return _require_market_data_access(session_id).token
 
 
 def _resolve_symbol(symbol: str) -> str:
@@ -73,7 +79,13 @@ def _validate_expiry_date(expiry_date: str) -> str:
     return expiry_date
 
 
-async def _fetch_chain(symbol: str, expiry_date: str, token: str, session_id: str | None = None) -> dict:
+async def _fetch_chain(
+    symbol: str,
+    expiry_date: str,
+    token: str,
+    session_id: str | None = None,
+    source: str = "broker_oauth",
+) -> dict:
     """Fetch option chain from the customer's authorized broker.
 
     Uses the existing Upstox adapter — no second broker integration.
@@ -84,10 +96,31 @@ async def _fetch_chain(symbol: str, expiry_date: str, token: str, session_id: st
         return await adapter.get_option_chain(symbol, expiry_date)
     except BrokerError as e:
         if e.code in BrokerErrorCode.SESSION_CODES:
+            if source == SOURCE_ANALYTICS_TOKEN:
+                # A provider token rejection must not log the user out of a
+                # Google/email platform session or clear an OAuth session.
+                raise HTTPException(
+                    status_code=403,
+                    detail=analytics_token_rejection_detail(
+                        e.status_code,
+                        e.message,
+                        e.metadata.get("provider_error_code"),
+                    ),
+                ) from e
             token_store.clear_token(session_id)
             raise HTTPException(
                 status_code=401,
                 detail="Upstox session expired. Please log in again.",
+            ) from e
+        if e.code in (BrokerErrorCode.FORBIDDEN, BrokerErrorCode.ENTITLEMENT_REQUIRED):
+            raise HTTPException(
+                status_code=403,
+                detail=provider_restriction_detail(
+                    e.status_code,
+                    e.message,
+                    e.metadata.get("provider_error_code"),
+                    analytics_token=source == SOURCE_ANALYTICS_TOKEN,
+                ),
             ) from e
         raise HTTPException(
             status_code=502,
@@ -152,14 +185,20 @@ async def get_live_gex(
     """
     symbol = _resolve_symbol(symbol)
     expiry_date = _validate_expiry_date(expiry_date)
-    token = _require_token(session_id)
+    access = _require_market_data_access(session_id)
 
     # Phase 9B: rate limit check
     from app.services.rate_limiter import rate_limiter
     rate_limiter.check(session_id, "/gex/live")
 
-    # Fetch chain from customer's broker
-    chain = await _fetch_chain(symbol, expiry_date, token, session_id=session_id)
+    # Fetch chain from customer's market-data token
+    chain = await _fetch_chain(
+        symbol,
+        expiry_date,
+        access.token,
+        session_id=session_id,
+        source=access.source,
+    )
 
     # Calculate GEX server-side
     result = _live_gex_service.calculate(chain)

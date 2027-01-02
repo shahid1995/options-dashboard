@@ -36,6 +36,8 @@ export const BROKER_PROFILE_ERRORS = {
   BROKER_BAD_RESPONSE: "Upstox profile response unreadable",
   BROKER_MAINTENANCE: "Upstox maintenance window",
   BROKER_NETWORK_ERROR: "Could not reach Upstox",
+  BROKER_FORBIDDEN: "Upstox refused access — check app permissions",
+  BROKER_ENTITLEMENT_REQUIRED: "Upstox plan entitlement required",
 };
 
 // One diagnostic item (§11): {name, status, source, message, checkedAt}.
@@ -55,7 +57,7 @@ export function profileAvailable(profileResult) {
 }
 
 // A profile result is a session-expiry failure when the backend classified
-// the broker auth as expired (401/403 → BROKER_TOKEN_EXPIRED).
+// the broker auth as expired (401 → BROKER_TOKEN_EXPIRED).
 export function isBrokerSessionExpired(profileResult) {
   return Boolean(profileResult && profileResult.error === "BROKER_TOKEN_EXPIRED");
 }

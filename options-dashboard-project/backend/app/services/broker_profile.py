@@ -15,8 +15,9 @@ Non-negotiable rules:
   Upstox profile response has no ``account_type`` field, so
   ``account_type`` stays ``None`` (never invented).
 - Broker failures map to structured error codes (BROKER_TOKEN_EXPIRED,
-  BROKER_RATE_LIMITED, BROKER_MAINTENANCE, BROKER_BAD_RESPONSE,
-  BROKER_NETWORK_ERROR, BROKER_PROFILE_UNAVAILABLE, BROKER_AUTH_REQUIRED)
+  BROKER_FORBIDDEN, BROKER_ENTITLEMENT_REQUIRED, BROKER_RATE_LIMITED,
+  BROKER_MAINTENANCE, BROKER_BAD_RESPONSE, BROKER_NETWORK_ERROR,
+  BROKER_PROFILE_UNAVAILABLE, BROKER_AUTH_REQUIRED)
   with human-readable messages — no raw provider errors, no stack traces.
 - Profile is cached briefly (TTL 300 s) with a USER-SCOPED key: user A's
   profile is never served to user B. A manual refresh bypasses the cache.
@@ -42,7 +43,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 from app.brokers.domain.errors import BrokerError, BrokerErrorCode
-from app.services.upstox import UpstoxError
+from app.services.upstox import (
+    UpstoxError,
+    has_entitlement_signal,
+    has_invalid_token_signal,
+)
 
 BROKER = "UPSTOX"
 SOURCE_BROKER_REPORTED = "BROKER_REPORTED"
@@ -58,6 +63,8 @@ BROKER_PROFILE_UNAVAILABLE = "BROKER_PROFILE_UNAVAILABLE"
 BROKER_BAD_RESPONSE = "BROKER_BAD_RESPONSE"
 BROKER_MAINTENANCE = "BROKER_MAINTENANCE"
 BROKER_NETWORK_ERROR = "BROKER_NETWORK_ERROR"
+BROKER_FORBIDDEN = "BROKER_FORBIDDEN"
+BROKER_ENTITLEMENT_REQUIRED = "BROKER_ENTITLEMENT_REQUIRED"
 
 PROFILE_TTL_SECONDS = 300  # recommended profile TTL (§17) — not tick data
 
@@ -95,10 +102,20 @@ def classify_upstox_error(exc: UpstoxError) -> tuple[str, str]:
     The message is written for the customer — the raw provider message is
     never passed through (no stack traces, no internal error text).
     """
-    if exc.status_code in (401, 403):
+    if has_invalid_token_signal(exc.status_code, exc.error_code, exc.message):
         return (
             BROKER_TOKEN_EXPIRED,
             "Upstox session expired or unauthorized — reconnect your broker.",
+        )
+    if has_entitlement_signal(exc.error_code, exc.message):
+        return (
+            BROKER_ENTITLEMENT_REQUIRED,
+            "Upstox plan entitlement required — this account does not include access to this data.",
+        )
+    if exc.status_code == 403:
+        return (
+            BROKER_FORBIDDEN,
+            "Upstox refused access (HTTP 403 forbidden) — check your Upstox app permissions.",
         )
     if exc.status_code == 423:
         return (
@@ -131,6 +148,16 @@ def classify_broker_error(exc: BrokerError) -> tuple[str, str]:
         return (
             BROKER_TOKEN_EXPIRED,
             "Upstox session expired or unauthorized — reconnect your broker.",
+        )
+    if exc.code is BrokerErrorCode.ENTITLEMENT_REQUIRED:
+        return (
+            BROKER_ENTITLEMENT_REQUIRED,
+            "Upstox plan entitlement required — this account does not include access to this data.",
+        )
+    if exc.code is BrokerErrorCode.FORBIDDEN:
+        return (
+            BROKER_FORBIDDEN,
+            "Upstox refused access (HTTP 403 forbidden) — check your Upstox app permissions.",
         )
     if exc.code is BrokerErrorCode.MAINTENANCE:
         return (

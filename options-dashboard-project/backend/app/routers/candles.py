@@ -24,8 +24,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.routers.deps import get_session_id
-from app.services import token_store
+from app.routers.deps import AuthenticatedUser, CurrentUser
 from app.services.candle_coverage import generate_coverage_report
 from app.services.nifty_candles import count_candles, get_candles
 
@@ -36,18 +35,6 @@ VALID_INTERVALS = {"1min", "3min", "5min", "15min", "30min", "1hour", "1day"}
 
 # Maximum query range in days
 MAX_QUERY_RANGE_DAYS = 365
-
-
-# ---------------------------------------------------------------------------
-# Auth helper
-# ---------------------------------------------------------------------------
-
-def _require_session(session_id: str | None) -> str:
-    """Validate the session and return the session_id."""
-    token = token_store.get_token(session_id) if session_id else None
-    if not token:
-        raise HTTPException(status_code=401, detail="Not logged in. Visit /auth/login first.")
-    return session_id
 
 
 # ---------------------------------------------------------------------------
@@ -86,11 +73,11 @@ def list_candles(
     limit: int = Query(500, ge=1, le=10000, description="Max candles"),
     since: str | None = Query(None, description="Start time (ISO-8601)"),
     until: str | None = Query(None, description="End time (ISO-8601)"),
-    session_id: str | None = Depends(get_session_id),
+    user: AuthenticatedUser = Depends(CurrentUser()),
     db: Session = Depends(get_db),
 ):
     """GET /candles — Query stored candles (oldest-first)."""
-    _require_session(session_id)
+    del user
 
     # Validate interval
     if interval not in VALID_INTERVALS:
@@ -121,11 +108,11 @@ def list_candles(
 def candle_count(
     symbol: str = Query("NIFTY", description="Underlying symbol"),
     interval: str = Query("3min", description="Candle interval"),
-    session_id: str | None = Depends(get_session_id),
+    user: AuthenticatedUser = Depends(CurrentUser()),
     db: Session = Depends(get_db),
 ):
     """GET /candles/count — Count stored candles."""
-    _require_session(session_id)
+    del user
 
     if interval not in VALID_INTERVALS:
         raise HTTPException(status_code=400, detail=f"Invalid interval '{interval}'. Valid: {sorted(VALID_INTERVALS)}")
@@ -137,11 +124,11 @@ def candle_count(
 def candle_coverage(
     symbol: str = Query("NIFTY", description="Underlying symbol"),
     interval: str = Query("3min", description="Candle interval"),
-    session_id: str | None = Depends(get_session_id),
+    user: AuthenticatedUser = Depends(CurrentUser()),
     db: Session = Depends(get_db),
 ):
     """GET /candles/coverage — Data coverage report."""
-    _require_session(session_id)
+    del user
 
     if interval not in VALID_INTERVALS:
         raise HTTPException(status_code=400, detail=f"Invalid interval '{interval}'. Valid: {sorted(VALID_INTERVALS)}")

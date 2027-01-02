@@ -166,6 +166,8 @@ export function brokerErrorLabel(code) {
     MARGIN_REQUEST_TOO_LARGE: "Strategy exceeds the 20-instrument broker limit",
     BROKER_BAD_RESPONSE: "Broker response unreadable",
     BROKER_MAINTENANCE: "Upstox Funds maintenance window (12:00 AM – 5:30 AM IST)",
+    BROKER_FORBIDDEN: "Upstox refused access — check app permissions",
+    BROKER_ENTITLEMENT_REQUIRED: "Upstox plan entitlement required",
   };
   return labels[code] ?? null;
 }
