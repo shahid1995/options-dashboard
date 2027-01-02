@@ -207,10 +207,9 @@ def analytics_token_rejection_detail(
             "if it is the wrong token or the app lacks access."
         )
     if classification.status == UNAVAILABLE:
-        return (
-            f"{UNAVAILABLE_MESSAGE} Replace the Analytics Token in Connections "
-            "if it is the wrong token."
-        )
+        # Temporary provider failures (outage, timeout, rate limit) must not
+        # prompt the user to replace a potentially valid token.
+        return UNAVAILABLE_MESSAGE
     return f"{INVALID_CREDENTIALS_MESSAGE} Replace the Analytics Token in Connections."
 
 

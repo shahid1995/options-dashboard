@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { getChain, chainWsUrl, chainWsProtocols, isAuthError } from "./api";
 
 const POLL_INTERVAL_MS = 5000;
+const NO_DATA_TIMEOUT_MS = 8000; // Bounded wait before treating an open-but-silent socket as failed
 
 // Live chain feed: tries the backend websocket first and falls back to HTTP
 // polling if it can't connect. Reports auth expiry via `sessionExpired`.
@@ -29,6 +30,7 @@ export function useChainFeed(symbol, expiry, enabled) {
     let cancelled = false;
     let ws = null;
     let pollTimer = null;
+    let noDataTimer = null;
     let gotWsData = false;
 
     const onData = (data) => {
@@ -74,12 +76,14 @@ export function useChainFeed(symbol, expiry, enabled) {
       ws = new WebSocket(chainWsUrl(symbol, expiry), chainWsProtocols());
       ws.onmessage = (event) => {
         gotWsData = true;
+        if (noDataTimer) { clearTimeout(noDataTimer); noDataTimer = null; }
         setMode("live");
         try {
           onData(JSON.parse(event.data));
         } catch (e) {}
       };
       ws.onclose = (event) => {
+        if (noDataTimer) { clearTimeout(noDataTimer); noDataTimer = null; }
         if (cancelled) return;
         if (event.code === 4401) {
           // Phase A fix: If HTTP endpoint already determined the auth state,
@@ -92,14 +96,22 @@ export function useChainFeed(symbol, expiry, enabled) {
         }
       };
       ws.onerror = () => {
+        if (noDataTimer) { clearTimeout(noDataTimer); noDataTimer = null; }
         if (!cancelled && !gotWsData) startPolling();
       };
+      noDataTimer = setTimeout(() => {
+        if (cancelled || gotWsData) return;
+        if (noDataTimer) { noDataTimer = null; }
+        if (ws) { try { ws.close(); } catch (e) {} }
+        startPolling();
+      }, NO_DATA_TIMEOUT_MS);
     } catch (e) {
       startPolling();
     }
 
     return () => {
       cancelled = true;
+      if (noDataTimer) { clearTimeout(noDataTimer); noDataTimer = null; }
       if (ws) ws.close();
       if (pollTimer) clearInterval(pollTimer);
     };

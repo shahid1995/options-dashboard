@@ -648,15 +648,19 @@ export function AnalyticsTokenSection({ onStatusChange } = {}) {
     setIsError(false);
     try {
       const result = await connectAnalyticsToken(tokenInput);
-      // The mutation result is confirmed state (the backend validates the
-      // token with Upstox before storing it). Keep mutation loading
-      // independent from the follow-up status refresh.
-      setTokenStatus(
-        result && typeof result.has_analytics_token === "boolean"
-          ? result
-          : { has_analytics_token: true, valid: true, status: "connected" }
-      );
-      setMessage("Analytics Token stored successfully.");
+      // Only accept the save response as confirmed state when it satisfies
+      // the expected contract. Never synthesize a verified CONNECTED state
+      // from an incomplete/malformed response.
+      if (result && typeof result.has_analytics_token === "boolean") {
+        setTokenStatus(result);
+        setMessage("Analytics Token stored successfully.");
+      } else {
+        // Preserve the last known valid state; refresh authoritative status.
+        setMessage(
+          "Analytics Token saved, but the response could not be verified. Status refreshed."
+        );
+        setIsError(true);
+      }
       setTokenInput("");
       void checkStatus();
       onStatusChange?.();

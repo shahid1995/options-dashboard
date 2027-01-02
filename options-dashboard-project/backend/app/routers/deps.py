@@ -44,47 +44,56 @@ def _extract_session_id(
     return sid
 
 
-def _resolve_user(db: Session, sid: str) -> AuthenticatedUser:
-    """Core resolution: session_id → (user_id, access_token|None).
+def _session_authentication_state(
+    db: Session, sid: str | None
+) -> tuple[bool, int | None, str | None, str | None]:
+    """Canonical session authentication evaluation.
 
-    Two distinct lookups:
-    - token_store.get_token(sid) → broker access token (None if no broker)
-    - identity.get_active_session(db, sid) → platform session validity
-
-    Raises 401/403 on any failure.  Pure logic, no DI.
+    Returns (authenticated, failure_status_code, user_id, access_token).
+    Both ``/auth/status`` and ``_resolve_user`` use this so the two cannot
+    drift.  A platform session remains valid without a broker OAuth token;
+    a broker session fails closed when its required broker token is absent.
     """
+    if not sid:
+        return False, 401, None, None
+
     from app.identity import User, get_active_session
     from app.services import token_store
 
-    # Broker token: None for platform-only sessions, real token for broker sessions.
-    # A cached email:/google: marker is an identity marker, never a broker token.
     cached = token_store.get_token(sid)
-
-    # Platform session validity: must exist and be active
     session = get_active_session(db, sid)
     if session is None:
-        raise HTTPException(status_code=401, detail="Session is invalid or expired.")
+        return False, 401, None, None
 
     user = db.query(User).filter(User.id == session.user_id).one_or_none()
-    if user is None or user.status != "active":
-        raise HTTPException(status_code=403, detail="StrikeNova account is not active.")
+    if user is None:
+        return False, 401, None, None
+    if user.status != "active":
+        return False, 403, None, None
 
     if cached is None:
-        # Authentication type is session-scoped, not derived from account
-        # origin: a Google sign-in linked to an Upstox account is still a
-        # platform session after a restart removes the in-memory marker.
         # Broker OAuth sessions require a live broker token; platform sessions
         # remain authenticated with access_token=None.
         if session.session_type == "broker":
-            raise HTTPException(status_code=401, detail="Session is invalid or expired.")
-        return AuthenticatedUser(user_id=user.id, access_token=None)
+            return False, 401, None, None
+        return True, None, user.id, None
 
-    broker_token = (
-        None if token_store.is_platform_session_marker(cached) else cached
-    )
+    broker_token = None if token_store.is_platform_session_marker(cached) else cached
+    return True, None, user.id, broker_token
 
-    # access_token is None for platform-only sessions (no broker connected)
-    return AuthenticatedUser(user_id=user.id, access_token=broker_token)
+
+def _resolve_user(db: Session, sid: str) -> AuthenticatedUser:
+    """Core resolution: session_id → (user_id, access_token|None).
+
+    Delegates to ``_session_authentication_state`` so the canonical rules
+    are shared with ``/auth/status``.  Raises 401/403 on any failure.
+    """
+    ok, code, user_id, access_token = _session_authentication_state(db, sid)
+    if not ok:
+        if code == 403:
+            raise HTTPException(status_code=403, detail="StrikeNova account is not active.")
+        raise HTTPException(status_code=401, detail="Session is invalid or expired.")
+    return AuthenticatedUser(user_id=user_id, access_token=access_token)
 
 
 def get_current_user(

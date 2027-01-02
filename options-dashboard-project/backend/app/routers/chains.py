@@ -40,6 +40,10 @@ router = APIRouter()
 
 WS_PUSH_INTERVAL_SECONDS = 3
 WS_LIVE_PUSH_INTERVAL_SECONDS = 1  # Push live ticks more frequently
+# Bounded wait before treating a live feed that never delivers option-chain
+# data as failed and falling back to HTTP polling.  Index ticks alone are not
+# proof of a functioning option chain.
+WS_NO_OPTION_DATA_TIMEOUT_SECONDS = 8
 
 WS_SESSION_PROTOCOL = "options-dashboard-session"
 
@@ -303,6 +307,8 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
             feed = None
 
     try:
+        live_failed = False
+        client_gone = False
         if use_websocket_feed and feed and feed.state.value not in ("disconnected", "auth_failed"):
             # WebSocket feed mode: push live ticks as they arrive
             logger.info(
@@ -314,17 +320,29 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
             last_auth_check = 0.0
             current_access = access
             current_token = token
+            no_data_deadline = time.time() + WS_NO_OPTION_DATA_TIMEOUT_SECONDS
             while True:
                 # Check if client is still connected
                 try:
                     # Send a ping to check connection
                     await asyncio.wait_for(websocket.send_text(""), timeout=0.1)
                 except Exception:  # pylint: disable=broad-exception-caught  # client-liveness probe: any failure means the socket is gone
+                    client_gone = True
+                    break
+
+                now = time.time()
+
+                # Terminal feed state (auth_failed/disconnected/error) means the
+                # live feed cannot deliver data; fall back to HTTP instead of
+                # leaving an unusable socket open.  CONNECTING is NOT treated as
+                # proof of a usable feed, but we keep waiting briefly.
+                feed_state = getattr(feed.state, "value", str(feed.state))
+                if feed_state in ("auth_failed", "disconnected", "error", "stopping"):
+                    live_failed = True
                     break
 
                 # Re-resolve market-data access periodically so removed tokens
                 # or expired sessions stop the stream.
-                now = time.time()
                 if now - last_auth_check >= WS_LIVE_PUSH_INTERVAL_SECONDS:
                     try:
                         current_access = require_market_data_access(session_id)
@@ -343,6 +361,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                         if chain.get("chain"):  # Only push if we have data
                             await websocket.send_json(chain)
                             last_push = now
+                            no_data_deadline = now + WS_NO_OPTION_DATA_TIMEOUT_SECONDS
                     except Exception as e:  # pylint: disable=broad-exception-caught  # one push failing must not tear down the live stream
                         logger.debug(
                             "Error getting chain from feed",
@@ -350,7 +369,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                         )
 
                 # If feed is stale, try to recover
-                if feed.is_stale() and feed.state.value == "live":
+                if feed.is_stale() and feed_state == "live":
                     logger.warning(
                         "Feed data stale, attempting recovery",
                         extra={"symbol": symbol},
@@ -361,6 +380,7 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                         chain = await adapter.get_option_chain(symbol, expiry_date)
                         await websocket.send_json(chain)
                         last_push = time.time()
+                        no_data_deadline = time.time() + WS_NO_OPTION_DATA_TIMEOUT_SECONDS
                     except BrokerError as e:
                         if e.code in BrokerErrorCode.SESSION_CODES:
                             if current_access.source == SOURCE_ANALYTICS_TOKEN:
@@ -370,9 +390,23 @@ async def chain_ws(websocket: WebSocket, symbol: str, expiry_date: str = Query(.
                                 await websocket.close(code=4401)
                             return
 
+                # Bounded no-option-data fallback: an open socket with fresh
+                # index ticks but no option-chain data is not a healthy feed.
+                if last_push == 0.0 and now > no_data_deadline:
+                    logger.warning(
+                        "No option-chain data received within timeout, falling back to HTTP",
+                        extra={"symbol": symbol},
+                    )
+                    live_failed = True
+                    break
+
                 await asyncio.sleep(0.1)  # Small sleep to prevent busy-waiting
 
-        else:
+        # Fall back to HTTP polling when the live feed never delivered option
+        # data, hit a terminal state, or was not initialised.
+        if client_gone:
+            pass
+        elif live_failed or not (use_websocket_feed and feed and feed.state.value not in ("disconnected", "auth_failed")):
             # HTTP polling fallback (original behavior)
             logger.info(
                 "HTTP polling mode for client",

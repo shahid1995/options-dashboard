@@ -656,10 +656,21 @@ def status(
     session_id: str | None = Depends(get_session_id),
     db: Session = Depends(get_db),
 ):
-    """Frontend calls this to check if the current session is valid."""
-    if token_store.get_token(session_id) is not None:
-        return {"logged_in": True}
-    return {"logged_in": get_active_session(db, session_id) is not None}
+    """Frontend calls this to check if the current session is valid.
+
+    Uses the same canonical authentication evaluation as ``CurrentUser`` /
+    ``_resolve_user`` so broker sessions whose token has been cleared are
+    not reported as logged in, while valid platform sessions without a
+    broker OAuth token remain authenticated.
+    """
+    from app.routers.deps import _session_authentication_state
+
+    if not session_id:
+        return {"logged_in": False}
+    authenticated, _code, _user_id, _token = _session_authentication_state(
+        db, session_id
+    )
+    return {"logged_in": authenticated}
 
 
 @router.get("/me")

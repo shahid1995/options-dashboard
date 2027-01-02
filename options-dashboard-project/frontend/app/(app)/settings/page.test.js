@@ -503,7 +503,7 @@ describe("AnalyticsTokenSection — status and mutation coordination", () => {
     getAnalyticsTokenStatus
       .mockResolvedValueOnce({ has_analytics_token: false })
       .mockImplementationOnce(() => refresh.promise);
-    connectAnalyticsToken.mockResolvedValue({ ok: true });
+    connectAnalyticsToken.mockResolvedValue({ ok: true, has_analytics_token: true, valid: true, status: "connected" });
     const { container } = harness.mount();
     await harness.flush();
     expect(container.textContent).toContain("NOT CONNECTED");
@@ -688,7 +688,7 @@ describe("AnalyticsTokenSection — status and mutation coordination", () => {
     getAnalyticsTokenStatus
       .mockImplementationOnce(() => first.promise)
       .mockImplementationOnce(() => second.promise);
-    connectAnalyticsToken.mockResolvedValue({ ok: true });
+    connectAnalyticsToken.mockResolvedValue({ ok: true, has_analytics_token: true, valid: true, status: "connected" });
     const { container } = harness.mount();
     await harness.flush();
 
